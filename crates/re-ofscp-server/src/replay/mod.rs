@@ -1,8 +1,9 @@
 //! The provider-wide replay store (spec §4.5 "Replay store", §8, §7.1).
 //!
 //! One instance guards every surface that accepts a signature: signed REST
-//! routes, provider-signed federation requests and the WebSocket
-//! `authenticate` handshake. Entries are keyed by *(signer kind, key id,
+//! routes and the WebSocket `authenticate` handshake, and any route that
+//! comes to accept provider signatures (§8.1; none does today,
+//! docs/decisions/0021). Entries are keyed by *(signer kind, key id,
 //! nonce)* so actor and provider key-id spaces cannot collide.
 //!
 //! Protocol (§4.5):
@@ -67,7 +68,7 @@ pub enum SignerKind {
 /// warm-up applies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Surface {
-    /// A signed HTTP request, user- or provider-signed (§4.4, §8.1). Its
+    /// A signed HTTP request (§4.4; §8.1, once a route accepts it). Its
     /// nonce is client-chosen, so the warm-up applies.
     SignedRequest,
     /// The WebSocket `authenticate` handshake (§7.1). Its nonce is a

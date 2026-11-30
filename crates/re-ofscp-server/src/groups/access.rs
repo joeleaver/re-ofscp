@@ -82,8 +82,8 @@ pub fn effective_permissions(mut permissions: PermissionMap) -> PermissionMap {
 /// Where the caller stands with a group.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Standing {
-    /// Not a member: an unsigned request, a provider signature, or an actor
-    /// without a membership.
+    /// Not a member: an unsigned request, or an actor without a
+    /// membership.
     Outsider,
     /// A member holding `role` (never [`roles::OWNER`]: ownership is
     /// [`Standing::Owner`]).

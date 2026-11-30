@@ -129,8 +129,9 @@
   A valid handle without an active account (unknown or disabled) gets `200`
   with no keys, the same as Forumall, so this public endpoint can't be used
   to enumerate accounts. An invalid handle gets `404`.
-- **Local-account endpoints:** list and revoke refuse remote actors and
-  provider signatures with `403` (security requirement 1).
+- **Local-account endpoints:** list and revoke refuse remote actors with
+  `403` (security requirement 1). A provider signature is `401`, as on
+  every route (0021).
 - **No relation field in the schema:** keys are stored by `handle`. At the
   pinned commit, rhypedb can't link an object inside `create`, contrary to
   its docs, and linking afterwards would be a second, non-atomic statement.

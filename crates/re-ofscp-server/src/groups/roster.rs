@@ -12,6 +12,7 @@
 use re_ofscp_types::Actor;
 use re_ofscp_types::wire::{Member, Paged};
 
+use super::access::Standing;
 use super::member_ops::{joined_unix, owner_joined_at, owner_member, row_member};
 use super::members::StoredMember;
 use super::model::StoredGroup;
@@ -45,6 +46,15 @@ fn outsiders_may_list(_group: &StoredGroup) -> bool {
 }
 
 impl Groups {
+    /// Whether the members of `group` are listed to someone of `standing`
+    /// (§5.7). The one decision behind both the member list and who of a
+    /// channel's subscribers gets `member.updated` (`ws/live.rs`), which
+    /// must go to no non-member the list would not show the member to. The
+    /// list shows every member or none, so it needs only the viewer.
+    pub fn may_list_members(standing: &Standing, group: &StoredGroup) -> bool {
+        standing.is_member() || outsiders_may_list(group)
+    }
+
     /// One page of the members of `group_id` (the owner included), for
     /// `actor`.
     pub async fn list_members(
@@ -55,7 +65,7 @@ impl Groups {
     ) -> Result<Paged<Member>, GroupError> {
         let group = self.settled_group(group_id).await?;
         let standing = self.standing(&Caller::Actor(actor.clone()), &group).await?;
-        if !standing.is_member() && !outsiders_may_list(&group) {
+        if !Self::may_list_members(&standing, &group) {
             return Err(GroupError::Forbidden(MEMBERS_ONLY));
         }
         let rows = self

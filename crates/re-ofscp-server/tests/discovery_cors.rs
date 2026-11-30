@@ -138,7 +138,19 @@ async fn discovery_validates_against_the_spec_schema() {
     assert!(!String::from_utf8_lossy(&body).contains(common::PROVIDER_SIGNING_KEY));
 
     let caps = &doc["capabilities"];
-    assert_eq!(caps["federation"]["realtimeDelivery"], "none");
+    assert_eq!(caps["federation"]["realtimeDelivery"], "direct-ws");
+    assert_eq!(
+        caps["messageTypes"],
+        serde_json::json!(["message", "memo", "article", "reaction"])
+    );
+    assert_eq!(
+        caps["tiers"],
+        serde_json::json!(["private", "group", "public", "discoverable"])
+    );
+    // Unbuilt: no metadata schemas, no uploads to limit.
+    for absent in ["metadataSchemas", "limits"] {
+        assert!(caps.get(absent).is_none(), "{absent}");
+    }
     assert_eq!(caps["discovery"]["sharesKnownProviders"], false);
     assert_eq!(caps["discovery"]["discoverFeed"], false);
 }

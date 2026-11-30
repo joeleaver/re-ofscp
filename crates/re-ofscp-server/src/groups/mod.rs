@@ -134,8 +134,8 @@ pub trait MembershipListener: Send + Sync {
 /// Who is calling, as far as group access is concerned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Caller {
-    /// An unsigned request, or one signed by a provider (§8.1): never a
-    /// member of anything.
+    /// An unsigned request: never a member of anything. (A provider-signed
+    /// one is refused before it gets here, docs/decisions/0021.)
     Anonymous,
     /// A user-signed request, local or remote (§2.2: identity is the full
     /// `handle@domain`).

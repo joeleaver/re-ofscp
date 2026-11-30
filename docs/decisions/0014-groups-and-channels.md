@@ -103,8 +103,7 @@ it sends.
   creation. `POST /api/groups` accepts local actors only (`403` for a
   remote signer): this provider hosts groups for its own users. That is
   provider policy; the spec does not require it.
-- A provider signature reads as an anonymous viewer on `GET` routes and is
-  refused (`403`) where a user must act.
+- A provider signature is accepted on no route (0021).
 
 ### Storage (`schema.rhype`)
 

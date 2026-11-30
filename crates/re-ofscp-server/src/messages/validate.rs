@@ -91,12 +91,21 @@ pub fn head(body: &Value) -> Result<Head, Invalid> {
     })
 }
 
-/// A type a create may name: `message`, `memo` or `article` (the
-/// `MessageCreate` schema's enum).
+/// The types a create may name (the `MessageCreate` schema's enum). Also
+/// what discovery advertises (§3.1).
+pub const CREATABLE_KINDS: [MessageType; 3] = [
+    MessageType::Message,
+    MessageType::Memo,
+    MessageType::Article,
+];
+
+/// A type a create may name: one of [`CREATABLE_KINDS`].
 pub fn creatable_kind(s: &str) -> Result<MessageType, Invalid> {
-    match MessageType::from(s) {
-        k @ (MessageType::Message | MessageType::Memo | MessageType::Article) => Ok(k),
-        _ => Err(invalid("type must be message, memo or article")),
+    let kind = MessageType::from(s);
+    if CREATABLE_KINDS.contains(&kind) {
+        Ok(kind)
+    } else {
+        Err(invalid("type must be message, memo or article"))
     }
 }
 
