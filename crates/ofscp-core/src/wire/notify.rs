@@ -1,8 +1,9 @@
 //! The notification feed and its settings (spec §10.1, §10.2).
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
-use super::{Timestamp, open_enum};
+use super::common::object_only;
+use super::{Timestamp, open_enum, some};
 use crate::{Actor, LocalId};
 
 open_enum! {
@@ -68,6 +69,35 @@ pub struct NotificationsResponse {
     /// The cursor for the next page, if there is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
+}
+
+/// The optional body of `POST /api/me/notifications/seen` and `.../read`
+/// (§10.1, `notifications-mark-request.json`, lost-conn/ofscp#50). `ids`,
+/// when present, is an array of strings: `null` is refused, as reading it
+/// as absent would mark everything. Only an object decodes, as for
+/// [`JoinCreate`](super::JoinCreate).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct NotificationsMarkRequest {
+    /// The entries to mark: all of the caller's when absent **or empty**.
+    /// Ids that are not the caller's are ignored, so any string may be sent,
+    /// whether or not it is a local id. A client with a list of entries to
+    /// mark should send no request when that list is empty.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ids: Option<Vec<String>>,
+}
+
+impl<'de> Deserialize<'de> for NotificationsMarkRequest {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        /// [`NotificationsMarkRequest`]'s fields, read only from a map.
+        #[derive(Deserialize)]
+        struct Fields {
+            #[serde(default, deserialize_with = "some")]
+            ids: Option<Vec<String>>,
+        }
+
+        let Fields { ids } = object_only(deserializer)?;
+        Ok(Self { ids })
+    }
 }
 
 /// The answer to `POST /api/me/notifications/seen` or `.../read` (§10.1).

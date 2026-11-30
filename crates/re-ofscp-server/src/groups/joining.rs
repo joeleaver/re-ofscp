@@ -178,9 +178,8 @@ impl Groups {
     /// subset rule, and always that role). Someone already a member is
     /// answered as they are. A group that is joined by invitation only now
     /// (it became private, or its policy `invite`) admits no one this way:
-    /// `409`, the request kept (security requirement 6; confirmed by Joe
-    /// via the oracle 2026-11-27, spec PR pending). Under `open` it still
-    /// admits.
+    /// `409`, the request kept (security requirement 6; §5.7,
+    /// lost-conn/ofscp#35). Under `open` it still admits.
     pub async fn approve_request(
         &self,
         actor: &Actor,

@@ -4,7 +4,7 @@
 - **Date:** 2026-11-26
 - **Spec:** §5.2 (Group), §5.2.1 (per-channel permissions), §5.5 (group and
   channel endpoints), §11, §11.1 (tiers), §11.3 (effective read access),
-  §4.5 (anonymous viewers); open spec PR lost-conn/ofscp#26 (anonymous
+  §4.5 (anonymous viewers); lost-conn/ofscp#26 (merged as 7fa0817; anonymous
   readers, hidden channels answered `404`), lost-conn/ofscp#14 (private
   groups are invite-only), lost-conn/ofscp#10 (actor identity); schemas
   `group.json`, `channel.json`, `tiers-response.json`
