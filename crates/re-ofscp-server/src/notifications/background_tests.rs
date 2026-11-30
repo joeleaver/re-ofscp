@@ -3,6 +3,8 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use tokio::sync::{mpsc, oneshot};
+
 use super::*;
 
 /// Long enough for a task that could run to have run.
@@ -148,20 +150,28 @@ async fn a_flooded_channel_takes_turns_with_the_others() {
     assert!(bg.shared.lock().channels.is_empty());
 }
 
-#[tokio::test]
+/// Takes the next start reported by a gated run: its batch's channel and
+/// ids, and the sender that lets that turn end.
+async fn started(
+    rx: &mut mpsc::UnboundedReceiver<(Batch, oneshot::Sender<()>)>,
+) -> (String, Vec<String>, oneshot::Sender<()>) {
+    let (b, end) = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+        .await
+        .expect("a turn starts")
+        .unwrap();
+    (b.channel_id, b.message_ids, end)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_channel_is_in_one_turn_at_a_time_and_keeps_its_order() {
-    let running = Arc::new(AtomicUsize::new(0));
-    let most = Arc::new(AtomicUsize::new(0));
-    let order = Arc::new(Mutex::new(Vec::new()));
-    let (r, m, o) = (running.clone(), most.clone(), order.clone());
+    // Each turn reports its start, then runs until the test ends it.
+    let (tx, mut rx) = mpsc::unbounded_channel();
     let run: Run = Arc::new(move |b: Batch| {
-        let (r, m, o) = (r.clone(), m.clone(), o.clone());
+        let tx = tx.clone();
         Box::pin(async move {
-            let now = r.fetch_add(1, Ordering::SeqCst) + 1;
-            m.fetch_max(now, Ordering::SeqCst);
-            tokio::time::sleep(Duration::from_millis(5)).await;
-            o.lock().unwrap().extend(b.message_ids);
-            r.fetch_sub(1, Ordering::SeqCst);
+            let (end, ended) = oneshot::channel();
+            tx.send((b, end)).unwrap();
+            let _ = ended.await;
         })
     });
     let limits = Limits {
@@ -170,13 +180,41 @@ async fn a_channel_is_in_one_turn_at_a_time_and_keeps_its_order() {
         ..Limits::default()
     };
     let bg = Background::with_limits(run, limits);
-    let want: Vec<String> = (0..8).map(|i| format!("m{i}")).collect();
-    for m in &want {
-        bg.enqueue(job("one", m)).await;
+    bg.enqueue(job("one", "m0")).await;
+    let (channel, got, mut end) = started(&mut rx).await;
+    assert_eq!((channel.as_str(), got), ("one", ids(&["m0"])));
+
+    bg.enqueue(job("one", "m1")).await;
+    for i in 1..=4 {
+        // Queue an id into the channel while its turn runs, behind one
+        // already waiting, then one for another channel. Three slots are free, so the other channel's
+        // turn starts; turns start in ready order, so had the first
+        // channel been made ready again, its turn would be taken first.
+        bg.enqueue(job("one", &format!("m{}", i + 1))).await;
+        let probe = format!("probe{i}");
+        bg.enqueue(job(&probe, "p")).await;
+        let (channel, _, probe_end) = started(&mut rx).await;
+        assert_eq!(channel, probe, "a second turn while one runs");
+        {
+            let s = bg.shared.lock();
+            assert!(s.channels["one"].running);
+            assert!(!s.ready.iter().any(|c| c == "one"));
+            let waiting = [format!("m{i}"), format!("m{}", i + 1)];
+            assert_eq!(s.channels["one"].ids, waiting);
+        }
+        probe_end.send(()).unwrap();
+        // Only the end of the channel's turn lets its next one start.
+        end.send(()).unwrap();
+        let (channel, got, next) = started(&mut rx).await;
+        assert_eq!((channel.as_str(), got), ("one", vec![format!("m{i}")]));
+        end = next;
     }
+    end.send(()).unwrap();
+    let (channel, got, end) = started(&mut rx).await;
+    assert_eq!((channel.as_str(), got), ("one", ids(&["m5"])));
+    end.send(()).unwrap();
     bg.flush().await;
-    assert_eq!(most.load(Ordering::SeqCst), 1);
-    assert_eq!(*order.lock().unwrap(), want);
+    assert!(rx.try_recv().is_err());
 }
 
 #[tokio::test]
