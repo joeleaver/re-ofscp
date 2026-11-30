@@ -1,6 +1,6 @@
 //! What delivery remembers about users, in memory: who has no subscription
 //! (their pushes are not worth a place in a queue or a read), and whose
-//! last push held a drainer for long (they rest before the next).
+//! push service took long over their last push (they rest before the next).
 //!
 //! Losing any of it costs a read or a busy drainer, nothing else.
 
@@ -14,10 +14,10 @@ use tokio::time::Instant;
 const MAX_NONE: usize = 100_000;
 /// How long that is believed before it is read again.
 const BELIEVED: Duration = Duration::from_secs(10 * 60);
-/// A turn this short is followed by no rest.
+/// A push whose service took no longer than this is followed by no rest.
 const BRISK: Duration = Duration::from_secs(1);
-/// A longer one, by a rest this many times as long, so one user holds a
-/// drainer for at most a fifth of the time.
+/// A longer one, by a rest this many times as long, so the time one user's
+/// service takes is at most about a fifth of a drainer's.
 const REST: u32 = 4;
 /// Past this many rests, ended ones are forgotten.
 const MAX_RESTS: usize = 1024;
@@ -106,7 +106,7 @@ impl Rests {
         self.lock().get(user).is_some_and(|until| now < *until)
     }
 
-    /// A push to `user` ended at `now`, having taken `took`.
+    /// A push to `user` ended at `now`; their push service took `took`.
     pub fn ended(&self, user: &str, took: Duration, now: Instant) {
         if took <= BRISK {
             return;

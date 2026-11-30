@@ -95,8 +95,10 @@ DMs are not built, so nothing pushes them. A push's contents come from a
   drainers and rests: mentions and replies, and `message` entries. One
   message makes a `message` entry for every `all`-mode member, so a busy
   channel may fill its own lane but takes no mention's place, turn or rate.
-  What the lanes share is a subscription's own state: one that fails for a
-  `message` entry is left alone (below) for mentions too.
+  The lanes share two things. A subscription that fails for a `message` entry
+  is left alone (below) for mentions too. And the 64 slots of one service
+  (below) are for both, so while that service stalls, `message` pushes can
+  take slots that mentions then wait for, or are dropped for want of.
 - **A user known to have no subscription is not queued.** The first push to
   one reads that there is none; this is remembered (of at most 100,000 users,
   then forgotten) until they subscribe, for at most 10 minutes. So an offline
@@ -109,8 +111,9 @@ DMs are not built, so nothing pushes them. A push's contents come from a
   user's pushes of that lane whose turn comes are dropped. It does not matter
   whether the push was accepted, and subscribing again changes nothing. Our
   own reads and waits for slots are not counted. So, while our database is
-  quick, a user with a stalling service holds a drainer of a lane for about a
-  fifth of the time at most; many such accounts together can still slow
+  quick and the service has free slots, a user with a stalling service holds
+  a drainer of a lane for about a fifth of the time at most. Without a free
+  slot a push holds one for 4 s of retry waits and no rest follows; and many such accounts together can still slow
   everyone's pushes (there is no open registration). The price is that their
   other browsers miss pushes meanwhile.
 

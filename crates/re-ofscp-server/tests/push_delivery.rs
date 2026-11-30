@@ -3,6 +3,7 @@
 
 mod common;
 
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use common::groups::{Party, id};
@@ -13,7 +14,7 @@ use common::push::{Browser, PUBLIC_KEY, PushCast, advance, mention, quick, subsc
 use common::remote_peer::{RemotePeer, Reply};
 use common::ws::{Client, serve};
 use re_ofscp_server::push::queue::Limits;
-use re_ofscp_server::push::{DRAINERS, Pace};
+use re_ofscp_server::push::{DRAINERS, Job, Pace, Parts, PayloadFuture, Push, Source};
 use serde_json::json;
 
 #[tokio::test]
@@ -166,6 +167,59 @@ async fn a_slow_message_push_rests_no_mention() {
     mention(&p, "three").await;
     p.flush().await;
     assert_eq!(p.peer.hits("/sub/slow"), 2);
+}
+
+/// Takes longer to say what a push says than a push may without a rest.
+struct SlowSource;
+
+impl Source for SlowSource {
+    fn payload<'a>(&'a self, job: &'a Job) -> PayloadFuture<'a> {
+        Box::pin(async move {
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            serde_json::from_value(json!({
+                "title": "New mention from alice",
+                "body": "hi",
+                "tag": "chan:grp_1",
+                "data": {"type": "mention", "messageId": job.message_id},
+            }))
+            .ok()
+        })
+    }
+}
+
+/// Time of our own is not held against a user: a push whose checks were
+/// slow is followed by no rest.
+#[tokio::test]
+async fn slow_checks_are_followed_by_no_rest() {
+    let p = PushCast::new().await;
+    let browser = p.browser(&p.cast.bob, "/sub/a").await;
+    let state = &p.cast.env.state;
+    let push = Push::new(Parts {
+        vapid: state.config.vapid.clone().unwrap(),
+        contact: state.config.contact.clone(),
+        home: state.config.domain.clone(),
+        db: state.db.clone(),
+        accounts: state.accounts.store.clone(),
+        outbound: Arc::new(p.peer.allowed_client()),
+        allow_hosts: p.peer.authorities(),
+        clock: p.cast.env.clock.clone(),
+        pace: quick(),
+        limits: Limits::default(),
+    });
+    let source: Arc<dyn Source> = Arc::new(SlowSource);
+    let weak: Weak<dyn Source> = Arc::downgrade(&source);
+    push.attach(weak);
+    for message in ["msg_1", "msg_2"] {
+        push.offer(Job {
+            owner: p.cast.bob.id(),
+            kind: "mention",
+            channel_id: p.cast.chan.c.clone(),
+            group_id: p.cast.chan.g.clone(),
+            message_id: message.to_owned(),
+        });
+        push.flush().await;
+    }
+    assert_eq!(browser.payloads(&p.peer).len(), 2);
 }
 
 /// Someone without subscriptions takes no place in the queue, until they

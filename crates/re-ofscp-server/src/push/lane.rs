@@ -1,8 +1,9 @@
 //! Two lanes of pushes: one for entries that address their user (mentions
 //! and replies), one for `message` entries, of which a single message can
 //! make one for every `all`-mode member of its channel. Each has its own
-//! queue, drainers, rates and rests, so that no flood of the second delays or
-//! drops any of the first.
+//! queue, drainers, rates and rests, so a flood of the second takes none of
+//! these from the first. A subscription's cooldown and a push service's slots
+//! are common to both (docs/decisions/0024, *Queueing*).
 
 use super::known::Rests;
 use super::queue::{Hold, Limits, Queue, Run};
