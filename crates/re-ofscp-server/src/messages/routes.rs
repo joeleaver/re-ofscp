@@ -35,6 +35,7 @@ use super::reactions::Added;
 use crate::AppState;
 use crate::db::DbError;
 use crate::groups::Caller;
+use crate::optional_body;
 use crate::problem::Problem;
 use crate::signing::Authenticated;
 
@@ -210,13 +211,13 @@ async fn reactions(
     ))
 }
 
-/// The optional body of `PUT …/reactions/{key}` (§7.1): an absent or
-/// empty body is not checked; any other must match
+/// The optional body of `PUT …/reactions/{key}` (§7.1): an absent
+/// (zero-length) body is not checked; any other must match
 /// `reaction-put-request.json`.
 fn reaction_put(body: &[u8]) -> Result<ReactionPut, Problem> {
-    if body.iter().all(u8::is_ascii_whitespace) {
+    let Some(body) = optional_body::present(body) else {
         return Ok(ReactionPut::default());
-    }
+    };
     let bad = |e: serde_json::Error| {
         Problem::bad_request().with_detail(format!("invalid reaction body: {e}"))
     };
@@ -307,7 +308,6 @@ mod tests {
     #[test]
     fn a_reaction_body_may_be_absent_empty_or_valid_but_not_invalid() {
         assert_eq!(reaction_put(b"").unwrap(), ReactionPut::default());
-        assert_eq!(reaction_put(b" \n").unwrap(), ReactionPut::default());
         assert_eq!(reaction_put(b"{}").unwrap(), ReactionPut::default());
         assert_eq!(
             reaction_put(br#"{"unicode":"x"}"#)
@@ -316,7 +316,14 @@ mod tests {
                 .as_deref(),
             Some("x")
         );
-        for bad in [&b"null"[..], b"[]", br#"{"unicode":null}"#, b"{"] {
+        for bad in [
+            &b"null"[..],
+            b"[]",
+            br#"{"unicode":null}"#,
+            b"{",
+            b" ",
+            b" \n",
+        ] {
             assert!(reaction_put(bad).is_err());
         }
     }

@@ -35,8 +35,8 @@ unsigned caller `401`.
   are the default) with §10.1's default 30 and maximum 100. An unknown
   `type` is ignored. The cursor is opaque (`n{position}`).
 - `counts` always carries `message` (the schema lets it be omitted).
-- `seen`/`read` take `{ids?}`; an empty body is `{}`. More than 500 ids
-  (the whole kept feed), an id that is no local id, or a body that is not a
+- `seen`/`read` take `{ids?}`; a zero-length body is `{}` (0020, *Optional
+  request bodies*). More than 500 ids (the whole kept feed), an id that is no local id, or a body that is not a
   JSON object is `400`. Ids that are not the caller's visible entries are
   ignored. `read` also sets `seenAt` where it is unset, and keeps an earlier
   one. `affected` is the number of rows a guarded update really changed, so

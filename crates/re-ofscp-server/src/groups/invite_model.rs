@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 use super::invite_store::{InviteTerms, StoredInvite};
 use super::validate::Invalid;
 use crate::db::DbError;
+use crate::optional_body;
 use crate::timefmt;
 
 /// Prefix of every group invite token.
@@ -51,13 +52,13 @@ pub fn token_hash(token: &str) -> Option<String> {
 }
 
 /// The body of `POST /api/groups/{groupId}/invites`: every field is
-/// optional, and so is the body itself (empty or whitespace is `{}`).
+/// optional, and so is the body itself (a zero-length one is `{}`).
 /// Parsed only once the caller is known to hold `manage`, so an
 /// unauthorised caller learns nothing from how a body is judged.
 pub fn parse_create(body: &[u8]) -> Result<InviteCreateRequest, Invalid> {
-    if body.iter().all(u8::is_ascii_whitespace) {
+    let Some(body) = optional_body::present(body) else {
         return Ok(InviteCreateRequest::default());
-    }
+    };
     serde_json::from_slice(body).map_err(|e| Invalid(format!("invalid request body: {e}")))
 }
 
@@ -179,10 +180,9 @@ mod tests {
     #[test]
     fn an_empty_create_body_is_an_empty_request() {
         assert_eq!(parse_create(b"").unwrap(), InviteCreateRequest::default());
-        assert_eq!(
-            parse_create(b" \n").unwrap(),
-            InviteCreateRequest::default()
-        );
+        assert_eq!(parse_create(b"{}").unwrap(), InviteCreateRequest::default());
+        assert!(parse_create(b" ").is_err());
+        assert!(parse_create(b" \n").is_err());
         assert_eq!(parse_create(b"{\"maxUses\": 2}").unwrap().max_uses, Some(2));
         assert!(parse_create(b"{\"maxUses\": \"two\"}").is_err());
         assert!(parse_create(b"not json").is_err());

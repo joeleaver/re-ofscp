@@ -73,6 +73,9 @@ replies return messages only (tombstones included). Reactions are read
 through `GET …/reactions`, and `reaction.added/removed` carry no cursor
 and are not replayed.
 
+The body of a reaction `PUT` is optional. Only a zero-length one counts as
+none (0020, *Optional request bodies*).
+
 ### Edits
 
 - Only the author may edit, inside the edit window: 1 hour for a chat

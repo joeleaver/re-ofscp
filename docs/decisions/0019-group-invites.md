@@ -31,7 +31,8 @@ one, and how uses are counted. rhypedb has no multi-object transactions.
 
 The caller must hold `manage`; that is checked before the body is even
 parsed (0014), so a caller without it gets `403` whatever they send and
-learns nothing from how a body would be judged. Then:
+learns nothing from how a body would be judged. A zero-length body is `{}`
+(0020, *Optional request bodies*). Then:
 
 1. **Role.**
    - It defaults to `member`.

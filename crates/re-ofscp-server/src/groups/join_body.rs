@@ -11,6 +11,7 @@ use re_ofscp_types::wire::JoinCreate;
 use serde::de::IgnoredAny;
 
 use super::validate::Invalid;
+use crate::optional_body;
 
 /// Longest join-request message, in characters (provider policy, which
 /// §5.7 allows).
@@ -24,9 +25,9 @@ impl<'a> JoinBody<'a> {
     /// The body of a join request. Only a zero-length body counts as none;
     /// anything else, white space included, must be JSON.
     pub fn read(bytes: &'a [u8]) -> Result<Self, Invalid> {
-        if bytes.is_empty() {
+        let Some(bytes) = optional_body::present(bytes) else {
             return Ok(Self(None));
-        }
+        };
         // Syntax alone: `IgnoredAny` builds nothing, so it refuses no JSON
         // for its depth or its numbers. It does not check the encoding of
         // the strings it skips, hence the UTF-8 check.

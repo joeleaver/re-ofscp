@@ -10,6 +10,7 @@ use serde::Deserialize;
 use super::settings::{mode, scope};
 use super::store::kind;
 use crate::messages::pager;
+use crate::optional_body;
 
 /// `limit` when absent or unusable (§10.1).
 pub const DEFAULT_LIMIT: usize = 30;
@@ -97,11 +98,11 @@ struct MarkBody {
 }
 
 /// Read a `seen` or `read` body: the ids named, empty for all of the
-/// caller's entries. An empty body is `{}`.
+/// caller's entries. A zero-length body is `{}`.
 pub fn mark_body(body: &[u8]) -> Result<Vec<String>, Invalid> {
-    if body.iter().all(u8::is_ascii_whitespace) {
+    let Some(body) = optional_body::present(body) else {
         return Ok(Vec::new());
-    }
+    };
     let parsed: MarkBody = object(body)?;
     let ids = parsed.ids.unwrap_or_default();
     if ids.len() > MAX_IDS {
@@ -209,7 +210,9 @@ mod tests {
         assert_eq!(mark_body(br#"{"ids":["ntf_a"]}"#).unwrap(), ["ntf_a"]);
         assert!(mark_body(br#"{"ids":["not an id"]}"#).is_err());
         assert!(mark_body(br#"{"ids":"ntf_a"}"#).is_err());
-        assert!(mark_body(b"[]").is_err());
+        for bad in [&b"[]"[..], b" ", b"\r\n", b"{"] {
+            assert!(mark_body(bad).is_err(), "{bad:?}");
+        }
         let many: Vec<String> = (0..=MAX_IDS).map(|i| format!("ntf_{i}")).collect();
         let body = serde_json::to_vec(&serde_json::json!({ "ids": many })).unwrap();
         assert!(mark_body(&body).is_err());
