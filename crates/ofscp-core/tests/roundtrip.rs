@@ -146,6 +146,7 @@ const INVALID: &[&str] = &[
     "dm-message-create-request.reference-not-reply.invalid.json",
     "join-create-request.null-message.invalid.json",
     "presence-update-request.offline.invalid.json",
+    "push-payload.long-body.invalid.json",
     "reaction-put-request.http-image.invalid.json",
 ];
 
@@ -220,6 +221,27 @@ fn an_http_reaction_image_is_refused_by_the_schema() {
     assert!(serde_json::from_str::<ReactionPut>(&text).is_ok());
     let instance: Value = serde_json::from_str(&text).unwrap();
     assert!(!schema_errors("reaction-put-request.json", &instance).is_empty());
+}
+
+/// The schema refuses a push preview over 120 code points (§10.3,
+/// lost-conn/ofscp#49), and for that alone. The type decodes it: the bound
+/// is the sender's to keep (the server's `push/preview.rs`).
+#[test]
+fn a_push_preview_over_120_characters_is_refused_by_the_schema() {
+    let text = read("push-payload.long-body.invalid.json");
+    let mut payload: PushPayload = serde_json::from_str(&text).unwrap();
+    for (c, n, ok) in [
+        ('x', 121, false),
+        ('x', 120, true),
+        ('\u{1f600}', 120, true),
+    ] {
+        payload.body = c.to_string().repeat(n);
+        let instance = serde_json::to_value(&payload).unwrap();
+        let errors = schema_errors("push-payload.json", &instance);
+        assert_eq!(errors.is_empty(), ok, "{n} of {c}: {errors:?}");
+    }
+    let sample: Value = serde_json::from_str(&text).unwrap();
+    assert!(!schema_errors("push-payload.json", &sample).is_empty());
 }
 
 /// The schema refuses a DM whose reference is not a reply (§7.4,
