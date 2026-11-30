@@ -13,6 +13,7 @@ use ofscp_core::{Actor, LocalId};
 use serde::{Deserialize, Serialize};
 
 use crate::db::stored_json::StoredList;
+use crate::db::unreadable;
 use crate::timefmt;
 
 /// The body of a message, stored as JSON in `Message.doc`. A tombstone's
@@ -59,9 +60,9 @@ impl MessageDoc {
             ..Self::default()
         });
         if doc.unreadable {
-            tracing::warn!(message = %id, "a stored message cannot be read");
+            unreadable::log("message", id);
         } else if doc.metadata.is_unreadable() {
-            tracing::warn!(message = %id, "a stored message's metadata cannot be read");
+            unreadable::log("message metadata", id);
         }
         doc
     }

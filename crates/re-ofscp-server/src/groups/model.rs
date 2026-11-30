@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use super::access::{self, ChannelPolicy, GroupPolicy, actions, effective_permissions};
 use super::validate::{self, Invalid};
 use crate::db::stored_json::StoredList;
+use crate::db::unreadable;
 
 /// The tier of a group created without one (§5.5 RECOMMENDED).
 pub const DEFAULT_GROUP_TIER: Tier = Tier::Private;
@@ -49,9 +50,9 @@ pub struct GroupDoc {
 
 impl GroupDoc {
     /// The document stored as `text` in group `id`. For one that cannot be
-    /// read, a document under which only the owner may act
-    /// in the group:
-    /// what it allowed others is not known.
+    /// read, a document that grants `post`, `moderate` and `manage` to the
+    /// owner alone, as what it allowed others is not known. A channel's own
+    /// entries still apply, as they do in any group.
     pub fn from_stored(id: &str, text: &str) -> Self {
         let doc = serde_json::from_str(text).unwrap_or_else(|_| Self {
             permissions: access::default_permissions()
@@ -62,9 +63,9 @@ impl GroupDoc {
             ..Self::default()
         });
         if doc.unreadable {
-            tracing::warn!(group = %id, "a stored group cannot be read");
+            unreadable::log("group", id);
         } else if doc.metadata.is_unreadable() {
-            tracing::warn!(group = %id, "a stored group's metadata cannot be read");
+            unreadable::log("group metadata", id);
         }
         doc
     }
@@ -270,8 +271,7 @@ pub struct ChannelDoc {
 
 impl ChannelDoc {
     /// The document stored as `text` in channel `id`. For one that cannot be
-    /// read, a document under which only the owner may read
-    /// the channel:
+    /// read, a document under which only the owner may read the channel, as
     /// what it allowed others is not known.
     pub fn from_stored(id: &str, text: &str) -> Self {
         let doc = serde_json::from_str(text).unwrap_or_else(|_| Self {
@@ -280,9 +280,9 @@ impl ChannelDoc {
             ..Self::default()
         });
         if doc.unreadable {
-            tracing::warn!(channel = %id, "a stored channel cannot be read");
+            unreadable::log("channel", id);
         } else if doc.metadata.is_unreadable() {
-            tracing::warn!(channel = %id, "a stored channel's metadata cannot be read");
+            unreadable::log("channel metadata", id);
         }
         doc
     }

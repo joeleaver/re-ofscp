@@ -20,6 +20,7 @@ pub mod key_range;
 pub mod lookup;
 pub mod ql;
 pub mod stored_json;
+pub mod unreadable;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

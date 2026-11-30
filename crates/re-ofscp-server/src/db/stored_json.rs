@@ -90,9 +90,9 @@ fn read_list<T: DeserializeOwned>(raw: &RawValue) -> Option<Vec<T>> {
     serde_json::from_str(raw.get()).ok()
 }
 
-/// The list in a column of its own; `None` if it cannot be read. Such a
-/// column is written only when a client replaces the list, so nothing is
-/// lost by reading it as empty.
+/// The list in a column of its own; `None` if it cannot be read. Reading it
+/// as empty loses nothing by itself: such a column is written only by a
+/// request that sets the list.
 pub fn list_column<T: DeserializeOwned>(text: &str) -> Option<Vec<T>> {
     read_list(serde_json::from_str::<&RawValue>(text).ok()?)
 }

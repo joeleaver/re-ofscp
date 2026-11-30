@@ -15,6 +15,7 @@ use serde::Deserialize;
 
 use crate::accounts::store::status;
 use crate::db::stored_json::list_column;
+use crate::db::unreadable;
 use crate::db::{Db, DbError, Ql};
 use crate::timefmt::unix;
 
@@ -73,14 +74,14 @@ fn non_empty(s: Option<String>) -> Option<String> {
 }
 
 /// The metadata in the column `json` of `handle`'s `what`. Metadata that
-/// cannot be read reads as none, so that the rest can be
+/// cannot be read reads as none, so that the rest can be read
 /// (docs/decisions/0025).
 fn metadata_from(json: &str, what: &'static str, handle: &str) -> Vec<MetadataObject> {
     if json.is_empty() {
         return Vec::new();
     }
     list_column(json).unwrap_or_else(|| {
-        tracing::warn!(%handle, what, "stored metadata cannot be read");
+        unreadable::log(what, handle);
         Vec::new()
     })
 }

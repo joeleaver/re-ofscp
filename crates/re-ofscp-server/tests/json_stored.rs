@@ -302,7 +302,7 @@ async fn a_channel_that_cannot_be_read_is_its_groups_owners_alone() {
 }
 
 #[tokio::test]
-async fn in_a_group_that_cannot_be_read_only_the_owner_may_act() {
+async fn a_group_that_cannot_be_read_grants_only_its_owner() {
     let env = env_with_remotes(&[]).await;
     let alice = local(&env, "alice").await;
     let bob = local(&env, "bob").await;
@@ -334,6 +334,18 @@ async fn in_a_group_that_cannot_be_read_only_the_owner_may_act() {
     }
     assert_eq!(doc(&env, GROUP, &chan.g).await, body);
     post(&env, &alice, &chan, text("owner")).await;
+
+    // A channel's own entry still applies, for the roles still known.
+    let entry = |roles: Value| Some(json!({"permissions": {"post:message": roles}}));
+    for (roles, want) in [
+        (json!(["admin"]), StatusCode::CREATED),
+        (json!(["moderator", "lead"]), StatusCode::FORBIDDEN),
+    ] {
+        let (s, j) = call(&env, Some(&alice), "PATCH", &chan.channel(), entry(roles)).await;
+        assert_eq!(s, OK, "{j}");
+        let (s, j) = call(&env, Some(&bob), "POST", &chan.messages(), Some(text("b"))).await;
+        assert_eq!(s, want, "{j}");
+    }
     let (s, j) = call(&env, Some(&alice), "PATCH", &chan.channel(), patch()).await;
     assert_eq!(s, OK, "{j}");
     let (s, _) = call(&env, Some(&alice), "DELETE", &group, None).await;

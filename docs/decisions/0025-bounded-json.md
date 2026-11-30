@@ -46,15 +46,16 @@ accepted. It was already on in test builds, through a dependency.
 A row may hold what the rules above would refuse, or text that is damaged. It
 must not fail the listing it is in, be shown to anyone who could not read it,
 or be overwritten by a change to something else. Each is logged by its id or
-handle, without its contents.
+handle, without its contents, as a warning once per process.
 
 - **Metadata** that is over **120** levels (`MAX_STORED_DEPTH`: wider than 64,
   so that what is already stored stays readable, and below the usual parser
   limit of 128 with the envelopes added), has a reserved name or is malformed
   reads as an empty list. In a message, group or channel, changes to other
   fields write it back as it stands (`StoredList`). A profile's, privacy
-  settings' or presence's has its own column. A client that sends a new list
-  replaces it.
+  settings' or presence's has its own column. A request that sets the list
+  replaces it; a presence `PUT` sets the whole presence, so one without
+  `metadata` clears it.
 - **A message** whose document cannot be read keeps its place, in listings,
   replies and replays alike, with its id, author, type and times and an empty
   plain-text body. Who may read it is decided by its channel, as before. An
@@ -64,7 +65,10 @@ handle, without its contents.
   deleted. It still exists, so follows and markers are kept.
 - **A group** whose document cannot be read keeps its tier and join policy,
   which are columns of their own, and grants `post`, `moderate` and `manage`
-  to its owner alone. Changing it is a `409`; the owner can delete it.
+  to its owner alone. Custom roles are not known, so they hold nothing. A
+  channel's own entries (`post:<type>`, `react`, `view`) still apply, as in
+  any group, so a member one names may still post there; nobody gains
+  anything. Changing it is a `409`; the owner can delete it.
 - **Visibility, allow and deny lists** that cannot be read stay an error: no
   default for them is safe.
 
