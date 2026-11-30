@@ -119,11 +119,20 @@ invalid for every reader, so we publish a real key.
   A closed provider omits `registration_endpoint` (§4.1.1 SHOULD).
 - `contact` is required by the schema: `PROVIDER_CONTACT`, defaulting to
   `mailto:admin@{host of DOMAIN}`.
-- `capabilities` states only what is implemented today: no message types
-  and no tiers yet (empty lists, not omitted, so readers do not assume
-  defaults), `federation.realtimeDelivery: "none"` (no WebSocket yet), and
-  both optional discovery features `false`. Each grows as its feature
-  lands. The deprecated `endpoints` section is not sent.
+- `capabilities` states only what is implemented today, and each grows as
+  its feature lands:
+  - `messageTypes`: the types a create accepts (`message`, `memo`,
+    `article`, from the list message validation itself uses), and
+    `reaction`, which has its own endpoints and commands (§7.1).
+  - `tiers`: all four.
+  - `federation.realtimeDelivery: "direct-ws"`: a remote actor connects to
+    our `/api/ws`, authenticates with its home provider's keys and
+    subscribes to whatever channel it can read (§8.5; 0010).
+  - `discovery`: both optional features `false`.
+  - `metadataSchemas` and `limits` are omitted: we define no metadata
+    schemas, and uploads (`limits.maxUploadBytes`, §5.8) are not built.
+
+  The deprecated `endpoints` section is not sent.
 - The wire types live in `re-ofscp-types::discovery`, so clients and a
   future §10 receiving route (§8.1 provider-signed verification, see 0021)
   can reuse them.

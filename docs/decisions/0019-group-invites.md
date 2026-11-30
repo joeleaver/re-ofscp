@@ -101,7 +101,7 @@ is `404` without a lookup.
 ### Redeeming (`POST /api/invites/{token}/redeem`)
 
 The request must be signed by a user, local or remote. Unsigned is `401`
-and a provider signature is `403`. A remote `alice@providerb.example`
+and so is a provider signature (0021). A remote `alice@providerb.example`
 redeems as herself, so she and a local `alice` are different members.
 
 The invite is checked first, whoever the caller is (§5.6,

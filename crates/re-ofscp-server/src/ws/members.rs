@@ -1,5 +1,5 @@
 //! `member.updated` (§5.7), delivered with access checked at publish
-//! ([`Hub::publish_to_readers`], closing decision 0010's commit→hold
+//! ([`Hub::publish_to_group_readers`], closing decision 0010's commit→hold
 //! window).
 
 use std::sync::Arc;
@@ -18,7 +18,8 @@ pub const MEMBER_UPDATED: &str = "member.updated";
 impl Hub {
     /// Emit `member.updated` for `member` of `group_id` (§5.7): to every
     /// live subscription on the group's channels that can still read its
-    /// channel ([`Hub::publish_to_group_readers`]), and to the member's own
+    /// channel and whose actor may list the group's members
+    /// ([`Hub::publish_to_group_readers`]), and to the member's own
     /// connections. If the access check cannot be read, only the member is
     /// told (logged); clients re-fetch member lists on reconnect anyway.
     pub async fn member_updated(

@@ -40,7 +40,8 @@ transactions and no `ORDER BY`.
    §5.7's MAY to leave hidden members (§6 `membershipVisibility`) out of a
    group's own member list: every member sees every member. Exposing a
    public group's list to non-members would be one function
-   (`roster::outsiders_may_list`).
+   (`roster::outsiders_may_list`). The route and `member.updated` (default
+   8) share one decision, `Groups::may_list_members`.
 3. **Repeated joins.**
    - A join to a `request` group that already has a pending request from
      the caller answers `202` with that request.
@@ -70,12 +71,15 @@ transactions and no `ORDER BY`.
    race.
 8. **`member.updated`** is sent only when a role or `displayNameOverride`
    changes, never for joins, leaves or no-op writes. Both parties of a
-   transfer get one.
+   transfer get one. On the group's channels it goes to subscribers who
+   read the channel and to whom we would list the member (default 2,
+   lost-conn/ofscp#46): so only members, even where outsiders subscribe to
+   a `public` channel. The member's own connections always get it.
 
 ### The surface
 
-- Every route needs a user signature. Unsigned is `401` and a provider
-  signature is `403`. Remote signers act exactly as local ones.
+- Every route needs a user signature. Unsigned is `401`, and so is a
+  provider signature (0021). Remote signers act exactly as local ones.
 - A `{userRef}` resolves to a full actor (`profiles::user_ref::resolve_actor`):
   - a bare handle is a local user;
   - an actor or user URI names anyone, local or remote.
@@ -249,7 +253,10 @@ reads the group's active channels, the group and the subscribers' roles
 afresh, the group and the roles once per event rather than once per
 channel, and delivers on each channel only to those who can read it now.
 Both forms decide through the same `Audience` code, so the access rule is
-written once.
+written once. `Hub::publish_to_group_readers` also requires that
+`Groups::may_list_members` lists the member to the subscriber, so it reads
+roles even for a channel anyone can read, where a message event needs
+none. The audience of message events is readability alone.
 An event published just after a revoking commit therefore never reaches
 the revoked subscriber, whether or not the group follower has applied the
 change yet. It publishes `{groupId, member}` this way and also sends it

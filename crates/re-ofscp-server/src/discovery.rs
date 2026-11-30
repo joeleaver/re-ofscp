@@ -19,8 +19,10 @@ use re_ofscp_types::discovery::{
     ProviderInfo, RealtimeDelivery, Software,
 };
 use re_ofscp_types::groups::Tier;
+use re_ofscp_types::wire::MessageType;
 use sha2::{Digest as _, Sha256};
 
+use crate::messages::validate::CREATABLE_KINDS;
 use crate::{AppState, Config, Problem};
 
 /// The discovery path (§3.1).
@@ -60,8 +62,14 @@ pub fn document(config: &Config) -> DiscoveryDocument {
         // Every capability this provider has an answer for is stated
         // explicitly, even when the answer is "none".
         capabilities: Capabilities {
-            // No message APIs yet.
-            message_types: Some(Vec::new()),
+            // What a create accepts, and reactions, which have their own
+            // endpoints (§7.1).
+            message_types: Some(
+                CREATABLE_KINDS
+                    .into_iter()
+                    .chain([MessageType::Reaction])
+                    .collect(),
+            ),
             tiers: Some(
                 Tier::ALL
                     .iter()
@@ -70,9 +78,9 @@ pub fn document(config: &Config) -> DiscoveryDocument {
             ),
             metadata_schemas: None,
             limits: None,
-            // No WebSocket endpoint yet (§8.5).
+            // Remote actors connect to our own `/api/ws` (§8.5).
             federation: Some(FederationCapabilities {
-                realtime_delivery: Some(RealtimeDelivery::None),
+                realtime_delivery: Some(RealtimeDelivery::DirectWs),
             }),
             discovery: Some(DiscoveryCapabilities {
                 shares_known_providers: Some(false),

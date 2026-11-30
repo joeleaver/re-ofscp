@@ -14,7 +14,10 @@
 //!
 //! Every channel-event publisher uses it: message events through
 //! [`HubFanout`] (decision 0017, which publishes under the channel's
-//! lock) and `member.updated` (`super::members`, decision 0020).
+//! lock) and `member.updated` (`super::members`, decision 0020). The
+//! latter also goes only to those the member list is shown to (§5.7,
+//! lost-conn/ofscp#46): reading a channel is not enough to learn of the
+//! group's members ([`Scope`]).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock, Weak};
@@ -129,10 +132,11 @@ impl Hub {
     }
 
     /// [`Hub::publish_to_readers`] on every active channel of group
-    /// `group_id`, for an event about the group as a whole
-    /// (`member.updated`). The group and the subscribers' roles are read
-    /// once for all its channels, not once per channel. If a read fails,
-    /// the event goes to no subscriber (fail closed, logged).
+    /// `group_id`, for an event about its members (`member.updated`): only
+    /// to subscribers the group's members are listed to
+    /// ([`Groups::may_list_members`], §5.7). The group and the subscribers'
+    /// roles are read once for all its channels, not once per channel. If
+    /// a read fails, the event goes to no subscriber (fail closed, logged).
     pub async fn publish_to_group_readers(
         &self,
         groups: &Groups,
@@ -162,7 +166,7 @@ impl Hub {
         let views: Vec<Subscribed<'_>> =
             subscribed.iter().map(|(c, s)| (c, s.as_slice())).collect();
         let audience = match store.group(group_id).await {
-            Ok(Some(group)) => Audience::read(groups, group, &views).await,
+            Ok(Some(group)) => Audience::read(groups, group, Scope::Members, &views).await,
             // Gone: nobody reads its channels.
             Ok(None) => return,
             Err(e) => Err(e),
@@ -200,53 +204,86 @@ async fn channel_readers(
     ) else {
         return Ok(HashSet::new());
     };
-    let audience = Audience::read(groups, group, &[(&channel, subscribers)]).await?;
+    let audience =
+        Audience::read(groups, group, Scope::Channel, &[(&channel, subscribers)]).await?;
     Ok(audience.readers(&channel, subscribers))
 }
 
 /// A channel and its live subscribers.
 type Subscribed<'a> = (&'a StoredChannel, &'a [(ConnId, Actor)]);
 
+/// What an event tells about, which decides who may receive it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    /// The channel's own content: anyone who reads the channel.
+    Channel,
+    /// A member of the group: anyone who reads the channel and whom the
+    /// group's members are listed to.
+    Members,
+}
+
 /// What the publish-time check reads once per event: the group as it is
 /// now, and the roles of the subscribers it must look up. The one place
-/// that decides who of a channel's subscribers reads it.
+/// that decides who of a channel's subscribers receives it.
 struct Audience {
     group: StoredGroup,
+    policy: GroupPolicy,
+    scope: Scope,
     roles: HashMap<Actor, String>,
 }
 
 impl Audience {
     /// Read the roles in `group` of the subscribers of `subscribed`, in one
-    /// lookup. Skipped for a channel anyone can read, and for the owner,
-    /// whose standing the group itself gives.
+    /// lookup. Skipped for a channel whose events of this `scope` go to
+    /// anyone, and for the owner, whose standing the group itself gives.
     async fn read(
         groups: &Groups,
         group: StoredGroup,
+        scope: Scope,
         subscribed: &[Subscribed<'_>],
     ) -> Result<Self, DbError> {
-        let policy = group.policy();
+        let mut audience = Self {
+            policy: group.policy(),
+            group,
+            scope,
+            roles: HashMap::new(),
+        };
         let mut actors: Vec<Actor> = subscribed
             .iter()
-            .filter(|(c, _)| !open_to_all(&policy, &c.policy()))
+            .filter(|(c, _)| !audience.open_to_all(&c.policy()))
             .flat_map(|(_, subscribers)| subscribers.iter().map(|(_, a)| a))
-            .filter(|a| **a != group.owner)
+            .filter(|a| **a != audience.group.owner)
             .cloned()
             .collect();
         actors.sort();
         actors.dedup();
-        let roles = if actors.is_empty() {
-            HashMap::new()
-        } else {
-            groups.store.roles_of(&group.id, &actors).await?
-        };
-        Ok(Self { group, roles })
+        if !actors.is_empty() {
+            audience.roles = groups.store.roles_of(&audience.group.id, &actors).await?;
+        }
+        Ok(audience)
     }
 
-    /// Which of `subscribers` can read `channel` now.
+    /// Whether someone of `standing` receives the event on a channel with
+    /// this policy.
+    fn admits(&self, standing: &Standing, channel: &ChannelPolicy) -> bool {
+        let told = match self.scope {
+            Scope::Channel => true,
+            Scope::Members => Groups::may_list_members(standing, &self.group),
+        };
+        told && access::can_read_channel(standing, &self.policy, channel)
+    }
+
+    /// Whether anyone at all, an outsider included, receives the event on
+    /// a channel with this policy.
+    fn open_to_all(&self, channel: &ChannelPolicy) -> bool {
+        self.admits(&Standing::Outsider, channel)
+    }
+
+    /// Which of `subscribers` receive the event on `channel` now.
     fn readers(&self, channel: &StoredChannel, subscribers: &[(ConnId, Actor)]) -> HashSet<ConnId> {
-        let (policy, cpolicy) = (self.group.policy(), channel.policy());
-        if open_to_all(&policy, &cpolicy) {
-            // Open to anyone, with no `view`: every subscriber reads it.
+        let policy = channel.policy();
+        if self.open_to_all(&policy) {
+            // Open to anyone, with no `view`: every subscriber gets it.
             return subscribers.iter().map(|(id, _)| *id).collect();
         }
         subscribers
@@ -259,17 +296,11 @@ impl Audience {
                         .get(actor)
                         .map_or(Standing::Outsider, |r| Standing::Member(r.clone()))
                 };
-                access::can_read_channel(&standing, &policy, &cpolicy)
+                self.admits(&standing, &policy)
             })
             .map(|(id, _)| *id)
             .collect()
     }
-}
-
-/// Whether anyone at all, an outsider included, reads a channel with
-/// these policies.
-fn open_to_all(group: &GroupPolicy, channel: &ChannelPolicy) -> bool {
-    access::can_read_channel(&Standing::Outsider, group, channel)
 }
 
 impl Fanout for HubFanout {

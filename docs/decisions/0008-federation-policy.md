@@ -168,13 +168,12 @@ out the effect, including "the allowlist is empty".
 Errors: an invalid rule is `400`; a duplicate rule or a full list is `409`;
 an unknown id is `404`; a policy not yet loaded is `503`.
 
-### §7.1 WebSocket close `4001`: the seam
+### §7.1 WebSocket close `4001`
 
-This provider has no WebSocket endpoint yet. When it does, the connection
-task for a remote actor will call `FederationPolicy::decide` at
-authentication. It will then select on
+The WebSocket handshake of a remote actor applies the policy before it
+fetches any key (0010). The connection task then selects on
 `FederationPolicy::watch().until_denied(actor_domain)` beside its socket,
-and close with `4001` when that resolves. `until_denied` resolves at once
+and closes with `4001` when that resolves. `until_denied` resolves at once
 if the provider is already denied, or at the first policy change that
 denies it. It ignores the unknown state. It never resolves once the policy
 is dropped (shutdown). It is tested in `federation::tests`.
