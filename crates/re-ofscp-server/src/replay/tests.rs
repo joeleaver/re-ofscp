@@ -282,6 +282,19 @@ fn ws_handshake_is_exempt_from_warm_up() {
 }
 
 #[test]
+fn a_recorded_nonce_is_a_replay_even_while_warming_up() {
+    let s = ReplayStore::new(limits(10), SKEW, T, HOME);
+    // The handshake is exempt, so it can record during the warm-up.
+    assert_eq!(rec(&s, WsHandshake, &alice("n", T), T), Ok(()));
+    let replayed = Err(ReplayError::Replayed);
+    assert_eq!(s.check(SignedRequest, &alice("n", T), T), replayed);
+    assert_eq!(rec(&s, SignedRequest, &alice("n", T), T), replayed);
+    // An unrecorded nonce does meet the warm-up.
+    let warming = Err(ReplayError::WarmingUp { retry_after: 301 });
+    assert_eq!(s.check(SignedRequest, &alice("other", T), T), warming);
+}
+
+#[test]
 fn concurrent_records_have_exactly_one_winner() {
     let s = std::sync::Arc::new(warm(100));
     let wins: usize = std::thread::scope(|scope| {

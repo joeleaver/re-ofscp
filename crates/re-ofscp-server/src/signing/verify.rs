@@ -4,10 +4,11 @@
 //! status the spec names. The replay store is only read at step 4 and written
 //! after step 7 succeeds. Its restart warm-up and capacity limits apply only
 //! to a request whose signature will be verified, so they come after step 5
-//! and the policy, just before a key is resolved (docs/decisions/0001). Step 6 begins with the federation policy (§4.6 "No
-//! fetch is allowed", docs/decisions/0008): a remote signer whose provider
-//! is denied gets `403` before any key is resolved, cached or not, and its
-//! nonce is never recorded.
+//! and the policy, just before a key is resolved (docs/decisions/0001).
+//! Step 6 begins with the federation policy (§4.6 "No fetch is allowed",
+//! docs/decisions/0008): a remote signer whose provider is denied gets `403`
+//! before any key is resolved, cached or not, and its nonce is never
+//! recorded.
 //!
 //! No route of this provider accepts provider signatures (§8 *Authorization*,
 //! §8.1; lost-conn/ofscp#42, merged at spec 8ffa97b; docs/decisions/0021).

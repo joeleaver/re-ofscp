@@ -71,12 +71,21 @@ const OVER_QUOTA: Answer = (
     Some("301"),
 );
 
+/// Whether the handshake's `err` is the refusal for want of room `want`.
+fn no_room(err: &VerifyError, want: Answer) -> bool {
+    if want == OVER_QUOTA {
+        matches!(err, VerifyError::RateLimited { retry_after: 301 })
+    } else {
+        matches!(err, VerifyError::StoreFull { retry_after: 301 })
+    }
+}
+
 /// Every actor's key is the vector key. Counts lookups; with `fill` set, a
-/// lookup also records another local signer's nonce there.
+/// lookup also records a nonce of the named local signer there.
 #[derive(Default)]
 struct CountingKeys {
     lookups: AtomicUsize,
-    fill: OnceLock<Arc<ReplayStore>>,
+    fill: OnceLock<(Arc<ReplayStore>, &'static str)>,
 }
 
 impl KeyResolver for CountingKeys {
@@ -88,8 +97,8 @@ impl KeyResolver for CountingKeys {
         _requester: &'a Requester,
     ) -> KeyFuture<'a> {
         self.lookups.fetch_add(1, Ordering::SeqCst);
-        if let Some(store) = self.fill.get() {
-            record(store, "dave@providera.com", "dk_filler", "late");
+        if let Some((store, signer)) = self.fill.get() {
+            record(store, signer, "dk_filler", "late");
         }
         Box::pin(async { Ok(Resolved::authoritative(Some(key().verifying_key()))) })
     }
@@ -150,7 +159,7 @@ fn rooms() -> Vec<Room> {
         quota("remote domain quota", per_domain, "x@a.evil.example", BOB),
         pool("local pool", limits(1), "carol@providera.com", ALICE),
         pool("remote pool", limits(1), "x@other.example", BOB),
-        // A full pool is always `503`, even for a signer over its quota.
+        // A full pool is `503` even for a signer over its quota.
         pool("local pool and quota", per_signer(1), ALICE, ALICE),
         pool("remote pool and quota", per_signer(1), BOB, BOB),
     ]
@@ -207,14 +216,14 @@ impl Setup {
         assert_eq!(self.held(), held, "{case}: nothing recorded");
     }
 
-    /// Run a handshake for `actor`: both stages, as the socket does.
-    async fn handshake(&self, actor: &str) -> Result<WsVerified, VerifyError> {
-        let canonical = ws_canonical_string("providera.com", CHALLENGE, NOW).unwrap();
+    /// Run a handshake for `actor` signed at `timestamp`: both stages, as the socket does.
+    async fn handshake(&self, actor: &str, timestamp: &str) -> Result<WsVerified, VerifyError> {
+        let canonical = ws_canonical_string("providera.com", CHALLENGE, timestamp).unwrap();
         let signature = sign(&key(), &canonical);
         let auth = WsAuthenticate {
             actor,
             key_id: KEY_ID,
-            timestamp: NOW,
+            timestamp,
             signature: &signature,
         };
         let pre = self.h.verifier.ws_precheck(&auth, CHALLENGE)?;
@@ -324,32 +333,43 @@ async fn during_the_warm_up_a_permitted_actor_gets_each_earlier_steps_error() {
     }
 }
 
-#[tokio::test]
-async fn a_store_filled_during_verification_is_503_at_the_re_check() {
+/// Fill the store with `filler`'s entry between `check` and `record`: the
+/// re-check must answer `want`, over HTTP and in the handshake.
+async fn re_check_answers(case: &str, limits: ReplayLimits, filler: &'static str, want: Answer) {
     let at = SIGNED_AT.unix_timestamp();
-    let s = Setup::new(limits(1));
-    assert!(s.keys.fill.set(s.h.replay.clone()).is_ok());
+    let filled_late = || {
+        let s = Setup::new(limits);
+        assert!(s.keys.fill.set((s.h.replay.clone(), filler)).is_ok());
+        s
+    };
+    let s = filled_late();
     let (status, json, _, retry) = send(&s.h.app, Req::vector().build()).await;
     assert_eq!(
         (status, json["detail"].as_str(), retry.as_deref()),
-        (STORE_FULL.0, Some(STORE_FULL.1), STORE_FULL.2),
-        "{json}"
+        (want.0, Some(want.1), want.2),
+        "{case}: {json}"
     );
-    assert_eq!(s.lookups(), 1, "there was room before verification");
-    // Only the other signer's entry: nothing evicted, nothing recorded.
-    assert_eq!(s.held(), 1);
-    let held = nonce_use("dave@providera.com", "dk_filler", "late");
-    assert!(s.h.replay.check_unseen(&held, at).is_err());
+    assert_eq!(s.lookups(), 1, "{case}: there was room before verification");
+    // Only the filler's entry: nothing evicted, nothing recorded.
+    assert_eq!(s.held(), 1, "{case}");
+    let held = nonce_use(filler, "dk_filler", "late");
+    assert!(s.h.replay.check_unseen(&held, at).is_err(), "{case}");
 
-    // The handshake likewise.
-    let s = Setup::new(limits(1));
-    assert!(s.keys.fill.set(s.h.replay.clone()).is_ok());
-    let err = s.handshake(ALICE).await.unwrap_err();
-    assert!(
-        matches!(err, VerifyError::StoreFull { retry_after: 301 }),
-        "{err:?}"
-    );
-    assert_eq!((s.lookups(), s.held()), (1, 1));
+    let s = filled_late();
+    let err = s.handshake(ALICE, NOW).await.unwrap_err();
+    assert!(no_room(&err, want), "{case}: {err:?}");
+    assert_eq!((s.lookups(), s.held()), (1, 1), "{case}");
+}
+
+#[tokio::test]
+async fn a_store_filled_during_verification_is_refused_at_the_re_check() {
+    let per_signer = |total| ReplayLimits {
+        per_signer: 1,
+        ..limits(total)
+    };
+    re_check_answers("pool", limits(1), "dave@providera.com", STORE_FULL).await;
+    re_check_answers("quota", per_signer(1000), ALICE, OVER_QUOTA).await;
+    re_check_answers("pool and quota", per_signer(1), ALICE, STORE_FULL).await;
 }
 
 #[tokio::test]
@@ -375,16 +395,11 @@ async fn forged_requests_do_not_use_up_the_claimed_signers_share() {
 async fn the_websocket_handshake_follows_the_same_order() {
     for room in rooms() {
         let s = Setup::full(&room);
-        let err = s.handshake(room.signer).await.unwrap_err();
-        let expected = if room.answer == OVER_QUOTA {
-            matches!(err, VerifyError::RateLimited { retry_after: 301 })
-        } else {
-            matches!(err, VerifyError::StoreFull { retry_after: 301 })
-        };
-        assert!(expected, "{}: {err:?}", room.name);
+        let err = s.handshake(room.signer, NOW).await.unwrap_err();
+        assert!(no_room(&err, room.answer), "{}: {err:?}", room.name);
         if room.signer == BOB {
             s.deny_bob();
-            let err = s.handshake(BOB).await.unwrap_err();
+            let err = s.handshake(BOB, NOW).await.unwrap_err();
             assert!(
                 matches!(err, VerifyError::Forbidden),
                 "{}: {err:?}",
@@ -396,6 +411,22 @@ async fn the_websocket_handshake_follows_the_same_order() {
     // A replay of the challenge is found at step 4, room or not.
     let s = Setup::new(limits(1));
     record(&s.h.replay, ALICE, KEY_ID, CHALLENGE);
-    let err = s.handshake(ALICE).await.unwrap_err();
+    let err = s.handshake(ALICE, NOW).await.unwrap_err();
     assert!(matches!(err, VerifyError::Replayed), "{err:?}");
+}
+
+#[tokio::test]
+async fn the_websocket_handshake_is_exempt_from_the_warm_up() {
+    for signer in [ALICE, BOB] {
+        let s = Setup::new(limits(1000));
+        // A signed request of the same second meets the warm-up.
+        s.refused(signer, from(signer, WARMING), WARM_UP).await;
+        let verified = s.handshake(signer, WARMING).await;
+        let actor = verified.map(|v| v.actor.to_string());
+        assert!(
+            matches!(&actor, Ok(a) if a == signer),
+            "{signer}: {actor:?}"
+        );
+        assert_eq!((s.lookups(), s.held()), (1, 1), "{signer}");
+    }
 }

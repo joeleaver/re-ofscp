@@ -133,10 +133,10 @@ impl Verifier {
     }
 
     /// Judge a remote actor's provider by the federation policy, then check
-    /// that the replay store has room for the use, then resolve the actor's key and verify the signature (§4.5 steps 6 and
-    /// 7, re-fetching once after a cached miss), then record the use in
-    /// the replay store atomically. Remote key fetches are charged to
-    /// `requester`.
+    /// that the replay store has room for the use, then resolve the actor's
+    /// key and verify the signature (§4.5 steps 6 and 7, re-fetching once
+    /// after a cached miss), then record the use in the replay store
+    /// atomically. Remote key fetches are charged to `requester`.
     pub async fn ws_complete(
         &self,
         pre: WsPrecheck,
