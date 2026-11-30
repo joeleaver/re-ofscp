@@ -40,7 +40,8 @@ of changes through `groups.updated`.
   The authority is converted to canonical form (`ObjectUri::canonicalize`:
   lowercase, no trailing dot, no `:443`) before anything compares or stores
   it. A bare local id is refused: a pointer names a group across providers.
-- **Body.** Empty, or a JSON object. A `role` that is not a string (`null`
+- **Body.** Zero-length (0020, *Optional request bodies*), or a JSON object.
+  A `role` that is not a string (`null`
   included) is `400`, as §5.7 requires. A string the `Role` schema refuses
   (empty), or no group could define (longer than 64 characters, or holding
   whitespace or controls, the rule for role names in `groups::validate`),

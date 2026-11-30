@@ -2,11 +2,10 @@
 
 use core::fmt;
 
-use serde::de::value::MapAccessDeserializer;
-use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::auth::REDACTED;
+use super::common::object_only;
 use super::{Role, Timestamp, open_enum, some};
 use crate::{Actor, LocalId};
 
@@ -155,25 +154,63 @@ pub struct InviteRedeemResponse {
     pub role: Role,
 }
 
-/// `POST /api/groups/{groupId}/invites` (§5.6).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// The body of `POST /api/groups/{groupId}/invites` (§5.6,
+/// `invite-create-request.json`). Every field is optional, but a present one
+/// must hold a value: `null` is refused. Only an object decodes, as for
+/// [`JoinCreate`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InviteCreateRequest {
     /// The channel to land in.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub channel_id: Option<LocalId>,
     /// The role it gives.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<Role>,
     /// Whether someone without an account may use it as a guest.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub grants_guest: Option<bool>,
     /// How many times it may be used.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_uses: Option<u32>,
     /// When it stops working.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<Timestamp>,
+}
+
+impl<'de> Deserialize<'de> for InviteCreateRequest {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        /// [`InviteCreateRequest`]'s fields, read only from a map.
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Fields {
+            #[serde(default, deserialize_with = "some")]
+            channel_id: Option<LocalId>,
+            #[serde(default, deserialize_with = "some")]
+            role: Option<Role>,
+            #[serde(default, deserialize_with = "some")]
+            grants_guest: Option<bool>,
+            #[serde(default, deserialize_with = "some")]
+            max_uses: Option<u32>,
+            #[serde(default, deserialize_with = "some")]
+            expires_at: Option<Timestamp>,
+        }
+
+        let Fields {
+            channel_id,
+            role,
+            grants_guest,
+            max_uses,
+            expires_at,
+        } = object_only(deserializer)?;
+        Ok(Self {
+            channel_id,
+            role,
+            grants_guest,
+            max_uses,
+            expires_at,
+        })
+    }
 }
 
 /// A member of a group (§5.7).
@@ -233,23 +270,8 @@ impl<'de> Deserialize<'de> for JoinCreate {
             message: Option<String>,
         }
 
-        /// Accepts a map; the trait's defaults refuse everything else.
-        struct MapOnly;
-
-        impl<'de> Visitor<'de> for MapOnly {
-            type Value = JoinCreate;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a join body object")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<JoinCreate, A::Error> {
-                let Fields { message } = Fields::deserialize(MapAccessDeserializer::new(map))?;
-                Ok(JoinCreate { message })
-            }
-        }
-
-        deserializer.deserialize_map(MapOnly)
+        let Fields { message } = object_only(deserializer)?;
+        Ok(Self { message })
     }
 }
 

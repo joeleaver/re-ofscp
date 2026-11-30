@@ -102,8 +102,8 @@ transactions and no `ORDER BY`.
   5. the target exists (`404`);
   6. the subset rule on the current role, then on the requested role.
 - **A join's body** (`{message?}`, `ofscp_core::wire::JoinCreate`;
-  lost-conn/ofscp#44, `groups/join_body.rs`) is optional. Only a
-  zero-length body counts as none. The checks run in this order:
+  lost-conn/ofscp#44, `groups/join_body.rs`) is optional (*Optional request
+  bodies*, below). The checks run in this order:
   1. the group exists (`404`). §5.7 puts the next check before any answer
      the join *policy* gives and does not mention this one; as for a
      reaction add (§7.1), there is no join to judge without a group;
@@ -153,6 +153,48 @@ transactions and no `ORDER BY`.
   multi-object transaction.
 - `GET /api/groups/{g}` adds the caller's own `membership` and is sent
   `Cache-Control: private, no-cache`, since the body differs per caller.
+
+### Optional request bodies (Q31)
+
+Four OFSCP bodies are optional: a join's, a reaction `PUT`'s (0017), a group
+pointer `PUT`'s (0018), and the one shared by notification `seen` and `read`
+(0023). An invite create's is required (0019). Each optional one reads its body through
+`optional_body::present`:
+
+- Only a zero-length body counts as absent, whether it was left out, sent
+  with `Content-Length: 0`, or streamed without a byte.
+- Anything else must be JSON. White space alone is not, so it is `400`.
+
+Each route judges a body at the point in its own order of checks that its
+decision gives (a reaction's, for one, after visibility, `react` and the
+message).
+
+The spec owner accepted this as Q31, now lost-conn/ofscp#50 (§2.5, *Optional
+request bodies*). It is final when that PR merges.
+
+Every body, optional or not, that decodes to a struct must be a JSON object:
+serde alone would read one from an array, field by field. The server reads
+such bodies as `object_body::Object` or checks the parsed value;
+`ofscp_core`'s `JoinCreate` and `InviteCreateRequest` refuse it themselves.
+Push subscribe's nested `keys` is read as an `Object` too. (Other nested
+objects are not yet: a message's `content` and `reference`, metadata entries,
+and the keys in a remote key document.)
+
+The whole body must be JSON text, and so UTF-8, members the route ignores
+included. `serde_json::from_slice` does not check the encoding of what it
+skips, so `Object` reads the whole text as a `RawValue`, which does, before
+decoding it; `JoinBody` checks for itself, and a parse into `Value` builds
+every string. Remote key documents are read as an `Object` as well.
+
+Where a member is ignored, its value need only be grammatical: RFC 8259 allows
+`1e999` and an escaped lone surrogate (`"\ud800"`), so on a reaction `PUT` an
+unknown member holding one is ignored, not `400`. (A member *name* holding a
+lone surrogate is still `400`: it cannot be represented here.) The value of
+`unicode` or `image` must of course be a string that can be represented.
+
+A reaction `PUT` that repeats a member takes the last one, as it did before it
+was read as an `Object`: RFC 8259 leaves a repeat's meaning open, the spec and
+the schema do not forbid one, and WebSocket `reaction.add` takes the last too.
 
 ### Paging
 

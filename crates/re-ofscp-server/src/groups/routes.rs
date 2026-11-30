@@ -35,6 +35,7 @@ use re_ofscp_types::groups::{
 use super::Caller;
 use super::ops::GroupError;
 use crate::AppState;
+use crate::object_body::Object;
 use crate::problem::Problem;
 use crate::signing::{Authenticated, Verified};
 
@@ -101,7 +102,7 @@ fn channel_ids(g: &str, c: &str) -> Result<(), Problem> {
 pub async fn create_group(
     State(state): State<AppState>,
     auth: Authenticated,
-    Json(req): Json<GroupCreateRequest>,
+    Json(Object(req)): Json<Object<GroupCreateRequest>>,
 ) -> Result<Response, Problem> {
     let owner = auth.local_actor(&state.config.domain)?;
     let now = state.verifier.now();
@@ -130,7 +131,7 @@ pub async fn update_group(
     State(state): State<AppState>,
     auth: Authenticated,
     Path(g): Path<String>,
-    Json(patch): Json<GroupUpdateRequest>,
+    Json(Object(patch)): Json<Object<GroupUpdateRequest>>,
 ) -> Result<Json<Group>, Problem> {
     let actor = auth.actor();
     group_id(&g)?;
@@ -168,7 +169,7 @@ pub async fn create_channel(
     State(state): State<AppState>,
     auth: Authenticated,
     Path(g): Path<String>,
-    Json(req): Json<ChannelCreateRequest>,
+    Json(Object(req)): Json<Object<ChannelCreateRequest>>,
 ) -> Result<Response, Problem> {
     let actor = auth.actor();
     group_id(&g)?;
@@ -192,7 +193,7 @@ pub async fn update_channel(
     State(state): State<AppState>,
     auth: Authenticated,
     Path((g, c)): Path<(String, String)>,
-    Json(patch): Json<ChannelUpdateRequest>,
+    Json(Object(patch)): Json<Object<ChannelUpdateRequest>>,
 ) -> Result<Json<Channel>, Problem> {
     let actor = auth.actor();
     channel_ids(&g, &c)?;

@@ -437,6 +437,10 @@ impl Messages {
         body: Value,
         origin: Option<&Origin>,
     ) -> Result<StoredMessage, MessageError> {
+        // §7.1 *Edits and deletes of a tombstone*, step 1.
+        if !body.is_object() {
+            return Err(Invalid("the body must be a JSON object".to_owned()).into());
+        }
         let caller = Caller::Actor(actor.clone());
         self.readable(&caller, group_id, channel_id).await?;
         let _turn = self.locks.lock(channel_id).await;

@@ -94,8 +94,9 @@ pub fn request(
     by: Option<&Party>,
     method: &str,
     path: &str,
-    body: &str,
+    body: impl AsRef<[u8]>,
 ) -> Request<Body> {
+    let body = body.as_ref();
     let mut b = Request::builder()
         .method(method)
         .uri(path)
@@ -103,7 +104,7 @@ pub fn request(
         .header("content-type", "application/json");
     if let Some(p) = by {
         let timestamp = timefmt::rfc3339(env.clock.now().unix_timestamp());
-        let digest = content_digest(body.as_bytes());
+        let digest = content_digest(body);
         let nonce = format!("{:016x}{:016x}", rand_u64(), rand_u64());
         let (bare, query) = match path.split_once('?') {
             Some((b, q)) => (b, Some(q)),
@@ -128,7 +129,7 @@ pub fn request(
             .header("x-ofscp-content-digest", &digest)
             .header("x-ofscp-signature", sign(&p.key, &canonical));
     }
-    b.body(Body::from(body.to_owned())).unwrap()
+    b.body(Body::from(body.to_vec())).unwrap()
 }
 
 /// Send a request with a raw body: status and JSON body (`Null` when the
@@ -138,7 +139,7 @@ pub async fn raw(
     by: Option<&Party>,
     method: &str,
     path: &str,
-    body: &str,
+    body: impl AsRef<[u8]>,
 ) -> (StatusCode, Value) {
     let (s, j, _, _) = send(&env.app, request(env, by, method, path, body)).await;
     (s, j)

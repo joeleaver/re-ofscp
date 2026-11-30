@@ -2,12 +2,14 @@
 
 use std::fmt;
 
-use ofscp_core::wire::{PushKeys, PushSubscribeRequest, PushUnsubscribeRequest};
+use ofscp_core::wire::{PushKeys, PushUnsubscribeRequest};
 use re_ofscp_types::Authority;
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use url::{Host, Url};
 
 use super::encrypt::Recipient;
+use crate::object_body::Object;
 
 /// Longest endpoint. Push services' are a few hundred bytes.
 pub const MAX_ENDPOINT: usize = 2048;
@@ -102,12 +104,20 @@ impl Endpoint {
     }
 }
 
+/// [`PushSubscribeRequest`](ofscp_core::wire::PushSubscribeRequest), with
+/// `keys` too read only from an object.
+#[derive(Deserialize)]
+struct Subscribe {
+    endpoint: String,
+    keys: Object<PushKeys>,
+}
+
 /// Read a subscribe body: the endpoint and its keys.
 pub fn subscribe_body(body: &[u8]) -> Result<(Endpoint, Recipient), Invalid> {
-    let PushSubscribeRequest {
+    let Object(Subscribe {
         endpoint,
-        keys: PushKeys { p256dh, auth },
-    } = serde_json::from_slice(body)
+        keys: Object(PushKeys { p256dh, auth }),
+    }) = serde_json::from_slice(body)
         .map_err(|_| Invalid("the body must be {endpoint, keys: {p256dh, auth}}"))?;
     let endpoint = Endpoint::parse(&endpoint)?;
     let recipient = Recipient::parse(&p256dh, &auth).ok_or(Invalid(
@@ -118,7 +128,7 @@ pub fn subscribe_body(body: &[u8]) -> Result<(Endpoint, Recipient), Invalid> {
 
 /// Read an unsubscribe body: the endpoint.
 pub fn unsubscribe_body(body: &[u8]) -> Result<Endpoint, Invalid> {
-    let PushUnsubscribeRequest { endpoint } =
+    let Object(PushUnsubscribeRequest { endpoint }) =
         serde_json::from_slice(body).map_err(|_| Invalid("the body must be {endpoint}"))?;
     Endpoint::parse(&endpoint)
 }
@@ -194,6 +204,18 @@ mod tests {
             assert!(unsubscribe_body(bad.as_bytes()).is_err(), "{bad}");
             assert!(subscribe_body(bad.as_bytes()).is_err(), "{bad}");
         }
+        // An object, though serde alone would read these from an array.
+        let keys = serde_json::json!({
+            "p256dh": "BP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A8",
+            "auth": "BTBZMqHH6r4Tts7J_aSIgg",
+        });
+        let e = "https://push.example/a";
+        let read = |v: serde_json::Value| subscribe_body(v.to_string().as_bytes());
+        assert!(read(serde_json::json!({ "endpoint": e, "keys": keys })).is_ok());
+        assert!(read(serde_json::json!([e, keys])).is_err());
+        let array = serde_json::json!([keys["p256dh"], keys["auth"]]);
+        assert!(read(serde_json::json!({ "endpoint": e, "keys": array })).is_err());
+        assert!(unsubscribe_body(br#"["https://push.example/a"]"#).is_err());
         // Unknown members are ignored.
         let body = br#"{"endpoint":"https://push.example/a","expirationTime":null}"#;
         assert!(unsubscribe_body(body).is_ok());

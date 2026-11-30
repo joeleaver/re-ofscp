@@ -17,6 +17,8 @@ pub mod logpath;
 pub mod messages;
 pub mod my_groups;
 pub mod notifications;
+pub mod object_body;
+pub mod optional_body;
 pub mod outbound;
 pub mod privacy;
 pub mod problem;

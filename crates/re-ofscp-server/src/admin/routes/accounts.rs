@@ -18,6 +18,7 @@ use crate::accounts::{
 use crate::admin::MAX_OUTSTANDING_INVITES;
 use crate::admin::audit::{self, ListError};
 use crate::admin::auth::AdminCtx;
+use crate::object_body::Object;
 use crate::problem::Problem;
 use crate::timefmt::{rfc3339, unix};
 
@@ -117,7 +118,7 @@ fn create_why(e: &CreateError) -> String {
 pub async fn create_account(
     State(state): State<AppState>,
     ctx: AdminCtx,
-    Json(req): Json<CreateAccount>,
+    Json(Object(req)): Json<Object<CreateAccount>>,
 ) -> Result<Response, Problem> {
     ctx.require(&state, AdminRole::Operator, "account.create", &req.handle)
         .await?;
@@ -226,7 +227,7 @@ fn invite_problem(e: &InviteError) -> Problem {
 pub async fn create_invite(
     State(state): State<AppState>,
     ctx: AdminCtx,
-    Json(req): Json<CreateInvite>,
+    Json(Object(req)): Json<Object<CreateInvite>>,
 ) -> Result<Response, Problem> {
     let target = req.handle.clone().unwrap_or_default();
     ctx.require(&state, AdminRole::Operator, "invite.create", &target)
