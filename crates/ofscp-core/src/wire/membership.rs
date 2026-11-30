@@ -5,7 +5,7 @@ use core::fmt;
 use serde::{Deserialize, Serialize};
 
 use super::auth::REDACTED;
-use super::{Role, Timestamp, open_enum};
+use super::{Role, Timestamp, open_enum, some};
 use crate::{Actor, LocalId};
 
 /// A link that lets people join a group (§5.6). Its `token` is a bearer
@@ -203,6 +203,26 @@ pub struct Membership {
     /// The caller's nickname in this group (§5.7).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name_override: Option<String>,
+}
+
+/// The body of `POST /api/groups/{groupId}/join` (§5.7,
+/// `join-create-request.json`, lost-conn/ofscp#44). The body is optional
+/// and so is the field: a request with no body, like `{}`, is
+/// [`JoinCreate::default`]. `message`, when present, is a string (`null` is
+/// refused); a provider may set its own maximum length for it.
+///
+/// Only a join that records a request uses it: one by a non-member, under
+/// the `request` join policy. Any other ignores it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinCreate {
+    /// A note to whoever reviews the request, kept as
+    /// [`JoinRequest::message`].
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub message: Option<String>,
 }
 
 open_enum! {

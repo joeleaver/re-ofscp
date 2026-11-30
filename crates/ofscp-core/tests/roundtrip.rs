@@ -100,6 +100,10 @@ rest_samples! {
     "guest-upgrade-response.sample.json" => GuestUpgradeResponse,
     "invite-create-request.sample.json" => InviteCreateRequest,
     "invite.sample.json" => Invite,
+    "invites-page.sample.json" => Paged<Invite>,
+    "join-create-request.empty.sample.json" => JoinCreate,
+    "join-create-request.sample.json" => JoinCreate,
+    "join-requests-page.sample.json" => Paged<JoinRequest>,
     "join-request.sample.json" => JoinRequest,
     "member.sample.json" => Member,
     "message-article.sample.json" => Message,
@@ -139,6 +143,7 @@ rest_samples! {
 /// The samples the spec marks invalid, each refused by a test below.
 const INVALID: &[&str] = &[
     "device-key-registration.spki.invalid.json",
+    "join-create-request.null-message.invalid.json",
     "presence-update-request.offline.invalid.json",
     "reaction-put-request.http-image.invalid.json",
 ];
@@ -155,6 +160,16 @@ fn schema_errors(name: &str, instance: &Value) -> Vec<String> {
 /// Samples validated against their schema, each with that schema's file.
 const SCHEMA_CHECKED: &[(&str, &str)] = &[
     ("channel-list.sample.json", "channel-list.json"),
+    ("invites-page.sample.json", "invites-page.json"),
+    (
+        "join-create-request.empty.sample.json",
+        "join-create-request.json",
+    ),
+    (
+        "join-create-request.sample.json",
+        "join-create-request.json",
+    ),
+    ("join-requests-page.sample.json", "join-requests-page.json"),
     (
         "reaction-put-request.sample.json",
         "reaction-put-request.json",
@@ -244,6 +259,89 @@ fn reaction_body_refuses_mistyped_fields() {
         );
         assert!(
             serde_json::from_value::<ReactionPut>(bad.clone()).is_err(),
+            "{bad} decodes"
+        );
+    }
+}
+
+/// The listings of §5.6 and §5.7 are `Paged` as they are
+/// (lost-conn/ofscp#44): an invite needs no token, and both `items` and
+/// `page` are required.
+#[test]
+fn invite_and_join_request_listings_are_pages() {
+    let invites: Paged<Invite> = serde_json::from_str(&read("invites-page.sample.json")).unwrap();
+    assert_eq!(invites.items.len(), 2);
+    assert!(invites.items.iter().all(|i| i.token.is_none()));
+    assert_eq!(
+        invites.page.next_cursor.as_deref(),
+        Some("opaqueNextCursor")
+    );
+    assert_eq!(invites.page.prev_cursor, None);
+    let requests: Paged<JoinRequest> =
+        serde_json::from_str(&read("join-requests-page.sample.json")).unwrap();
+    assert_eq!(requests.items.len(), 2);
+    assert_eq!(requests.page, Page::default());
+
+    let empty = json!({ "items": [], "page": {} });
+    let page = Paged::<JoinRequest> {
+        items: vec![],
+        page: Page::default(),
+    };
+    assert_eq!(serde_json::to_value(&page).unwrap(), empty);
+    for schema in ["invites-page.json", "join-requests-page.json"] {
+        assert!(schema_errors(schema, &empty).is_empty(), "{schema}");
+        for bad in [json!({ "items": [] }), json!({ "page": {} })] {
+            assert!(!schema_errors(schema, &bad).is_empty(), "{schema}: {bad}");
+            assert!(serde_json::from_value::<Paged<Invite>>(bad.clone()).is_err());
+            assert!(serde_json::from_value::<Paged<JoinRequest>>(bad).is_err());
+        }
+    }
+}
+
+/// §5.7: `{}` is the default join body, and unknown fields are ignored.
+/// The schema sets no length limit, so neither does the type.
+#[test]
+fn a_join_body_may_hold_any_message_or_none() {
+    let empty: JoinCreate =
+        serde_json::from_str(&read("join-create-request.empty.sample.json")).unwrap();
+    assert_eq!(empty, JoinCreate::default());
+    let long = "x".repeat(100_000);
+    for (body, message) in [
+        (json!({ "message": "" }), Some("")),
+        (json!({ "message": long }), Some(long.as_str())),
+        (json!({ "com.example.x": [1] }), None),
+    ] {
+        assert!(schema_errors("join-create-request.json", &body).is_empty());
+        let decoded: JoinCreate = serde_json::from_value(body).unwrap();
+        assert_eq!(decoded.message.as_deref(), message);
+        let back = serde_json::to_value(&decoded).unwrap();
+        assert!(schema_errors("join-create-request.json", &back).is_empty());
+        assert_eq!(serde_json::from_value::<JoinCreate>(back).unwrap(), decoded);
+    }
+}
+
+/// A join `message` is a string, never `null` (§5.7): the spec's invalid
+/// sample and every other mistyped one fail both the schema and the type.
+#[test]
+fn a_join_message_that_is_not_a_string_is_refused() {
+    let sample: Value =
+        serde_json::from_str(&read("join-create-request.null-message.invalid.json")).unwrap();
+    assert_eq!(sample, json!({ "message": null }));
+    for bad in [
+        sample,
+        json!({ "message": 1 }),
+        json!({ "message": false }),
+        json!({ "message": ["hi"] }),
+        json!({ "message": { "text": "hi" } }),
+        json!(null),
+        json!("hi"),
+    ] {
+        assert!(
+            !schema_errors("join-create-request.json", &bad).is_empty(),
+            "{bad} passes the schema, so this test no longer checks it"
+        );
+        assert!(
+            serde_json::from_value::<JoinCreate>(bad.clone()).is_err(),
             "{bad} decodes"
         );
     }

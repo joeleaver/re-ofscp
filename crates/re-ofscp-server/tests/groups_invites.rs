@@ -97,6 +97,7 @@ async fn managers_create_list_and_revoke_invites() {
     // is. Newest first; paged per §7.2.
     let (s, list) = list_invites(&env, Some(&admin), &g, "").await;
     assert_eq!(s, StatusCode::OK, "{list}");
+    assert_valid(&schema("invites-page.json"), &list);
     let items = list["items"].as_array().unwrap();
     assert_eq!(items.len(), 2, "{list}");
     assert!(!list.to_string().contains(&t), "a token leaked: {list}");
