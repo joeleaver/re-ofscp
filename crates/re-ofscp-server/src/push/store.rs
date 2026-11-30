@@ -2,7 +2,8 @@
 //! row per endpoint, keyed by its hash.
 //!
 //! Every subscribe writes a fresh `rev`. Whatever is decided about a row
-//! read earlier (it is dead, it failed, it is one too many) is written only
+//! read earlier (it is dead, it failed, it is one too many, the caller may
+//! take it) is written only
 //! if the row still has the `rev` read, so it never touches a subscription
 //! made meanwhile.
 
@@ -23,9 +24,9 @@ pub const MAX_PER_USER: usize = 8;
 /// Rows of one user read at once. There are more than [`MAX_PER_USER`] only
 /// if dropping one failed.
 const READ_CAP: usize = 64;
-/// Tries at writing a subscription whose row others create or delete
+/// Tries at writing a subscription whose row others write or delete
 /// meanwhile.
-const UPSERT_ATTEMPTS: usize = 4;
+const UPSERT_ATTEMPTS: usize = 8;
 
 /// What kind of failure `e` is. Push code logs this and never the error: a
 /// database's own message can repeat stored values.
@@ -144,8 +145,10 @@ impl SubscriptionStore {
     }
 
     /// Bind `endpoint` to `owner` and their device key `key_id`, with `keys`,
-    /// at `now_ms`, whoever had it before, and drop what that puts over [`MAX_PER_USER`]. Returns the
-    /// subscription's id.
+    /// at `now_ms`, and drop what that puts over [`MAX_PER_USER`]. Returns
+    /// the subscription's id, or `None`, with nothing changed, if the
+    /// endpoint is another user's and `keys` does not hold its secret
+    /// (lost-conn/ofscp#49 §10.3).
     pub async fn subscribe(
         &self,
         (owner, key_id): (&Actor, &str),
@@ -153,7 +156,7 @@ impl SubscriptionStore {
         keys: &Recipient,
         vapid: &str,
         now_ms: i64,
-    ) -> Result<String, DbError> {
+    ) -> Result<Option<String>, DbError> {
         let _turn = self.users.lock(&owner.to_string()).await;
         let mut others = self.rows(owner).await?;
         // Later than every other, also of those made at the same moment:
@@ -161,9 +164,12 @@ impl SubscriptionStore {
         let at = others
             .first()
             .map_or(now_ms, |r| now_ms.max(r.updated_at.saturating_add(1)));
-        let saved = self
+        let Some(saved) = self
             .upsert((owner, key_id), endpoint, keys, vapid, at)
-            .await?;
+            .await?
+        else {
+            return Ok(None);
+        };
         others.retain(|r| r.key != saved.key);
         for old in others.iter().skip(MAX_PER_USER - 1) {
             // Pushes go to the newest `MAX_PER_USER` only, so a row left
@@ -175,7 +181,7 @@ impl SubscriptionStore {
                 );
             }
         }
-        Ok(saved.id)
+        Ok(Some(saved.id))
     }
 
     async fn upsert(
@@ -185,7 +191,7 @@ impl SubscriptionStore {
         keys: &Recipient,
         vapid: &str,
         at: i64,
-    ) -> Result<StoredSubscription, DbError> {
+    ) -> Result<Option<StoredSubscription>, DbError> {
         let key = endpoint.key();
         let owner = owner.to_string();
         let (p256dh, auth) = keys.encoded();
@@ -210,10 +216,23 @@ impl SubscriptionStore {
                 .raw(" })")
         };
         for _ in 0..UPSERT_ATTEMPTS {
-            let update = fields(by_key(&key).raw(").update({ "));
-            let updated = self.db.write_one_object_as(&update).await?;
-            if let Some(row) = updated.into_iter().next() {
-                return Ok(row.data);
+            let read = by_key(&key).raw(")");
+            let current = self.db.fetch::<StoredSubscription>(&read).await?.pop();
+            if let Some(s) = current.map(|r| r.data) {
+                // Only whoever has the secret the browser made may take
+                // another user's endpoint.
+                if s.owner != owner && !keys.has_auth(&s.auth) {
+                    return Ok(None);
+                }
+                // `rev`: what was just decided holds only for the owner and
+                // the secret that were read.
+                let update = fields(by_rev(&s).raw(").update({ "));
+                let updated = self.db.write_one_object_as(&update).await?;
+                if let Some(row) = updated.into_iter().next() {
+                    return Ok(Some(row.data));
+                }
+                // Subscribed again or deleted since: decide again.
+                continue;
             }
             let create = fields(
                 Ql::new("PushSubscription.create({ key: ")
@@ -227,10 +246,10 @@ impl SubscriptionStore {
                     return rows
                         .into_iter()
                         .next()
-                        .map(|r| r.data)
+                        .map(|r| Some(r.data))
                         .ok_or_else(|| DbError::Decode("a create returned nothing".to_owned()));
                 }
-                // Someone else created it since the update: update it.
+                // Someone else created it since the read: decide again.
                 Err(DbError::Conflict(_)) => {}
                 Err(e) => return Err(e),
             }

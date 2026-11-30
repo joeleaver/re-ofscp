@@ -3,7 +3,7 @@
 //! | Route | Auth | Answers |
 //! | --- | --- | --- |
 //! | `GET /api/push/public-key` | none needed | `200` |
-//! | `POST /api/push/subscribe` | signed, local actor | `201`, `400`, `403`, `429`, `503` |
+//! | `POST /api/push/subscribe` | signed, local actor | `201`, `400`, `403`, `409`, `429`, `503` |
 //! | `POST /api/push/unsubscribe` | signed, local actor | `204`, `400` |
 //!
 //! Remote signers are refused with `403` before anything else (security
@@ -57,6 +57,7 @@ impl From<SubscribeError> for Problem {
                 Problem::service_unavailable(POLICY_RETRY_SECS).with_detail(detail)
             }
             SubscribeError::Refused => Problem::bad_request().with_detail(detail),
+            SubscribeError::Taken => Problem::conflict().with_detail(detail),
             SubscribeError::Limited(l) => Problem::too_many_requests(l.retry_after),
             SubscribeError::Db(e) => {
                 tracing::error!(error = class(&e), "push subscription operation failed");

@@ -47,7 +47,7 @@ DMs are not built, so nothing pushes them. A push's contents come from a
 | Route | Auth | Answers |
 | --- | --- | --- |
 | `GET /api/push/public-key` | optional | `200` `{publicKey}` |
-| `POST /api/push/subscribe` | signed, local | `201` `{id}`, `400`, `403`, `429`, `503` |
+| `POST /api/push/subscribe` | signed, local | `201` `{id}`, `400`, `403`, `409`, `429`, `503` |
 | `POST /api/push/unsubscribe` | signed, local | `204`, `400` |
 
 - A body is at most 8 KiB, an endpoint at most 2048 bytes, as sent and in
@@ -65,8 +65,22 @@ DMs are not built, so nothing pushes them. A push's contents come from a
 - **Keys:** `p256dh` must be an uncompressed point on the curve, `auth` 16
   bytes; base64url, padded or not.
 - **Rebinding:** the row's key is the endpoint's SHA-256 (`@unique`). A
-  subscribe updates that row, moving it to the caller and replacing its keys,
-  or creates it. The id stays the row's.
+  subscribe creates that row, or updates it, replacing its keys; the id stays
+  the row's. A user's own row is always updated. **Another user's moves to
+  the caller only if `keys.auth` is the stored one** (lost-conn/ofscp#49
+  §10.3): the decoded bytes, compared in constant time. Otherwise it is `409`
+  `conflict` and nothing changes: not the row, not the caller's other
+  subscriptions, not what is remembered of them. So knowing an endpoint is
+  not enough to stop its owner's pushes; whoever shares the browser has the
+  secret too. The update is made only if the row still has the `rev` the
+  decision was made on (a per-object compare-and-set, 0012), and is decided
+  again otherwise, so no move rests on a secret replaced meanwhile. Like
+  every other subscribe, a refused one counts against the rate below, which
+  is checked before it (after the `403`).
+- A row counts as its owner's for as long as it exists, whatever became of
+  their account or device key. A revoked key's row is deleted (below), and
+  until then it is `409` to anyone without its secret. #49 makes no exception
+  for it; asked of the oracle.
 - **A subscription belongs to the device key that signed its latest
   subscribe**, so a lost or logged-out device gets no previews. Revoking the
   key (or disabling the account) deletes its subscriptions in the background;
@@ -185,13 +199,10 @@ live connection included (Q23); a preview of at most 120 code points (ours is
 claim or merge an account has nothing to apply to: re-ofscp has no guest
 claim or merge yet, and whoever adds them must re-key `PushSubscription.owner`.
 
-Two later rules of that PR (f481f98) are not implemented, pending its merge:
-
-- A subscribe for an endpoint bound to another user moves it only if
-  `keys.auth` equals the stored one, and otherwise gets `409`. Here it always
-  moves, as merged §10.3 says.
-- With push off, every request gets `404` unverified. Here a signed request
-  is verified first, so a bad signature or a denied signer gets that error.
+Of its later rules, a takeover needing the stored `auth` (`409`) is
+implemented, as of 0cc8314. One (f481f98) is not, pending its merge: with
+push off, every request gets `404` unverified. Here a signed request is
+verified first, so a bad signature or a denied signer gets that error.
 
 ### Secrecy
 

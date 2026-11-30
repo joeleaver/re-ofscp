@@ -11,6 +11,7 @@ use hkdf::Hkdf;
 use p256::elliptic_curve::sec1::ToEncodedPoint as _;
 use p256::{PublicKey, SecretKey};
 use sha2::Sha256;
+use subtle::ConstantTimeEq as _;
 
 /// The record size a message declares (RFC 8188 §2): the 4096 bytes every
 /// push service must accept (RFC 8030 §7.2).
@@ -72,6 +73,12 @@ impl Recipient {
             URL_SAFE_NO_PAD.encode(point.as_bytes()),
             URL_SAFE_NO_PAD.encode(self.auth),
         )
+    }
+
+    /// Whether `stored`, as [`Recipient::encoded`] gave it, is this
+    /// recipient's `auth`: the decoded bytes, in constant time.
+    pub fn has_auth(&self, stored: &str) -> bool {
+        decode(stored).is_some_and(|s| s.ct_eq(&self.auth).into())
     }
 
     /// `plaintext` encrypted to this recipient under a fresh key and salt,
