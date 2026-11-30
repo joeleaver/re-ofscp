@@ -92,8 +92,8 @@ pub struct PushPublicKey {
     pub public_key: String,
 }
 
-/// A browser `PushSubscription`'s keys (§10.3). `Debug` hides `auth`, the
-/// subscription's shared secret.
+/// A browser `PushSubscription`'s keys (§10.3). `Debug` hides both: `auth`
+/// is the subscription's shared secret.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PushKeys {
     /// The subscription's P-256 public key, base64url.
@@ -105,19 +105,29 @@ pub struct PushKeys {
 impl fmt::Debug for PushKeys {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PushKeys")
-            .field("p256dh", &self.p256dh)
+            .field("p256dh", &REDACTED)
             .field("auth", &REDACTED)
             .finish()
     }
 }
 
-/// `POST /api/push/subscribe` (§10.3). `endpoint` must be `https:`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// `POST /api/push/subscribe` (§10.3). `endpoint` must be `https:`. `Debug`
+/// hides it: whoever knows an endpoint can push to it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PushSubscribeRequest {
     /// The push service URL.
     pub endpoint: String,
     /// The browser's keys.
     pub keys: PushKeys,
+}
+
+impl fmt::Debug for PushSubscribeRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PushSubscribeRequest")
+            .field("endpoint", &REDACTED)
+            .field("keys", &self.keys)
+            .finish()
+    }
 }
 
 /// The `201 Created` answer to a push subscription (§10.3).
@@ -127,11 +137,19 @@ pub struct PushSubscribeResponse {
     pub id: LocalId,
 }
 
-/// `POST /api/push/unsubscribe` (§10.3).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// `POST /api/push/unsubscribe` (§10.3). `Debug` hides the endpoint.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PushUnsubscribeRequest {
     /// The push service URL subscribed before.
     pub endpoint: String,
+}
+
+impl fmt::Debug for PushUnsubscribeRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PushUnsubscribeRequest")
+            .field("endpoint", &REDACTED)
+            .finish()
+    }
 }
 
 open_enum! {
@@ -193,17 +211,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_push_auth_secret_stays_out_of_debug() {
+    fn push_endpoints_and_keys_stay_out_of_debug() {
+        let endpoint = "https://push.example/capability".to_owned();
         let req = PushSubscribeRequest {
-            endpoint: "https://push.example/sub".to_owned(),
+            endpoint: endpoint.clone(),
             keys: PushKeys {
                 p256dh: "BPublicPoint".to_owned(),
                 auth: "s3cret-auth".to_owned(),
             },
         };
-        let shown = format!("{req:?}");
-        assert!(!shown.contains("s3cret-auth"), "{shown}");
-        assert!(shown.contains(REDACTED), "{shown}");
-        assert!(shown.contains("BPublicPoint"), "{shown}");
+        for shown in [
+            format!("{req:?}"),
+            format!("{:?}", PushUnsubscribeRequest { endpoint }),
+        ] {
+            for hidden in ["s3cret-auth", "BPublicPoint", "capability"] {
+                assert!(!shown.contains(hidden), "{shown}");
+            }
+            assert!(shown.contains(REDACTED), "{shown}");
+        }
     }
 }

@@ -196,7 +196,8 @@ impl Notifications {
     }
 
     /// Send `notification.created` for each entry `made`, to owners who
-    /// can still read the channel. Readability is read again here, after
+    /// can still read the channel, and offer a push to those with no live
+    /// connection (which neither waits nor sends: `push.rs`). Readability is read again here, after
     /// the writes, so access lost while the entries were written sends
     /// nothing; the event carries no counts. An entry left unsent this way
     /// stays stored, unlisted while the channel is unreadable (`visible`).
@@ -218,6 +219,7 @@ impl Notifications {
             if !still.contains(&actor) {
                 continue;
             }
+            self.offer_push(&hub, &actor, &stored);
             let notification = match to_wire(&stored) {
                 Ok(n) => n,
                 Err(e) => {
