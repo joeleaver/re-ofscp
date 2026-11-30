@@ -3,9 +3,8 @@
 //!
 //! Every subscribe writes a fresh `rev`. Whatever is decided about a row
 //! read earlier (it is dead, it failed, it is one too many, the caller may
-//! take it) is written only
-//! if the row still has the `rev` read, so it never touches a subscription
-//! made meanwhile.
+//! take it) is written only if the row still has the `rev` read, so it never
+//! touches a subscription made meanwhile.
 
 use std::fmt;
 use std::sync::Arc;
