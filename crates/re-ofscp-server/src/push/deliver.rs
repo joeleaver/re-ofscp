@@ -52,30 +52,33 @@ impl Push {
     /// Send `job` to its user's subscriptions, at once and each in its own
     /// time, and wait for them all.
     pub(super) async fn deliver(&self, job: Job) {
-        let (user, start) = (job.owner.to_string(), Instant::now());
-        if !self.rests.resting(&user, start) {
-            self.send(&job, &user).await;
-            let now = Instant::now();
-            self.rests.ended(&user, now - start, now);
+        let user = job.owner.to_string();
+        let rests = &self.lanes.of(&job).rests;
+        if !rests.resting(&user, Instant::now()) {
+            let took = self.send(&job, &user).await;
+            rests.ended(&user, took, Instant::now());
         }
     }
 
-    async fn send(&self, job: &Job, user: &str) {
+    /// [`Self::deliver`] without its rests. The time the slowest push
+    /// service took: our own reads and waits for slots are not its user's
+    /// fault.
+    async fn send(&self, job: &Job, user: &str) -> Duration {
         let now = self.clock.now().unix_timestamp();
         let sends = &self.lanes.of(job).sends;
         if sends.peek(user, now).is_err() {
-            return;
+            return Duration::ZERO;
         }
         let epoch = self.nobody.epoch();
         let subs = match self.store.of(&job.owner).await {
             Ok(subs) => subs,
             Err(e) => {
                 tracing::error!(error = class(&e), "reading push subscriptions failed");
-                return;
+                return Duration::ZERO;
             }
         };
         if subs.is_empty() {
-            self.nobody.none_at(user, epoch);
+            self.nobody.none_at(user, epoch, Instant::now());
         }
         let subs: Vec<_> = subs
             .iter()
@@ -85,26 +88,30 @@ impl Push {
         // its attempts is found to have something to send.
         let paid = OnceLock::new();
         let may_send = || *paid.get_or_init(|| sends.check(user, now).is_ok());
-        join_all(subs.into_iter().map(|s| self.send_to(job, s, &may_send))).await;
+        let took = join_all(subs.into_iter().map(|s| self.send_to(job, s, &may_send))).await;
+        took.into_iter().max().unwrap_or_default()
     }
 
     /// Send `job` to `sub`, trying again within the pace's bounds, and
-    /// record what came of it.
+    /// record what came of it. The time its service took: the requests, and
+    /// the waits its failures caused.
     async fn send_to(
         &self,
         job: &Job,
         sub: &StoredSubscription,
         may_send: &(dyn Fn() -> bool + Sync),
-    ) {
+    ) -> Duration {
         let Some((endpoint, _)) = sub.target() else {
             tracing::error!(subscription = %sub.id, "a stored push subscription is malformed");
-            return;
+            return Duration::ZERO;
         };
         let start = Instant::now();
+        let mut took = Duration::ZERO;
         let mut delay = self.pace.retry_delay;
         let mut attempt = 1;
         let outcome = loop {
-            let outcome = self.attempt(job, sub, &endpoint, may_send).await;
+            let (outcome, request) = self.attempt(job, sub, &endpoint, may_send).await;
+            took += request;
             // Waiting for a slot and the request each get the timeout.
             let longest = self.outbound.timeout() * 2 + CHECKS;
             let in_time = start.elapsed() + delay + longest <= self.pace.deadline;
@@ -116,6 +123,9 @@ impl Push {
             };
             if !again || !in_time || attempt >= self.pace.attempts {
                 break outcome;
+            }
+            if outcome != Outcome::Busy {
+                took += delay;
             }
             tokio::time::sleep(delay).await;
             attempt += 1;
@@ -135,6 +145,7 @@ impl Push {
                 "recording a push's outcome failed"
             );
         }
+        took
     }
 
     /// Leave `sub` alone for a while, longer after each failure in a row,
@@ -153,14 +164,14 @@ impl Push {
             .await
     }
 
-    /// One attempt. Nothing that could identify the endpoint is logged.
+    /// One attempt, and how long its request took. Nothing that could identify the endpoint is logged.
     async fn attempt(
         &self,
         job: &Job,
         sub: &StoredSubscription,
         endpoint: &Endpoint,
         may_send: &(dyn Fn() -> bool + Sync),
-    ) -> Outcome {
+    ) -> (Outcome, Duration) {
         // The slots first: whatever is waited for is waited for before the
         // checks, not after them.
         let ready = match self
@@ -169,35 +180,38 @@ impl Push {
             .await
         {
             Ok(ready) => ready,
-            Err(e) => return self.unsent(sub, &e),
+            Err(e) => return (self.unsent(sub, &e), Duration::ZERO),
         };
         let payload = match tokio::time::timeout(CHECKS, self.check(job, sub)).await {
             Ok(Ok(payload)) => payload,
-            Ok(Err(outcome)) => return outcome,
+            Ok(Err(outcome)) => return (outcome, Duration::ZERO),
             Err(_) => {
                 tracing::warn!("checking a push took too long; it is not sent");
-                return Outcome::Skipped;
+                return (Outcome::Skipped, Duration::ZERO);
             }
         };
         if !may_send() {
-            return Outcome::Skipped;
+            return (Outcome::Skipped, Duration::ZERO);
         }
         // Nothing is awaited from here to the request.
         let Some((_, recipient)) = sub.target() else {
-            return Outcome::Skipped;
+            return (Outcome::Skipped, Duration::ZERO);
         };
         let body = match serde_json::to_vec(&payload) {
             Ok(json) => recipient.encrypt(&json),
             Err(e) => {
                 tracing::error!(error = %e, "serializing a push failed");
-                return Outcome::Skipped;
+                return (Outcome::Skipped, Duration::ZERO);
             }
         };
         let (Ok(body), Some(headers)) = (body, self.headers(job, endpoint)) else {
             tracing::error!(subscription = %sub.id, "building a push failed");
-            return Outcome::Skipped;
+            return (Outcome::Skipped, Duration::ZERO);
         };
-        match self.outbound.post(ready, headers, body).await {
+        let start = Instant::now();
+        let posted = self.outbound.post(ready, headers, body).await;
+        let took = start.elapsed();
+        let outcome = match posted {
             Ok(posted) => {
                 let outcome = verdict(posted.status, posted.retry_after);
                 if !matches!(outcome, Outcome::Sent | Outcome::Gone) {
@@ -210,7 +224,8 @@ impl Push {
                 outcome
             }
             Err(e) => self.unsent(sub, &e),
-        }
+        };
+        (outcome, took)
     }
 
     /// What `job`'s push to `sub` says, if everything allows it now.

@@ -1,18 +1,20 @@
 //! Two lanes of pushes: one for entries that address their user (mentions
 //! and replies), one for `message` entries, of which a single message can
 //! make one for every `all`-mode member of its channel. Each has its own
-//! queue, drainers and rates, so that no flood of the second delays or
+//! queue, drainers, rates and rests, so that no flood of the second delays or
 //! drops any of the first.
 
+use super::known::Rests;
 use super::queue::{Hold, Limits, Queue, Run};
 use super::{Job, Pace, RATE_KEYS};
 use crate::notifications::store::kind;
 use crate::ratelimit::RateLimiter;
 
-/// One kind of push's queue and rates.
+/// One kind of push's queue, rates and rests.
 pub struct Lane {
     pub(super) queue: Queue,
     pub(super) sends: RateLimiter,
+    pub(super) rests: Rests,
 }
 
 /// The lanes.
@@ -29,6 +31,7 @@ impl Lanes {
         let lane = |slots| Lane {
             queue: Queue::new(run.clone(), Limits { slots, ..limits }),
             sends: RateLimiter::new(burst, per_minute, RATE_KEYS),
+            rests: Rests::default(),
         };
         let few = (limits.slots / 4).max(1);
         Self {

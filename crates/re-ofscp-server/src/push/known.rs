@@ -2,9 +2,9 @@
 //! (their pushes are not worth a place in a queue or a read), and whose
 //! last push held a drainer for long (they rest before the next).
 //!
-//! Losing it, or any of it, costs a read or a wait, nothing else.
+//! Losing any of it costs a read or a busy drainer, nothing else.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -12,6 +12,8 @@ use tokio::time::Instant;
 
 /// Most users remembered as having no subscription.
 const MAX_NONE: usize = 100_000;
+/// How long that is believed before it is read again.
+const BELIEVED: Duration = Duration::from_secs(10 * 60);
 /// A turn this short is followed by no rest.
 const BRISK: Duration = Duration::from_secs(1);
 /// A longer one, by a rest this many times as long, so one user holds a
@@ -22,13 +24,16 @@ const MAX_RESTS: usize = 1024;
 
 #[derive(Default)]
 struct NoneState {
-    users: HashSet<String>,
+    /// When each was found to have none.
+    users: HashMap<String, Instant>,
     /// Subscribes so far.
     epoch: u64,
 }
 
 /// Users known to have no subscription. Only this process subscribes
-/// anyone, so it stays true until [`Nobody::subscribed`].
+/// anyone, so it stays true until [`Nobody::subscribed`], except that a
+/// write given up on can still happen later: so it is believed for
+/// [`BELIEVED`] only.
 #[derive(Default)]
 pub struct Nobody(Mutex<NoneState>);
 
@@ -37,9 +42,10 @@ impl Nobody {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Whether `user` is known to have no subscription.
-    pub fn contains(&self, user: &str) -> bool {
-        self.lock().users.contains(user)
+    /// Whether `user` is known, at `now`, to have no subscription.
+    pub fn contains(&self, user: &str, now: Instant) -> bool {
+        let s = self.lock();
+        s.users.get(user).is_some_and(|at| now < *at + BELIEVED)
     }
 
     /// Now, to be taken before reading a user's subscriptions.
@@ -47,9 +53,9 @@ impl Nobody {
         self.lock().epoch
     }
 
-    /// `user` had none when read at `epoch`. Ignored if anyone subscribed
+    /// `user` had none when read at `epoch`, at `now`. Ignored if anyone subscribed
     /// since: the read may have missed it.
-    pub fn none_at(&self, user: &str, epoch: u64) {
+    pub fn none_at(&self, user: &str, epoch: u64, now: Instant) {
         let mut s = self.lock();
         if s.epoch != epoch {
             return;
@@ -57,7 +63,13 @@ impl Nobody {
         if s.users.len() >= MAX_NONE {
             s.users.clear();
         }
-        s.users.insert(user.to_owned());
+        s.users.insert(user.to_owned(), now);
+    }
+
+    /// Report that `user` has subscribed when the result is dropped, also by
+    /// a cancelled request.
+    pub fn told_on_drop(&self, user: String) -> Told<'_> {
+        Told { nobody: self, user }
     }
 
     /// `user` has subscribed (after the row is written).
@@ -65,6 +77,18 @@ impl Nobody {
         let mut s = self.lock();
         s.epoch += 1;
         s.users.remove(user);
+    }
+}
+
+/// Reports that a user subscribed when dropped.
+pub struct Told<'a> {
+    nobody: &'a Nobody,
+    user: String,
+}
+
+impl Drop for Told<'_> {
+    fn drop(&mut self) {
+        self.nobody.subscribed(&self.user);
     }
 }
 
@@ -104,11 +128,14 @@ mod tests {
     #[test]
     fn a_user_is_known_to_have_none_until_they_subscribe() {
         let n = Nobody::default();
-        n.none_at("bob", n.epoch());
-        n.none_at("carol", n.epoch());
-        assert!(n.contains("bob"));
-        n.subscribed("bob");
-        assert!(!n.contains("bob") && n.contains("carol"));
+        let t = Instant::now();
+        n.none_at("bob", n.epoch(), t);
+        n.none_at("carol", n.epoch(), t);
+        assert!(n.contains("bob", t));
+        drop(n.told_on_drop("bob".to_owned()));
+        assert!(!n.contains("bob", t) && n.contains("carol", t));
+        // Nor is it believed for ever.
+        assert!(!n.contains("carol", t + BELIEVED));
     }
 
     #[test]
@@ -116,8 +143,8 @@ mod tests {
         let n = Nobody::default();
         let before = n.epoch();
         n.subscribed("bob");
-        n.none_at("bob", before);
-        assert!(!n.contains("bob"));
+        n.none_at("bob", before, Instant::now());
+        assert!(!n.contains("bob", Instant::now()));
     }
 
     #[test]

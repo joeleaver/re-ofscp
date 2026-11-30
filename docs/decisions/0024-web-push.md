@@ -91,23 +91,28 @@ DMs are not built, so nothing pushes them. A push's contents come from a
   only a hint of it, so past a bound pushes are **dropped**: a user's oldest
   past 16 of theirs, the new one past 8192 in all. Drops are logged at each
   power of two.
-- **Two lanes** (`src/push/lane.rs`), each with its own queue, bounds and
-  rate: mentions and replies, and `message` entries. One message makes a
-  `message` entry for every `all`-mode member, so a busy channel may fill its
-  own lane but neither delays nor drops a mention, anyone's.
+- **Two lanes** (`src/push/lane.rs`), each with its own queue, bounds, rate,
+  drainers and rests: mentions and replies, and `message` entries. One
+  message makes a `message` entry for every `all`-mode member, so a busy
+  channel may fill its own lane but takes no mention's place, turn or rate.
+  What the lanes share is a subscription's own state: one that fails for a
+  `message` entry is left alone (below) for mentions too.
 - **A user known to have no subscription is not queued.** The first push to
-  one reads that there is none; this is remembered (at most 100,000 users,
-  then forgotten) until they subscribe. So an offline user who never
-  subscribed usually costs one read, not one per message.
+  one reads that there is none; this is remembered (of at most 100,000 users,
+  then forgotten) until they subscribe, for at most 10 minutes. So an offline
+  user who never subscribed usually costs one read in that time, not one per
+  message.
 - At most 16 pushes are handled at once (12 and 4), one per user and lane,
   users taking turns.
-- **A user whose push took more than a second rests** four times as long as
-  it took, and their pushes of either lane whose turn comes meanwhile are
-  dropped. It does not matter whether the push was accepted, and subscribing
-  again changes nothing. So a user with a stalling push service holds a
-  drainer of a lane for about a fifth of the time at most: many such
-  accounts together can still slow everyone's pushes (there is no open
-  registration). The price is that their other browsers miss pushes meanwhile.
+- **A user whose push service took more than a second rests**: for four times
+  as long as it took (requests, and the waits its failures caused), that
+  user's pushes of that lane whose turn comes are dropped. It does not matter
+  whether the push was accepted, and subscribing again changes nothing. Our
+  own reads and waits for slots are not counted. So, while our database is
+  quick, a user with a stalling service holds a drainer of a lane for about a
+  fifth of the time at most; many such accounts together can still slow
+  everyone's pushes (there is no open registration). The price is that their
+  other browsers miss pushes meanwhile.
 
 ### Delivery (`src/push/deliver.rs`)
 

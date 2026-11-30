@@ -34,9 +34,10 @@ use std::time::Duration;
 
 use ofscp_core::wire::PushPayload;
 use ofscp_core::{Actor, Authority};
+use tokio::time::Instant;
 
 use self::encrypt::Recipient;
-use self::known::{Nobody, Rests};
+use self::known::Nobody;
 use self::lane::Lanes;
 use self::queue::{Hold, Limits, Run};
 use self::request::Endpoint;
@@ -185,7 +186,6 @@ pub struct Push {
     source: OnceLock<Weak<dyn Source>>,
     lanes: Lanes,
     nobody: Nobody,
-    rests: Rests,
     subscribes: RateLimiter,
 }
 
@@ -228,7 +228,6 @@ impl Push {
                 source: OnceLock::new(),
                 lanes: Lanes::new(&run, parts.limits, &parts.pace),
                 nobody: Nobody::default(),
-                rests: Rests::default(),
                 subscribes: RateLimiter::new(20, 20, RATE_KEYS),
             }
         })
@@ -250,7 +249,7 @@ impl Push {
     /// Push `job` to its user, later and if there is room for it. Never
     /// waits, and cannot fail.
     pub fn offer(&self, job: Job) {
-        if !self.nobody.contains(&job.owner.to_string()) {
+        if !self.nobody.contains(&job.owner.to_string(), Instant::now()) {
             self.lanes.of(&job).queue.offer(job);
         }
     }
@@ -297,7 +296,10 @@ impl Push {
         self.subscribes
             .check(&actor.to_string(), now.unix_timestamp())
             .map_err(SubscribeError::Limited)?;
-        let id = self
+        // Also if this fails or its client goes away: the write may happen
+        // all the same.
+        let _told = self.nobody.told_on_drop(actor.to_string());
+        Ok(self
             .store
             .subscribe(
                 (actor, key_id),
@@ -306,10 +308,7 @@ impl Push {
                 self.public_key(),
                 unix_ms(now),
             )
-            .await;
-        // Also when it failed: the write may have happened all the same.
-        self.nobody.subscribed(&actor.to_string());
-        Ok(id?)
+            .await?)
     }
 
     /// `POST /api/push/unsubscribe`: remove `actor`'s subscription of

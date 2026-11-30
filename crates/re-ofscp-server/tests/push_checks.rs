@@ -272,7 +272,6 @@ async fn queued_then_edited_previews_the_text_as_it_is() {
     assert_eq!(got[0]["body"], "the new words");
 }
 
-/// Access lost while a retry waits: the retry is not made.
 /// A push to bob fails once, `change` happens, and the retry is not sent.
 async fn failed_then(change: impl AsyncFnOnce(&PushCast, &Browser)) {
     let pace = Pace {

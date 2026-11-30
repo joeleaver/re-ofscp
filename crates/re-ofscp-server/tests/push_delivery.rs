@@ -149,6 +149,25 @@ async fn a_slow_service_s_user_rests() {
     assert_eq!(p.peer.hits("/sub/slow"), 1);
 }
 
+/// Whatever rest a `message` push is followed by, mentions are sent.
+#[tokio::test]
+async fn a_slow_message_push_rests_no_mention() {
+    let p = PushCast::new().await;
+    let (env, bob) = (&p.cast.env, &p.cast.bob);
+    p.browser(bob, "/sub/slow").await;
+    set(env, bob, "channel", &p.cast.chan.c, "all").await;
+    let slow = Reply::new(201, "").delayed(Duration::from_secs(3));
+    p.peer.set("/sub/slow", slow);
+    for words in ["one", "two"] {
+        post(env, &p.cast.alice, &p.cast.chan, text(words)).await;
+        p.flush().await;
+    }
+    assert_eq!(p.peer.hits("/sub/slow"), 1, "message pushes rest");
+    mention(&p, "three").await;
+    p.flush().await;
+    assert_eq!(p.peer.hits("/sub/slow"), 2);
+}
+
 /// Someone without subscriptions takes no place in the queue, until they
 /// subscribe.
 #[tokio::test]
