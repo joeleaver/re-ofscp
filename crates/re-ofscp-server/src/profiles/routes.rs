@@ -32,6 +32,7 @@ use serde_json::Map;
 use super::validate::{self, Invalid};
 use super::{StoredProfile, render_privacy, user_ref};
 use crate::AppState;
+use crate::object_body::Object;
 use crate::privacy::Viewer;
 use crate::problem::Problem;
 use crate::signing::{Authenticated, MaybeAuthenticated};
@@ -98,7 +99,7 @@ pub async fn me(
 pub async fn update_profile(
     State(state): State<AppState>,
     auth: Authenticated,
-    Json(update): Json<ProfileUpdate>,
+    Json(Object(update)): Json<Object<ProfileUpdate>>,
 ) -> Result<Json<UserProfile>, Problem> {
     let actor = auth.local_actor(&state.config.domain)?;
     let changes = validate::profile_update(&update).map_err(bad_request)?;
@@ -118,7 +119,7 @@ pub async fn update_profile(
 pub async fn set_presence(
     State(state): State<AppState>,
     auth: Authenticated,
-    Json(update): Json<PresenceUpdate>,
+    Json(Object(update)): Json<Object<PresenceUpdate>>,
 ) -> Result<Json<Presence>, Problem> {
     let actor = auth.local_actor(&state.config.domain)?;
     validate::presence_update(&update).map_err(bad_request)?;
@@ -158,7 +159,7 @@ pub async fn privacy(
 pub async fn update_privacy(
     State(state): State<AppState>,
     auth: Authenticated,
-    Json(update): Json<PrivacyUpdate>,
+    Json(Object(update)): Json<Object<PrivacyUpdate>>,
 ) -> Result<Json<PrivacySettings>, Problem> {
     let actor = auth.local_actor(&state.config.domain)?;
     let store = &state.profiles.store;

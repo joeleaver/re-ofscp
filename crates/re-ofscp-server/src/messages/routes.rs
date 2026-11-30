@@ -32,9 +32,11 @@ use serde_json::Value;
 use super::Created;
 use super::ops::MessageError;
 use super::reactions::Added;
+use super::validate::Invalid;
 use crate::AppState;
 use crate::db::DbError;
 use crate::groups::Caller;
+use crate::object_body::Object;
 use crate::optional_body;
 use crate::problem::Problem;
 use crate::signing::Authenticated;
@@ -214,19 +216,15 @@ async fn reactions(
 /// The optional body of `PUT …/reactions/{key}` (§7.1): an absent
 /// (zero-length) body is not checked; any other must match
 /// `reaction-put-request.json`.
-fn reaction_put(body: &[u8]) -> Result<ReactionPut, Problem> {
+fn reaction_put(body: &[u8]) -> Result<ReactionPut, Invalid> {
     let Some(body) = optional_body::present(body) else {
         return Ok(ReactionPut::default());
     };
-    let bad = |e: serde_json::Error| {
-        Problem::bad_request().with_detail(format!("invalid reaction body: {e}"))
-    };
     // An object, as the schema says: serde would also read a struct from
     // an array, field by field.
-    match serde_json::from_slice::<Value>(body).map_err(bad)? {
-        v @ Value::Object(_) => serde_json::from_value(v).map_err(bad),
-        _ => Err(Problem::bad_request().with_detail("the reaction body must be a JSON object")),
-    }
+    serde_json::from_slice::<Object<ReactionPut>>(body)
+        .map(|Object(put)| put)
+        .map_err(|e| Invalid(format!("invalid reaction body: {e}")))
 }
 
 /// `PUT …/messages/{messageId}/reactions/{key}` (§7.1): `201` with a new
@@ -239,11 +237,19 @@ async fn add_reaction(
 ) -> Result<Response, Problem> {
     let actor = auth.actor();
     channel_ids(&g, &c)?;
-    let put = reaction_put(&body)?;
+    let put = reaction_put(&body);
     Ok(
         match state
             .messages
-            .add_reaction(actor, &g, &c, &m, &key, &put, None)
+            .add_reaction(
+                actor,
+                &g,
+                &c,
+                &m,
+                &key,
+                put.as_ref().map_err(Clone::clone),
+                None,
+            )
             .await?
         {
             Added::New(r) => (StatusCode::CREATED, Json(r.to_wire())).into_response(),

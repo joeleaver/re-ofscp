@@ -186,6 +186,8 @@ mod tests {
         assert_eq!(parse_create(b"{\"maxUses\": 2}").unwrap().max_uses, Some(2));
         assert!(parse_create(b"{\"maxUses\": \"two\"}").is_err());
         assert!(parse_create(b"not json").is_err());
+        assert!(parse_create(br#"[null,"member",false,2,null]"#).is_err());
+        assert!(parse_create(br#"{"maxUses": null}"#).is_err());
     }
 
     #[test]

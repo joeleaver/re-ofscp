@@ -402,3 +402,46 @@ fn every_rest_sample_is_covered() {
     let gone: Vec<_> = covered.difference(&on_disk).collect();
     assert!(gone.is_empty(), "covered samples not in the spec: {gone:?}");
 }
+
+/// An invite create body is an object, and a present field holds a value of
+/// its type, never `null` (§5.6): the schema and the type agree.
+#[test]
+fn a_mistyped_invite_create_body_is_refused() {
+    let full = json!({
+        "channelId": "chn_1", "role": "member", "grantsGuest": false,
+        "maxUses": 2, "expiresAt": "2025-03-01T12:00:00Z"
+    });
+    let mut bad = vec![
+        json!(null),
+        json!("member"),
+        json!(1),
+        json!([]),
+        json!([null, "member", false, 2, null]),
+        json!(["chn_1", "member", false, 2, "2025-03-01T12:00:00Z"]),
+        json!([full]),
+    ];
+    for field in full.as_object().unwrap().keys() {
+        let mut body = full.clone();
+        body[field] = Value::Null;
+        bad.push(body);
+        bad.push(json!({ field: null }));
+    }
+    for bad in bad {
+        assert!(
+            !schema_errors("invite-create-request.json", &bad).is_empty(),
+            "{bad} passes the schema, so this test no longer checks it"
+        );
+        assert!(
+            serde_json::from_value::<InviteCreateRequest>(bad.clone()).is_err(),
+            "{bad} decodes"
+        );
+        assert!(
+            serde_json::from_str::<InviteCreateRequest>(&bad.to_string()).is_err(),
+            "{bad} decodes from text"
+        );
+    }
+    for good in [full, json!({}), json!({ "com.example.x": [1] })] {
+        assert!(schema_errors("invite-create-request.json", &good).is_empty());
+        assert!(serde_json::from_value::<InviteCreateRequest>(good).is_ok());
+    }
+}

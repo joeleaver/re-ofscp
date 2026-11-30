@@ -47,6 +47,7 @@ use super::paging::PageQuery;
 use super::routes::{group_id, local_id};
 use super::validate::Invalid;
 use crate::AppState;
+use crate::object_body::Object;
 use crate::problem::Problem;
 use crate::profiles::user_ref::resolve_actor;
 use crate::signing::Authenticated;
@@ -91,10 +92,12 @@ pub fn routes() -> Router<AppState> {
         .layer(DefaultBodyLimit::max(MEMBER_BODY_LIMIT))
 }
 
-/// A JSON body, or why it is malformed (answered `400` by the operation,
+/// A JSON object body, or why it is malformed (answered `400` by the operation,
 /// after authorization).
 fn body<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Invalid> {
-    serde_json::from_slice(bytes).map_err(|e| Invalid(format!("invalid request body: {e}")))
+    let read = serde_json::from_slice::<Object<T>>(bytes);
+    read.map(|Object(body)| body)
+        .map_err(|e| Invalid(format!("invalid request body: {e}")))
 }
 
 /// The member `{userRef}` names (§2.2), or `404`.

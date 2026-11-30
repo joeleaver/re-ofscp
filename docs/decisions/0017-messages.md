@@ -76,6 +76,12 @@ and are not replayed.
 The body of a reaction `PUT` is optional. Only a zero-length one counts as
 none (0020, *Optional request bodies*).
 
+A reaction add or remove is checked in §7.1's order: visibility (`404`), the
+`react` permission (`403`, adds only), the message (`404`), then the key and
+the body (`400`). A malformed body is therefore never judged before the
+caller is known to see the channel, and the `403` is given only to someone
+who can read it.
+
 ### Edits
 
 - Only the author may edit, inside the edit window: 1 hour for a chat

@@ -93,8 +93,10 @@ fn object<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, Invalid> {
 
 #[derive(Deserialize)]
 struct MarkBody {
+    /// When present, an array of strings; `null` is refused rather than
+    /// read as absent, which would mark everything (Q44, pending).
     #[serde(default)]
-    ids: Option<Vec<String>>,
+    ids: Vec<String>,
 }
 
 /// Read a `seen` or `read` body: the ids named, empty for all of the
@@ -104,7 +106,7 @@ pub fn mark_body(body: &[u8]) -> Result<Vec<String>, Invalid> {
         return Ok(Vec::new());
     };
     let parsed: MarkBody = object(body)?;
-    let ids = parsed.ids.unwrap_or_default();
+    let ids = parsed.ids;
     if ids.len() > MAX_IDS {
         return Err(invalid(format!("ids is limited to {MAX_IDS} entries")));
     }
@@ -208,8 +210,20 @@ mod tests {
         assert!(mark_body(b"").unwrap().is_empty());
         assert!(mark_body(b"{}").unwrap().is_empty());
         assert_eq!(mark_body(br#"{"ids":["ntf_a"]}"#).unwrap(), ["ntf_a"]);
+        assert!(mark_body(br#"{"ids":[]}"#).unwrap().is_empty());
         assert!(mark_body(br#"{"ids":["not an id"]}"#).is_err());
-        assert!(mark_body(br#"{"ids":"ntf_a"}"#).is_err());
+        for bad in [
+            r#"{"ids":null}"#,
+            r#"{"ids":"ntf_a"}"#,
+            r#"{"ids":{}}"#,
+            r#"{"ids":1}"#,
+            r#"{"ids":false}"#,
+            r#"{"ids":[1]}"#,
+            r#"{"ids":[null]}"#,
+            r#"{"ids":["ntf_a",["ntf_b"]]}"#,
+        ] {
+            assert!(mark_body(bad.as_bytes()).is_err(), "{bad}");
+        }
         for bad in [&b"[]"[..], b" ", b"\r\n", b"{"] {
             assert!(mark_body(bad).is_err(), "{bad:?}");
         }

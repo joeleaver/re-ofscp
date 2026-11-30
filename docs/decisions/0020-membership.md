@@ -164,8 +164,13 @@ notification `seen` and `read` (0023). Each reads its body through
 Each route judges a body at the point in its own order of checks that its
 decision gives (an invite's, for one, only after `manage`).
 
-The spec owner accepted this as Q31. It is final when the spec PR, which has
-no number yet, merges.
+The spec owner accepted this as Q31, now lost-conn/ofscp#50 (§2.5, *Optional
+request bodies*). It is final when that PR merges.
+
+Every body, optional or not, that decodes to a struct must be a JSON object:
+serde alone would read one from an array, field by field. The server reads
+such bodies as `object_body::Object` or checks the parsed value;
+`ofscp_core`'s `JoinCreate` and `InviteCreateRequest` refuse it themselves.
 
 ### Paging
 

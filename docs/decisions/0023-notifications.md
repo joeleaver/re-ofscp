@@ -36,8 +36,11 @@ unsigned caller `401`.
   `type` is ignored. The cursor is opaque (`n{position}`).
 - `counts` always carries `message` (the schema lets it be omitted).
 - `seen`/`read` take `{ids?}`; a zero-length body is `{}` (0020, *Optional
-  request bodies*). More than 500 ids (the whole kept feed), an id that is no local id, or a body that is not a
-  JSON object is `400`. Ids that are not the caller's visible entries are
+  request bodies*). More than 500 ids (the whole kept feed), an id that is no
+  local id, or a body that is not a JSON object is `400`. **Our reading,
+  pending Q44:** `ids`, when present, is an array of strings; `null`, a
+  non-array or a non-string element is `400`. The spec has no schema for this
+  body, and reading `null` as omitted would mark everything. Ids that are not the caller's visible entries are
   ignored. `read` also sets `seenAt` where it is unset, and keeps an earlier
   one. `affected` is the number of rows a guarded update really changed, so
   a repeat is `0`.
