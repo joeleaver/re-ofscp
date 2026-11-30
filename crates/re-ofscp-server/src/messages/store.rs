@@ -79,7 +79,7 @@ impl MessageRow {
         Ok(StoredMessage {
             author: Actor::parse_canonical(&self.author).map_err(|_| bad("author"))?,
             kind: MessageType::from(self.kind.as_str()),
-            doc: serde_json::from_str::<MessageDoc>(&self.doc).map_err(|_| bad("doc"))?,
+            doc: MessageDoc::from_stored(&self.message_id, &self.doc),
             edit_until: (self.edit_until > 0).then_some(self.edit_until),
             edited_at: (self.edited_at > 0).then_some(self.edited_at),
             revision: self.revision,

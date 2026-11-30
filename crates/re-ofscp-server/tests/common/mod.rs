@@ -7,6 +7,7 @@ pub mod follows;
 pub mod groups;
 pub mod harness;
 pub mod invites;
+pub mod json_text;
 pub mod key_setup;
 pub mod members;
 pub mod messages;

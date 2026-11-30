@@ -76,7 +76,7 @@ pub fn role_hint(body: &[u8]) -> Result<Option<String>, Invalid> {
         ))
     };
     // An object only: serde would also read a struct from a JSON array.
-    let value: serde_json::Value = serde_json::from_slice(body).map_err(shape)?;
+    let value: serde_json::Value = crate::json_text::from_slice(body).map_err(shape)?;
     if !value.is_object() {
         return Err(Invalid("the body must be a JSON object".to_owned()));
     }

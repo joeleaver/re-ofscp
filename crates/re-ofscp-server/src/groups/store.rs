@@ -16,7 +16,9 @@ use re_ofscp_types::Actor;
 use re_ofscp_types::groups::{ChannelType, JoinPolicy, Tier};
 use serde::Deserialize;
 
-use super::model::{ChannelFields, GroupFields, PendingTransfer, StoredChannel, StoredGroup};
+use super::model::{
+    ChannelDoc, ChannelFields, GroupDoc, GroupFields, PendingTransfer, StoredChannel, StoredGroup,
+};
 use crate::db::doc::{json, new_id};
 use crate::db::lookup::lookup;
 use crate::db::{Db, DbError, Ql};
@@ -66,7 +68,7 @@ impl GroupRow {
             owner: Actor::parse_canonical(&self.owner).map_err(|_| bad("owner"))?,
             tier: Tier::parse(&self.tier).ok_or_else(|| bad("tier"))?,
             join_policy: JoinPolicy::parse(&self.join_policy).ok_or_else(|| bad("join_policy"))?,
-            doc: serde_json::from_str(&self.doc).map_err(|_| bad("doc"))?,
+            doc: GroupDoc::from_stored(&self.group_id, &self.doc),
             owner_joined_at: match self.owner_joined_at.as_deref() {
                 Some(t) => Some(crate::timefmt::unix(t).ok_or_else(|| bad("owner_joined_at"))?),
                 None => None,
@@ -116,7 +118,7 @@ impl ChannelRow {
         Ok(StoredChannel {
             kind: ChannelType::parse(&self.kind).ok_or_else(|| bad("kind"))?,
             tier: Tier::parse(&self.tier).ok_or_else(|| bad("tier"))?,
-            doc: serde_json::from_str(&self.doc).map_err(|_| bad("doc"))?,
+            doc: ChannelDoc::from_stored(&self.channel_id, &self.doc),
             id: self.channel_id,
             group_id: self.group_id,
             revision: self.revision,

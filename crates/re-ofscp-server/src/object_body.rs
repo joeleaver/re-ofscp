@@ -3,7 +3,8 @@
 
 use serde::de::{DeserializeOwned, Error};
 use serde::{Deserialize, Deserializer};
-use serde_json::value::RawValue;
+
+use crate::json_text;
 
 /// A `T` read from a JSON object and nothing else. Use it wherever a struct
 /// is decoded from bytes, as in `Json(Object(req)): Json<Object<T>>` or
@@ -12,14 +13,14 @@ use serde_json::value::RawValue;
 ///
 /// It closes two gaps of decoding the struct directly: a derived struct also
 /// reads an array, field by field; and `from_slice` does not check that the
-/// members the struct ignores are UTF-8. [`RawValue`] checks the syntax and
-/// the encoding of the whole text first.
+/// members the struct ignores are UTF-8. The syntax and the encoding of the
+/// whole text are checked first, and its bounds ([`json_text`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Object<T>(pub T);
 
 impl<'de, T: DeserializeOwned> Deserialize<'de> for Object<T> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let text = Box::<RawValue>::deserialize(d)?;
+        let text = json_text::bounded(d)?;
         // The raw text carries no surrounding white space.
         if !text.get().starts_with('{') {
             return Err(D::Error::custom("expected a JSON object"));
@@ -59,6 +60,20 @@ mod tests {
             r#"{"a": 1} {}"#,
         ] {
             assert!(read(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_text_is_bounded() {
+        let read = |x: &str| {
+            let text = format!(r#"{{"a": 1, "x": {x}}}"#);
+            serde_json::from_str::<Object<Body>>(&text)
+        };
+        let nested = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
+        assert!(read(&nested(json_text::MAX_DEPTH - 1)).is_ok());
+        assert!(read(&nested(json_text::MAX_DEPTH)).is_err());
+        for name in json_text::RESERVED_NAMES {
+            assert!(read(&format!(r#"{{"{name}": "1"}}"#)).is_err());
         }
     }
 

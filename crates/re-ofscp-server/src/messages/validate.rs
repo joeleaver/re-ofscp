@@ -323,7 +323,7 @@ pub fn new_doc(
         attachments,
         tags: req.tags.clone(),
         mentions: req.mentions.clone(),
-        metadata: meta,
+        metadata: meta.into(),
         ..MessageDoc::default()
     };
     if *kind == MessageType::Article {

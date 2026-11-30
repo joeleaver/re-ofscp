@@ -84,7 +84,7 @@ pub fn list_query(q: &HashMap<String, String>) -> Result<ListQuery, Invalid> {
 /// a struct from an array.
 fn object<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, Invalid> {
     let schema = |e: serde_json::Error| invalid(format!("the body does not match the schema: {e}"));
-    let value: serde_json::Value = serde_json::from_slice(body).map_err(schema)?;
+    let value: serde_json::Value = crate::json_text::from_slice(body).map_err(schema)?;
     if !value.is_object() {
         return Err(invalid("the body must be a JSON object"));
     }

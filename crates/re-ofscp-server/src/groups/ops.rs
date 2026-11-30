@@ -84,6 +84,7 @@ const NO_CHANNEL: &str = "no such channel";
 const GROUP_HIDDEN: &str = "this group is visible to its members only";
 const GROUP_LIMIT: &str = "you already own the most groups this provider allows";
 const CHANNEL_LIMIT: &str = "this group has the most channels this provider allows";
+const UNREADABLE: &str = "what is stored of it cannot be read, so it cannot be changed";
 pub(super) const NOT_MANAGER: &str = "you may not manage this group";
 pub(super) const SLOW_WRITE: &str = "the write took too long to confirm; retry";
 
@@ -237,6 +238,11 @@ impl Groups {
             // Re-read and re-authorize on every attempt: a concurrent change
             // may have revoked the caller's `manage`.
             let group = self.group_for(actor, group_id, actions::MANAGE).await?;
+            // Built from the stored document, a change would lose it
+            // (decision 0025).
+            if group.doc.unreadable {
+                return Err(GroupError::Conflict(UNREADABLE));
+            }
             let Some(fields) = model::patch_group(&group, patch)? else {
                 return Ok(group.to_wire());
             };
@@ -455,6 +461,9 @@ impl Groups {
         for attempt in 1..=UPDATE_ATTEMPTS {
             // Re-read and re-authorize on every attempt, as for groups.
             let channel = self.managed_channel(actor, group_id, channel_id).await?;
+            if channel.doc.unreadable {
+                return Err(GroupError::Conflict(UNREADABLE));
+            }
             let Some(fields) = model::patch_channel(&channel, patch)? else {
                 return Ok(channel.to_wire());
             };
