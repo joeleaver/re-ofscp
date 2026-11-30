@@ -3,12 +3,14 @@
 - **Status:** accepted. The validation defaults and the redeem order are
   in the spec since lost-conn/ofscp#35 (merged, fb0c064); token secrecy,
   the list without tokens and the deleted-channel answer since
-  lost-conn/ofscp#40 (merged, e94447d).
+  lost-conn/ofscp#40 (merged, e94447d); the paged list since
+  lost-conn/ofscp#44 (merged, 6de2123).
 - **Date:** 2026-11-27
 - **Spec:** §5.6 (invites and join links, as clarified by
   lost-conn/ofscp#35 and lost-conn/ofscp#40), §5.7 (the subset rule), §4.8
   (guests), §7.2 (paging), §11 (private tiers); schemas `invite.json`,
-  `invite-create-request.json`, `invite-create-response.json`
+  `invite-create-request.json`, `invite-create-response.json`,
+  `invites-page.json`
 - **Security requirements:** 1 (identity is `(handle, domain)`),
   6 (private groups are invite-only)
 - **Builds on:** 0012 (serialize with `@unique`), 0014 (groups),
@@ -76,7 +78,8 @@ is `404` without a lookup.
 - Needs `manage`.
 - Expired invites are left out.
 - The list is paged per §7.2 by `(createdAt, id)`, newest first by default,
-  in the same `{items, page}` shape as the member and request lists.
+  in the same `{items, page}` shape as the member and request lists
+  (`invites-page.json`, lost-conn/ofscp#44; cursors as in 0020).
 - **Items carry no `token`.** It is not stored, so it cannot be listed,
   and §5.6 lets a provider omit it from every `Invite` but the create's
   (lost-conn/ofscp#40). Each item is a valid `Invite` (`invite.json`).
@@ -214,7 +217,8 @@ invite here can carry `grantsGuest: true`.
 
 - A manager cannot recover a lost link. They make a new invite and revoke
   the old one.
-- Listing reads at most 50 invite rows and no slots. Its `uses` is a
+- Listing reads the group's invite rows (50, or a few more that a race or
+  a crash left) and no slots. Its `uses` is a
   display count that a failed bump can leave low; the limit itself never
   depends on it.
 - A crash mid-redemption can burn a use of a limited invite.

@@ -1,9 +1,9 @@
 //! §7.2 paging over a list held in memory: the query parameters, opaque
 //! cursors, and cutting one page out of a sorted list.
 //!
-//! rhypedb has no `ORDER BY`, so the lists paged here (a group's members and
-//! join requests, both bounded by a provider limit) are read whole, sorted
-//! by [`SortKey`] and cut (docs/decisions/0020).
+//! rhypedb has no `ORDER BY`, so the lists paged here (a group's members,
+//! join requests and invites, each bounded by a provider limit) are read
+//! whole, sorted by [`SortKey`] and cut (docs/decisions/0020).
 
 use std::collections::HashMap;
 

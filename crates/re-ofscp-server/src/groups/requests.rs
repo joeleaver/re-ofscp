@@ -154,16 +154,13 @@ impl GroupStore {
             .find(|r| r.group_id == group_id))
     }
 
-    /// The pending requests of `group_id`, at most `cap`, in no order.
-    pub async fn requests(
-        &self,
-        group_id: &str,
-        cap: usize,
-    ) -> Result<Vec<StoredRequest>, DbError> {
+    /// Every pending request of `group_id`, in no order. Not cut off at
+    /// the limit on them: concurrent requests (or a crash before one takes
+    /// itself back) pass it, and rows dropped by an unordered cut would be
+    /// skipped by every page (§5.7).
+    pub async fn requests(&self, group_id: &str) -> Result<Vec<StoredRequest>, DbError> {
         let q = Ql::new("JoinRequest.filter(.group_id == ")
             .str(group_id)
-            .raw(").limit(")
-            .uint(cap as u64)
             .raw(")");
         decode_all(self.db.fetch::<RequestRow>(&q).await?)
     }

@@ -119,15 +119,14 @@ impl Groups {
     async fn invite_count(&self, group_id: &str) -> Result<usize, GroupError> {
         Ok(self
             .store
-            .invites(group_id, MAX_INVITES_PER_GROUP + 1)
-            .await?
-            .len())
+            .invite_count(group_id, MAX_INVITES_PER_GROUP + 1)
+            .await?)
     }
 
     /// `GET /api/groups/{groupId}/invites`: `manage`. The unexpired
     /// invites, without their tokens, paged per §7.2 by `(createdAt, id)`,
-    /// newest first by default. One bounded read: at most
-    /// [`MAX_INVITES_PER_GROUP`] rows.
+    /// newest first by default. Every invite is read: their number is
+    /// bounded where they are made.
     pub async fn list_invites(
         &self,
         actor: &Actor,
@@ -136,7 +135,7 @@ impl Groups {
     ) -> Result<Paged<Invite>, GroupError> {
         let (group, _) = self.managing(actor, group_id).await?;
         let now = self.now();
-        let invites = self.store.invites(&group.id, MAX_INVITES_PER_GROUP).await?;
+        let invites = self.store.invites(&group.id).await?;
         let items = invites
             .iter()
             .filter(|i| !i.expired(now))

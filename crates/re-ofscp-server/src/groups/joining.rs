@@ -7,16 +7,12 @@ use re_ofscp_types::Actor;
 use re_ofscp_types::wire::{JoinRequest, Member, Paged};
 
 use super::access::{self, JoinGate, Standing, actions, roles};
+use super::join_body::JoinBody;
 use super::model::StoredGroup;
 use super::ops::{GroupError, NO_GROUP};
 use super::paging::{self, PageQuery, SortKey};
 use super::requests::StoredRequest;
-use super::validate::Invalid;
 use super::{Caller, Groups, MAX_PENDING_REQUESTS_PER_GROUP};
-
-/// Longest join-request message, in characters (provider policy; §5.7
-/// sets none).
-pub const MAX_JOIN_MESSAGE: usize = 500;
 
 const INVITE_ONLY: &str = "this group is joined by invitation only";
 const NO_LONGER_REQUESTS: &str = "the group no longer takes join requests";
@@ -36,49 +32,33 @@ pub enum Joined {
     Requested(JoinRequest),
 }
 
-/// A join request's message as stored: `None` when absent or blank, `400`
-/// when longer than [`MAX_JOIN_MESSAGE`] characters. Kept as sent
-/// otherwise.
-pub fn join_message(raw: Option<&str>) -> Result<Option<String>, Invalid> {
-    let Some(m) = raw.filter(|m| !m.trim().is_empty()) else {
-        return Ok(None);
-    };
-    if m.chars().count() > MAX_JOIN_MESSAGE {
-        return Err(Invalid(format!(
-            "`message` is longer than {MAX_JOIN_MESSAGE} characters"
-        )));
-    }
-    Ok(Some(m.to_owned()))
-}
-
 impl Groups {
-    /// `POST /api/groups/{groupId}/join`. `message` is the optional
-    /// request body's, or why the body is malformed. It is validated once
-    /// the caller is known to be let in or to be a member already (`400`),
-    /// as every route validates its body only after authorizing; a caller
-    /// refused by an invite-only group gets `403` whatever they sent. It is
-    /// stored only for a `request` group.
+    /// `POST /api/groups/{groupId}/join`, with the request's `body`. A body
+    /// that is not JSON is `400` before anything the join policy answers.
+    /// Its schema and length are checked only by the join that uses it, a
+    /// non-member's to a `request` group, before the pending-request check
+    /// (so a repeat's too); every other join ignores it
+    /// (lost-conn/ofscp#44).
     pub async fn join(
         &self,
         actor: &Actor,
         group_id: &str,
-        message: Result<Option<&str>, Invalid>,
+        body: &[u8],
     ) -> Result<Joined, GroupError> {
         let group = self.settled_group(group_id).await?;
+        let body = JoinBody::read(body)?;
         if let Some(m) = self.member_of(&group, actor).await? {
-            join_message(message?)?;
             return Ok(Joined::Already(m));
         }
-        let gate = access::join_gate(&group.policy());
-        if gate == JoinGate::InviteOnly {
-            return Err(GroupError::Forbidden(INVITE_ONLY));
+        match access::join_gate(&group.policy()) {
+            JoinGate::InviteOnly => Err(GroupError::Forbidden(INVITE_ONLY)),
+            JoinGate::Open => self.join_open(&group, actor).await,
+            JoinGate::Request => {
+                let message = body.into_message()?;
+                self.request_to_join(&group, actor, message.as_deref())
+                    .await
+            }
         }
-        let message = join_message(message?)?;
-        if gate == JoinGate::Open {
-            return self.join_open(&group, actor).await;
-        }
-        self.request_to_join(&group, actor, message.as_deref())
-            .await
     }
 
     async fn join_open(&self, group: &StoredGroup, actor: &Actor) -> Result<Joined, GroupError> {
@@ -172,7 +152,8 @@ impl Groups {
     }
 
     /// `GET /api/groups/{groupId}/requests`: the pending requests, paged
-    /// per §7.2 by `(requestedAt, id)`, newest first by default.
+    /// per §7.2 by `(requestedAt, id)`, newest first by default. Every
+    /// request is read: their number is bounded where they are made.
     pub async fn list_requests(
         &self,
         actor: &Actor,
@@ -180,10 +161,7 @@ impl Groups {
         query: &PageQuery,
     ) -> Result<Paged<JoinRequest>, GroupError> {
         let group = self.reviewing(actor, group_id).await?;
-        let rows = self
-            .store
-            .requests(&group.id, MAX_PENDING_REQUESTS_PER_GROUP)
-            .await?;
+        let rows = self.store.requests(&group.id).await?;
         let items = rows
             .iter()
             .map(|r| Ok((request_key(r), r.to_wire()?)))
@@ -259,20 +237,5 @@ fn request_key(r: &StoredRequest) -> SortKey {
     SortKey {
         at: r.requested_at,
         id: r.id.clone(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn join_messages_are_optional_and_bounded() {
-        assert_eq!(join_message(None), Ok(None));
-        assert_eq!(join_message(Some("   ")), Ok(None));
-        assert_eq!(join_message(Some(" hi ")), Ok(Some(" hi ".to_owned())));
-        let at_limit = "ü".repeat(MAX_JOIN_MESSAGE);
-        assert_eq!(join_message(Some(&at_limit)), Ok(Some(at_limit.clone())));
-        assert!(join_message(Some(&format!("{at_limit}!"))).is_err());
     }
 }

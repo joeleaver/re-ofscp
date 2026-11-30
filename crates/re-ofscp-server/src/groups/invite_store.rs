@@ -219,15 +219,26 @@ impl GroupStore {
             .find(|i| i.group_id == group_id))
     }
 
-    /// The invites of `group_id` (expired ones included), at most `cap`,
-    /// in no order.
-    pub async fn invites(&self, group_id: &str, cap: usize) -> Result<Vec<StoredInvite>, DbError> {
+    /// Every invite of `group_id` (expired ones included), in no order.
+    /// Not cut off at the limit on them: concurrent creates (or a crash
+    /// before one takes itself back) pass it, and rows dropped by an
+    /// unordered cut would be skipped by every page (§5.6).
+    pub async fn invites(&self, group_id: &str) -> Result<Vec<StoredInvite>, DbError> {
+        let q = Ql::new("GroupInvite.filter(.group_id == ")
+            .str(group_id)
+            .raw(")");
+        decode_all(self.db.fetch::<InviteRow>(&q).await?)
+    }
+
+    /// How many invites `group_id` has (expired ones included), counting
+    /// at most `cap`.
+    pub async fn invite_count(&self, group_id: &str, cap: usize) -> Result<usize, DbError> {
         let q = Ql::new("GroupInvite.filter(.group_id == ")
             .str(group_id)
             .raw(").limit(")
             .uint(cap as u64)
             .raw(")");
-        decode_all(self.db.fetch::<InviteRow>(&q).await?)
+        Ok(self.db.fetch::<serde::de::IgnoredAny>(&q).await?.len())
     }
 
     /// Delete invite `invite_id` and its slots (a no-op if it is gone).
