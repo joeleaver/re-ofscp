@@ -175,8 +175,8 @@ DMs are not built, so nothing pushes them. A push's contents come from a
 
 Questions Q21 to Q25 and Q28, raised while building this, are answered by
 lost-conn/ofscp#49, which is open: its wording can still change. This
-implements it as it stands: the policy covers push hosts (Q21; we do not have
-the separate allowlist it permits); bounded best effort and eviction of the
+implements it as of its commit d98141c: the policy covers push hosts (Q21; we
+do not have the separate allowlist it permits); bounded best effort and eviction of the
 least recently subscribed (Q22); re-checking at the send, the mode and the
 live connection included (Q23); a preview of at most 120 code points (ours is
 120 UTF-16 code units, which is within that) and HTML without its markup
@@ -184,6 +184,14 @@ live connection included (Q23); a preview of at most 120 code points (ours is
 (Q25); a subscription ends with its device key (Q28). Its rule for guests who
 claim or merge an account has nothing to apply to: re-ofscp has no guest
 claim or merge yet, and whoever adds them must re-key `PushSubscription.owner`.
+
+Two later rules of that PR (f481f98) are not implemented, pending its merge:
+
+- A subscribe for an endpoint bound to another user moves it only if
+  `keys.auth` equals the stored one, and otherwise gets `409`. Here it always
+  moves, as merged §10.3 says.
+- With push off, every request gets `404` unverified. Here a signed request
+  is verified first, so a bad signature or a denied signer gets that error.
 
 ### Secrecy
 
