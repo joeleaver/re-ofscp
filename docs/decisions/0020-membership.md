@@ -2,12 +2,14 @@
 
 - **Status:** accepted. The spec-gap defaults below were confirmed by the
   OFSCP oracle on 2026-11-27 and are in the spec as lost-conn/ofscp#35;
-  stale join requests are lost-conn/ofscp#39.
+  stale join requests are lost-conn/ofscp#39;
+  the join body and the request listing are lost-conn/ofscp#44.
 - **Date:** 2026-11-27
 - **Spec:** §5.7 (join, leave, members, role changes, kicks, nicknames,
   `member.updated`, join requests), §5.5 (`Group.membership`), §7.2
   (paging), §8.2 (remote members, the channel join alias), §11 (private
-  tiers); schemas `member.json`, `join-request.json`, `group.json`,
+  tiers); schemas `member.json`, `join-request.json`,
+  `join-create-request.json`, `join-requests-page.json`, `group.json`,
   `ws/member-updated.json`
 - **Security requirements:** 1 (identity is `(handle, domain)`),
   5 (access re-checked on every membership change), 6 (private groups are
@@ -91,18 +93,31 @@ transactions and no `ORDER BY`.
 - Authorization comes before body validation (0014). The routes parse a
   body but hand its error to the operation, which answers it (`400`) only
   once the caller is authorized; a caller lacking permission gets
-  `403`/`404` whatever it sends. A join validates its optional body
-  (`{message}`) once the caller is let in (an `open` or `request` group)
-  or is a member already, so a malformed body is `400` there too, though
-  only a `request` group stores the message. An invite-only group answers
-  `403` first. For a role change the checks run in this
-  order:
+  `403`/`404` whatever it sends. A join is the exception (next point).
+  For a role change the checks run in this order:
   1. `manage`;
   2. the role exists (canonical or catalogued), else `400`;
   3. `owner` routes to a transfer;
   4. acting on the owner (`409` for the owner, `403` for others);
   5. the target exists (`404`);
   6. the subset rule on the current role, then on the requested role.
+- **A join's body** (`{message?}`, `ofscp_core::wire::JoinCreate`;
+  lost-conn/ofscp#44, `groups/join_body.rs`) is optional. Only a
+  zero-length body counts as none. The checks run in this order:
+  1. the group exists (`404`). §5.7 puts the next check before any answer
+     the join *policy* gives and does not mention this one; as for a
+     reaction add (§7.1), there is no join to judge without a group;
+  2. a non-empty body is JSON, else `400`, whoever the caller is and
+     whatever the policy. Only the syntax is checked: white space alone
+     is not JSON, while depth and number range do not matter;
+  3. a member gets `200`, an invite-only group answers `403`, and an
+     `open` group admits. All three ignore the body;
+  4. under `request`, the body matches the schema and the message is
+     within our limit, else `400`. A repeat is checked too. A JSON string
+     with a lone surrogate (`"\ud800"`) cannot be represented, so a
+     `message` or an unknown field's name holding one is `400` here, though
+     its syntax passes check 2;
+  5. the pending request, if there is one, is the answer.
 - **The subset rule** is `access::may_act_on`. A role's permission set is
   the actions in the group's effective permission map that list it. The
   owner holds every action, and an unknown role holds none. The caller
@@ -114,7 +129,9 @@ transactions and no `ORDER BY`.
   revision and the owner), though `updatedAt` stays, since no field of the
   group itself changed. If the owner hands the group on before the write
   lands, the nickname goes to the membership row the transfer gave them.
-- **Join messages** are at most 500 characters (provider policy).
+- **Join messages** are at most 500 characters (provider policy, which
+  §5.7 allows; `400` over it) and are kept exactly as sent, blank ones
+  included. A body over the 16 KiB request limit is `413` (§2.5).
 - **Limits.**
   - A group holds at most 10,000 members (`MAX_MEMBERS_PER_GROUP`).
   - An actor holds at most 1,000 memberships (`MAX_MEMBERSHIPS_PER_ACTOR`;
@@ -151,6 +168,11 @@ sorted in memory. The group limits above keep that bounded.
   before it.
 - The request list has the same `{items, page}` shape, ordered by
   `(requestedAt, id)`.
+- A cursor is a position, so it stays valid once the item it was issued at
+  is gone (§5.6, §5.7, lost-conn/ofscp#44).
+- The request and invite lists are read without a `.limit`. A race or a
+  crash can leave a few rows past the group's limit, and a cut made before
+  sorting would hide arbitrary ones from every page.
 
 ### Join requests
 

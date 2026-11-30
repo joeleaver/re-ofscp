@@ -2,10 +2,12 @@
 
 use core::fmt;
 
-use serde::{Deserialize, Serialize};
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use super::auth::REDACTED;
-use super::{Role, Timestamp, open_enum};
+use super::{Role, Timestamp, open_enum, some};
 use crate::{Actor, LocalId};
 
 /// A link that lets people join a group (§5.6). Its `token` is a bearer
@@ -203,6 +205,52 @@ pub struct Membership {
     /// The caller's nickname in this group (§5.7).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name_override: Option<String>,
+}
+
+/// The body of `POST /api/groups/{groupId}/join` (§5.7,
+/// `join-create-request.json`, lost-conn/ofscp#44). The body is optional
+/// and so is the field: a request with no body, like `{}`, is
+/// [`JoinCreate::default`]. `message`, when present, is a string (`null` is
+/// refused); a provider may set its own maximum length for it. Only an
+/// object decodes: a derived struct would also read an array, field by field.
+///
+/// Only a join that records a request uses it: one by a non-member, under
+/// the `request` join policy. Any other ignores it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct JoinCreate {
+    /// A note to whoever reviews the request, kept as
+    /// [`JoinRequest::message`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for JoinCreate {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        /// [`JoinCreate`]'s fields, read only from a map.
+        #[derive(Deserialize)]
+        struct Fields {
+            #[serde(default, deserialize_with = "some")]
+            message: Option<String>,
+        }
+
+        /// Accepts a map; the trait's defaults refuse everything else.
+        struct MapOnly;
+
+        impl<'de> Visitor<'de> for MapOnly {
+            type Value = JoinCreate;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a join body object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<JoinCreate, A::Error> {
+                let Fields { message } = Fields::deserialize(MapAccessDeserializer::new(map))?;
+                Ok(JoinCreate { message })
+            }
+        }
+
+        deserializer.deserialize_map(MapOnly)
+    }
 }
 
 open_enum! {
