@@ -192,8 +192,8 @@ pub struct PushData {
 }
 
 /// The decrypted payload of a Web Push message (§10.3). `body` is a preview
-/// of at most 120 characters; a provider never previews a message the
-/// user may not read.
+/// of at most 120 Unicode code points (lost-conn/ofscp#49); a provider never
+/// previews a message the user may not read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PushPayload {
     /// The headline.

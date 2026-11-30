@@ -25,9 +25,18 @@ impl<'de, T: DeserializeOwned> Deserialize<'de> for Object<T> {
         if !text.get().starts_with('{') {
             return Err(D::Error::custom("expected a JSON object"));
         }
-        serde_json::from_str(text.get())
+        // Located here: whoever reads the `Object` sees it as one value, and
+        // cannot say which member the error is about.
+        let mut inner = serde_json::Deserializer::from_str(text.get());
+        serde_path_to_error::deserialize(&mut inner)
             .map(Self)
-            .map_err(D::Error::custom)
+            .map_err(|e| {
+                if e.path().iter().next().is_none() {
+                    D::Error::custom(e.inner())
+                } else {
+                    D::Error::custom(&e)
+                }
+            })
     }
 }
 
@@ -75,6 +84,21 @@ mod tests {
         for name in json_text::RESERVED_NAMES {
             assert!(read(&format!(r#"{{"{name}": "1"}}"#)).is_err());
         }
+    }
+
+    #[test]
+    fn an_error_names_the_member_it_is_about() {
+        #[derive(Debug, Deserialize)]
+        struct Outer {
+            #[allow(dead_code)]
+            list: Vec<Body>,
+        }
+        let e = serde_json::from_str::<Object<Outer>>(r#"{"list": [{"a": 1}, {"a": "x"}]}"#);
+        let e = e.unwrap_err().to_string();
+        assert!(e.starts_with("list[1].a: invalid type: string"), "{e}");
+        // An error about the object as a whole has no path to give.
+        let e = serde_json::from_str::<Object<Body>>("{}").unwrap_err();
+        assert!(e.to_string().starts_with("missing field `a`"), "{e}");
     }
 
     #[test]

@@ -177,7 +177,8 @@ serde alone would read one from an array, field by field. The server reads
 such bodies as `object_body::Object` or checks the parsed value;
 `ofscp_core`'s `JoinCreate` and `InviteCreateRequest` refuse it themselves.
 Push subscribe's nested `keys` is read as an `Object` too. (Other nested
-objects, in a message's `content` or `reference`, are not yet.)
+objects are not yet: a message's `content` and `reference`, metadata entries,
+and the keys in a remote key document.)
 
 The whole body must be JSON text, and so UTF-8, members the route ignores
 included. `serde_json::from_slice` does not check the encoding of what it
