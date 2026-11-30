@@ -117,6 +117,8 @@ rest_samples! {
     "notification.sample.json" => Notification,
     "notifications-delivery.sample.json" => Delivery,
     "notifications-endpoints-response.sample.json" => EndpointsResponse,
+    "notifications-mark-request.empty.sample.json" => NotificationsMarkRequest,
+    "notifications-mark-request.sample.json" => NotificationsMarkRequest,
     "notifications-mark-response.sample.json" => NotificationsMarkResponse,
     "notifications-response.sample.json" => NotificationsResponse,
     "notifications-webhook-registration.sample.json" => EndpointRegistration,
@@ -145,6 +147,8 @@ const INVALID: &[&str] = &[
     "device-key-registration.spki.invalid.json",
     "dm-message-create-request.reference-not-reply.invalid.json",
     "join-create-request.null-message.invalid.json",
+    "notifications-mark-request.non-string-id.invalid.json",
+    "notifications-mark-request.null-ids.invalid.json",
     "presence-update-request.offline.invalid.json",
     "push-payload.long-body.invalid.json",
     "reaction-put-request.http-image.invalid.json",
@@ -172,6 +176,14 @@ const SCHEMA_CHECKED: &[(&str, &str)] = &[
         "join-create-request.json",
     ),
     ("join-requests-page.sample.json", "join-requests-page.json"),
+    (
+        "notifications-mark-request.empty.sample.json",
+        "notifications-mark-request.json",
+    ),
+    (
+        "notifications-mark-request.sample.json",
+        "notifications-mark-request.json",
+    ),
     (
         "reaction-put-request.sample.json",
         "reaction-put-request.json",
@@ -393,6 +405,76 @@ fn a_mistyped_join_body_is_refused() {
         );
         assert!(
             serde_json::from_str::<JoinCreate>(&bad.to_string()).is_err(),
+            "{bad} decodes from text"
+        );
+    }
+}
+
+/// §10.1: `ids` is optional and may be empty, an id may be any string, and
+/// unknown fields are ignored.
+#[test]
+fn a_mark_body_may_name_any_ids_or_none() {
+    let schema = "notifications-mark-request.json";
+    let empty: NotificationsMarkRequest =
+        serde_json::from_str(&read("notifications-mark-request.empty.sample.json")).unwrap();
+    assert_eq!(empty, NotificationsMarkRequest::default());
+    for (body, ids) in [
+        (json!({ "ids": [] }), Some(vec![])),
+        (
+            json!({ "ids": ["ntf_1", "not an id", ""] }),
+            Some(vec!["ntf_1", "not an id", ""]),
+        ),
+        (json!({ "com.example.x": [1] }), None),
+    ] {
+        assert!(schema_errors(schema, &body).is_empty(), "{body}");
+        let decoded: NotificationsMarkRequest = serde_json::from_value(body.clone()).unwrap();
+        let text: NotificationsMarkRequest = serde_json::from_str(&body.to_string()).unwrap();
+        assert_eq!(decoded, text);
+        let want = ids.map(|ids| ids.into_iter().map(str::to_owned).collect::<Vec<_>>());
+        assert_eq!(decoded.ids, want);
+        if decoded.ids.is_some() {
+            assert_eq!(serde_json::to_value(&decoded).unwrap(), body);
+        }
+    }
+}
+
+/// A mark body is an object and its `ids` an array of strings, never `null`
+/// (§10.1): the spec's invalid samples and every other mistyped one fail both
+/// the schema and the type.
+#[test]
+fn a_mistyped_mark_body_is_refused() {
+    let sample = |name: &str| serde_json::from_str::<Value>(&read(name)).unwrap();
+    let null_ids = sample("notifications-mark-request.null-ids.invalid.json");
+    assert_eq!(null_ids, json!({ "ids": null }));
+    let non_string = sample("notifications-mark-request.non-string-id.invalid.json");
+    assert_eq!(non_string, json!({ "ids": ["ntf_1", 1] }));
+    for bad in [
+        null_ids,
+        non_string,
+        json!({ "ids": "ntf_1" }),
+        json!({ "ids": {} }),
+        json!({ "ids": 1 }),
+        json!({ "ids": false }),
+        json!({ "ids": [null] }),
+        json!({ "ids": ["ntf_1", ["ntf_2"]] }),
+        json!(null),
+        json!("ntf_1"),
+        json!(1),
+        json!([]),
+        json!([["ntf_1"]]),
+        json!([null]),
+        json!([{ "ids": ["ntf_1"] }]),
+    ] {
+        assert!(
+            !schema_errors("notifications-mark-request.json", &bad).is_empty(),
+            "{bad} passes the schema, so this test no longer checks it"
+        );
+        assert!(
+            serde_json::from_value::<NotificationsMarkRequest>(bad.clone()).is_err(),
+            "{bad} decodes"
+        );
+        assert!(
+            serde_json::from_str::<NotificationsMarkRequest>(&bad.to_string()).is_err(),
             "{bad} decodes from text"
         );
     }

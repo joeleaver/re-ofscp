@@ -1,4 +1,4 @@
-//! When the body of a route that makes it optional counts as absent (Q31, lost-conn/ofscp#50,
+//! When the body of a route that makes it optional counts as absent (§2.5, lost-conn/ofscp#50,
 //! decision 0020 *Optional request bodies*).
 
 /// The body, or `None` when none was sent. Only a zero-length body counts

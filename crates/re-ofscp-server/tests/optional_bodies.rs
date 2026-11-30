@@ -1,4 +1,4 @@
-//! Every route whose request body is optional, on one rule (Q31,
+//! Every route whose request body is optional, on one rule (§2.5,
 //! lost-conn/ofscp#50;
 //! docs/decisions/0020 *Optional request bodies*): no body and a
 //! zero-length body are absent, `{}` is valid, and white space alone is a
