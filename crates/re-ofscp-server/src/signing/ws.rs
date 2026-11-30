@@ -85,8 +85,9 @@ impl Verifier {
     /// The checks of an `authenticate` that need no key: the actor is
     /// canonical (§2.2, a non-canonical spelling is rejected), the key id
     /// is of sane length, the timestamp is within the skew window (§4.5
-    /// step 3), and the replay store would accept the use (step 4: a
-    /// replay of this connection's challenge, or a signer over its quota).
+    /// step 3), and the use is fresh and unseen (step 4). The replay store's
+    /// capacity is judged in [`ws_complete`](Self::ws_complete), as for a
+    /// signed request: after the federation policy.
     pub fn ws_precheck(
         &self,
         auth: &WsAuthenticate<'_>,
@@ -126,13 +127,13 @@ impl Verifier {
             signed_at,
         };
         self.replay
-            .check(Surface::WsHandshake, &pre.nonce_use(), now)
+            .check_unseen(&pre.nonce_use(), now)
             .map_err(replay_error)?;
         Ok(pre)
     }
 
-    /// Judge a remote actor's provider by the federation policy, then
-    /// resolve the actor's key and verify the signature (§4.5 steps 6 and
+    /// Judge a remote actor's provider by the federation policy, then check
+    /// that the replay store has room for the use, then resolve the actor's key and verify the signature (§4.5 steps 6 and
     /// 7, re-fetching once after a cached miss), then record the use in
     /// the replay store atomically. Remote key fetches are charged to
     /// `requester`.
@@ -142,6 +143,9 @@ impl Verifier {
         requester: &Requester,
     ) -> Result<WsVerified, VerifyError> {
         self.check_policy(pre.actor.domain())?;
+        self.replay
+            .check(Surface::WsHandshake, &pre.nonce_use(), self.now())
+            .map_err(replay_error)?;
         let resolved = self
             .resolve_and_check(
                 &pre.actor,

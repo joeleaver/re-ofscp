@@ -81,6 +81,35 @@ surface:
   `T0 + 300`. The WebSocket handshake is exempt, and callers must name the
   surface (`Surface::SignedRequest` or `Surface::WsHandshake`) so the
   exemption can't be applied by accident.
+- **Order: capacity is checked just before verification.** §4.5 settles
+  steps 1–7, and §4.5 *Restarts* puts the warm-up "after steps 1–5 and the
+  federation deny check (§8 *Authorization*), at the start of step 6".
+  §4.5 requires `503` for a full store but does not say where in that order
+  the refusal goes. **Only that position is not in the spec text yet.** Our conservative
+  reading, for signed HTTP requests:
+  1. Steps 1–5, with step 4 only checking freshness and replay
+     (`check_unseen`), and the digest at step 5.
+  2. The §8 deny check (`403`), and a permitted provider's `401` (0021).
+     These are answered without verification, so they are answered even
+     when the store is full.
+  3. The restart warm-up, then the pools and quotas (`check`), before any
+     key is looked up. A full store fails closed with `503` without an
+     outbound fetch.
+  4. Steps 6 and 7, then `record`, which re-checks everything atomically.
+     It can still find the store full, and answers `503`.
+
+  The WebSocket handshake follows the same order, without a digest step or
+  the warm-up. **Accepted by Joe as the OFSCP oracle's Q26.** The spec
+  PR is pending (no number yet), and the wording is final when it merges.
+  - **A full pool is always `503`**, even for a signer who is also over a
+    quota (§4.5, and §11's `service_unavailable` row). `429` is only for our
+    own per-signer and per-remote-domain quotas, while the pool has room.
+  - **Only recorded entries count**, and recording follows step 7, so
+    forged requests cannot use up the share of the signer they claim.
+  - *Cost:* an over-quota request's body is now read (at most 30 s and the
+    signed-body limit) before it is refused. Anyone could already cause that
+    by claiming a signer who is under quota.
+  - `tests/replay_order.rs` pins the order.
 - **Cheap checks first:** steps 1–4 (headers, host, timestamp, replay) run
   before the body is read (`Verifier::precheck`, then `complete`), so a
   request that fails them costs no buffering. A signed body must arrive

@@ -260,7 +260,7 @@ fn warm_up_refuses_through_start_plus_skew_inclusive() {
         warming(1)
     );
     assert_eq!(
-        s.check(SignedRequest, &alice("n", T + 10), T + 999),
+        s.warm_up(SignedRequest, &alice("n", T + 10), T + 999),
         warming(1)
     );
     // From T + 301 on, signatures are accepted.

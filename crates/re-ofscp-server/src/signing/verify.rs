@@ -2,7 +2,9 @@
 //!
 //! The seven checks run in the order §4.5 lists them, each failing with the
 //! status the spec names. The replay store is only read at step 4 and written
-//! after step 7 succeeds. Step 6 begins with the federation policy (§4.6 "No
+//! after step 7 succeeds. Its restart warm-up and capacity limits apply only
+//! to a request whose signature will be verified, so they come after step 5
+//! and the policy, just before a key is resolved (docs/decisions/0001). Step 6 begins with the federation policy (§4.6 "No
 //! fetch is allowed", docs/decisions/0008): a remote signer whose provider
 //! is denied gets `403` before any key is resolved, cached or not, and its
 //! nonce is never recorded.
@@ -92,20 +94,20 @@ pub enum VerifyError {
     /// Step 4 / record: nonce reuse.
     #[error("nonce already used for this key")]
     Replayed,
-    /// Record: replay store at capacity.
+    /// Before step 6 / record: replay store at capacity.
     #[error("replay store is full")]
     StoreFull {
         /// Seconds to wait.
         retry_after: u64,
     },
-    /// Step 4: the replay store is warming up after a restart and cannot yet
+    /// Before step 6: the replay store is warming up after a restart and cannot yet
     /// vouch for this timestamp (§4.5 "Restarts").
     #[error("provider is warming up after a restart; re-sign and retry shortly")]
     WarmingUp {
         /// Seconds to wait.
         retry_after: u64,
     },
-    /// Step 4 / record: this signer or its provider has too many nonces in
+    /// Before step 6 / record: this signer or its provider has too many nonces in
     /// flight.
     #[error("too many signed requests from this signer; slow down")]
     RateLimited {
@@ -353,10 +355,11 @@ impl Verifier {
         // verified, so its nonce is never recorded and the check could find
         // nothing (lost-conn/ofscp#42).
         //
-        // The restart warm-up is not applied here but in `complete`, after
-        // the §8 deny check: the warm-up `503` is only for a request whose
-        // signature will be verified, and a denied actor's `403` is
-        // answered during the warm-up too (§4.5 *Restarts*).
+        // The restart warm-up and the capacity limits are not applied here
+        // but in `complete`, after the §8 deny check: they are only for a
+        // request whose signature will be verified, so a bad digest's `400`
+        // and a denied actor's `403` are answered during the warm-up (§4.5
+        // *Restarts*) and with a full store too (docs/decisions/0001).
         if let Signer::Actor(actor) = &h.signer {
             let entry = ActorNonce::new(actor, h.key_id, h.nonce, signed_at);
             self.replay
@@ -379,8 +382,8 @@ impl Verifier {
     /// client that sent it. A provider signer stops after step 5 and the
     /// federation policy: `403` if its provider is denied, otherwise `401`
     /// (§8 *Authorization*, lost-conn/ofscp#42). An actor signer is judged
-    /// by the policy next, then by the restart warm-up, and only then is
-    /// its key resolved (§4.5 *Restarts*).
+    /// by the policy next, then by the restart warm-up (§4.5 *Restarts*)
+    /// and the replay store's capacity, and only then is its key resolved.
     pub async fn complete(
         &self,
         pre: Precheck,
@@ -397,11 +400,12 @@ impl Verifier {
             Signer::Actor(actor) => {
                 self.check_policy(actor.domain())?;
                 // The policy permits it, so the signature will be verified:
-                // now the restart warm-up applies (§4.5 *Restarts*), before
-                // any key is fetched.
+                // now the restart warm-up (§4.5 *Restarts*) and then the
+                // store's quotas and capacity apply, before any key is
+                // fetched.
                 let entry = ActorNonce::new(&actor, &pre.key_id, &pre.nonce, pre.signed_at);
                 self.replay
-                    .warm_up(Surface::SignedRequest, &entry.nonce_use(), self.now())
+                    .check(Surface::SignedRequest, &entry.nonce_use(), self.now())
                     .map_err(replay_error)?;
                 actor
             }
