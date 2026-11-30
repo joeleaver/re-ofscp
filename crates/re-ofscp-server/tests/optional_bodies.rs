@@ -2,7 +2,8 @@
 //! lost-conn/ofscp#50;
 //! docs/decisions/0020 *Optional request bodies*): no body and a
 //! zero-length body are absent, `{}` is valid, and white space alone is a
-//! body that is not JSON, so `400`, like any other malformed one.
+//! body that is not JSON, so `400`, like any other malformed one. An invite
+//! create's body is the contrast: required, so a zero-length one is `400`.
 
 mod common;
 
@@ -32,13 +33,11 @@ enum Sent {
     Text(&'static str),
 }
 
+/// Every way to send no body.
+const ABSENT: [Sent; 3] = [Sent::Nothing, Sent::ZeroLength, Sent::EmptyStream];
+
 /// The bodies that do for a request without one.
-const ACCEPTED: [Sent; 4] = [
-    Sent::Nothing,
-    Sent::ZeroLength,
-    Sent::EmptyStream,
-    Sent::Text("{}"),
-];
+const ACCEPTED: [Sent; 4] = [ABSENT[0], ABSENT[1], ABSENT[2], Sent::Text("{}")];
 
 /// White space alone, then other bodies that are not JSON.
 const REFUSED: [&str; 10] = [
@@ -183,7 +182,7 @@ async fn a_group_pointer_body_is_absent_only_when_zero_length() {
 }
 
 #[tokio::test]
-async fn an_invite_body_is_absent_only_when_zero_length() {
+async fn an_invite_body_is_required() {
     let env = env_with_remotes(&[]).await;
     let alice = local(&env, "alice").await;
     let pat = local(&env, "pat").await;
@@ -197,20 +196,23 @@ async fn an_invite_body_is_absent_only_when_zero_length() {
     let path = format!("/api/groups/{g}/invites");
 
     assert_refused(&env, &alice, "POST", &path).await;
+    for sent in ABSENT {
+        let (s, p) = send_as(&env, &alice, "POST", &path, sent).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{sent:?}: {p}");
+        assert_eq!(p["errorCode"], "bad_request", "{sent:?}: {p}");
+    }
     // `manage` is still checked before the body (decision 0019).
-    for body in REFUSED {
-        let (s, p) = send_as(&env, &pat, "POST", &path, Sent::Text(body)).await;
-        assert_eq!(s, StatusCode::FORBIDDEN, "{body:?}: {p}");
+    for sent in REFUSED.map(Sent::Text).into_iter().chain(ABSENT) {
+        let (s, p) = send_as(&env, &pat, "POST", &path, sent).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{sent:?}: {p}");
     }
     let (_, page) = list_invites(&env, Some(&alice), &g, "").await;
     assert_eq!(page["items"], json!([]), "nothing was created");
 
-    for sent in ACCEPTED {
-        let (s, i) = send_as(&env, &alice, "POST", &path, sent).await;
-        assert_eq!(s, StatusCode::CREATED, "{sent:?}: {i}");
-        assert_eq!(i["role"], "member", "{sent:?}: {i}");
-        assert!(i.get("maxUses").is_none(), "{sent:?}: {i}");
-    }
+    let (s, i) = send_as(&env, &alice, "POST", &path, Sent::Text("{}")).await;
+    assert_eq!(s, StatusCode::CREATED, "{i}");
+    assert_eq!(i["role"], "member", "{i}");
+    assert!(i.get("maxUses").is_none(), "{i}");
 }
 
 #[tokio::test]
@@ -240,7 +242,7 @@ async fn a_mark_body_is_absent_only_when_zero_length() {
 async fn a_required_body_may_not_be_absent() {
     let env = env_with_remotes(&[]).await;
     let alice = local(&env, "alice").await;
-    for sent in [Sent::Nothing, Sent::ZeroLength, Sent::EmptyStream] {
+    for sent in ABSENT {
         let (s, p) = send_as(&env, &alice, "POST", "/api/me/follows", sent).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{sent:?}: {p}");
     }

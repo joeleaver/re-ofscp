@@ -16,7 +16,6 @@ use super::invite_store::{InviteTerms, StoredInvite};
 use super::validate::Invalid;
 use crate::db::DbError;
 use crate::object_body::Object;
-use crate::optional_body;
 use crate::timefmt;
 
 /// Prefix of every group invite token.
@@ -53,13 +52,11 @@ pub fn token_hash(token: &str) -> Option<String> {
 }
 
 /// The body of `POST /api/groups/{groupId}/invites`: every field is
-/// optional, and so is the body itself (a zero-length one is `{}`).
+/// optional, but the body itself is required (`{}` is enough; a zero-length
+/// one is malformed; §5.6, lost-conn/ofscp#50).
 /// Parsed only once the caller is known to hold `manage`, so an
 /// unauthorised caller learns nothing from how a body is judged.
 pub fn parse_create(body: &[u8]) -> Result<InviteCreateRequest, Invalid> {
-    let Some(body) = optional_body::present(body) else {
-        return Ok(InviteCreateRequest::default());
-    };
     serde_json::from_slice::<Object<InviteCreateRequest>>(body)
         .map(|Object(req)| req)
         .map_err(|e| Invalid(format!("invalid request body: {e}")))
@@ -181,8 +178,8 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_create_body_is_an_empty_request() {
-        assert_eq!(parse_create(b"").unwrap(), InviteCreateRequest::default());
+    fn a_create_body_is_required_and_may_be_an_empty_object() {
+        assert!(parse_create(b"").is_err());
         assert_eq!(parse_create(b"{}").unwrap(), InviteCreateRequest::default());
         assert!(parse_create(b" ").is_err());
         assert!(parse_create(b"{\"x\": \"\xff\"}").is_err());

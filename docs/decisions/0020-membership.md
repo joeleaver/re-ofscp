@@ -156,9 +156,9 @@ transactions and no `ORDER BY`.
 
 ### Optional request bodies (Q31)
 
-Five OFSCP bodies are optional: a join's, a reaction `PUT`'s (0017), a group
-pointer `PUT`'s (0018), an invite create's (0019), and the one shared by
-notification `seen` and `read` (0023). Each reads its body through
+Four OFSCP bodies are optional: a join's, a reaction `PUT`'s (0017), a group
+pointer `PUT`'s (0018), and the one shared by notification `seen` and `read`
+(0023). An invite create's is required (0019). Each optional one reads its body through
 `optional_body::present`:
 
 - Only a zero-length body counts as absent, whether it was left out, sent
@@ -166,7 +166,8 @@ notification `seen` and `read` (0023). Each reads its body through
 - Anything else must be JSON. White space alone is not, so it is `400`.
 
 Each route judges a body at the point in its own order of checks that its
-decision gives (an invite's, for one, only after `manage`).
+decision gives (a reaction's, for one, after visibility, `react` and the
+message).
 
 The spec owner accepted this as Q31, now lost-conn/ofscp#50 (§2.5, *Optional
 request bodies*). It is final when that PR merges.
