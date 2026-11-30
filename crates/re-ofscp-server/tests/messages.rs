@@ -352,6 +352,44 @@ async fn reply_restricted_members_must_reply_and_references_must_name_a_message_
     post(env, &cast.alice, &chan, text("top level")).await;
 }
 
+/// §7.1 Order of checks: a `null` reference is present, so step 3 does not
+/// refuse a replies-only poster for lacking one; it is invalid at step 5,
+/// after step 4 has answered a duplicate. messages_live.rs has the same
+/// over the WebSocket.
+#[tokio::test]
+async fn a_null_reference_passes_step_three_and_is_invalid_only_at_step_five() {
+    let cast = Cast::new().await;
+    let env = &cast.env;
+    let perms = json!({"replyOnly": ["member"]});
+    let chan = cast
+        .channel("public", json!({"type": "text", "permissions": perms}))
+        .await;
+    let parent = post(env, &cast.alice, &chan, text("parent")).await;
+    let path = chan.messages();
+    let mut null = text_with_id("r", "cm-r");
+    null["reference"] = json!(null);
+
+    // Without a reference at all, bob is refused at step 3.
+    let missing = Some(text_with_id("r", "cm-r"));
+    let (s, p) = call(env, Some(&cast.bob), "POST", &path, missing).await;
+    assert_problem(s, StatusCode::FORBIDDEN, &p);
+
+    // Null is 400, for an unrestricted poster too.
+    for who in [&cast.bob, &cast.alice] {
+        let (s, p) = call(env, Some(who), "POST", &path, Some(null.clone())).await;
+        assert_problem(s, StatusCode::BAD_REQUEST, &p);
+    }
+
+    // It stored nothing: the key is still free. Once it is not, the
+    // duplicate is answered before the null is looked at.
+    let mut sent = reply("r", parent["id"].as_str().unwrap());
+    sent["clientMessageId"] = json!("cm-r");
+    let first = post(env, &cast.bob, &chan, sent).await;
+    let (s, again) = call(env, Some(&cast.bob), "POST", &path, Some(null)).await;
+    assert_eq!(s, StatusCode::OK, "{again}");
+    assert_eq!(again, first);
+}
+
 fn with_attachment(url: &str) -> Value {
     json!({
         "content": {"mime": "text/plain", "text": "see attached"},
