@@ -4,11 +4,13 @@
 //! supplied as a project secret (`jkbase secret set KEY=value`).
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use re_ofscp_types::Authority;
 use re_ofscp_types::auth::RegistrationMode;
 
 use crate::provider_key::ProviderKey;
+use crate::push::vapid::VapidKey;
 use crate::replay::ReplayLimits;
 
 /// Server configuration.
@@ -74,6 +76,11 @@ pub struct Config {
     /// or an `https:` URL). Default: `mailto:admin@{host}`, the host of
     /// `DOMAIN` without its port.
     pub contact: String,
+    /// Identifies this provider to push services (`VAPID_PRIVATE_KEY`: a
+    /// 32-byte P-256 private key, base64, e.g. `openssl rand -base64 32`).
+    /// Unset: Web Push is off (docs/decisions/0024). Keep it: browsers'
+    /// subscriptions are bound to it, so changing it ends every one.
+    pub vapid: Option<Arc<VapidKey>>,
 }
 
 /// A secret configuration value: `Debug` never prints it.
@@ -221,8 +228,22 @@ impl Config {
                 });
             }
         };
+        let vapid = match get("VAPID_PRIVATE_KEY").map(|v| v.trim().to_owned()) {
+            None => None,
+            Some(v) => Some(Arc::new(
+                decode_key(&v)
+                    .and_then(|k| VapidKey::from_bytes(&k))
+                    .ok_or(ConfigError::Invalid {
+                        name: "VAPID_PRIVATE_KEY",
+                        reason: "must be a 32-byte P-256 private key, base64 (e.g. `openssl rand \
+                                 -base64 32`)"
+                            .to_owned(),
+                    })?,
+            )),
+        };
         Ok(Self {
             domain,
+            vapid,
             provider_key,
             contact,
             outbound_allow_hosts,
@@ -447,6 +468,33 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn the_vapid_key_is_optional_validated_and_never_printed() {
+        let load = |v: Option<&str>| {
+            let mut pairs = vec![("DOMAIN", "a.example")];
+            pairs.extend(v.map(|v| ("VAPID_PRIVATE_KEY", v)));
+            Config::from_lookup(env(&pairs))
+        };
+        assert!(load(None).unwrap().vapid.is_none());
+        let key = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+        let c = load(Some(key)).unwrap();
+        let again = load(Some(key)).unwrap();
+        let public = c.vapid.as_ref().unwrap().public_key();
+        assert_eq!(public, again.vapid.as_ref().unwrap().public_key());
+        let printed = format!("{c:?}");
+        assert!(!printed.contains(key) && !printed.contains("0, 1, 2, 3"));
+        // Too short, not base64, zero, and above the curve's order.
+        let zero = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        let high = "//////////////////////////////////////////8=";
+        for bad in ["", "c2hvcnQ=", "not base64!", zero, high] {
+            let Err(ConfigError::Invalid { name, reason }) = load(Some(bad)) else {
+                panic!("{bad:?} accepted");
+            };
+            assert_eq!(name, "VAPID_PRIVATE_KEY");
+            assert!(bad.is_empty() || !reason.contains(bad));
+        }
     }
 
     #[test]

@@ -7,6 +7,8 @@ use tracing_subscriber::EnvFilter;
 const STARTUP_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 /// How long shutdown waits for the notification queue to drain.
 const NOTIFICATION_DRAIN: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long shutdown then waits for the push queue to drain.
+const PUSH_DRAIN: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -100,6 +102,9 @@ async fn main() -> anyhow::Result<()> {
     } else {
         tracing::warn!("ADMIN_SECRET_KEY is not set; the admin API is off");
     }
+    if state.push.is_none() {
+        tracing::warn!("VAPID_PRIVATE_KEY is not set; Web Push is off");
+    }
     let purge_sessions = tokio::spawn(
         state
             .admins
@@ -114,6 +119,7 @@ async fn main() -> anyhow::Result<()> {
     let ws_recheck = tokio::spawn(state.ws.clone().recheck_forever());
     let hub = state.ws.clone();
     let notifications = state.notifications.clone();
+    let push = state.push.clone();
     let app = router(state);
     axum::serve(
         listener,
@@ -135,6 +141,18 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!(
             messages = notifications.background().unfinished(),
             "shutting down with messages whose `message` notification entries were not made"
+        );
+    }
+    // The pushes those entries and earlier ones are still owed
+    // (docs/decisions/0024), likewise.
+    if let Some(push) = push
+        && tokio::time::timeout(PUSH_DRAIN, push.flush())
+            .await
+            .is_err()
+    {
+        tracing::warn!(
+            pushes = push.queue().unfinished(),
+            "shutting down with pushes not sent"
         );
     }
     ws_recheck.abort();

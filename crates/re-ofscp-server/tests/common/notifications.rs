@@ -26,7 +26,11 @@ pub struct Cast {
 impl Cast {
     /// The cast, with `remotes` known to the provider.
     pub async fn with_remotes(remotes: &[&Party]) -> Self {
-        let env = env_with_remotes(remotes).await;
+        Self::over(env_with_remotes(remotes).await).await
+    }
+
+    /// The cast on `env`.
+    pub async fn over(env: Env) -> Self {
         let alice = local(&env, "alice").await;
         let bob = local(&env, "bob").await;
         let carol = local(&env, "carol").await;

@@ -45,6 +45,11 @@ sha1 = "0.10"
 chacha20poly1305 = "0.10"
 subtle = "2"
 data-encoding = "2"
+# Web Push encryption and VAPID signatures (docs/decisions/0024), at the
+# versions built on the sha2 0.10 / hmac 0.12 generation used above.
+p256 = { version = "0.13", features = ["ecdh", "ecdsa"] }
+hkdf = "0.12"
+aes-gcm = "0.10"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 # Outbound HTTPS (docs/decisions/0006): rustls with our own root store (the
 # bundled Mozilla roots), no default features (no proxy discovery, no

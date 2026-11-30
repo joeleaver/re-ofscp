@@ -23,6 +23,7 @@
 pub mod addr;
 pub mod dns;
 pub mod inflight;
+pub mod post;
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -297,16 +298,21 @@ impl OutboundClient {
             url,
             _slot,
         } = reservation;
-        // The policy may have changed since the reservation was made.
-        self.permitted(&authority)?;
-        let client = if self.allow_hosts.contains(&authority) {
-            &self.allowed
-        } else {
-            &self.strict
-        };
+        let client = self.client_for(&authority)?;
         tokio::time::timeout(self.timeout, self.send(client, url))
             .await
             .map_err(|_| OutboundError::Timeout)?
+    }
+
+    /// The client requests to `authority` go through, if the policy (which
+    /// may have changed since the target was reserved) still permits it.
+    fn client_for(&self, authority: &Authority) -> Result<&reqwest::Client, OutboundError> {
+        self.permitted(authority)?;
+        Ok(if self.allow_hosts.contains(authority) {
+            &self.allowed
+        } else {
+            &self.strict
+        })
     }
 
     async fn send(
@@ -353,6 +359,8 @@ impl OutboundClient {
 
 /// A policy refusal from the resolver, a timeout, or a network error.
 fn classify(e: reqwest::Error) -> OutboundError {
+    // A URL's path can be a secret (a push endpoint, an invite).
+    let e = e.without_url();
     let mut source: Option<&(dyn std::error::Error + 'static)> = Some(&e);
     while let Some(err) = source {
         if let Some(refused) = err.downcast_ref::<RefusedAddress>() {

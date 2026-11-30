@@ -9,7 +9,10 @@ use axum::http::{Request, StatusCode, header};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use ed25519_dalek::SigningKey;
+use re_ofscp_server::outbound::OutboundClient;
 use re_ofscp_server::privacy::{GroupMemberships, Liveness};
+use re_ofscp_server::push::Pace;
+use re_ofscp_server::push::queue::Limits;
 use re_ofscp_server::signing::StaticKeys;
 use re_ofscp_server::{AppState, Config, router};
 use serde_json::{Value, json};
@@ -48,6 +51,12 @@ pub struct EnvOptions {
     pub no_federation: bool,
     /// The group-list change backlog (`AppStateBuilder::group_list_backlog`).
     pub group_list_backlog: Option<usize>,
+    /// `VAPID_PRIVATE_KEY`, when set (Web Push is off otherwise).
+    pub vapid: Option<&'static str>,
+    /// The client outbound requests go through.
+    pub outbound: Option<Arc<OutboundClient>>,
+    /// The bounds of Web Push (`AppStateBuilder::push_bounds`).
+    pub push_bounds: Option<(Pace, Limits)>,
 }
 
 /// `ADMIN_SETUP_TOKEN` in tests.
@@ -56,7 +65,12 @@ pub const SETUP_TOKEN: &str = "setup-token-for-tests-0123456789abcdef";
 /// `ADMIN_SECRET_KEY` in tests (bytes 0..32).
 const ADMIN_SECRET_KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
 
-fn config(server: &RhypeServer, registration: Option<&'static str>, admin: bool) -> Config {
+fn config(
+    server: &RhypeServer,
+    registration: Option<&'static str>,
+    admin: bool,
+    vapid: Option<&'static str>,
+) -> Config {
     let addr = server.tcp_addr();
     Config::from_lookup(move |k| match k {
         "DOMAIN" => Some("providera.com".into()),
@@ -64,6 +78,7 @@ fn config(server: &RhypeServer, registration: Option<&'static str>, admin: bool)
         "RHYPEDB_ADDR" => Some(addr.clone()),
         // Tests choose their own source address per request.
         "CLIENT_IP_HEADER" => Some("x-test-ip".into()),
+        "VAPID_PRIVATE_KEY" => vapid.map(str::to_owned),
         "REGISTRATION" => registration.map(str::to_owned),
         "ADMIN_SECRET_KEY" if admin => Some(ADMIN_SECRET_KEY.into()),
         "ADMIN_SETUP_TOKEN" => Some(SETUP_TOKEN.into()),
@@ -76,8 +91,14 @@ fn config(server: &RhypeServer, registration: Option<&'static str>, admin: bool)
 pub async fn env_with(opts: EnvOptions) -> Env {
     let server = RhypeServer::start();
     let clock = SettableClock::at(SIGNED_AT - time::Duration::seconds(400));
-    let mut b =
-        AppState::builder(config(&server, opts.registration, !opts.no_admin)).clock(clock.clone());
+    let config = config(&server, opts.registration, !opts.no_admin, opts.vapid);
+    let mut b = AppState::builder(config).clock(clock.clone());
+    if let Some(o) = opts.outbound {
+        b = b.outbound(o);
+    }
+    if let Some((pace, limits)) = opts.push_bounds {
+        b = b.push_bounds(pace, limits);
+    }
     if let Some(r) = opts.remote {
         b = b.remote_keys(Arc::new(r));
     }
@@ -108,10 +129,20 @@ pub async fn env_with(opts: EnvOptions) -> Env {
 /// A second provider process over `env`'s database (as after a restart),
 /// with its federation policy loaded from it.
 pub async fn restarted(env: &Env) -> AppState {
-    let state = AppState::builder(config(&env._server, None, true))
-        .clock(env.clock.clone())
-        .build()
-        .unwrap();
+    restarted_with(env, None, None).await
+}
+
+/// [`restarted`] with these `VAPID_PRIVATE_KEY` and outbound client.
+pub async fn restarted_with(
+    env: &Env,
+    vapid: Option<&'static str>,
+    outbound: Option<Arc<OutboundClient>>,
+) -> AppState {
+    let mut b = AppState::builder(config(&env._server, None, true, vapid));
+    if let Some(o) = outbound {
+        b = b.outbound(o);
+    }
+    let state = b.clock(env.clock.clone()).build().unwrap();
     state.load_federation().await.unwrap();
     state
 }

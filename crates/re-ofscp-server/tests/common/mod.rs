@@ -13,6 +13,7 @@ pub mod messages;
 pub mod my_groups;
 pub mod notifications;
 pub mod profiles;
+pub mod push;
 pub mod races;
 pub mod read_markers;
 pub mod remote_peer;

@@ -22,6 +22,7 @@ pub mod privacy;
 pub mod problem;
 pub mod profiles;
 pub mod provider_key;
+pub mod push;
 pub mod ratelimit;
 pub mod read_markers;
 pub mod registrable;
@@ -108,6 +109,8 @@ pub struct AppState {
     pub read_markers: Arc<read_markers::ReadMarkers>,
     /// The notification feed and its settings (§10.1, §10.2).
     pub notifications: Arc<notifications::Notifications>,
+    /// Web Push (§10.3), if `VAPID_PRIVATE_KEY` is set.
+    pub push: Option<Arc<push::Push>>,
     /// The WebSocket layer (§7.1): live connections, fan-out, force-close.
     pub ws: Arc<Hub>,
 }
@@ -147,6 +150,8 @@ pub struct AppStateBuilder {
     ws_seams: Option<Seams>,
     uploads: Option<Arc<dyn Uploads>>,
     group_list_backlog: usize,
+    push_pace: push::Pace,
+    push_limits: push::queue::Limits,
 }
 
 impl AppStateBuilder {
@@ -166,7 +171,7 @@ impl AppStateBuilder {
         self
     }
 
-    /// Make outbound requests (remote key fetches) through `client`
+    /// Make outbound requests (remote key fetches, pushes) through `client`
     /// instead of one built from the configuration (tests trusting a local
     /// certificate authority). Its federation policy becomes the state's.
     #[must_use]
@@ -247,6 +252,15 @@ impl AppStateBuilder {
         self
     }
 
+    /// Pace pushes by `pace`, at most `limits` of them waiting, instead of
+    /// the defaults (docs/decisions/0024).
+    #[must_use]
+    pub fn push_bounds(mut self, pace: push::Pace, limits: push::queue::Limits) -> Self {
+        self.push_pace = pace;
+        self.push_limits = limits;
+        self
+    }
+
     /// Build the state. The replay store starts in its restart warm-up;
     /// [`AppState::restore_replay`] ends it once the ledger is reloaded.
     /// Fails if the outbound HTTP client cannot be set up, the discovery
@@ -271,7 +285,7 @@ impl AppStateBuilder {
         let policy = outbound.policy().clone();
         let remote_keys = self
             .remote_keys
-            .unwrap_or_else(|| Arc::new(RemoteKeys::new(outbound, self.clock.clone())));
+            .unwrap_or_else(|| Arc::new(RemoteKeys::new(outbound.clone(), self.clock.clone())));
         let db = Arc::new(Db::new(DbConfig::new(config.rhypedb_addr.clone())));
         let federation = Arc::new(PolicyStore::new(
             db.clone(),
@@ -315,6 +329,7 @@ impl AppStateBuilder {
         };
         let keys: Arc<dyn KeyResolver> = self.keys.unwrap_or_else(|| accounts.keys.clone());
         let clock = self.clock.clone();
+        let push_clock = self.clock.clone();
         let verifier = Arc::new(Verifier::new(
             config.domain.clone(),
             MAX_SKEW_SECS,
@@ -348,6 +363,23 @@ impl AppStateBuilder {
         ));
         fanout.attach(&ws);
         notifications.attach(&ws);
+        let push = config.vapid.clone().map(|vapid| {
+            push::Push::new(push::Parts {
+                vapid,
+                contact: config.contact.clone(),
+                home: config.domain.clone(),
+                db: db.clone(),
+                accounts: accounts.store.clone(),
+                outbound,
+                clock: push_clock,
+                pace: self.push_pace,
+                limits: self.push_limits,
+            })
+        });
+        if let Some(push) = &push {
+            notifications.attach_push(push);
+            accounts.on_revocation(push.clone());
+        }
         accounts.on_revocation(ws.clone());
         // Subscriptions whose access a group change revokes end at once.
         ws::follow_groups(&runtime, &ws, &groups);
@@ -392,6 +424,7 @@ impl AppStateBuilder {
             follows,
             read_markers,
             notifications,
+            push,
             ws,
         })
     }
@@ -414,6 +447,8 @@ impl AppState {
             ws_seams: None,
             uploads: None,
             group_list_backlog: my_groups::events::PENDING_MAX,
+            push_pace: push::Pace::default(),
+            push_limits: push::queue::Limits::default(),
         }
     }
 

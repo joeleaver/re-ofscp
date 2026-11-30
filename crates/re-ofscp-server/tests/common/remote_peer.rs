@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use axum::body::Bytes;
 use ed25519_dalek::VerifyingKey;
-use http_body_util::{Either, Full};
+use http_body_util::{BodyExt as _, Either, Full};
 use hyper::body::{Body, Frame};
 use hyper::{Request, Response};
 use re_ofscp_server::federation::FederationPolicy;
@@ -72,6 +72,16 @@ impl Reply {
     }
 }
 
+/// A request the peer received, body and all.
+#[derive(Clone, Debug)]
+pub struct Received {
+    pub method: String,
+    pub path: String,
+    pub headers: hyper::HeaderMap,
+    pub body: Vec<u8>,
+}
+
+type Requests = Arc<Mutex<Vec<Received>>>;
 type Replies = Arc<Mutex<HashMap<String, Reply>>>;
 
 /// The running peer. Stops when dropped.
@@ -82,6 +92,7 @@ pub struct RemotePeer {
     replies: Replies,
     hits: Arc<Mutex<HashMap<String, usize>>>,
     total: Arc<AtomicUsize>,
+    requests: Requests,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -124,12 +135,14 @@ impl RemotePeer {
         let replies: Replies = Arc::default();
         let hits: Arc<Mutex<HashMap<String, usize>>> = Arc::default();
         let total = Arc::new(AtomicUsize::new(0));
+        let requests = Requests::default();
         let task = tokio::spawn(serve(
             listener,
             acceptor,
             replies.clone(),
             hits.clone(),
             total.clone(),
+            requests.clone(),
         ));
         Self {
             port,
@@ -137,6 +150,7 @@ impl RemotePeer {
             replies,
             hits,
             total,
+            requests,
             task,
         }
     }
@@ -158,6 +172,11 @@ impl RemotePeer {
     /// Requests received on `path`.
     pub fn hits(&self, path: &str) -> usize {
         self.hits.lock().unwrap().get(path).copied().unwrap_or(0)
+    }
+
+    /// Every request received whole so far, in order.
+    pub fn requests(&self) -> Vec<Received> {
+        self.requests.lock().unwrap().clone()
     }
 
     /// Requests received on any path.
@@ -190,13 +209,15 @@ async fn serve(
     replies: Replies,
     hits: Arc<Mutex<HashMap<String, usize>>>,
     total: Arc<AtomicUsize>,
+    requests: Requests,
 ) {
     loop {
         let Ok((tcp, _)) = listener.accept().await else {
             continue;
         };
-        let (acceptor, replies, hits, total) = (
+        let (acceptor, requests, replies, hits, total) = (
             acceptor.clone(),
+            requests.clone(),
             replies.clone(),
             hits.clone(),
             total.clone(),
@@ -207,10 +228,19 @@ async fn serve(
             };
             let service = hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
                 let (replies, hits, total) = (replies.clone(), hits.clone(), total.clone());
+                let requests = requests.clone();
                 async move {
                     let path = req.uri().path().to_owned();
                     total.fetch_add(1, Ordering::SeqCst);
                     *hits.lock().unwrap().entry(path.clone()).or_default() += 1;
+                    let (parts, body) = req.into_parts();
+                    let body = body.collect().await.map(|b| b.to_bytes().to_vec());
+                    requests.lock().unwrap().push(Received {
+                        method: parts.method.to_string(),
+                        path: path.clone(),
+                        headers: parts.headers,
+                        body: body.unwrap_or_default(),
+                    });
                     let reply = replies.lock().unwrap().get(&path).cloned();
                     let reply = reply.unwrap_or_else(|| Reply::new(404, ""));
                     tokio::time::sleep(reply.delay).await;

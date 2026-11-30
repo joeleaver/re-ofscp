@@ -1,0 +1,316 @@
+//! Web Push (spec §10.3; docs/decisions/0024).
+//!
+//! - [`vapid`]: the provider's key, from the `VAPID_PRIVATE_KEY` secret.
+//!   Without it there is no [`Push`]: no routes, and nothing is queued.
+//! - [`routes`], [`request`], [`store`]: subscriptions.
+//! - [`queue`]: pushes waiting to be sent. Offering one never waits.
+//! - [`deliver`]: sending one to each of its user's subscriptions.
+//! - [`encrypt`], [`preview`]: what is sent.
+//!
+//! A [`Job`] names a message and holds nothing of it. What a push says is
+//! made just before each send by [`Source::payload`], from what may be read
+//! then (security requirements 5 and 7); the notification feed is the
+//! source (`notifications/push.rs`).
+//!
+//! Endpoints are capability URLs: neither they nor subscriptions' keys
+//! appear in any log, error or `Debug` output.
+
+pub mod deliver;
+pub mod encrypt;
+pub mod preview;
+pub mod queue;
+pub mod request;
+pub mod routes;
+pub mod store;
+pub mod vapid;
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, OnceLock, Weak};
+use std::time::Duration;
+
+use ofscp_core::wire::PushPayload;
+use ofscp_core::{Actor, Authority};
+
+use self::encrypt::Recipient;
+use self::queue::{Hold, Limits, Queue, Run};
+use self::request::Endpoint;
+use self::store::{MAX_PER_USER, SubscriptionStore, class};
+use self::vapid::VapidKey;
+use crate::accounts::store::AccountStore;
+use crate::accounts::{Revocation, RevocationListener};
+use crate::db::{Db, DbError};
+use crate::outbound::{OutboundClient, OutboundError};
+use crate::ratelimit::{Limited, RateLimiter};
+use crate::signing::Clock;
+
+/// Pushes handled at once, each for a different user.
+pub const DRAINERS: usize = 16;
+/// Requests to push services at once: a slot for every subscription of
+/// every push being handled, so none waits for one after its checks.
+const MAX_IN_FLIGHT: usize = DRAINERS * MAX_PER_USER;
+/// Requests at once to one push service (registrable domain). Most browsers
+/// share a few services, so this is far above the federation's cap.
+const MAX_IN_FLIGHT_PER_SERVICE: usize = 64;
+
+/// Most users whose rates are tracked.
+const RATE_KEYS: usize = 10_000;
+
+/// One push to make: that `owner` has a new entry of `kind` about a message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Job {
+    /// Whose subscriptions it goes to.
+    pub owner: Actor,
+    /// The entry's type (§10.1).
+    pub kind: &'static str,
+    /// The message's channel.
+    pub channel_id: String,
+    /// The channel's group.
+    pub group_id: String,
+    /// The message.
+    pub message_id: String,
+}
+
+/// What [`Source::payload`] returns.
+pub type PayloadFuture<'a> = Pin<Box<dyn Future<Output = Option<PushPayload>> + Send + 'a>>;
+
+/// Where pushes' contents come from.
+pub trait Source: Send + Sync {
+    /// What `job`'s push says if it may be sent now, reading afresh that its
+    /// message exists, what it says, and that its user may be told. `None`
+    /// (a reason to send nothing) also when that cannot be read.
+    fn payload<'a>(&'a self, job: &'a Job) -> PayloadFuture<'a>;
+}
+
+/// How often pushes are sent and tried.
+#[derive(Debug, Clone, Copy)]
+pub struct Pace {
+    /// Attempts per subscription.
+    pub attempts: u32,
+    /// The wait before the second attempt; it triples after each.
+    pub retry_delay: Duration,
+    /// No attempt starts that could not finish within this of the first.
+    pub deadline: Duration,
+    /// Pushes a user gets at once, and per minute after that.
+    pub per_user: (u32, u32),
+}
+
+impl Default for Pace {
+    fn default() -> Self {
+        Self {
+            attempts: 3,
+            retry_delay: Duration::from_secs(1),
+            deadline: Duration::from_secs(20),
+            per_user: (10, 20),
+        }
+    }
+}
+
+/// What [`Push`] is built from.
+pub struct Parts {
+    /// Our key.
+    pub vapid: Arc<VapidKey>,
+    /// Whom a push service may contact about us (RFC 8292 `sub`).
+    pub contact: String,
+    /// Our own authority.
+    pub home: Authority,
+    /// Where subscriptions are stored.
+    pub db: Arc<Db>,
+    /// The accounts whose device keys subscribe.
+    pub accounts: AccountStore,
+    /// The guarded client requests go through, with slots of their own.
+    pub outbound: Arc<OutboundClient>,
+    /// The clock.
+    pub clock: Arc<dyn Clock>,
+    /// How pushes are paced.
+    pub pace: Pace,
+    /// The queue's bounds.
+    pub limits: Limits,
+}
+
+/// `t` in unix milliseconds.
+fn unix_ms(t: time::OffsetDateTime) -> i64 {
+    t.unix_timestamp() * 1000 + i64::from(t.millisecond())
+}
+
+/// Why a subscription was refused.
+#[derive(Debug, thiserror::Error)]
+pub enum SubscribeError {
+    /// The federation policy denies the endpoint's host (`403`).
+    #[error("this provider's policy denies the endpoint's host")]
+    Denied,
+    /// The policy is not loaded yet (`503`).
+    #[error("this provider's federation policy is not loaded yet")]
+    PolicyUnknown,
+    /// We would never connect there (`400`).
+    #[error("endpoint's host is not a public push service")]
+    Refused,
+    /// The user subscribes too often (`429`).
+    #[error("too many subscriptions")]
+    Limited(Limited),
+    /// The database failed (`500`).
+    #[error("{}", store::class(.0))]
+    Db(#[from] DbError),
+}
+
+/// Web Push.
+pub struct Push {
+    vapid: Arc<VapidKey>,
+    contact: String,
+    home: Authority,
+    store: Arc<SubscriptionStore>,
+    accounts: AccountStore,
+    outbound: OutboundClient,
+    clock: Arc<dyn Clock>,
+    pace: Pace,
+    /// Attached once the feed is built (the feed offers pushes to this, so
+    /// it is held weakly).
+    source: OnceLock<Weak<dyn Source>>,
+    queue: Queue,
+    sends: RateLimiter,
+    subscribes: RateLimiter,
+}
+
+impl std::fmt::Debug for Push {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Push")
+            .field("vapid", &self.vapid)
+            .field("queue", &self.queue)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Push {
+    /// Web Push made of `parts`.
+    pub fn new(parts: Parts) -> Arc<Self> {
+        Arc::new_cyclic(|this: &Weak<Self>| {
+            // The queue's turns reach this weakly: it owns them.
+            let this = this.clone();
+            let run: Run = Arc::new(move |job: Job| {
+                let this = this.clone();
+                Box::pin(async move {
+                    if let Some(push) = this.upgrade() {
+                        push.deliver(job).await;
+                    }
+                })
+            });
+            let (burst, per_minute) = parts.pace.per_user;
+            Self {
+                vapid: parts.vapid,
+                contact: parts.contact,
+                home: parts.home,
+                store: Arc::new(SubscriptionStore::new(parts.db)),
+                accounts: parts.accounts,
+                outbound: parts
+                    .outbound
+                    .with_slots(MAX_IN_FLIGHT, MAX_IN_FLIGHT_PER_SERVICE),
+                clock: parts.clock,
+                pace: parts.pace,
+                source: OnceLock::new(),
+                queue: Queue::new(run, parts.limits),
+                sends: RateLimiter::new(burst, per_minute, RATE_KEYS),
+                subscribes: RateLimiter::new(20, 20, RATE_KEYS),
+            }
+        })
+    }
+
+    /// Make pushes' contents with `source` from now on. Attached once; a
+    /// later call changes nothing.
+    pub fn attach(&self, source: Weak<dyn Source>) {
+        if self.source.set(source).is_err() {
+            tracing::warn!("web push already has a source; ignoring another");
+        }
+    }
+
+    /// The key browsers subscribe with (§10.3).
+    pub fn public_key(&self) -> &str {
+        self.vapid.public_key()
+    }
+
+    /// Push `job` to its user, later and if there is room for it. Never
+    /// waits, and cannot fail.
+    pub fn offer(&self, job: Job) {
+        self.queue.offer(job);
+    }
+
+    /// The queue of pushes waiting to be sent.
+    pub fn queue(&self) -> &Queue {
+        &self.queue
+    }
+
+    /// Start no push until the returned [`Hold`] is dropped (tests).
+    pub fn hold(&self) -> Hold {
+        self.queue.hold()
+    }
+
+    /// Wait until every push offered so far has been sent or given up on.
+    pub async fn flush(&self) {
+        self.queue.flush().await;
+    }
+
+    /// `POST /api/push/subscribe`, signed by `actor` with their device key
+    /// `key_id`: the subscription's id.
+    pub async fn subscribe(
+        &self,
+        actor: &Actor,
+        key_id: &str,
+        endpoint: &Endpoint,
+        keys: &Recipient,
+    ) -> Result<String, SubscribeError> {
+        // A push to ourselves would be a request from us to us.
+        if *endpoint.authority() == self.home {
+            return Err(SubscribeError::Refused);
+        }
+        self.outbound
+            .target(endpoint.authority(), endpoint.path())
+            .map_err(|e| match e {
+                OutboundError::Denied(_) => SubscribeError::Denied,
+                OutboundError::PolicyUnknown => SubscribeError::PolicyUnknown,
+                _ => SubscribeError::Refused,
+            })?;
+        let now = self.clock.now();
+        self.subscribes
+            .check(&actor.to_string(), now.unix_timestamp())
+            .map_err(SubscribeError::Limited)?;
+        Ok(self
+            .store
+            .subscribe(
+                (actor, key_id),
+                endpoint,
+                keys,
+                self.public_key(),
+                unix_ms(now),
+            )
+            .await?)
+    }
+
+    /// `POST /api/push/unsubscribe`: remove `actor`'s subscription of
+    /// `endpoint`, if there is one.
+    pub async fn unsubscribe(
+        &self,
+        actor: &Actor,
+        endpoint: &Endpoint,
+    ) -> Result<(), SubscribeError> {
+        Ok(self.store.unsubscribe(actor, endpoint).await?)
+    }
+}
+
+/// A subscription ends with the device key it was made with
+/// (docs/decisions/0024). Deleting it here is housekeeping, and may fail:
+/// what stops its pushes is that every attempt looks the key up.
+impl RevocationListener for Push {
+    fn revoked(&self, r: &Revocation) {
+        let Ok(owner) = Actor::new(&r.handle, self.home.clone()) else {
+            return;
+        };
+        let (store, key_id) = (self.store.clone(), r.key_id.clone());
+        tokio::spawn(async move {
+            if let Err(e) = store.delete_by_key(&owner, key_id.as_deref()).await {
+                tracing::warn!(
+                    error = class(&e),
+                    "deleting a revoked key's push subscriptions failed"
+                );
+            }
+        });
+    }
+}

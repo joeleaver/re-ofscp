@@ -46,11 +46,13 @@ cd admin-web && trunk serve
 jkbase project create re-ofscp
 jkbase secret set DOMAIN=<public host>
 jkbase secret set PROVIDER_SIGNING_KEY=$(openssl rand -base64 32)
+jkbase secret set VAPID_PRIVATE_KEY=$(openssl rand -base64 32)   # optional: Web Push
 jkbase deploy
 ```
 
 `DOMAIN` must be the public host that clients use, because OFSCP signatures bind to it (§4.4.2).
 `PROVIDER_SIGNING_KEY` is the provider's Ed25519 seed; discovery publishes its public half (§8.1, `docs/decisions/0007-discovery-and-cors.md`). Generate it once and keep it: changing it rotates the provider key.
+`VAPID_PRIVATE_KEY` identifies the provider to browsers' push services (§10.3, `docs/decisions/0024-web-push.md`). Without it the server runs with Web Push off. Generate it once and keep it: changing it ends every browser's push subscription.
 
 ## License
 
