@@ -6,7 +6,7 @@ mod common;
 
 use axum::http::StatusCode;
 use common::accounts::NOW;
-use common::groups::{Env, Party, create_group, env_with_remotes, id, local, remote};
+use common::groups::{Env, Party, create_group, env_with_remotes, id, join, local, remote};
 use common::harness::{send, signed};
 use common::members::{group_with_policy, join_http, roster};
 use common::{assert_valid, schema, spec_json};
@@ -117,6 +117,39 @@ async fn a_join_that_does_not_use_the_body_ignores_any_json() {
         // A member of a `request` group too (the owner).
         let (s, o) = join_http(&env, &alice, &request, Some(body.clone())).await;
         assert_eq!(s, StatusCode::OK, "{body}: {o}");
+    }
+}
+
+/// A private group is invite-only whatever its policy (§5.7), but a member
+/// joining it again is answered as a member of any group is.
+#[tokio::test]
+async fn joining_a_private_group_is_200_for_a_member_and_403_for_an_outsider() {
+    let rhea = remote("rhea", "providerb.example");
+    let env = env_with_remotes(&[&rhea]).await;
+    let alice = local(&env, "alice").await;
+    let bob = local(&env, "bob").await;
+    let carol = local(&env, "carol").await;
+    for policy in ["open", "request", "invite"] {
+        let g = group(&env, &alice, "private", policy).await;
+        for who in [&bob, &rhea] {
+            join(&env, &g, who, "member").await;
+        }
+        for path in routes(&g) {
+            for (who, role) in [(&alice, "owner"), (&bob, "member"), (&rhea, "member")] {
+                let (s, m) = post(&env, who, &path, "{}").await;
+                assert_eq!(s, StatusCode::OK, "{policy} {path} {}: {m}", who.actor);
+                assert_eq!(
+                    (&m["user"], &m["role"]),
+                    (&json!(who.actor), &json!(role)),
+                    "{policy} {path}"
+                );
+            }
+            let (s, p) = post(&env, &carol, &path, "{}").await;
+            assert_eq!(s, StatusCode::FORBIDDEN, "{policy} {path}: {p}");
+            assert_eq!(p["errorCode"], json!("forbidden"), "{policy} {path}");
+            assert_valid(&schema("problem-details.json"), &p);
+        }
+        assert_eq!(roster(&env, &alice, &g).await.len(), 3, "no one joined");
     }
 }
 

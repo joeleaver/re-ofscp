@@ -143,6 +143,7 @@ rest_samples! {
 /// The samples the spec marks invalid, each refused by a test below.
 const INVALID: &[&str] = &[
     "device-key-registration.spki.invalid.json",
+    "dm-message-create-request.reference-not-reply.invalid.json",
     "join-create-request.null-message.invalid.json",
     "presence-update-request.offline.invalid.json",
     "reaction-put-request.http-image.invalid.json",
@@ -219,6 +220,23 @@ fn an_http_reaction_image_is_refused_by_the_schema() {
     assert!(serde_json::from_str::<ReactionPut>(&text).is_ok());
     let instance: Value = serde_json::from_str(&text).unwrap();
     assert!(!schema_errors("reaction-put-request.json", &instance).is_empty());
+}
+
+/// The schema refuses a DM whose reference is not a reply (§7.4,
+/// lost-conn/ofscp#48), and for that alone. The type decodes it, as
+/// `DmMessageCreate`'s docs warn: the server checks the reference's type.
+#[test]
+fn a_dm_reference_that_is_not_a_reply_is_refused_by_the_schema() {
+    let schema = "dm-message-create-request.json";
+    let text = read("dm-message-create-request.reference-not-reply.invalid.json");
+    let mut instance: Value = serde_json::from_str(&text).unwrap();
+    assert!(!schema_errors(schema, &instance).is_empty());
+    let decoded: DmMessageCreate = serde_json::from_str(&text).unwrap();
+    assert_eq!(decoded.reference.unwrap().kind.as_str(), "message");
+
+    instance["reference"]["type"] = json!("reply");
+    let errors = schema_errors(schema, &instance);
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
 }
 
 /// Valid shapes the spec has no sample for: an empty channel list, and

@@ -31,6 +31,12 @@ pub type DmConversationsResponse = Paged<DmConversation>;
 
 /// A private message, sent to the *recipient's* provider:
 /// `POST /api/federation/dms/{dmId}/messages` (§7.4, §8.3).
+///
+/// Decoding one does not check the type of its `reference`, which is an
+/// open enum: the recipient's provider must itself refuse any but `reply`
+/// with `400`. It does so for a new message only, after the duplicate
+/// lookup, as a retry gets the existing message whatever it references
+/// (§7.4, lost-conn/ofscp#48).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DmMessageCreate {
