@@ -116,7 +116,7 @@ async fn a_request_group_records_one_pending_request_per_actor() {
     let (s, list) = call(&env, Some(&mod_), "GET", &path, None).await;
     assert_eq!(s, StatusCode::OK, "{list}");
     assert_eq!(list["items"].as_array().unwrap().len(), 1, "{list}");
-    assert_valid(&jr, &list["items"][0]);
+    assert_valid(&schema("join-requests-page.json"), &list);
     assert!(list["page"].get("nextCursor").is_none(), "{list}");
     let (s, _) = call(&env, Some(&plain), "GET", &path, None).await;
     assert_eq!(s, StatusCode::FORBIDDEN);
@@ -365,25 +365,6 @@ async fn a_signed_member_sees_their_membership_on_the_group() {
     let req: Request<Body> = request(Some(&bob), "GET", &path, None);
     let res = env.app.clone().oneshot(req).await.unwrap();
     assert_eq!(res.headers()["cache-control"], "private, no-cache");
-}
-
-#[tokio::test]
-async fn a_malformed_join_body_is_400_once_the_caller_is_let_in() {
-    let env = env_with_remotes(&[]).await;
-    let alice = local(&env, "alice").await;
-    let bob = local(&env, "bob").await;
-    let bad = Some(json!({ "message": 5 }));
-    // An open group, and the owner who is a member already: 400.
-    let open = group(&env, &alice, "group", "open").await;
-    let (s, p) = join_http(&env, &bob, &open, bad.clone()).await;
-    assert_eq!(s, StatusCode::BAD_REQUEST, "{p}");
-    assert!(roster(&env, &alice, &open).await.len() == 1, "not admitted");
-    let (s, p) = join_http(&env, &alice, &open, bad.clone()).await;
-    assert_eq!(s, StatusCode::BAD_REQUEST, "{p}");
-    // Refused anyway: 403 before the body is looked at.
-    let closed = group(&env, &alice, "public", "invite").await;
-    let (s, p) = join_http(&env, &bob, &closed, bad).await;
-    assert_eq!(s, StatusCode::FORBIDDEN, "{p}");
 }
 
 /// A removal that crashed between making a row `leaving` and deleting it

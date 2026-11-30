@@ -101,8 +101,8 @@ provider.
   extension codes) equal to the core's.
 - **Conformance.** `crates/ofscp-core/tests/roundtrip.rs` decodes every
   REST sample of the spec (all but `ws-*` and `call-*`, which are
-  WebSocket payloads) and re-encodes it to the same JSON; both `*.invalid`
-  samples are refused; and a listing test fails when the spec gains a
+  WebSocket payloads) and re-encodes it to the same JSON; every `*.invalid`
+  sample is refused; and a listing test fails when the spec gains a
   sample no type covers.
 
 ## Consequences

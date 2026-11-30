@@ -14,8 +14,9 @@
 //! | `POST /api/groups/{g}/requests/{r}/approve` | `manage` or `moderate` |
 //! | `POST /api/groups/{g}/requests/{r}/deny` | `manage` or `moderate` |
 //!
-//! Every route needs a user signature: unsigned is `401`, a provider
-//! signature `403`. Remote actors (§8.2) use them exactly as local ones,
+//! Every route needs a user signature: unsigned is `401`, and so is a
+//! provider signature (decision 0021; `403` if the provider is denied,
+//! §8). Remote actors (§8.2) use them exactly as local ones,
 //! by their full actor; a `{userRef}` names anyone, local or remote
 //! (`profiles::user_ref::resolve_actor`), and a malformed one is `404`.
 //! Role and nickname changes emit `member.updated` (`ws/members.rs`).
@@ -23,7 +24,9 @@
 //! Authorization comes before body validation (decision 0014): a body is
 //! parsed here but its error is handed to the operation, which answers it
 //! only once the caller is authorized, so a caller lacking permission gets
-//! `403`/`404` whatever it sends.
+//! `403`/`404` whatever it sends. The exception is a join, whose body must
+//! be JSON if it has one, whatever the join policy answers (§5.7,
+//! lost-conn/ofscp#44; `join_body.rs`).
 
 use std::collections::HashMap;
 
@@ -110,12 +113,6 @@ async fn announce(state: &AppState, group_id: &str, updated: &[Updated]) {
     }
 }
 
-#[derive(Deserialize)]
-struct JoinBody {
-    #[serde(default)]
-    message: Option<String>,
-}
-
 /// `POST /api/groups/{groupId}/join` (§5.7): `201` with the `Member`, `202`
 /// with the `JoinRequest`, or `200` with the existing `Member`.
 async fn join(
@@ -148,14 +145,7 @@ async fn join_as(
     g: &str,
     bytes: &[u8],
 ) -> Result<Response, Problem> {
-    // The body is optional (§5.7).
-    let message = if bytes.iter().all(u8::is_ascii_whitespace) {
-        Ok(None)
-    } else {
-        body::<JoinBody>(bytes).map(|b| b.message)
-    };
-    let message = message.as_ref().map(Option::as_deref).map_err(Clone::clone);
-    Ok(match state.groups.join(actor, g, message).await? {
+    Ok(match state.groups.join(actor, g, bytes).await? {
         Joined::Already(m) => (StatusCode::OK, Json(m)).into_response(),
         Joined::Member(m) => (StatusCode::CREATED, Json(m)).into_response(),
         Joined::Requested(r) => (StatusCode::ACCEPTED, Json(r)).into_response(),
