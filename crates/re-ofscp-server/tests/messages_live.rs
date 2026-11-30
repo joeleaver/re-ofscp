@@ -204,6 +204,49 @@ async fn the_requester_gets_its_copy_unsubscribed_and_errors_correlated() {
     }
 }
 
+/// §7.1 Order of checks: a `null` reference passes step 3, is invalid at
+/// step 5, and a duplicate is answered in between (REST: messages.rs).
+#[tokio::test]
+async fn a_null_reference_is_a_bad_request_and_a_duplicate_is_answered_first() {
+    let env = env_with_remotes(&[]).await;
+    let (olive, mia) = (local(&env, "olive").await, local(&env, "mia").await);
+    let gid = id(&create_group(&env, &olive, group_body("G", "public")).await);
+    let body = json!({"type": "text", "tier": "public", "permissions": {"replyOnly": ["member"]}});
+    let cid = id(&create_channel(&env, &olive, &gid, body).await);
+    join(&env, &gid, &mia, "member").await;
+    let parent = post(&env, &olive, &gid, &cid, "parent").await;
+    let mut m = connect(&env, &mia).await;
+    let with = |reference: Value| {
+        let mut data = target(&gid, &cid, hello("c1"));
+        data["reference"] = reference;
+        data
+    };
+
+    for (data, code) in [
+        (target(&gid, &cid, hello("c1")), "forbidden"),
+        (with(json!(null)), "bad_request"),
+    ] {
+        let cmd = m.command("message.create", data).await;
+        let e = event(&mut m).await;
+        assert_eq!(e["type"], "error", "{code}: {e}");
+        assert_eq!(e["correlationId"], cmd);
+        assert_eq!(e["data"]["code"], code, "{e}");
+    }
+
+    let first = with(json!({"type": "reply", "id": parent}));
+    let mut created = Vec::new();
+    for data in [first, with(json!(null))] {
+        let cmd = m.command("message.create", data).await;
+        let e = event(&mut m).await;
+        assert_eq!(e["type"], "message.created", "{e}");
+        assert_eq!(e["correlationId"], cmd);
+        created.push(e["data"].clone());
+    }
+    assert!(created[0].get("cursor").is_some(), "{}", created[0]);
+    assert!(created[1].get("cursor").is_none(), "{}", created[1]);
+    assert_eq!(created[1]["message"], created[0]["message"]);
+}
+
 #[tokio::test]
 async fn edits_deletes_and_reactions_fan_out_once() {
     let env = env_with_remotes(&[]).await;
