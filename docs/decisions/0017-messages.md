@@ -154,7 +154,9 @@ at that moment. It reads the group, the channel and those subscribers'
 memberships afresh. A revoking change committed before the event is
 therefore seen even if its follower has not yet held the subscription. If
 the read fails, the event goes to no subscriber (fail closed), and they
-backfill through history. `a_revoked_reader_gets_nothing_before_its_subscription_is_held`
+backfill through history. An ownership transfer between the reads makes
+it check again (decision 0020, "`member.updated` and the commit→hold
+window"). `a_revoked_reader_gets_nothing_before_its_subscription_is_held`
 removes a member with no announcement, so no follower ever runs, and
 checks that nothing is delivered.
 
@@ -198,8 +200,8 @@ writing also removes its own row.
 ### Anonymous readers
 
 The read routes (history, a single message, replies, reactions) accept
-unsigned and provider-signed requests as an anonymous viewer (§4.5,
-decision 0014). Every write needs an actor's signature. Remote actors
+unsigned requests as an anonymous viewer (§4.5, decision 0014). A
+provider signature is `401` on every route (0021). Every write needs an actor's signature. Remote actors
 use every route exactly as local ones do, by their full `handle@domain`
 (§8.2).
 

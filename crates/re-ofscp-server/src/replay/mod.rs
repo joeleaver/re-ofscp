@@ -1,18 +1,28 @@
 //! The provider-wide replay store (spec §4.5 "Replay store", §8, §7.1).
 //!
 //! One instance guards every surface that accepts a signature: signed REST
-//! routes, provider-signed federation requests and the WebSocket
-//! `authenticate` handshake. Entries are keyed by *(signer kind, key id,
+//! routes and the WebSocket `authenticate` handshake, and any route that
+//! comes to accept provider signatures (§8.1; none does today,
+//! docs/decisions/0021). Entries are keyed by *(signer kind, key id,
 //! nonce)* so actor and provider key-id spaces cannot collide.
 //!
 //! Protocol (§4.5):
-//! 1. [`ReplayStore::check`] at step 4 only *reads*.
-//! 2. [`ReplayStore::record`] runs after the signature verified; it re-checks
-//!    and inserts under one lock, so of two concurrent copies exactly one wins.
-//! 3. Each nonce is kept until its timestamp plus the skew window has passed,
+//! 1. [`ReplayStore::check_unseen`] at step 4 only *reads*: freshness and
+//!    replay, whatever room is left.
+//! 2. [`ReplayStore::check`] runs after step 5 and the §8 deny check, before
+//!    any key is resolved. It also applies the restart warm-up and then the
+//!    capacity limits, so only a request whose signature would be verified
+//!    meets their `503` or `429` (docs/decisions/0001, "Order"). It only
+//!    reads too.
+//! 3. [`ReplayStore::record`] runs after the signature verified; it re-checks
+//!    everything and inserts under one lock, so of two concurrent copies
+//!    exactly one wins. Nothing else counts against a limit, so a forged
+//!    request cannot use up the claimed signer's share.
+//! 4. Each nonce is kept until its timestamp plus the skew window has passed,
 //!    i.e. for as long as the timestamp could still be accepted.
-//! 4. The store is bounded. When full it refuses (`503` + `Retry-After`)
-//!    instead of evicting an unexpired entry.
+//! 5. The store is bounded. When full it refuses (`503` + `Retry-After`)
+//!    instead of evicting an unexpired entry, and that `503` takes
+//!    precedence over a quota's `429`.
 //!
 //! **Pools and quotas.** A single global bound would let one signer, or one
 //! hostile provider, fill the store and lock everyone out. So:
@@ -67,7 +77,7 @@ pub enum SignerKind {
 /// warm-up applies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Surface {
-    /// A signed HTTP request, user- or provider-signed (§4.4, §8.1). Its
+    /// A signed HTTP request (§4.4; §8.1, once a route accepts it). Its
     /// nonce is client-chosen, so the warm-up applies.
     SignedRequest,
     /// The WebSocket `authenticate` handshake (§7.1). Its nonce is a
@@ -332,16 +342,8 @@ impl ReplayStore {
     }
 
     /// The restart warm-up gate alone (§4.5 *Restarts*): `WarmingUp` for a
-    /// signed request whose timestamp is not past T₀ + skew. [`check`] and
-    /// [`record`] apply it too; a verifier that must answer some requests
-    /// without verifying them (a denied signer's `403`) runs
-    /// [`check_unseen`] first and this gate only once it knows the
-    /// signature will be verified.
-    ///
-    /// [`check`]: Self::check
-    /// [`record`]: Self::record
-    /// [`check_unseen`]: Self::check_unseen
-    pub fn warm_up(&self, surface: Surface, u: &NonceUse<'_>, now: i64) -> Result<(), ReplayError> {
+    /// signed request whose timestamp is not past T₀ + skew.
+    fn warm_up(&self, surface: Surface, u: &NonceUse<'_>, now: i64) -> Result<(), ReplayError> {
         let warm_until = self.warm_until.load(Ordering::SeqCst);
         if surface == Surface::SignedRequest && u.signed_at <= warm_until {
             return Err(ReplayError::WarmingUp {
@@ -399,43 +401,44 @@ impl ReplayStore {
         *u.domain != *self.local_domain
     }
 
-    /// Refuse if `u`'s signer or remote group is over its share (`429`) or
-    /// its pool is full (`503`). `Retry-After` is the latest of the earliest
-    /// expiries among everything that refused, so retrying then can succeed.
+    /// Refuse if `u`'s pool is full (`503`), or its signer or remote group is
+    /// over its share (`429`). A full pool is answered first, by our reading
+    /// of §4.5 (docs/decisions/0001, "Order"). `Retry-After` is the latest of the
+    /// earliest expiries among everything that refused, so retrying then can
+    /// succeed.
     fn admit(&self, inner: &Inner, u: &NonceUse<'_>, now: i64) -> Result<(), ReplayError> {
-        let mut quota_retry: Option<i64> = None;
-        let mut over = |c: &Counter| {
-            let at = c.earliest().unwrap_or(now + 1);
-            quota_retry = Some(quota_retry.map_or(at, |r| r.max(at)));
-        };
-        if let Some(c) = inner.signers.get(&(u.kind, Arc::from(u.signer)))
-            && c.total() >= self.limits.per_signer
-        {
-            over(c);
-        }
         let remote = self.is_remote(u);
-        if remote
-            && let Some(c) = inner.groups.get(registrable_group(u.domain).as_str())
-            && c.total() >= self.limits.per_remote_domain
-        {
-            over(c);
-        }
-        if let Some(at) = quota_retry {
-            return Err(ReplayError::RateLimited {
-                retry_after: secs_until(at, now),
-            });
-        }
         let (pool, cap) = if remote {
             (&inner.remote, self.limits.remote_total)
         } else {
             (&inner.local, self.limits.local_total)
         };
-        if pool.total() >= cap {
-            return Err(ReplayError::Full {
-                retry_after: secs_until(pool.earliest().unwrap_or(now + 1), now),
-            });
+        let full = pool.total() >= cap;
+        let signer = inner
+            .signers
+            .get(&(u.kind, Arc::from(u.signer)))
+            .filter(|c| c.total() >= self.limits.per_signer);
+        let group = if remote {
+            inner.groups.get(registrable_group(u.domain).as_str())
+        } else {
+            None
         }
-        Ok(())
+        .filter(|c| c.total() >= self.limits.per_remote_domain);
+
+        let retry_at = [full.then_some(pool), signer, group]
+            .into_iter()
+            .flatten()
+            .map(|c| c.earliest().unwrap_or(now + 1))
+            .max();
+        let Some(retry_at) = retry_at else {
+            return Ok(());
+        };
+        let retry_after = secs_until(retry_at, now);
+        Err(if full {
+            ReplayError::Full { retry_after }
+        } else {
+            ReplayError::RateLimited { retry_after }
+        })
     }
 
     /// Whether `u`'s timestamp is still acceptable at the store's `now`.
@@ -447,45 +450,63 @@ impl ReplayStore {
         }
     }
 
-    /// Step 4: would this use be accepted? Records nothing.
-    pub fn check(&self, surface: Surface, u: &NonceUse<'_>, now: i64) -> Result<(), ReplayError> {
-        self.warm_up(surface, u, now)?;
-        self.check_unseen(u, now)
-    }
-
-    /// Step 4 without the restart warm-up gate: freshness, replay, quotas
-    /// and capacity. Records nothing. Pair it with [`warm_up`] before the
-    /// signature is verified.
-    ///
-    /// [`warm_up`]: Self::warm_up
+    /// Step 4: is the timestamp still fresh, and the nonce unused? Records
+    /// nothing, and looks at neither the warm-up nor the capacity limits: a
+    /// request answered without verifying its signature meets neither.
+    /// Pair it with [`check`](Self::check) before a key is resolved.
     pub fn check_unseen(&self, u: &NonceUse<'_>, now: i64) -> Result<(), ReplayError> {
         let mut inner = self.lock();
         let now = inner.advance(now);
+        self.unseen(&inner, u, now)
+    }
+
+    /// Would [`record`](Self::record) accept this use now? Records nothing.
+    /// For the start of step 6: once the request is known to need its
+    /// signature verified, and before any key is resolved for it.
+    pub fn check(&self, surface: Surface, u: &NonceUse<'_>, now: i64) -> Result<(), ReplayError> {
+        self.vet(&mut self.lock(), surface, u, now).map(|_| ())
+    }
+
+    fn unseen(&self, inner: &Inner, u: &NonceUse<'_>, now: i64) -> Result<(), ReplayError> {
         self.fresh(u, now)?;
         if inner.contains(u) {
             return Err(ReplayError::Replayed);
         }
-        self.admit(&inner, u, now)
+        Ok(())
     }
 
-    /// After the signature verified: atomically re-check freshness and
-    /// replay, and record. Pass a fresh clock reading; the store also never
-    /// lets its clock run backwards (see `Inner::high_water`). Returns the
-    /// entry's expiry and the store clock it was judged by, for the ledger.
+    /// Every check on a use, in order: freshness and replay (step 4), the
+    /// warm-up, then quotas and capacity. Returns the store clock it was
+    /// judged by.
+    fn vet(
+        &self,
+        inner: &mut Inner,
+        surface: Surface,
+        u: &NonceUse<'_>,
+        now: i64,
+    ) -> Result<i64, ReplayError> {
+        // Read before looking the nonce up: if the warm-up has ended by
+        // here, every restored nonce is already in the store.
+        let warm_up = self.warm_up(surface, u, now);
+        let now = inner.advance(now);
+        self.unseen(inner, u, now)?;
+        warm_up?;
+        self.admit(inner, u, now)?;
+        Ok(now)
+    }
+
+    /// After the signature verified: atomically re-check everything, and
+    /// record. Pass a fresh clock reading; the store also never lets its
+    /// clock run backwards (see `Inner::high_water`). Returns the entry's
+    /// expiry and the store clock it was judged by, for the ledger.
     pub fn record(
         &self,
         surface: Surface,
         u: &NonceUse<'_>,
         now: i64,
     ) -> Result<Recorded, ReplayError> {
-        self.warm_up(surface, u, now)?;
         let mut inner = self.lock();
-        let now = inner.advance(now);
-        self.fresh(u, now)?;
-        if inner.contains(u) {
-            return Err(ReplayError::Replayed);
-        }
-        self.admit(&inner, u, now)?;
+        let now = self.vet(&mut inner, surface, u, now)?;
         // Accepted while `now <= signed_at + skew` (checked just above), so
         // gone at the second after; that is always later than `now`.
         let expires = u.signed_at + self.skew_secs + 1;

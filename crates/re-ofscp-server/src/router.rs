@@ -9,7 +9,7 @@ use re_ofscp_types::{Health, OFSCP_VERSION};
 use crate::problem::{self, Problem, ProblemBase};
 use crate::{
     AppState, accounts, admin, cors, discovery, follows, groups, messages, my_groups,
-    notifications, profiles, read_markers, signing, ws,
+    notifications, profiles, push, read_markers, signing, ws,
 };
 
 /// Build the HTTP router.
@@ -145,6 +145,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route(discovery::PATH, get(discovery::get))
         .route("/problems/{code}", get(problem::describe))
+        .merge(push::routes::router(state.push.as_ref()))
         .merge(messages::routes::router())
         // The upgrade is normally unsigned, and the `authenticate` handshake
         // inside the socket authenticates (§7.1). It sits inside the

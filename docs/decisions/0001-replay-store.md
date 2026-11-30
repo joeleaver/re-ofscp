@@ -81,6 +81,44 @@ surface:
   `T0 + 300`. The WebSocket handshake is exempt, and callers must name the
   surface (`Surface::SignedRequest` or `Surface::WsHandshake`) so the
   exemption can't be applied by accident.
+- **Order: capacity is checked just before verification.** §4.5 settles
+  steps 1–7, and §4.5 *Restarts* puts the warm-up "after steps 1–5 and the
+  federation deny check (§8 *Authorization*), at the start of step 6".
+  §4.5 requires `503` for a full store but does not say where in that order
+  the refusal goes. **Neither that position nor the choice between `503`
+  and `429` (below) is in the spec text yet.** Our conservative reading, for
+  signed HTTP requests:
+  1. Steps 1–5, with step 4 only checking freshness and replay
+     (`check_unseen`), and the digest at step 5.
+  2. The §8 deny check (`403`), and a permitted provider's `401` (0021).
+     These are answered without verification, so they are answered even
+     when the store is full.
+  3. The restart warm-up, then the pools and quotas (`check`), before any
+     key is looked up. A full store fails closed with `503` without an
+     outbound fetch.
+  4. Steps 6 and 7, then `record`, which re-checks everything atomically.
+     It can still find no room, and then answers as `check` would: `503`
+     for a full pool, `429` for a quota.
+
+  The WebSocket handshake follows the same order, without a digest step or
+  the warm-up. **Accepted by Joe as the OFSCP oracle's Q26.** The spec
+  PR is pending (no number yet), and the wording is final when it merges.
+  Two details of the answers are **not decided**: they are pending before
+  the spec owner as Q32 and Q38, and the next two points are our reading
+  meanwhile.
+  - **A full pool is `503`**, even for a signer who is also over a quota
+    (from §4.5, and §11's `service_unavailable` row). `429`, with
+    `Retry-After`, is only for our own per-signer and per-remote-domain
+    quotas, while the pool has room.
+  - **The re-check after verification can answer either**, by the same rule.
+  - **Only recorded entries count**, and recording follows step 7, so
+    forged requests cannot use up the share of the signer they claim.
+  - *Cost:* an over-quota request's body is now read (at most 30 s and the
+    signed-body limit) before it is refused. Anyone could already cause that
+    by claiming a signer who is under quota. A full pool likewise now reads
+    the body, under the same cap and timeout, before refusing; until this
+    order it refused every signer without reading one.
+  - `tests/replay_order.rs` pins the order.
 - **Cheap checks first:** steps 1–4 (headers, host, timestamp, replay) run
   before the body is read (`Verifier::precheck`, then `complete`), so a
   request that fails them costs no buffering. A signed body must arrive

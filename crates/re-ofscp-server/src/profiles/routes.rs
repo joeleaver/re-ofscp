@@ -8,15 +8,15 @@
 //! | `PUT /api/me/presence` | signed, local actor | §6.4 |
 //! | `GET /api/me/privacy` | signed, local actor | §6.6 |
 //! | `PUT /api/me/privacy` | signed, local actor | §6.6 |
-//! | `GET /api/users/{userRef}/profile` | any signer, or unsigned | §6.2 |
-//! | `GET /api/users/{userRef}/presence` | any signer, or unsigned | §6.4 |
-//! | `GET /api/users/{userRef}/groups` | any signer, or unsigned | §6.5 |
+//! | `GET /api/users/{userRef}/profile` | any user, or unsigned | §6.2 |
+//! | `GET /api/users/{userRef}/presence` | any user, or unsigned | §6.4 |
+//! | `GET /api/users/{userRef}/groups` | any user, or unsigned | §6.5 |
 //!
 //! Local-account endpoints refuse remote signers with `403` (security
-//! requirement 1). The viewer endpoints accept local and remote users,
-//! providers and unsigned callers (an anonymous viewer, which satisfies only
-//! `public`); a signature that fails verification is still `401`. What each
-//! sees follows the subject's privacy settings (§6.1).
+//! requirement 1). The viewer endpoints accept local and remote users
+//! and unsigned callers (an anonymous viewer, which satisfies only
+//! `public`). A signature that fails verification is still `401`, and so is
+//! a provider signature (docs/decisions/0021). What each viewer sees follows the subject's privacy settings (§6.1).
 //! A viewer who may not see something gets the same answer as if there
 //! were nothing to see, never `403`, so a refusal reveals nothing
 //! (docs/decisions/0009; spec behaviour settled in lost-conn/ofscp#26).

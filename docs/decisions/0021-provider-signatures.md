@@ -53,13 +53,13 @@ since the signature middleware covers them all):
 naming "`403` for a denied signer". An actor signer whose provider the
 policy denies is such a request, so the warm-up `503` must not reach it.
 The HTTP verifier therefore splits step 4: `precheck` runs the replay
-store's `check_unseen` (freshness, replay, quotas and capacity, no
-warm-up), and `complete` applies the warm-up gate (`ReplayStore::warm_up`)
-only after the digest (step 5) and the §8 deny check, just before the key
-is resolved. A denied actor gets `403` during the warm-up, with no key
-fetched and no nonce recorded; a bad digest still gets its `400` first
-(§8 *Authorization*: "a digest `400` from those steps wins"). Only a
-request whose signature will be verified meets the `503`.
+store's `check_unseen` (freshness and replay only), and `complete` applies
+the warm-up gate, then quotas and capacity (`ReplayStore::check`; see 0001,
+"Order"), only after the digest (step 5) and the §8 deny check, just before
+the key is resolved. A denied actor gets `403` during the warm-up, with no
+key fetched and no nonce recorded; a bad digest still gets its `400` first
+(§8 *Authorization*: "a digest `400` from those steps wins"). Only a request
+whose signature will be verified meets the `503`.
 
 The WebSocket `authenticate` handshake needs no reordering: §4.5
 *Restarts* exempts it from the warm-up altogether, so its §8 deny check

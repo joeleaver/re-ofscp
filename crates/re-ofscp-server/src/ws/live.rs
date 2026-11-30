@@ -14,7 +14,35 @@
 //!
 //! Every channel-event publisher uses it: message events through
 //! [`HubFanout`] (decision 0017, which publishes under the channel's
-//! lock) and `member.updated` (`super::members`, decision 0020).
+//! lock) and `member.updated` (`super::members`, decision 0020). The
+//! latter also goes only to those the member list is shown to (§5.7,
+//! lost-conn/ofscp#46): reading a channel is not enough to learn of the
+//! group's members ([`Scope`]).
+//!
+//! # The order of the reads
+//!
+//! There are no multi-object reads, so a check reads the group (its policy
+//! and owner) and *then* the subscribers' roles. The order matters:
+//!
+//! - **Roles last is safe for removals.** A kick, leave or demotion is seen
+//!   if it commits any time before the roles are read. Roles first would
+//!   admit a member removed between the two reads, and pair an old role
+//!   with a newer policy or owner: someone kicked before the group was
+//!   opened to members, or a former owner kicked just after handing it on,
+//!   would be admitted though they could not read the channel then.
+//! - **It can miss a new owner.** An ownership transfer moves the new
+//!   owner's standing from their membership row to the group
+//!   (`groups/transfer.rs`). Between the group read and the roles read, it
+//!   leaves the new owner in neither, and they would miss an event they may
+//!   receive. Roles first could miss the former owner instead.
+//!
+//! So the order stays, and when a subscriber has no role the group is read
+//! again ([`Audience::knows_the_owner`]). If it changed, the whole check
+//! (subscribers, channels, group, roles) runs again from the start, at most
+//! [`CHECK_ATTEMPTS`] times; the last one stands. Every check that decides
+//! is thus a complete one in the order above, only later, and nothing is
+//! ever combined across checks: the retry admits no one that a publish at
+//! that moment would not.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock, Weak};
@@ -106,20 +134,15 @@ impl Hub {
         text: &Arc<str>,
         own: Option<(ConnId, &Arc<str>)>,
     ) {
-        let subscribers = self.registry().subscribers(channel_id);
-        let readers = if subscribers.is_empty() {
-            HashSet::new()
-        } else {
-            match channel_readers(groups, group_id, channel_id, &subscribers).await {
-                Ok(r) => r,
-                Err(e) => {
-                    tracing::warn!(
-                        error = %e,
-                        channel = channel_id,
-                        "access check for live delivery failed; delivering to no subscriber"
-                    );
-                    HashSet::new()
-                }
+        let readers = match self.channel_readers(groups, group_id, channel_id).await {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    channel = channel_id,
+                    "access check for live delivery failed; delivering to no subscriber"
+                );
+                HashSet::new()
             }
         };
         // `own` still gets its copy, subscribed or not: its command caused
@@ -129,10 +152,11 @@ impl Hub {
     }
 
     /// [`Hub::publish_to_readers`] on every active channel of group
-    /// `group_id`, for an event about the group as a whole
-    /// (`member.updated`). The group and the subscribers' roles are read
-    /// once for all its channels, not once per channel. If a read fails,
-    /// the event goes to no subscriber (fail closed, logged).
+    /// `group_id`, for an event about its members (`member.updated`): only
+    /// to subscribers the group's members are listed to
+    /// ([`Groups::may_list_members`], §5.7). The group and the subscribers'
+    /// roles are read once for all its channels, not once per channel. If
+    /// a read fails, the event goes to no subscriber (fail closed, logged).
     pub async fn publish_to_group_readers(
         &self,
         groups: &Groups,
@@ -140,35 +164,8 @@ impl Hub {
         kind: &str,
         text: &Arc<str>,
     ) {
-        let store = &groups.store;
-        let channels = match store.channels(group_id, MAX_CHANNELS_PER_GROUP).await {
+        let channels = match self.group_readers(groups, group_id).await {
             Ok(c) => c,
-            Err(e) => {
-                tracing::warn!(error = %e, group_id, "listing a group's channels for live delivery failed");
-                return;
-            }
-        };
-        let subscribed: Vec<(StoredChannel, Vec<(ConnId, Actor)>)> = channels
-            .into_iter()
-            .map(|c| {
-                let subscribers = self.registry().subscribers(&c.id);
-                (c, subscribers)
-            })
-            .filter(|(_, subscribers)| !subscribers.is_empty())
-            .collect();
-        if subscribed.is_empty() {
-            return;
-        }
-        let views: Vec<Subscribed<'_>> =
-            subscribed.iter().map(|(c, s)| (c, s.as_slice())).collect();
-        let audience = match store.group(group_id).await {
-            Ok(Some(group)) => Audience::read(groups, group, &views).await,
-            // Gone: nobody reads its channels.
-            Ok(None) => return,
-            Err(e) => Err(e),
-        };
-        let audience = match audience {
-            Ok(a) => a,
             Err(e) => {
                 tracing::warn!(
                     error = %e,
@@ -178,75 +175,179 @@ impl Hub {
                 return;
             }
         };
-        for (channel, subscribers) in views {
-            let readers = audience.readers(channel, subscribers);
+        for (channel, readers) in channels {
             self.registry()
-                .publish_to(&channel.id, kind, text, |id| readers.contains(&id), None);
+                .publish_to(&channel, kind, text, |id| readers.contains(&id), None);
         }
     }
-}
 
-/// Which of `subscribers` can read channel `channel_id` of `group_id` now.
-async fn channel_readers(
-    groups: &Groups,
-    group_id: &str,
-    channel_id: &str,
-    subscribers: &[(ConnId, Actor)],
-) -> Result<HashSet<ConnId>, DbError> {
-    let store = &groups.store;
-    let (Some(group), Some(channel)) = (
-        store.group(group_id).await?,
-        store.channel(group_id, channel_id).await?,
-    ) else {
-        return Ok(HashSet::new());
-    };
-    let audience = Audience::read(groups, group, &[(&channel, subscribers)]).await?;
-    Ok(audience.readers(&channel, subscribers))
+    /// Which subscribers of channel `channel_id` of `group_id` can read it
+    /// now.
+    async fn channel_readers(
+        &self,
+        groups: &Groups,
+        group_id: &str,
+        channel_id: &str,
+    ) -> Result<HashSet<ConnId>, DbError> {
+        let store = &groups.store;
+        let mut attempt = 1;
+        loop {
+            let subscribers = self.registry().subscribers(channel_id);
+            if subscribers.is_empty() {
+                return Ok(HashSet::new());
+            }
+            let (Some(group), Some(channel)) = (
+                store.group(group_id).await?,
+                store.channel(group_id, channel_id).await?,
+            ) else {
+                return Ok(HashSet::new());
+            };
+            let views = [(&channel, subscribers.as_slice())];
+            let audience = Audience::read(groups, group, Scope::Channel, &views).await?;
+            if attempt == CHECK_ATTEMPTS || audience.knows_the_owner(groups).await? {
+                return Ok(audience.readers(&channel, &subscribers));
+            }
+            attempt += 1;
+        }
+    }
+
+    /// Each active channel of `group_id` that has subscribers, and which of
+    /// them receive an event about the group's members now.
+    async fn group_readers(
+        &self,
+        groups: &Groups,
+        group_id: &str,
+    ) -> Result<Vec<(String, HashSet<ConnId>)>, DbError> {
+        let store = &groups.store;
+        let mut attempt = 1;
+        loop {
+            let channels = store.channels(group_id, MAX_CHANNELS_PER_GROUP).await?;
+            let subscribed: Vec<(StoredChannel, Vec<(ConnId, Actor)>)> = channels
+                .into_iter()
+                .map(|c| {
+                    let subscribers = self.registry().subscribers(&c.id);
+                    (c, subscribers)
+                })
+                .filter(|(_, subscribers)| !subscribers.is_empty())
+                .collect();
+            if subscribed.is_empty() {
+                return Ok(Vec::new());
+            }
+            let views: Vec<Subscribed<'_>> =
+                subscribed.iter().map(|(c, s)| (c, s.as_slice())).collect();
+            let Some(group) = store.group(group_id).await? else {
+                // Gone: nobody reads its channels.
+                return Ok(Vec::new());
+            };
+            let audience = Audience::read(groups, group, Scope::Members, &views).await?;
+            if attempt == CHECK_ATTEMPTS || audience.knows_the_owner(groups).await? {
+                return Ok(views
+                    .into_iter()
+                    .map(|(c, s)| (c.id.clone(), audience.readers(c, s)))
+                    .collect());
+            }
+            attempt += 1;
+        }
+    }
 }
 
 /// A channel and its live subscribers.
 type Subscribed<'a> = (&'a StoredChannel, &'a [(ConnId, Actor)]);
 
+/// How many times a delivery runs its access check in all while the group
+/// keeps changing under it (the module docs, "The order of the reads").
+const CHECK_ATTEMPTS: usize = 3;
+
+/// What an event tells about, which decides who may receive it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    /// The channel's own content: anyone who reads the channel.
+    Channel,
+    /// A member of the group: anyone who reads the channel and whom the
+    /// group's members are listed to.
+    Members,
+}
+
 /// What the publish-time check reads once per event: the group as it is
 /// now, and the roles of the subscribers it must look up. The one place
-/// that decides who of a channel's subscribers reads it.
+/// that decides who of a channel's subscribers receives it.
 struct Audience {
     group: StoredGroup,
+    policy: GroupPolicy,
+    scope: Scope,
     roles: HashMap<Actor, String>,
+    /// Whether some subscriber looked up has no role: an outsider, or the
+    /// new owner of a group handed on since it was read.
+    unplaced: bool,
 }
 
 impl Audience {
     /// Read the roles in `group` of the subscribers of `subscribed`, in one
-    /// lookup. Skipped for a channel anyone can read, and for the owner,
-    /// whose standing the group itself gives.
+    /// lookup. Skipped for a channel whose events of this `scope` go to
+    /// anyone, and for the owner, whose standing the group itself gives.
     async fn read(
         groups: &Groups,
         group: StoredGroup,
+        scope: Scope,
         subscribed: &[Subscribed<'_>],
     ) -> Result<Self, DbError> {
-        let policy = group.policy();
+        let mut audience = Self {
+            policy: group.policy(),
+            group,
+            scope,
+            roles: HashMap::new(),
+            unplaced: false,
+        };
         let mut actors: Vec<Actor> = subscribed
             .iter()
-            .filter(|(c, _)| !open_to_all(&policy, &c.policy()))
+            .filter(|(c, _)| !audience.open_to_all(&c.policy()))
             .flat_map(|(_, subscribers)| subscribers.iter().map(|(_, a)| a))
-            .filter(|a| **a != group.owner)
+            .filter(|a| **a != audience.group.owner)
             .cloned()
             .collect();
         actors.sort();
         actors.dedup();
-        let roles = if actors.is_empty() {
-            HashMap::new()
-        } else {
-            groups.store.roles_of(&group.id, &actors).await?
-        };
-        Ok(Self { group, roles })
+        if !actors.is_empty() {
+            audience.roles = groups.store.roles_of(&audience.group.id, &actors).await?;
+            audience.unplaced = actors.iter().any(|a| !audience.roles.contains_key(a));
+        }
+        Ok(audience)
     }
 
-    /// Which of `subscribers` can read `channel` now.
+    /// Whether no subscriber can have been taken for an outsider because
+    /// the group was handed to them between the two reads (the module docs,
+    /// "The order of the reads"). Reads the group again, but only when some
+    /// subscriber has no role. Compares the revision, not the owner: every
+    /// transfer moves it, and so a transfer there and back is seen too.
+    async fn knows_the_owner(&self, groups: &Groups) -> Result<bool, DbError> {
+        if !self.unplaced {
+            return Ok(true);
+        }
+        let now = groups.store.group(&self.group.id).await?;
+        Ok(now.is_some_and(|g| g.revision == self.group.revision))
+    }
+
+    /// Whether someone of `standing` receives the event on a channel with
+    /// this policy.
+    fn admits(&self, standing: &Standing, channel: &ChannelPolicy) -> bool {
+        let told = match self.scope {
+            Scope::Channel => true,
+            Scope::Members => Groups::may_list_members(standing, &self.group),
+        };
+        told && access::can_read_channel(standing, &self.policy, channel)
+    }
+
+    /// Whether anyone at all, an outsider included, receives the event on
+    /// a channel with this policy.
+    fn open_to_all(&self, channel: &ChannelPolicy) -> bool {
+        self.admits(&Standing::Outsider, channel)
+    }
+
+    /// Which of `subscribers` receive the event on `channel` now.
     fn readers(&self, channel: &StoredChannel, subscribers: &[(ConnId, Actor)]) -> HashSet<ConnId> {
-        let (policy, cpolicy) = (self.group.policy(), channel.policy());
-        if open_to_all(&policy, &cpolicy) {
-            // Open to anyone, with no `view`: every subscriber reads it.
+        let policy = channel.policy();
+        if self.open_to_all(&policy) {
+            // Open to anyone, with no `view`: every subscriber gets it.
             return subscribers.iter().map(|(id, _)| *id).collect();
         }
         subscribers
@@ -259,17 +360,11 @@ impl Audience {
                         .get(actor)
                         .map_or(Standing::Outsider, |r| Standing::Member(r.clone()))
                 };
-                access::can_read_channel(&standing, &policy, &cpolicy)
+                self.admits(&standing, &policy)
             })
             .map(|(id, _)| *id)
             .collect()
     }
-}
-
-/// Whether anyone at all, an outsider included, reads a channel with
-/// these policies.
-fn open_to_all(group: &GroupPolicy, channel: &ChannelPolicy) -> bool {
-    access::can_read_channel(&Standing::Outsider, group, channel)
 }
 
 impl Fanout for HubFanout {

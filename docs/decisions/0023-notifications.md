@@ -12,7 +12,7 @@
   signers), 5 (effective read access on every surface), 7 (notifications
   never disclose a message)
 
-Web Push (§10.3) and the webhook endpoints of §10 are not part of this
+Web Push (§10.3) is decision 0024; the webhook endpoints of §10 are not part of this
 decision.
 
 ## Decisions

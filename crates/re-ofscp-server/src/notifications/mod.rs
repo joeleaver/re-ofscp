@@ -6,6 +6,7 @@
 //!   [`crate::messages::Notify`] seam).
 //! - [`background`]: the queue of what a create does not wait for.
 //! - [`all_mode`]: the `message` entries that queue's turns make.
+//! - [`push`]: offering new entries to Web Push (§10.3), and what it sends.
 //! - [`store`]: the `Notification` rows and each user's feed positions.
 //! - [`settings`]: the `NotificationSetting` rows.
 //! - [`request`]: reading queries and bodies (`400`s).
@@ -20,6 +21,7 @@ mod all_mode;
 pub mod background;
 pub mod create;
 pub mod mentions;
+mod push;
 pub mod request;
 pub mod routes;
 pub mod settings;
@@ -37,6 +39,7 @@ use crate::accounts::store::AccountStore;
 use crate::db::{Db, DbError};
 use crate::groups::Groups;
 use crate::messages::store::MessageStore;
+use crate::push::Push;
 use crate::timefmt;
 use crate::ws::Hub;
 use background::{Background, Batch, Run};
@@ -80,6 +83,8 @@ pub struct Notifications {
     /// Where `notification.created` goes; attached once the hub is built
     /// (the hub owns the messages that own this, so it is held weakly).
     hub: OnceLock<Weak<Hub>>,
+    /// Where new entries are pushed; unset while Web Push is off.
+    push: OnceLock<Arc<Push>>,
     /// Messages whose `message` entries are still to be made, off the
     /// request path.
     background: Background,
@@ -116,6 +121,7 @@ impl Notifications {
                 groups,
                 accounts,
                 hub: OnceLock::new(),
+                push: OnceLock::new(),
                 background: Background::new(run),
             }
         })
@@ -127,6 +133,17 @@ impl Notifications {
         if self.hub.set(Arc::downgrade(hub)).is_err() {
             tracing::warn!("notifications are already attached to a hub; ignoring another");
         }
+    }
+
+    /// Push new entries through `push` from now on, which asks this what
+    /// each push says. Attached once; a later call changes nothing.
+    pub fn attach_push(self: &Arc<Self>, push: &Arc<Push>) {
+        if self.push.set(push.clone()).is_err() {
+            tracing::warn!("notifications are already attached to web push; ignoring another");
+            return;
+        }
+        let this: Arc<dyn crate::push::Source> = self.clone();
+        push.attach(Arc::downgrade(&this));
     }
 
     /// Wait until every message a create queued so far has had its

@@ -27,8 +27,8 @@ of changes through `groups.updated`.
 | `PUT /api/me/groups/{groupRef}` | `200` entry; `400`; `403` denied provider; `404` hosted group, not a member; `409` pointer limit; `503` policy not loaded (remote groups only) |
 | `DELETE /api/me/groups/{groupRef}` | `204` (also when there is none); `400`; `409` hosted group the caller belongs to |
 
-- **Order of checks.** A remote or provider signer gets `403` first (a
-  local-account endpoint, requirement 1), then the request is read (`400`,
+- **Order of checks.** A remote signer gets `403` first (a local-account
+  endpoint, requirement 1; a provider signature is `401`, 0021), then the request is read (`400`,
   recording nothing). A group hosted here is then answered at once: it
   involves no other provider, so no federation policy, and it works even
   before the policy has loaded. For any other group the federation policy

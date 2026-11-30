@@ -83,6 +83,7 @@ pub fn alice_keys() -> StaticKeys {
 pub struct Harness {
     pub app: Router,
     pub replay: Arc<ReplayStore>,
+    pub verifier: Arc<Verifier>,
 }
 
 pub fn harness_with(
@@ -143,14 +144,18 @@ pub fn harness_policy(
             }),
         )
         .layer(middleware::from_fn_with_state(
-            SignatureLayer::new(verifier, client_ip_header.map(str::to_owned)),
+            SignatureLayer::new(verifier.clone(), client_ip_header.map(str::to_owned)),
             authenticate,
         ))
         .layer(middleware::map_response_with_state(
             ProblemBase::new(&provider_a()),
             problem::render,
         ));
-    Harness { app, replay }
+    Harness {
+        app,
+        replay,
+        verifier,
+    }
 }
 
 pub fn harness() -> Harness {

@@ -281,9 +281,10 @@ Disabling an account closes all of its connections with `4003`.
   memberships afresh after the event's commit and delivers only to those
   who can read the channel now. Message events reach it through
   `ws::live::HubFanout`; `member.updated` (decision 0020) uses the same
-  path, once per channel of the group. The required tests publish between
-  a revoking commit and the follower's hold and see nothing reach the
-  revoked subscriber:
+  check, once for all the group's channels, and also leaves out
+  subscribers who may not list the group's members. The required tests
+  publish between a revoking commit and the follower's hold and see
+  nothing reach the revoked subscriber:
   `a_revoked_reader_gets_nothing_before_its_subscription_is_held`
   (`tests/messages_live.rs`) and
   `an_event_published_before_the_follower_applies_a_revocation_is_not_leaked`

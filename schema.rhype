@@ -629,3 +629,28 @@ type NotificationSetting {
     mode: String
     updated_at: i64
 }
+
+// A Web Push subscription (§10.3, docs/decisions/0024), one per push
+// endpoint: `key` is the SHA-256 of the endpoint, hex, so subscribing the
+// same endpoint again updates this row and moves it to the new owner.
+// `endpoint` and `auth` are secrets and are never logged. `vapid` is the
+// public key the browser subscribed with; a row made with another key is
+// not sent to. `key_id` is the device key that signed the latest subscribe:
+// once it is revoked nothing is sent. `rev` is new on every subscribe, so a verdict about an older
+// subscription never touches a newer one. After failures nothing is sent
+// before `skip_until` (unix seconds). `updated_at` (unix milliseconds) orders
+// a user's subscriptions by when each was last subscribed.
+type PushSubscription {
+    key: String @unique
+    id: String @unique
+    owner: String @indexed
+    endpoint: String
+    p256dh: String
+    auth: String
+    vapid: String
+    key_id: String
+    rev: String
+    failures: i64
+    skip_until: i64
+    updated_at: i64
+}

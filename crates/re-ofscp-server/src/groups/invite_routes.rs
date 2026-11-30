@@ -8,8 +8,8 @@
 //! | `POST /api/invites/{token}/redeem` | anyone signed, local or remote |
 //! | `POST /api/invites/{token}/guest` | nobody: guests are unsupported (`403`) |
 //!
-//! Every route but `/guest` needs a user signature: unsigned is `401`, a
-//! provider signature `403`. A token is never logged: it is a path
+//! Every route but `/guest` needs a user signature: unsigned is `401`, and
+//! so is a provider signature. A token is never logged: it is a path
 //! segment here, and every logged path passes through
 //! `crate::logpath::loggable`, which replaces it with a placeholder.
 

@@ -15,8 +15,9 @@
 //!
 //! Remote actors use them exactly as local ones do, by their full
 //! `handle@domain` (§8.2). A channel the caller cannot read is `404`, as
-//! one that does not exist (§11.3); unsigned and provider-signed reads are
-//! an anonymous viewer (§4.5).
+//! one that does not exist (§11.3); an unsigned read is an anonymous
+//! viewer's (§4.5). A provider signature is `401` on every route
+//! (docs/decisions/0021).
 
 use std::collections::HashMap;
 
