@@ -14,8 +14,9 @@
 //! | `POST /api/groups/{g}/requests/{r}/approve` | `manage` or `moderate` |
 //! | `POST /api/groups/{g}/requests/{r}/deny` | `manage` or `moderate` |
 //!
-//! Every route needs a user signature: unsigned is `401`, a provider
-//! signature `403`. Remote actors (§8.2) use them exactly as local ones,
+//! Every route needs a user signature: unsigned is `401`, and so is a
+//! provider signature (decision 0021; `403` if the provider is denied,
+//! §8). Remote actors (§8.2) use them exactly as local ones,
 //! by their full actor; a `{userRef}` names anyone, local or remote
 //! (`profiles::user_ref::resolve_actor`), and a malformed one is `404`.
 //! Role and nickname changes emit `member.updated` (`ws/members.rs`).

@@ -41,8 +41,8 @@ impl<'a> JoinBody<'a> {
         let Some(text) = self.0 else {
             return Ok(None);
         };
-        // An object, as the schema says: serde would also read a struct
-        // from an array, field by field.
+        // An object, as the schema says. `JoinCreate` refuses anything else
+        // too; checking first gives the caller a plain answer.
         if !text.trim_ascii_start().starts_with('{') {
             return Err(Invalid("the join body must be a JSON object".to_owned()));
         }
@@ -109,6 +109,9 @@ mod tests {
             r#""hi""#,
             "null",
             "[]",
+            // A lone surrogate is JSON, but no string here can hold one.
+            r#"{"message": "\ud800"}"#,
+            r#"{"\udc00": 1}"#,
         ] {
             assert!(message(bad).is_err(), "{bad}");
         }

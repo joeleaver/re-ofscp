@@ -109,7 +109,10 @@ transactions and no `ORDER BY`.
   3. a member gets `200`, an invite-only group answers `403`, and an
      `open` group admits. All three ignore the body;
   4. under `request`, the body matches the schema and the message is
-     within our limit, else `400`. A repeat is checked too;
+     within our limit, else `400`. A repeat is checked too. A JSON string
+     with a lone surrogate (`"\ud800"`) cannot be represented, so a
+     `message` or an unknown field's name holding one is `400` here, though
+     its syntax passes check 2;
   5. the pending request, if there is one, is the answer.
 - **The subset rule** is `access::may_act_on`. A role's permission set is
   the actions in the group's effective permission map that list it. The

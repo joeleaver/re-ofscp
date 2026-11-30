@@ -320,10 +320,11 @@ fn a_join_body_may_hold_any_message_or_none() {
     }
 }
 
-/// A join `message` is a string, never `null` (§5.7): the spec's invalid
-/// sample and every other mistyped one fail both the schema and the type.
+/// A join body is an object and its `message` a string, never `null`
+/// (§5.7): the spec's invalid sample and every other mistyped one fail both
+/// the schema and the type.
 #[test]
-fn a_join_message_that_is_not_a_string_is_refused() {
+fn a_mistyped_join_body_is_refused() {
     let sample: Value =
         serde_json::from_str(&read("join-create-request.null-message.invalid.json")).unwrap();
     assert_eq!(sample, json!({ "message": null }));
@@ -335,6 +336,12 @@ fn a_join_message_that_is_not_a_string_is_refused() {
         json!({ "message": { "text": "hi" } }),
         json!(null),
         json!("hi"),
+        json!(true),
+        json!(1),
+        json!([]),
+        json!(["hi"]),
+        json!([null]),
+        json!([{ "message": "hi" }]),
     ] {
         assert!(
             !schema_errors("join-create-request.json", &bad).is_empty(),
@@ -343,6 +350,10 @@ fn a_join_message_that_is_not_a_string_is_refused() {
         assert!(
             serde_json::from_value::<JoinCreate>(bad.clone()).is_err(),
             "{bad} decodes"
+        );
+        assert!(
+            serde_json::from_str::<JoinCreate>(&bad.to_string()).is_err(),
+            "{bad} decodes from text"
         );
     }
 }

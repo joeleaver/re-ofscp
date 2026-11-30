@@ -11,6 +11,7 @@ use common::harness::{send, signed};
 use common::members::{group_with_policy, join_http, roster};
 use common::{assert_valid, schema, spec_json};
 use re_ofscp_server::groups::join_body::MAX_JOIN_MESSAGE;
+use re_ofscp_server::groups::member_routes::MEMBER_BODY_LIMIT;
 use serde_json::{Value, json};
 
 async fn group(env: &Env, owner: &Party, tier: &str, policy: &str) -> String {
@@ -199,5 +200,39 @@ async fn a_request_keeps_its_message_as_sent() {
         // And as stored.
         let (_, again) = join_http(&env, &who, &g, None).await;
         assert_eq!(again, r);
+    }
+}
+
+/// §2.5: the size limit comes before anything the join policy answers.
+#[tokio::test]
+async fn a_body_over_the_size_limit_is_413() {
+    assert_eq!(MEMBER_BODY_LIMIT, 16 * 1024);
+    let env = env_with_remotes(&[]).await;
+    let alice = local(&env, "alice").await;
+    let bob = local(&env, "bob").await;
+    // Exactly `len` bytes of JSON that matches the schema.
+    let sized = |len: usize| {
+        let body = format!(r#"{{"x": "{}"}}"#, "x".repeat(len - 9));
+        assert_eq!(body.len(), len);
+        body
+    };
+    let store = &env.state.groups.store;
+    for (policy, at_limit) in [
+        ("request", StatusCode::ACCEPTED),
+        ("invite", StatusCode::FORBIDDEN),
+    ] {
+        let g = group(&env, &alice, "public", policy).await;
+        for path in routes(&g) {
+            let (s, p) = post(&env, &bob, &path, &sized(MEMBER_BODY_LIMIT + 1)).await;
+            assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE, "{policy} {path}: {p}");
+            assert_eq!(p["errorCode"], json!("payload_too_large"), "{path}");
+            assert_valid(&schema("problem-details.json"), &p);
+        }
+        assert_eq!(store.request_count(&g, 10).await.unwrap(), 0, "{policy}");
+        // The limit itself is allowed.
+        for path in routes(&g) {
+            let (s, p) = post(&env, &bob, &path, &sized(MEMBER_BODY_LIMIT)).await;
+            assert_eq!(s, at_limit, "{policy} {path}: {p}");
+        }
     }
 }
