@@ -239,7 +239,7 @@ async fn a_caller_without_permission_is_refused_whatever_the_body() {
     let (s, _) = call(&env, Some(&alice), "PATCH", &nick, Some(json!({}))).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
 
-    // A join to an invite-only group is refused before its body is read.
+    // A join to an invite-only group ignores a JSON body (§5.7).
     let inv = id(&create_group(
         &env,
         &alice,
