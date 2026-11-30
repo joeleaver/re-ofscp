@@ -14,7 +14,7 @@ use common::push::{
     quick,
 };
 use common::remote_peer::RemotePeer;
-use common::ws::denying;
+use common::ws::{allowing_nobody, denying};
 use common::{assert_valid, schema};
 use p256::elliptic_curve::sec1::ToEncodedPoint as _;
 use re_ofscp_server::db::Ql;
@@ -60,7 +60,7 @@ async fn the_public_key_is_the_secrets_and_outlives_a_restart() {
         assert_eq!((s, &b), (StatusCode::OK, &want));
         assert_valid(&schema("push-public-key-response.json"), &b);
     }
-    let again = restarted_with(env, Some(VAPID_PRIVATE_KEY), None).await;
+    let again = restarted_with(env, Some(VAPID_PRIVATE_KEY), None, Vec::new()).await;
     assert_eq!(
         again.push.as_ref().unwrap().public_key(),
         want["publicKey"].as_str().unwrap()
@@ -264,6 +264,12 @@ async fn the_federation_policy_covers_endpoints() {
         let (s, b) = post(env, alice, SUBSCRIBE, browser.body()).await;
         assert_problem(s, StatusCode::FORBIDDEN, &b);
     }
+    // So is an address we would never connect to, though it is not allowed.
+    policy.install(allowing_nobody());
+    let body = Browser::new("10.0.0.1", "/a").body();
+    let (s, b) = post(env, alice, SUBSCRIBE, body).await;
+    assert_problem(s, StatusCode::BAD_REQUEST, &b);
+    policy.install(denying(&p.peer.authority()));
     // A bad body is `400` whatever the policy says.
     let mut body = browser.body();
     body["keys"]["auth"] = json!("AAAA");
@@ -314,14 +320,15 @@ async fn subscribing_is_rate_limited_per_user() {
 #[tokio::test]
 async fn a_changed_key_leaves_old_subscriptions_alone() {
     let peer = RemotePeer::start().await;
-    let client = peer.allowed_client();
-    let p = PushCast::through(peer, client, quick(), Limits::default()).await;
+    let hosts = peer.authorities();
+    let p = PushCast::through(peer, hosts, quick(), Limits::default()).await;
     let browser = p.browser(&p.cast.bob, "/sub/a").await;
     let env = &p.cast.env;
     let state = restarted_with(
         env,
         Some(OTHER_VAPID_KEY),
         Some(std::sync::Arc::new(p.peer.allowed_client())),
+        p.peer.authorities(),
     )
     .await;
     let push = state.push.as_ref().unwrap();

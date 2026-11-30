@@ -3,8 +3,9 @@
 //! - [`vapid`]: the provider's key, from the `VAPID_PRIVATE_KEY` secret.
 //!   Without it there is no [`Push`]: no routes, and nothing is queued.
 //! - [`routes`], [`request`], [`store`]: subscriptions.
-//! - [`queue`]: pushes waiting to be sent. Offering one never waits.
-//! - [`deliver`]: sending one to each of its user's subscriptions.
+//! - [`queue`], [`lane`]: pushes waiting to be sent. Offering one never
+//!   waits.
+//! - [`deliver`], [`known`]: sending one to each of its user's subscriptions.
 //! - [`encrypt`], [`preview`]: what is sent.
 //!
 //! A [`Job`] names a message and holds nothing of it. What a push says is
@@ -17,6 +18,8 @@
 
 pub mod deliver;
 pub mod encrypt;
+pub mod known;
+pub mod lane;
 pub mod preview;
 pub mod queue;
 pub mod request;
@@ -33,7 +36,9 @@ use ofscp_core::wire::PushPayload;
 use ofscp_core::{Actor, Authority};
 
 use self::encrypt::Recipient;
-use self::queue::{Hold, Limits, Queue, Run};
+use self::known::{Nobody, Rests};
+use self::lane::Lanes;
+use self::queue::{Hold, Limits, Run};
 use self::request::Endpoint;
 use self::store::{MAX_PER_USER, SubscriptionStore, class};
 use self::vapid::VapidKey;
@@ -44,7 +49,7 @@ use crate::outbound::{OutboundClient, OutboundError};
 use crate::ratelimit::{Limited, RateLimiter};
 use crate::signing::Clock;
 
-/// Pushes handled at once, each for a different user.
+/// Pushes handled at once, each for a different user of its lane.
 pub const DRAINERS: usize = 16;
 /// Requests to push services at once: a slot for every subscription of
 /// every push being handled, so none waits for one after its checks.
@@ -52,6 +57,8 @@ const MAX_IN_FLIGHT: usize = DRAINERS * MAX_PER_USER;
 /// Requests at once to one push service (registrable domain). Most browsers
 /// share a few services, so this is far above the federation's cap.
 const MAX_IN_FLIGHT_PER_SERVICE: usize = 64;
+/// Most time a request gets.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Most users whose rates are tracked.
 const RATE_KEYS: usize = 10_000;
@@ -91,7 +98,7 @@ pub struct Pace {
     pub retry_delay: Duration,
     /// No attempt starts that could not finish within this of the first.
     pub deadline: Duration,
-    /// Pushes a user gets at once, and per minute after that.
+    /// Pushes of one lane a user gets at once, and per minute after that.
     pub per_user: (u32, u32),
 }
 
@@ -120,6 +127,9 @@ pub struct Parts {
     pub accounts: AccountStore,
     /// The guarded client requests go through, with slots of their own.
     pub outbound: Arc<OutboundClient>,
+    /// Push services that may be on internal addresses. None but in tests:
+    /// users choose the endpoints.
+    pub allow_hosts: Vec<Authority>,
     /// The clock.
     pub clock: Arc<dyn Clock>,
     /// How pushes are paced.
@@ -134,7 +144,7 @@ fn unix_ms(t: time::OffsetDateTime) -> i64 {
 }
 
 /// Why a subscription was refused.
-#[derive(Debug, thiserror::Error)]
+#[derive(thiserror::Error)]
 pub enum SubscribeError {
     /// The federation policy denies the endpoint's host (`403`).
     #[error("this provider's policy denies the endpoint's host")]
@@ -153,6 +163,13 @@ pub enum SubscribeError {
     Db(#[from] DbError),
 }
 
+/// Its text: a database error's own could repeat stored values.
+impl std::fmt::Debug for SubscribeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
 /// Web Push.
 pub struct Push {
     vapid: Arc<VapidKey>,
@@ -166,8 +183,9 @@ pub struct Push {
     /// Attached once the feed is built (the feed offers pushes to this, so
     /// it is held weakly).
     source: OnceLock<Weak<dyn Source>>,
-    queue: Queue,
-    sends: RateLimiter,
+    lanes: Lanes,
+    nobody: Nobody,
+    rests: Rests,
     subscribes: RateLimiter,
 }
 
@@ -175,7 +193,7 @@ impl std::fmt::Debug for Push {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Push")
             .field("vapid", &self.vapid)
-            .field("queue", &self.queue)
+            .field("unfinished", &self.lanes.unfinished())
             .finish_non_exhaustive()
     }
 }
@@ -194,21 +212,23 @@ impl Push {
                     }
                 })
             });
-            let (burst, per_minute) = parts.pace.per_user;
             Self {
                 vapid: parts.vapid,
                 contact: parts.contact,
                 home: parts.home,
                 store: Arc::new(SubscriptionStore::new(parts.db)),
                 accounts: parts.accounts,
-                outbound: parts
-                    .outbound
-                    .with_slots(MAX_IN_FLIGHT, MAX_IN_FLIGHT_PER_SERVICE),
+                outbound: parts.outbound.for_user_hosts(
+                    &parts.allow_hosts,
+                    (MAX_IN_FLIGHT, MAX_IN_FLIGHT_PER_SERVICE),
+                    REQUEST_TIMEOUT,
+                ),
                 clock: parts.clock,
                 pace: parts.pace,
                 source: OnceLock::new(),
-                queue: Queue::new(run, parts.limits),
-                sends: RateLimiter::new(burst, per_minute, RATE_KEYS),
+                lanes: Lanes::new(&run, parts.limits, &parts.pace),
+                nobody: Nobody::default(),
+                rests: Rests::default(),
                 subscribes: RateLimiter::new(20, 20, RATE_KEYS),
             }
         })
@@ -230,22 +250,24 @@ impl Push {
     /// Push `job` to its user, later and if there is room for it. Never
     /// waits, and cannot fail.
     pub fn offer(&self, job: Job) {
-        self.queue.offer(job);
+        if !self.nobody.contains(&job.owner.to_string()) {
+            self.lanes.of(&job).queue.offer(job);
+        }
     }
 
-    /// The queue of pushes waiting to be sent.
-    pub fn queue(&self) -> &Queue {
-        &self.queue
+    /// Pushes queued or being sent.
+    pub fn unfinished(&self) -> usize {
+        self.lanes.unfinished()
     }
 
-    /// Start no push until the returned [`Hold`] is dropped (tests).
-    pub fn hold(&self) -> Hold {
-        self.queue.hold()
+    /// Start no push until the returned [`Hold`]s are dropped (tests).
+    pub fn hold(&self) -> [Hold; 2] {
+        self.lanes.hold()
     }
 
     /// Wait until every push offered so far has been sent or given up on.
     pub async fn flush(&self) {
-        self.queue.flush().await;
+        self.lanes.flush().await;
     }
 
     /// `POST /api/push/subscribe`, signed by `actor` with their device key
@@ -262,6 +284,9 @@ impl Push {
             return Err(SubscribeError::Refused);
         }
         self.outbound
+            .url(endpoint.authority(), endpoint.path())
+            .map_err(|_| SubscribeError::Refused)?;
+        self.outbound
             .target(endpoint.authority(), endpoint.path())
             .map_err(|e| match e {
                 OutboundError::Denied(_) => SubscribeError::Denied,
@@ -272,7 +297,7 @@ impl Push {
         self.subscribes
             .check(&actor.to_string(), now.unix_timestamp())
             .map_err(SubscribeError::Limited)?;
-        Ok(self
+        let id = self
             .store
             .subscribe(
                 (actor, key_id),
@@ -281,7 +306,10 @@ impl Push {
                 self.public_key(),
                 unix_ms(now),
             )
-            .await?)
+            .await;
+        // Also when it failed: the write may have happened all the same.
+        self.nobody.subscribed(&actor.to_string());
+        Ok(id?)
     }
 
     /// `POST /api/push/unsubscribe`: remove `actor`'s subscription of

@@ -1,4 +1,4 @@
-//! Pushes waiting to be sent (docs/decisions/0024, *The queue*).
+//! Pushes waiting to be sent (docs/decisions/0024, *Queueing*).
 //!
 //! [`Queue::offer`] never waits and never fails its caller: past a bound,
 //! pushes are dropped instead and counted. Each user's pushes wait in their
@@ -280,6 +280,11 @@ impl Queue {
         if let Some(dropped) = report {
             tracing::warn!(dropped, "push queue full; pushes are being dropped");
         }
+    }
+
+    /// Its bounds.
+    pub fn limits(&self) -> Limits {
+        self.shared.limits
     }
 
     /// Pushes queued or being sent.

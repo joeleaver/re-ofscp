@@ -67,8 +67,9 @@ impl Endpoint {
             path.push_str(q);
         }
         let endpoint = Self { authority, path };
-        // URL parsing percent-encodes, so it can outgrow what was sent.
-        if endpoint.url().len() > 2 * MAX_ENDPOINT {
+        // URL parsing percent-encodes, so it can outgrow what was sent. The
+        // same bound, so that what is stored can be read back.
+        if endpoint.url().len() > MAX_ENDPOINT {
             return Err(Invalid("endpoint is too long"));
         }
         Ok(endpoint)
@@ -146,6 +147,10 @@ mod tests {
         ] {
             assert_ne!(Endpoint::parse(other).unwrap().key(), one.key(), "{other}");
         }
+        // One that outgrows the bound once encoded is refused, not stored.
+        let grows = format!("https://push.example/{}", "\u{e9}".repeat(500));
+        assert!(grows.len() < MAX_ENDPOINT);
+        assert!(Endpoint::parse(&grows).is_err());
         // What is stored reads back as itself.
         assert_eq!(Endpoint::parse(&one.url()).unwrap(), one);
         // A numeric host is the address it denotes.

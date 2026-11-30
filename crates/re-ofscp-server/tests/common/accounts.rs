@@ -15,6 +15,7 @@ use re_ofscp_server::push::Pace;
 use re_ofscp_server::push::queue::Limits;
 use re_ofscp_server::signing::StaticKeys;
 use re_ofscp_server::{AppState, Config, router};
+use re_ofscp_types::Authority;
 use serde_json::{Value, json};
 
 use super::harness::{SIGNED_AT, SettableClock, send};
@@ -57,6 +58,8 @@ pub struct EnvOptions {
     pub outbound: Option<Arc<OutboundClient>>,
     /// The bounds of Web Push (`AppStateBuilder::push_bounds`).
     pub push_bounds: Option<(Pace, Limits)>,
+    /// `AppStateBuilder::push_allow_hosts`.
+    pub push_allow_hosts: Vec<Authority>,
 }
 
 /// `ADMIN_SETUP_TOKEN` in tests.
@@ -99,6 +102,7 @@ pub async fn env_with(opts: EnvOptions) -> Env {
     if let Some((pace, limits)) = opts.push_bounds {
         b = b.push_bounds(pace, limits);
     }
+    b = b.push_allow_hosts(opts.push_allow_hosts);
     if let Some(r) = opts.remote {
         b = b.remote_keys(Arc::new(r));
     }
@@ -129,20 +133,26 @@ pub async fn env_with(opts: EnvOptions) -> Env {
 /// A second provider process over `env`'s database (as after a restart),
 /// with its federation policy loaded from it.
 pub async fn restarted(env: &Env) -> AppState {
-    restarted_with(env, None, None).await
+    restarted_with(env, None, None, Vec::new()).await
 }
 
-/// [`restarted`] with these `VAPID_PRIVATE_KEY` and outbound client.
+/// [`restarted`] with these `VAPID_PRIVATE_KEY` and outbound client, which
+/// Web Push may reach `push_hosts` with.
 pub async fn restarted_with(
     env: &Env,
     vapid: Option<&'static str>,
     outbound: Option<Arc<OutboundClient>>,
+    push_hosts: Vec<Authority>,
 ) -> AppState {
     let mut b = AppState::builder(config(&env._server, None, true, vapid));
     if let Some(o) = outbound {
         b = b.outbound(o);
     }
-    let state = b.clock(env.clock.clone()).build().unwrap();
+    let state = b
+        .push_allow_hosts(push_hosts)
+        .clock(env.clock.clone())
+        .build()
+        .unwrap();
     state.load_federation().await.unwrap();
     state
 }

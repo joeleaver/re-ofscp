@@ -222,6 +222,12 @@ impl OutboundClient {
         // Before anything else: an operator-allowed internal peer is still
         // subject to the policy.
         self.permitted(authority)?;
+        self.url(authority, path)
+    }
+
+    /// The target's URL, if the address rule allows it: [`Self::target`]
+    /// without the policy.
+    pub fn url(&self, authority: &Authority, path: &str) -> Result<Url, OutboundError> {
         if !path.starts_with('/') {
             return Err(OutboundError::Refused(format!(
                 "path {path:?} is not absolute"

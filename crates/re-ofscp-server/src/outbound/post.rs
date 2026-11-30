@@ -2,11 +2,12 @@
 //! docs/decisions/0024), under every rule of the outbound client.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::http::{HeaderMap, StatusCode, header};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use super::{OutboundClient, OutboundError, PerTarget, Reservation, classify};
+use super::{OutboundClient, OutboundError, PerTarget, Reservation, classify, host_of};
 use re_ofscp_types::Authority;
 
 /// A reserved target that also holds one of the client's slots, so that
@@ -28,26 +29,38 @@ pub struct Posted {
 }
 
 impl OutboundClient {
-    /// A client with this one's rules, connections and federation policy
-    /// but its own slots, so that one kind of request cannot use up the
-    /// other's.
+    /// A client for hosts that users choose, with this one's rules,
+    /// connections and federation policy but
+    ///
+    /// - without its `allow_hosts`: the operator lets this provider reach
+    ///   those internal peers, not its users. `allow_hosts` replaces them.
+    /// - with its own slots, so that one kind of request cannot use up the
+    ///   other's, and a deadline of at most `timeout`.
     #[must_use]
-    pub fn with_slots(&self, in_flight: usize, per_target: usize) -> Self {
+    pub fn for_user_hosts(
+        &self,
+        allow_hosts: &[Authority],
+        (in_flight, per_target): (usize, usize),
+        timeout: Duration,
+    ) -> Self {
         Self {
             strict: self.strict.clone(),
             allowed: self.allowed.clone(),
-            allow_hosts: self.allow_hosts.clone(),
-            allow_host_names: self.allow_host_names.clone(),
+            allow_hosts: allow_hosts.iter().cloned().collect(),
+            allow_host_names: allow_hosts
+                .iter()
+                .map(|a| host_of(a.as_str()).to_owned())
+                .collect(),
             slots: Arc::new(Semaphore::new(in_flight.max(1))),
             per_target: Arc::new(PerTarget::new(per_target)),
             policy: self.policy.clone(),
-            timeout: self.timeout,
+            timeout: self.timeout.min(timeout),
             max_body: self.max_body,
         }
     }
 
     /// The whole-request deadline.
-    pub fn timeout(&self) -> std::time::Duration {
+    pub fn timeout(&self) -> Duration {
         self.timeout
     }
 

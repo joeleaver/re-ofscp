@@ -12,15 +12,16 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use hkdf::Hkdf;
 use p256::elliptic_curve::sec1::ToEncodedPoint as _;
 use p256::{PublicKey, SecretKey};
-use re_ofscp_server::outbound::OutboundClient;
 use re_ofscp_server::push::Pace;
 use re_ofscp_server::push::queue::Limits;
+use re_ofscp_types::Authority;
 use serde_json::{Value, json};
 use sha2::Sha256;
 
 use super::accounts::{EnvOptions, env_with};
-use super::groups::{Env, Party};
-use super::messages::call;
+use super::groups::{Env, Party, id};
+use super::harness::SIGNED_AT;
+use super::messages::{call, post, text};
 use super::notifications::Cast;
 use super::remote_peer::{Received, RemotePeer, Reply};
 use super::{assert_valid, schema};
@@ -161,20 +162,22 @@ impl PushCast {
 
     pub async fn with(pace: Pace, limits: Limits) -> Self {
         let peer = RemotePeer::start().await;
-        let client = peer.allowed_client();
-        Self::through(peer, client, pace, limits).await
+        let hosts = peer.authorities();
+        Self::through(peer, hosts, pace, limits).await
     }
 
-    /// The cast on a provider making its requests through `client`.
+    /// The cast on a provider whose Web Push may reach `hosts` though they
+    /// are internal (its other requests may reach the peer).
     pub async fn through(
         peer: RemotePeer,
-        client: OutboundClient,
+        hosts: Vec<Authority>,
         pace: Pace,
         limits: Limits,
     ) -> Self {
         let env = env_with(EnvOptions {
             vapid: Some(VAPID_PRIVATE_KEY),
-            outbound: Some(Arc::new(client)),
+            outbound: Some(Arc::new(peer.allowed_client())),
+            push_allow_hosts: hosts,
             push_bounds: Some((pace, limits)),
             ..Default::default()
         })
@@ -203,4 +206,42 @@ impl PushCast {
         b.subscribe(&self.cast.env, by).await;
         b
     }
+}
+
+/// Alice mentions bob, saying `words`; the message's id.
+pub async fn mention(p: &PushCast, words: &str) -> String {
+    let body = text(&format!("@bob@providera.com {words}"));
+    id(&post(&p.cast.env, &p.cast.alice, &p.cast.chan, body).await)
+}
+
+pub async fn until(what: &str, done: impl Fn() -> bool) {
+    for _ in 0..500 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("timed out: {what}");
+}
+
+pub async fn subscriptions(p: &PushCast) -> usize {
+    let q = re_ofscp_server::db::Ql::new("PushSubscription.limit(100)");
+    p.cast.env.state.db.fetch::<Value>(&q).await.unwrap().len()
+}
+
+pub async fn until_subscriptions(p: &PushCast, n: usize) {
+    for _ in 0..500 {
+        if subscriptions(p).await == n {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("timed out waiting for {n} subscriptions");
+}
+
+pub fn advance(p: &PushCast, secs: i64) {
+    p.cast
+        .env
+        .clock
+        .set(SIGNED_AT + time::Duration::seconds(secs));
 }

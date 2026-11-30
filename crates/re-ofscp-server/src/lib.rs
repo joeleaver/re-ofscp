@@ -152,6 +152,7 @@ pub struct AppStateBuilder {
     group_list_backlog: usize,
     push_pace: push::Pace,
     push_limits: push::queue::Limits,
+    push_allow_hosts: Vec<re_ofscp_types::Authority>,
 }
 
 impl AppStateBuilder {
@@ -258,6 +259,14 @@ impl AppStateBuilder {
     pub fn push_bounds(mut self, pace: push::Pace, limits: push::queue::Limits) -> Self {
         self.push_pace = pace;
         self.push_limits = limits;
+        self
+    }
+
+    /// Push services allowed on internal addresses (tests only: users
+    /// choose the endpoints, so `OUTBOUND_ALLOW_HOSTS` does not cover them).
+    #[must_use]
+    pub fn push_allow_hosts(mut self, hosts: Vec<re_ofscp_types::Authority>) -> Self {
+        self.push_allow_hosts = hosts;
         self
     }
 
@@ -374,6 +383,7 @@ impl AppStateBuilder {
                 clock: push_clock,
                 pace: self.push_pace,
                 limits: self.push_limits,
+                allow_hosts: self.push_allow_hosts,
             })
         });
         if let Some(push) = &push {
@@ -449,6 +459,7 @@ impl AppState {
             group_list_backlog: my_groups::events::PENDING_MAX,
             push_pace: push::Pace::default(),
             push_limits: push::queue::Limits::default(),
+            push_allow_hosts: Vec::new(),
         }
     }
 

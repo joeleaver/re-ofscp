@@ -2,11 +2,15 @@
 //!
 //! Before *every* attempt, everything the push depends on is read again
 //! ([`Source::payload`], the subscription's device key and its row): a retry seconds later
-//! is as careful as the first try. Nothing is awaited between those reads
-//! and the request but the request itself.
+//! is as careful as the first try. The reads get [`CHECKS`] between them,
+//! and nothing is awaited from the last of them to the request.
+
+use std::sync::OnceLock;
+use std::time::Duration;
 
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use futures_util::future::join_all;
+use ofscp_core::wire::PushPayload;
 use tokio::time::Instant;
 
 use super::request::Endpoint;
@@ -23,6 +27,10 @@ const TTL: &str = "86400";
 const COOLDOWN: i64 = 30;
 const COOLDOWN_MAX: i64 = 6 * 60 * 60;
 
+/// Most time an attempt's reads get. Past it nothing is sent: what they
+/// found is too old to go by.
+const CHECKS: Duration = Duration::from_secs(2);
+
 /// How an attempt ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Outcome {
@@ -32,6 +40,8 @@ enum Outcome {
     Gone,
     /// Not to be sent now, through no fault of the subscription.
     Skipped,
+    /// We had no slot for it: no fault of the subscription.
+    Busy,
     /// It failed, and may work if tried again soon.
     Failed { wait: Option<u64> },
     /// It failed, and trying again soon would not help.
@@ -42,6 +52,21 @@ impl Push {
     /// Send `job` to its user's subscriptions, at once and each in its own
     /// time, and wait for them all.
     pub(super) async fn deliver(&self, job: Job) {
+        let (user, start) = (job.owner.to_string(), Instant::now());
+        if !self.rests.resting(&user, start) {
+            self.send(&job, &user).await;
+            let now = Instant::now();
+            self.rests.ended(&user, now - start, now);
+        }
+    }
+
+    async fn send(&self, job: &Job, user: &str) {
+        let now = self.clock.now().unix_timestamp();
+        let sends = &self.lanes.of(job).sends;
+        if sends.peek(user, now).is_err() {
+            return;
+        }
+        let epoch = self.nobody.epoch();
         let subs = match self.store.of(&job.owner).await {
             Ok(subs) => subs,
             Err(e) => {
@@ -49,20 +74,28 @@ impl Push {
                 return;
             }
         };
-        let now = self.clock.now().unix_timestamp();
+        if subs.is_empty() {
+            self.nobody.none_at(user, epoch);
+        }
         let subs: Vec<_> = subs
             .iter()
             .filter(|s| s.vapid == self.public_key() && s.skip_until <= now)
             .collect();
-        if subs.is_empty() || self.sends.check(&job.owner.to_string(), now).is_err() {
-            return;
-        }
-        join_all(subs.into_iter().map(|s| self.send_to(&job, s))).await;
+        // The push's one token of the user's rate is taken when the first of
+        // its attempts is found to have something to send.
+        let paid = OnceLock::new();
+        let may_send = || *paid.get_or_init(|| sends.check(user, now).is_ok());
+        join_all(subs.into_iter().map(|s| self.send_to(job, s, &may_send))).await;
     }
 
     /// Send `job` to `sub`, trying again within the pace's bounds, and
     /// record what came of it.
-    async fn send_to(&self, job: &Job, sub: &StoredSubscription) {
+    async fn send_to(
+        &self,
+        job: &Job,
+        sub: &StoredSubscription,
+        may_send: &(dyn Fn() -> bool + Sync),
+    ) {
         let Some((endpoint, _)) = sub.target() else {
             tracing::error!(subscription = %sub.id, "a stored push subscription is malformed");
             return;
@@ -71,11 +104,14 @@ impl Push {
         let mut delay = self.pace.retry_delay;
         let mut attempt = 1;
         let outcome = loop {
-            let outcome = self.attempt(job, sub, &endpoint).await;
-            let in_time = start.elapsed() + delay + self.outbound.timeout() <= self.pace.deadline;
+            let outcome = self.attempt(job, sub, &endpoint, may_send).await;
+            // Waiting for a slot and the request each get the timeout.
+            let longest = self.outbound.timeout() * 2 + CHECKS;
+            let in_time = start.elapsed() + delay + longest <= self.pace.deadline;
             let again = match outcome {
                 // A service that says when to come back is not hurried.
                 Outcome::Failed { wait } => wait.is_none_or(|w| w <= delay.as_secs()),
+                Outcome::Busy => true,
                 _ => false,
             };
             if !again || !in_time || attempt >= self.pace.attempts {
@@ -87,7 +123,7 @@ impl Push {
         };
         let written = match outcome {
             Outcome::Sent if sub.failures > 0 => self.store.set_failures(sub, 0, 0).await,
-            Outcome::Sent | Outcome::Skipped => Ok(()),
+            Outcome::Sent | Outcome::Skipped | Outcome::Busy => Ok(()),
             Outcome::Gone => self.store.delete(sub).await,
             Outcome::Failed { wait } => self.failed(sub, wait).await,
             Outcome::Rejected => self.failed(sub, None).await,
@@ -118,7 +154,13 @@ impl Push {
     }
 
     /// One attempt. Nothing that could identify the endpoint is logged.
-    async fn attempt(&self, job: &Job, sub: &StoredSubscription, endpoint: &Endpoint) -> Outcome {
+    async fn attempt(
+        &self,
+        job: &Job,
+        sub: &StoredSubscription,
+        endpoint: &Endpoint,
+        may_send: &(dyn Fn() -> bool + Sync),
+    ) -> Outcome {
         // The slots first: whatever is waited for is waited for before the
         // checks, not after them.
         let ready = match self
@@ -129,31 +171,16 @@ impl Push {
             Ok(ready) => ready,
             Err(e) => return self.unsent(sub, &e),
         };
-        let Some(source) = self.source.get().and_then(std::sync::Weak::upgrade) else {
-            return Outcome::Skipped;
-        };
-        let Some(payload) = source.payload(job).await else {
-            return Outcome::Skipped;
-        };
-        match self
-            .accounts
-            .active_key(job.owner.handle(), &sub.key_id)
-            .await
-        {
-            Ok(Some(_)) => {}
-            Ok(None) => return Outcome::Gone,
+        let payload = match tokio::time::timeout(CHECKS, self.check(job, sub)).await {
+            Ok(Ok(payload)) => payload,
+            Ok(Err(outcome)) => return outcome,
             Err(_) => {
-                tracing::error!("reading a push subscription's device key failed");
+                tracing::warn!("checking a push took too long; it is not sent");
                 return Outcome::Skipped;
             }
-        }
-        match self.store.still(sub).await {
-            Ok(true) => {}
-            Ok(false) => return Outcome::Skipped,
-            Err(e) => {
-                tracing::error!(error = class(&e), "reading a push subscription failed");
-                return Outcome::Skipped;
-            }
+        };
+        if !may_send() {
+            return Outcome::Skipped;
         }
         // Nothing is awaited from here to the request.
         let Some((_, recipient)) = sub.target() else {
@@ -186,13 +213,43 @@ impl Push {
         }
     }
 
+    /// What `job`'s push to `sub` says, if everything allows it now.
+    async fn check(&self, job: &Job, sub: &StoredSubscription) -> Result<PushPayload, Outcome> {
+        let Some(source) = self.source.get().and_then(std::sync::Weak::upgrade) else {
+            return Err(Outcome::Skipped);
+        };
+        let Some(payload) = source.payload(job).await else {
+            return Err(Outcome::Skipped);
+        };
+        match self
+            .accounts
+            .active_key(job.owner.handle(), &sub.key_id)
+            .await
+        {
+            Ok(Some(_)) => {}
+            Ok(None) => return Err(Outcome::Gone),
+            Err(_) => {
+                tracing::error!("reading a push subscription's device key failed");
+                return Err(Outcome::Skipped);
+            }
+        }
+        match self.store.still(sub).await {
+            Ok(true) => Ok(payload),
+            Ok(false) => Err(Outcome::Skipped),
+            Err(e) => {
+                tracing::error!(error = class(&e), "reading a push subscription failed");
+                Err(Outcome::Skipped)
+            }
+        }
+    }
+
     /// What a request that got no answer means. Its error's text names the
     /// host, so only its kind is logged.
     fn unsent(&self, sub: &StoredSubscription, e: &OutboundError) -> Outcome {
         let (why, outcome) = match e {
             OutboundError::Denied(_) => ("denied by policy", Outcome::Skipped),
             OutboundError::PolicyUnknown => ("policy not loaded", Outcome::Skipped),
-            OutboundError::Busy(_) => ("too many in flight", Outcome::Failed { wait: None }),
+            OutboundError::Busy(_) => ("too many in flight", Outcome::Busy),
             OutboundError::Network(_) => ("network", Outcome::Failed { wait: None }),
             // Trying again would hold the slot as long again.
             OutboundError::Timeout => ("timeout", Outcome::Rejected),

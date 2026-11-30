@@ -50,7 +50,8 @@ DMs are not built, so nothing pushes them. A push's contents come from a
 | `POST /api/push/subscribe` | signed, local | `201` `{id}`, `400`, `403`, `429`, `503` |
 | `POST /api/push/unsubscribe` | signed, local | `204`, `400` |
 
-- A body is at most 8 KiB, an endpoint at most 2048 bytes.
+- A body is at most 8 KiB, an endpoint at most 2048 bytes, as sent and in
+  canonical form.
 - **Endpoint:** an `https` URL without credentials or a fragment, whose
   authority canonicalizes (§2.2; no IPv6 literals, as everywhere). It is
   stored and compared in canonical form, so every spelling of it is one
@@ -90,17 +91,31 @@ DMs are not built, so nothing pushes them. A push's contents come from a
   only a hint of it, so past a bound pushes are **dropped**: a user's oldest
   past 16 of theirs, the new one past 8192 in all. Drops are logged at each
   power of two.
-- At most 16 pushes are handled at once, one per user, users taking turns. So
-  a user whose push services stall holds one of the 16. Sixteen such users
-  can hold them all, each for at most a turn (below), after which a failing
-  subscription is skipped for a while.
+- **Two lanes** (`src/push/lane.rs`), each with its own queue, bounds and
+  rate: mentions and replies, and `message` entries. One message makes a
+  `message` entry for every `all`-mode member, so a busy channel may fill its
+  own lane but neither delays nor drops a mention, anyone's.
+- **A user known to have no subscription is not queued.** The first push to
+  one reads that there is none; this is remembered (at most 100,000 users,
+  then forgotten) until they subscribe. So an offline user who never
+  subscribed usually costs one read, not one per message.
+- At most 16 pushes are handled at once (12 and 4), one per user and lane,
+  users taking turns.
+- **A user whose push took more than a second rests** four times as long as
+  it took, and their pushes of either lane whose turn comes meanwhile are
+  dropped. It does not matter whether the push was accepted, and subscribing
+  again changes nothing. So a user with a stalling push service holds a
+  drainer of a lane for about a fifth of the time at most: many such
+  accounts together can still slow everyone's pushes (there is no open
+  registration). The price is that their other browsers miss pushes meanwhile.
 
 ### Delivery (`src/push/deliver.rs`)
 
 - A push goes to all its user's subscriptions at once: those under our
   current key and not being left alone (below).
-- **Rate:** 10 pushes at once per user and 20 a minute after that; the rest
-  are dropped (their entries stay in the feed).
+- **Rate:** 10 pushes at once per user and lane, and 20 a minute after that;
+  the rest are dropped (their entries stay in the feed). A push counts when a
+  check first finds it may be sent.
 - **Every attempt**, retries included, first takes its outbound slots, and
   then reads afresh, in this order: the message (it exists, is not deleted,
   is in that channel, and what it says now); that the user can read the
@@ -108,10 +123,14 @@ DMs are not built, so nothing pushes them. A push's contents come from a
   still allows the entry; that they have no live connection by now; that the
   device key the subscription was made with is not revoked; and that the
   subscription's row is the same one, still theirs. If any of it fails, or cannot be read, nothing is sent.
-  Between the last of these reads and the request nothing else is awaited.
+  These reads get 2 s between
+  them, past which nothing is sent; between the last and the request nothing
+  else is awaited.
 - **Outbound:** through the guarded client of 0006 (https only, every
-  resolved address public, no redirects, no proxy, 10 s per request, the
-  federation policy checked when reserving and again when sending). Only an
+  resolved address public, no redirects, no proxy, the federation policy
+  checked when reserving and again when sending), with 5 s per request.
+  `OUTBOUND_ALLOW_HOSTS` does not apply: it lets the provider reach an
+  internal peer, and here users choose the host and the path. Only an
   answer's head is read. Pushes have their own slots (128, and 64 per
   registrable domain), so they cannot starve key fetches, nor the reverse.
 - **Headers:** `TTL: 86400`; `Urgency: high`, or `normal` for a `message`
@@ -122,14 +141,16 @@ DMs are not built, so nothing pushes them. A push's contents come from a
   about its text.
 - **Answers:** `2xx` is success. `404` and `410` delete the subscription,
   unless it was subscribed again since it was read (`rev`). `429`, `5xx`,
-  network errors and a full per-service cap are tried again: three attempts,
+  network errors and having no free slot are tried again: three attempts,
   after 1 s and 3 s, none starting that could not end within 20 s of the
-  first, and none before a longer `Retry-After`. Anything else (including
+  first (slot, checks and request included), and none before a longer `Retry-After`. Anything else (including
   `401` and `403`, which can be our own fault, and timeouts, which would hold
   the slot as long again) is not retried and deletes nothing.
 - **A failing subscription is left alone** for 30 s, doubling with each
   failure in a row up to 6 h, and for its `Retry-After` within the same
   bound. A success, or subscribing again, ends that.
+  Having no slot or a failed check does not count as its failure; a network
+  error does, though it may be ours.
 
 ### What a push says (`src/push/preview.rs`, `src/notifications/push.rs`)
 
@@ -174,7 +195,7 @@ them from `Debug`.
   holds for a browser that is offline (up to 24 hours) is shown even if the
   message is deleted, the user loses access or the endpoint is rebound
   meanwhile. So is one whose request was under way at that moment (the checks
-  precede it, and connecting and TLS take time: at most the 10 s deadline).
+  precede it: they take at most 2 s, and the request 5 s).
   The spec has no revocation; the preview is what was readable when checked.
 - **Pushes may repeat:** an attempt whose answer is lost is tried again. The
   `tag` collapses them.

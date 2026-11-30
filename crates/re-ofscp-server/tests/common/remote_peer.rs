@@ -194,7 +194,12 @@ impl RemotePeer {
 
     /// A client that may reach this peer (by name and by address).
     pub fn allowed_client(&self) -> OutboundClient {
-        OutboundClient::new(&self.config(vec![self.authority(), self.ip_authority()])).unwrap()
+        OutboundClient::new(&self.config(self.authorities())).unwrap()
+    }
+
+    /// Both of its authorities.
+    pub fn authorities(&self) -> Vec<Authority> {
+        vec![self.authority(), self.ip_authority()]
     }
 
     /// A client trusting this peer's CA but applying the address rule.

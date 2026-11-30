@@ -151,7 +151,7 @@ async fn main() -> anyhow::Result<()> {
             .is_err()
     {
         tracing::warn!(
-            pushes = push.queue().unfinished(),
+            pushes = push.unfinished(),
             "shutting down with pushes not sent"
         );
     }

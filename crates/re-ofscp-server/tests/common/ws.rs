@@ -367,3 +367,11 @@ pub fn denying(provider: &Authority) -> Snapshot {
     });
     s
 }
+
+/// An allowlist policy that lists nobody.
+pub fn allowing_nobody() -> Snapshot {
+    Snapshot {
+        mode: FederationMode::Allowlist,
+        ..Snapshot::default()
+    }
+}
