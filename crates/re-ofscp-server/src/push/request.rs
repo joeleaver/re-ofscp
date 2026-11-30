@@ -2,8 +2,9 @@
 
 use std::fmt;
 
-use ofscp_core::wire::{PushKeys, PushSubscribeRequest, PushUnsubscribeRequest};
+use ofscp_core::wire::{PushKeys, PushUnsubscribeRequest};
 use re_ofscp_types::Authority;
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use url::{Host, Url};
 
@@ -103,11 +104,19 @@ impl Endpoint {
     }
 }
 
+/// [`PushSubscribeRequest`](ofscp_core::wire::PushSubscribeRequest), with
+/// `keys` too read only from an object.
+#[derive(Deserialize)]
+struct Subscribe {
+    endpoint: String,
+    keys: Object<PushKeys>,
+}
+
 /// Read a subscribe body: the endpoint and its keys.
 pub fn subscribe_body(body: &[u8]) -> Result<(Endpoint, Recipient), Invalid> {
-    let Object(PushSubscribeRequest {
+    let Object(Subscribe {
         endpoint,
-        keys: PushKeys { p256dh, auth },
+        keys: Object(PushKeys { p256dh, auth }),
     }) = serde_json::from_slice(body)
         .map_err(|_| Invalid("the body must be {endpoint, keys: {p256dh, auth}}"))?;
     let endpoint = Endpoint::parse(&endpoint)?;
@@ -204,6 +213,8 @@ mod tests {
         let read = |v: serde_json::Value| subscribe_body(v.to_string().as_bytes());
         assert!(read(serde_json::json!({ "endpoint": e, "keys": keys })).is_ok());
         assert!(read(serde_json::json!([e, keys])).is_err());
+        let array = serde_json::json!([keys["p256dh"], keys["auth"]]);
+        assert!(read(serde_json::json!({ "endpoint": e, "keys": array })).is_err());
         assert!(unsubscribe_body(br#"["https://push.example/a"]"#).is_err());
         // Unknown members are ignored.
         let body = br#"{"endpoint":"https://push.example/a","expirationTime":null}"#;

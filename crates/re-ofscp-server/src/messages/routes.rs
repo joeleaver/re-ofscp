@@ -29,6 +29,7 @@ use axum::routing::{get, put};
 use axum::{Json, Router};
 use ofscp_core::wire::{Message, MessagesPage, Paged, Reaction, ReactionPut};
 use serde_json::Value;
+use serde_json::value::RawValue;
 
 use super::Created;
 use super::ops::MessageError;
@@ -216,16 +217,27 @@ async fn reactions(
 
 /// The optional body of `PUT …/reactions/{key}` (§7.1): an absent
 /// (zero-length) body is not checked; any other must match
-/// `reaction-put-request.json`.
+/// `reaction-put-request.json`. Of members with the same name the last counts
+/// (decision 0020, *Optional request bodies*), which a derived decode refuses.
 fn reaction_put(body: &[u8]) -> Result<ReactionPut, Invalid> {
     let Some(body) = optional_body::present(body) else {
         return Ok(ReactionPut::default());
     };
-    // An object, as the schema says: serde would also read a struct from
-    // an array, field by field.
-    serde_json::from_slice::<Object<ReactionPut>>(body)
-        .map(|Object(put)| put)
-        .map_err(|e| Invalid(format!("invalid reaction body: {e}")))
+    let read = || {
+        let Object(members): Object<HashMap<String, Box<RawValue>>> = serde_json::from_slice(body)?;
+        // A `String`, so a present `null` is refused.
+        let field = |name| {
+            members
+                .get(name)
+                .map(|raw| serde_json::from_str::<String>(raw.get()))
+                .transpose()
+        };
+        Ok(ReactionPut {
+            unicode: field("unicode")?,
+            image: field("image")?,
+        })
+    };
+    read().map_err(|e: serde_json::Error| Invalid(format!("invalid reaction body: {e}")))
 }
 
 /// `PUT …/messages/{messageId}/reactions/{key}` (§7.1): `201` with a new
@@ -330,8 +342,24 @@ mod tests {
             b"{",
             b" ",
             b" \n",
+            br#"["x", null]"#,
+            b"{\"x\":\"\xff\"}",
+            b"{\"\xff\":1}",
+            br#"{"unicode":"x","unicode":null}"#,
+            br#"{"unicode":"\ud800"}"#,
+            br#"{"image":1e999}"#,
         ] {
             assert!(reaction_put(bad).is_err());
         }
+        // Valid JSON, even where nothing here could represent it.
+        for ok in [&br#"{"x":1e999}"#[..], br#"{"x":"\ud800"}"#] {
+            assert_eq!(reaction_put(ok).unwrap(), ReactionPut::default());
+        }
+        // The last member of a name counts, whatever the others hold.
+        let put =
+            reaction_put(br#"{"unicode":5,"image":"a","unicode":"x","image":"b","x":1,"x":2}"#)
+                .unwrap();
+        assert_eq!(put.unicode.as_deref(), Some("x"));
+        assert_eq!(put.image.as_deref(), Some("b"));
     }
 }

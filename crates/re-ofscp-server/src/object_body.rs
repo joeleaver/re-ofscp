@@ -1,36 +1,32 @@
-//! Request bodies that must be JSON objects, as every request schema says.
+//! JSON read from bytes that must be one JSON object, as every request
+//! schema says.
 
-use std::fmt;
-use std::marker::PhantomData;
-
-use serde::de::value::MapAccessDeserializer;
-use serde::de::{MapAccess, Visitor};
+use serde::de::{DeserializeOwned, Error};
 use serde::{Deserialize, Deserializer};
+use serde_json::value::RawValue;
 
-/// A `T` read from an object and nothing else: a derived struct would also
-/// read an array, field by field. Use it wherever a route decodes a struct
-/// straight from its body, as in `Json(Object(req)): Json<Object<T>>`.
+/// A `T` read from a JSON object and nothing else. Use it wherever a struct
+/// is decoded from bytes, as in `Json(Object(req)): Json<Object<T>>` or
+/// `from_slice::<Object<T>>`. It can only be read by a `serde_json` text
+/// deserializer (`from_slice`, `from_str`, axum's `Json`), not `from_value`.
+///
+/// It closes two gaps of decoding the struct directly: a derived struct also
+/// reads an array, field by field; and `from_slice` does not check that the
+/// members the struct ignores are UTF-8. [`RawValue`] checks the syntax and
+/// the encoding of the whole text first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Object<T>(pub T);
 
-impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+impl<'de, T: DeserializeOwned> Deserialize<'de> for Object<T> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        /// Accepts a map; the trait's defaults refuse everything else.
-        struct MapOnly<T>(PhantomData<T>);
-
-        impl<'de, T: Deserialize<'de>> Visitor<'de> for MapOnly<T> {
-            type Value = Object<T>;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a JSON object")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
-                T::deserialize(MapAccessDeserializer::new(map)).map(Object)
-            }
+        let text = Box::<RawValue>::deserialize(d)?;
+        // The raw text carries no surrounding white space.
+        if !text.get().starts_with('{') {
+            return Err(D::Error::custom("expected a JSON object"));
         }
-
-        d.deserialize_map(MapOnly(PhantomData))
+        serde_json::from_str(text.get())
+            .map(Self)
+            .map_err(D::Error::custom)
     }
 }
 
@@ -48,14 +44,34 @@ mod tests {
     #[test]
     fn only_an_object_is_read() {
         let read = |s: &str| serde_json::from_str::<Object<Body>>(s);
-        assert_eq!(
-            read(r#"{"a": 1, "x": 2}"#).unwrap().0,
-            Body { a: 1, b: None }
-        );
+        for ok in [r#"{"a": 1, "x": 2}"#, " \n{\"a\": 1} "] {
+            assert_eq!(read(ok).unwrap().0, Body { a: 1, b: None });
+        }
         // Serde alone would read this one.
         assert!(serde_json::from_str::<Body>(r#"[1, "x"]"#).is_ok());
-        for bad in [r#"[1, "x"]"#, "[1]", "[]", "null", "1", r#"{"a": null}"#] {
+        for bad in [
+            r#"[1, "x"]"#,
+            "[1]",
+            "[]",
+            "null",
+            "1",
+            r#"{"a": null}"#,
+            r#"{"a": 1} {}"#,
+        ] {
             assert!(read(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn ignored_members_must_be_utf8() {
+        let bad = b"{\"a\": 1, \"x\": \"\xff\"}";
+        // Serde alone would read it.
+        assert!(serde_json::from_slice::<Body>(bad).is_ok());
+        assert!(serde_json::from_slice::<Object<Body>>(bad).is_err());
+        // Whatever the grammar allows is still ignored.
+        for x in ["1e999", r#""\ud800""#] {
+            let ok = format!(r#"{{"a": 1, "x": {x}}}"#);
+            assert!(serde_json::from_slice::<Object<Body>>(ok.as_bytes()).is_ok());
         }
     }
 }

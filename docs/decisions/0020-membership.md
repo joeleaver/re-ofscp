@@ -175,6 +175,24 @@ Every body, optional or not, that decodes to a struct must be a JSON object:
 serde alone would read one from an array, field by field. The server reads
 such bodies as `object_body::Object` or checks the parsed value;
 `ofscp_core`'s `JoinCreate` and `InviteCreateRequest` refuse it themselves.
+Push subscribe's nested `keys` is read as an `Object` too. (Other nested
+objects, in a message's `content` or `reference`, are not yet.)
+
+The whole body must be JSON text, and so UTF-8, members the route ignores
+included. `serde_json::from_slice` does not check the encoding of what it
+skips, so `Object` reads the whole text as a `RawValue`, which does, before
+decoding it; `JoinBody` checks for itself, and a parse into `Value` builds
+every string. Remote key documents are read as an `Object` as well.
+
+Where a member is ignored, its value need only be grammatical: RFC 8259 allows
+`1e999` and an escaped lone surrogate (`"\ud800"`), so on a reaction `PUT` an
+unknown member holding one is ignored, not `400`. (A member *name* holding a
+lone surrogate is still `400`: it cannot be represented here.) The value of
+`unicode` or `image` must of course be a string that can be represented.
+
+A reaction `PUT` that repeats a member takes the last one, as it did before it
+was read as an `Object`: RFC 8259 leaves a repeat's meaning open, the spec and
+the schema do not forbid one, and WebSocket `reaction.add` takes the last too.
 
 ### Paging
 

@@ -94,7 +94,8 @@ fn object<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, Invalid> {
 #[derive(Deserialize)]
 struct MarkBody {
     /// When present, an array of strings; `null` is refused rather than
-    /// read as absent, which would mark everything (Q44, pending).
+    /// read as absent, which would mark everything (Q44,
+    /// lost-conn/ofscp#50, an open PR).
     #[serde(default)]
     ids: Vec<String>,
 }

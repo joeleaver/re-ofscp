@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 use super::invite_store::{InviteTerms, StoredInvite};
 use super::validate::Invalid;
 use crate::db::DbError;
+use crate::object_body::Object;
 use crate::optional_body;
 use crate::timefmt;
 
@@ -59,7 +60,9 @@ pub fn parse_create(body: &[u8]) -> Result<InviteCreateRequest, Invalid> {
     let Some(body) = optional_body::present(body) else {
         return Ok(InviteCreateRequest::default());
     };
-    serde_json::from_slice(body).map_err(|e| Invalid(format!("invalid request body: {e}")))
+    serde_json::from_slice::<Object<InviteCreateRequest>>(body)
+        .map(|Object(req)| req)
+        .map_err(|e| Invalid(format!("invalid request body: {e}")))
 }
 
 /// The terms of a create request that need no group to check: guests are
@@ -182,6 +185,7 @@ mod tests {
         assert_eq!(parse_create(b"").unwrap(), InviteCreateRequest::default());
         assert_eq!(parse_create(b"{}").unwrap(), InviteCreateRequest::default());
         assert!(parse_create(b" ").is_err());
+        assert!(parse_create(b"{\"x\": \"\xff\"}").is_err());
         assert!(parse_create(b" \n").is_err());
         assert_eq!(parse_create(b"{\"maxUses\": 2}").unwrap().max_uses, Some(2));
         assert!(parse_create(b"{\"maxUses\": \"two\"}").is_err());
