@@ -61,7 +61,8 @@ only place a tier is interpreted. Every surface calls it. The order:
    a user who is a contact; `nobody` no one.
 
 The lists hold actors, so they match only user viewers. A **provider
-signer** (§8.1) satisfies only `public`. Every comparison is on the full
+signature** is never a viewer: it is `401` on every route (0021). Every
+comparison is on the full
 canonical `(handle, domain)` actor.
 
 **A viewer the policy refuses gets `200` with emptiness, never `403`**:

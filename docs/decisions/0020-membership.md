@@ -264,6 +264,18 @@ to the member's own connections. Every membership
 change still announces `AccessChange::Member`, so leaving, kicks and
 demotions end subscriptions with `access_revoked`.
 
+**The group is read before the roles, for both kinds of event.** A kick,
+leave or demotion committed before the roles are read is then always seen.
+The other order would pair an old role with a newer policy or owner, and
+so admit someone who could not read the channel at any time (kicked, then
+the channel's `view` widened). The price is that a transfer committing,
+and deleting the new owner's row, between the two reads leaves the new
+owner in neither. So when a subscriber has no role, the group is read
+again. If its revision moved, the whole check runs again, subscribers and
+channels included, at most three times; the last check stands. A retry is
+the same check run later, so it admits no one a publish at that moment
+would not. `tests/ws_member_reads.rs` forces these interleavings.
+
 ## Consequences
 
 - A stray owner row can exist. Every membership read and count ignores

@@ -88,6 +88,19 @@ async fn group_with(env: &Env, owner: &Party, view: Option<&str>) -> (String, St
     (g, c)
 }
 
+/// `who` as the member list of `group`, read by `by`, shows them.
+async fn as_member(env: &Env, by: &Party, group: &str, who: &Party) -> Member {
+    let (s, page) = members(env, Some(by), group, "?limit=100").await;
+    assert_eq!(s, StatusCode::OK, "{page}");
+    page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["user"] == json!(who.actor))
+        .map(|m| serde_json::from_value(m.clone()).unwrap())
+        .unwrap()
+}
+
 #[tokio::test]
 async fn leaving_ends_the_members_subscriptions() {
     let bob = remote("bob", "providerb.example");
@@ -205,15 +218,7 @@ async fn an_event_published_before_the_follower_applies_a_revocation_is_not_leak
     let mut o = connect(&env, &alice).await;
     subscribed(&mut c, &ch).await;
     subscribed(&mut o, &ch).await;
-    let (s, page) = members(&env, Some(&alice), &g, "?limit=100").await;
-    assert_eq!(s, StatusCode::OK, "{page}");
-    let bob_member: Member = page["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|m| m["user"] == json!(bob.actor))
-        .map(|m| serde_json::from_value(m.clone()).unwrap())
-        .unwrap();
+    let bob_member = as_member(&env, &alice, &g, &bob).await;
 
     // Commit the removal through the store alone: no announcement, so the
     // follower never holds mia's subscription (as if it were paused). Her
@@ -237,6 +242,69 @@ async fn an_event_published_before_the_follower_applies_a_revocation_is_not_leak
     assert!(
         c.silent_for(QUIET).await,
         "nothing reaches the revoked subscriber"
+    );
+
+    // Mia may not list the members any more, which alone keeps that event
+    // from her. Nothing but the read check keeps a message from her.
+    let text: std::sync::Arc<str> = json!({"type": "message.created", "data": {"n": 1}})
+        .to_string()
+        .into();
+    env.state
+        .ws
+        .publish_to_readers(&env.state.groups, &g, &ch, "message.created", &text, None)
+        .await;
+    next_of(&mut o, "message.created").await;
+    assert!(
+        c.silent_for(QUIET).await,
+        "no message reaches the revoked subscriber"
+    );
+}
+
+#[tokio::test]
+async fn an_event_published_before_the_follower_applies_a_demotion_is_not_leaked() {
+    let env = env_with_remotes(&[]).await;
+    let alice = local(&env, "alice").await;
+    let mia = local(&env, "mia").await;
+    let bob = local(&env, "bob").await;
+    let (g, admins) = group_with(&env, &alice, Some("admin")).await;
+    let channel = json!({"type": "text", "tier": "group"});
+    let everyone = id(&create_channel(&env, &alice, &g, channel).await);
+    join(&env, &g, &mia, "admin").await;
+    join(&env, &g, &bob, "member").await;
+    let mut in_admins = connect(&env, &mia).await;
+    let mut in_everyone = connect(&env, &mia).await;
+    let mut o = connect(&env, &alice).await;
+    subscribed(&mut in_admins, &admins).await;
+    subscribed(&mut in_everyone, &everyone).await;
+    subscribed(&mut o, &admins).await;
+    let bob_member = as_member(&env, &alice, &g, &bob).await;
+
+    // Demoted out of the channel's `view` through the store alone, so the
+    // follower never holds the subscription. Mia is still a member, whom
+    // the members are listed to: only the read check leaves her out.
+    let now = SIGNED_AT.unix_timestamp();
+    env.state
+        .groups
+        .store
+        .set_role(&g, &mia.id(), "member", now)
+        .await
+        .unwrap()
+        .expect("mia stays a member");
+    let (s, _) = members(&env, Some(&mia), &g, "").await;
+    assert_eq!(s, StatusCode::OK, "she may still list the members");
+    env.state
+        .ws
+        .member_updated(&env.state.groups, &g, &bob_member)
+        .await;
+    // The owner gets that channel's copy, and mia that of the channel she
+    // still reads.
+    for c in [&mut o, &mut in_everyone] {
+        let e = next_of(c, "member.updated").await;
+        assert_eq!(e["data"]["member"]["user"], json!(bob.actor));
+    }
+    assert!(
+        in_admins.silent_for(QUIET).await,
+        "nothing of a channel she can no longer read"
     );
 }
 
