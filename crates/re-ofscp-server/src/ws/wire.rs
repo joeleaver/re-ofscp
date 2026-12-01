@@ -12,10 +12,13 @@
 //! and ignored, `data` is an object on every standard command, and the
 //! close codes other than 4001/4003 are the RFC 6455 ones.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
+
+use crate::json_text::{self, Refused};
 
 /// Close codes.
 pub mod close {
@@ -108,19 +111,41 @@ pub struct Malformed {
     pub why: &'static str,
 }
 
+fn usable_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= MAX_ID_LEN
+}
+
+/// The `id` of a frame that is not decoded, if it has a usable one.
+fn id_of(frame: &RawValue) -> Option<String> {
+    let members: HashMap<String, &RawValue> = serde_json::from_str(frame.get()).ok()?;
+    let id: String = serde_json::from_str(members.get("id")?.get()).ok()?;
+    usable_id(&id).then_some(id)
+}
+
 /// Parse a text frame as a command envelope. `id` (non-empty, at most
 /// [`MAX_ID_LEN`] bytes) and `type` are required. `ts` is optional on
 /// commands and its value, whatever it is, is ignored (§7.1, as
 /// lost-conn/ofscp#27 settled): it is never read. Whether `data` is an
 /// object is checked per command ([`Command::lacks_object_data`]), since
-/// unknown types may carry anything.
+/// unknown types may carry anything, within the bounds of [`json_text`].
 pub fn parse_command(text: &str) -> Result<Command, Malformed> {
     let malformed = |id: Option<String>, why| Malformed { id, why };
-    let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(text) else {
-        return Err(malformed(None, "frame is not a JSON object"));
+    const NOT_AN_OBJECT: &str = "frame is not a JSON object";
+    let Ok(raw) = serde_json::from_str::<&RawValue>(text) else {
+        return Err(malformed(None, NOT_AN_OBJECT));
+    };
+    if let Err(refused) = json_text::check(raw, json_text::MAX_DEPTH) {
+        let why = match refused {
+            Refused::TooDeep => "frame is nested too deeply",
+            Refused::ReservedName => "frame has a member with a reserved name",
+        };
+        return Err(malformed(id_of(raw), why));
+    }
+    let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(raw.get()) else {
+        return Err(malformed(None, NOT_AN_OBJECT));
     };
     let id = match obj.remove("id") {
-        Some(Value::String(id)) if !id.is_empty() && id.len() <= MAX_ID_LEN => Some(id),
+        Some(Value::String(id)) if usable_id(&id) => Some(id),
         _ => None,
     };
     let kind = match obj.remove("type") {

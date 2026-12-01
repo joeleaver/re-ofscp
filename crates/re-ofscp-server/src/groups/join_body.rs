@@ -29,8 +29,10 @@ impl<'a> JoinBody<'a> {
             return Ok(Self(None));
         };
         // Syntax alone: `IgnoredAny` builds nothing, so it refuses no JSON
-        // for its depth or its numbers. It does not check the encoding of
-        // the strings it skips, hence the UTF-8 check.
+        // for its depth or its numbers. The bounds on other bodies do not
+        // apply: no part of this one but a string is used (decision 0025).
+        // `IgnoredAny` does not check the encoding of the strings it skips,
+        // hence the UTF-8 check.
         let text = std::str::from_utf8(bytes).map_err(|_| not_json())?;
         serde_json::from_str::<IgnoredAny>(text).map_err(|_| not_json())?;
         Ok(Self(Some(text)))

@@ -38,6 +38,7 @@ use super::validate::Invalid;
 use crate::AppState;
 use crate::db::DbError;
 use crate::groups::Caller;
+use crate::json_text::Bounded;
 use crate::object_body::Object;
 use crate::optional_body;
 use crate::problem::Problem;
@@ -131,7 +132,7 @@ async fn create(
     State(state): State<AppState>,
     auth: Authenticated,
     Path((g, c)): Path<(String, String)>,
-    Json(body): Json<Value>,
+    Json(Bounded(body)): Json<Bounded<Value>>,
 ) -> Result<Response, Problem> {
     let actor = auth.actor();
     channel_ids(&g, &c)?;
@@ -171,7 +172,7 @@ async fn edit(
     State(state): State<AppState>,
     auth: Authenticated,
     Path((g, c, m)): Path<(String, String, String)>,
-    Json(body): Json<Value>,
+    Json(Bounded(body)): Json<Bounded<Value>>,
 ) -> Result<Json<Message>, Problem> {
     let actor = auth.actor();
     channel_ids(&g, &c)?;

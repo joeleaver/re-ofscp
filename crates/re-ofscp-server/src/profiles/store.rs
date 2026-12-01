@@ -14,6 +14,8 @@ use re_ofscp_types::wire::Timestamp;
 use serde::Deserialize;
 
 use crate::accounts::store::status;
+use crate::db::stored_json::list_column;
+use crate::db::unreadable;
 use crate::db::{Db, DbError, Ql};
 use crate::timefmt::unix;
 
@@ -71,11 +73,17 @@ fn non_empty(s: Option<String>) -> Option<String> {
     s.filter(|s| !s.is_empty())
 }
 
-fn metadata_from(json: Option<&str>) -> Result<Vec<MetadataObject>, DbError> {
-    match json {
-        None | Some("") => Ok(Vec::new()),
-        Some(text) => serde_json::from_str(text).map_err(|_| decode("metadata")),
+/// The metadata in the column `json` of `handle`'s `what`. Metadata that
+/// cannot be read reads as none, so that the rest can be read
+/// (docs/decisions/0025).
+fn metadata_from(json: &str, what: &'static str, handle: &str) -> Vec<MetadataObject> {
+    if json.is_empty() {
+        return Vec::new();
     }
+    list_column(json).unwrap_or_else(|| {
+        unreadable::log(what, handle);
+        Vec::new()
+    })
 }
 
 /// `metadata` as the JSON text stored for it.
@@ -97,7 +105,11 @@ impl ProfileRow {
             .as_deref()
             .unwrap_or(&self.created_at);
         Ok(Some(StoredProfile {
-            metadata: metadata_from(self.profile_metadata.as_deref())?,
+            metadata: metadata_from(
+                self.profile_metadata.as_deref().unwrap_or_default(),
+                "profile",
+                &self.handle,
+            ),
             updated_at: unix(updated).ok_or_else(|| decode("profile time"))?,
             handle: self.handle,
             display_name: self.display_name,
@@ -208,14 +220,14 @@ fn actors_json(actors: &[Actor]) -> String {
 }
 
 impl PrivacyRow {
-    fn into_privacy(self) -> Result<StoredPrivacy, DbError> {
+    fn into_privacy(self, handle: &str) -> Result<StoredPrivacy, DbError> {
         Ok(StoredPrivacy {
             presence: visibility(&self.presence_visibility)?,
             profile: visibility(&self.profile_visibility)?,
             membership: visibility(&self.membership_visibility)?,
             allow: actors_from(&self.allow_list)?,
             deny: actors_from(&self.deny_list)?,
-            metadata: metadata_from(Some(&self.metadata))?,
+            metadata: metadata_from(&self.metadata, "privacy", handle),
         })
     }
 }
@@ -243,12 +255,12 @@ struct PresenceRow {
 }
 
 impl PresenceRow {
-    fn into_presence(self) -> Result<StoredPresence, DbError> {
+    fn into_presence(self, handle: &str) -> Result<StoredPresence, DbError> {
         Ok(StoredPresence {
             availability: SetAvailability::parse(&self.availability)
                 .ok_or_else(|| decode("availability"))?,
             status: non_empty(Some(self.status)),
-            metadata: metadata_from(Some(&self.metadata))?,
+            metadata: metadata_from(&self.metadata, "presence", handle),
             last_seen: self.last_seen,
         })
     }
@@ -333,7 +345,7 @@ impl ProfileStore {
             .str(handle)
             .raw(")");
         match self.db.fetch::<PrivacyRow>(&q).await?.into_iter().next() {
-            Some(row) => row.data.into_privacy(),
+            Some(row) => row.data.into_privacy(handle),
             None => Ok(StoredPrivacy::default()),
         }
     }
@@ -387,7 +399,7 @@ impl ProfileStore {
         }
         let q = q.raw(" })");
         if let Some(row) = self.db.write_one_object_as::<PrivacyRow>(&q).await?.pop() {
-            return row.data.into_privacy().map(Some);
+            return row.data.into_privacy(handle).map(Some);
         }
         let new = changes.apply(seen.clone());
         let q = Ql::new("PrivacySettings.create({ handle: ")
@@ -409,7 +421,7 @@ impl ProfileStore {
             .raw(" })");
         match self.db.write_one_object_as::<PrivacyRow>(&q).await {
             Ok(mut rows) => match rows.pop() {
-                Some(row) => row.data.into_privacy().map(Some),
+                Some(row) => row.data.into_privacy(handle).map(Some),
                 None => Err(DbError::Decode("create returned nothing".to_owned())),
             },
             Err(DbError::Conflict(_)) => Ok(None),
@@ -421,7 +433,7 @@ impl ProfileStore {
     pub async fn presence(&self, handle: &str) -> Result<Option<StoredPresence>, DbError> {
         let q = Ql::new("Presence.filter(.handle == ").str(handle).raw(")");
         match self.db.fetch::<PresenceRow>(&q).await?.into_iter().next() {
-            Some(row) => row.data.into_presence().map(Some),
+            Some(row) => row.data.into_presence(handle).map(Some),
             None => Ok(None),
         }
     }
@@ -459,7 +471,7 @@ impl ProfileStore {
                 .into_iter()
                 .next()
             {
-                return row.data.into_presence();
+                return row.data.into_presence(handle);
             }
             let q = Ql::new("Presence.create({ handle: ")
                 .str(handle)
@@ -474,7 +486,7 @@ impl ProfileStore {
                 .raw(" })");
             match self.db.write_one_object_as::<PresenceRow>(&q).await {
                 Ok(mut rows) => match rows.pop() {
-                    Some(row) => return row.data.into_presence(),
+                    Some(row) => return row.data.into_presence(handle),
                     None => return Err(DbError::Decode("create returned nothing".to_owned())),
                 },
                 Err(DbError::Conflict(_)) => continue,

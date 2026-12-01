@@ -167,6 +167,22 @@ mod tests {
     }
 
     #[test]
+    fn a_keys_response_is_bounded() {
+        let with = |x: String| {
+            let doc = keys_doc("alice@remote.example", json!([entry("dk_1")]));
+            let doc = String::from_utf8(doc).unwrap();
+            let doc = doc.replacen('{', &format!(r#"{{"x":{x},"#), 1);
+            user_keys(doc.as_bytes(), &alice())
+        };
+        let nested = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
+        assert!(with(nested(63)).is_ok());
+        assert!(with(nested(64)).is_err());
+        let name = crate::json_text::RESERVED_NAMES[0];
+        assert!(with(format!(r#"{{"{name}":"1"}}"#)).is_err());
+        assert!(with(format!(r#"{{"k":"{name}"}}"#)).is_ok());
+    }
+
+    #[test]
     fn a_valid_keys_response_yields_its_keys_and_cache_until() {
         let (keys, until) = user_keys(
             &keys_doc("alice@remote.example", json!([entry("dk_1")])),

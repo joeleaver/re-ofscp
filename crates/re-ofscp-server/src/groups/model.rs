@@ -13,8 +13,10 @@ use re_ofscp_types::groups::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::access::{ChannelPolicy, GroupPolicy, effective_permissions};
+use super::access::{self, ChannelPolicy, GroupPolicy, actions, effective_permissions};
 use super::validate::{self, Invalid};
+use crate::db::stored_json::StoredList;
+use crate::db::unreadable;
 
 /// The tier of a group created without one (§5.5 RECOMMENDED).
 pub const DEFAULT_GROUP_TIER: Tier = Tier::Private;
@@ -39,7 +41,34 @@ pub struct GroupDoc {
     pub roles: Option<Vec<RoleDefinition>>,
     /// Metadata objects.
     #[serde(default)]
-    pub metadata: Vec<MetadataObject>,
+    pub metadata: StoredList<MetadataObject>,
+    /// Whether what is stored could not be read, and this stands in for it
+    /// (docs/decisions/0025).
+    #[serde(skip)]
+    pub unreadable: bool,
+}
+
+impl GroupDoc {
+    /// The document stored as `text` in group `id`. For one that cannot be
+    /// read, a document that grants `post`, `moderate` and `manage` to the
+    /// owner alone, as what it allowed others is not known. A channel's own
+    /// entries still apply, as they do in any group.
+    pub fn from_stored(id: &str, text: &str) -> Self {
+        let doc = serde_json::from_str(text).unwrap_or_else(|_| Self {
+            permissions: access::default_permissions()
+                .iter()
+                .map(|(action, _)| ((*action).to_owned(), Vec::new()))
+                .collect(),
+            unreadable: true,
+            ..Self::default()
+        });
+        if doc.unreadable {
+            unreadable::log("group", id);
+        } else if doc.metadata.is_unreadable() {
+            unreadable::log("group metadata", id);
+        }
+        doc
+    }
 }
 
 /// A group, as stored.
@@ -125,7 +154,7 @@ impl StoredGroup {
             roles: self.doc.roles.clone(),
             created_at: self.created_at.clone(),
             updated_at: self.updated_at.clone(),
-            metadata: self.doc.metadata.clone(),
+            metadata: self.doc.metadata.to_vec(),
             membership: None,
         }
     }
@@ -162,7 +191,8 @@ pub fn new_group(req: GroupCreateRequest) -> Result<GroupFields, Invalid> {
         description: req.description,
         permissions: req.permissions.unwrap_or_default(),
         roles: req.roles,
-        metadata: req.metadata.unwrap_or_default(),
+        metadata: req.metadata.unwrap_or_default().into(),
+        unreadable: false,
     };
     check_group_doc(&doc)?;
     Ok(GroupFields {
@@ -205,7 +235,7 @@ pub fn patch_group(
         next.doc.roles = Some(r.clone());
     }
     if let Some(m) = &patch.metadata {
-        next.doc.metadata = m.clone();
+        next.doc.metadata = m.clone().into();
     }
     check_group_doc(&next.doc)?;
     let unchanged = next.name == group.name
@@ -232,7 +262,30 @@ pub struct ChannelDoc {
     pub permissions: Option<PermissionMap>,
     /// Metadata objects.
     #[serde(default)]
-    pub metadata: Vec<MetadataObject>,
+    pub metadata: StoredList<MetadataObject>,
+    /// Whether what is stored could not be read, and this stands in for it
+    /// (docs/decisions/0025).
+    #[serde(skip)]
+    pub unreadable: bool,
+}
+
+impl ChannelDoc {
+    /// The document stored as `text` in channel `id`. For one that cannot be
+    /// read, a document under which only the owner may read the channel, as
+    /// what it allowed others is not known.
+    pub fn from_stored(id: &str, text: &str) -> Self {
+        let doc = serde_json::from_str(text).unwrap_or_else(|_| Self {
+            permissions: Some([(actions::VIEW.to_owned(), Vec::new())].into()),
+            unreadable: true,
+            ..Self::default()
+        });
+        if doc.unreadable {
+            unreadable::log("channel", id);
+        } else if doc.metadata.is_unreadable() {
+            unreadable::log("channel metadata", id);
+        }
+        doc
+    }
 }
 
 /// A channel, as stored.
@@ -278,7 +331,7 @@ impl StoredChannel {
             permissions: self.doc.permissions.clone(),
             created_at: self.created_at.clone(),
             updated_at: self.updated_at.clone(),
-            metadata: self.doc.metadata.clone(),
+            metadata: self.doc.metadata.to_vec(),
         }
     }
 }
@@ -315,7 +368,8 @@ pub fn new_channel(req: ChannelCreateRequest) -> Result<(ChannelType, ChannelFie
         topic: req.topic,
         tags: req.tags,
         permissions: req.permissions,
-        metadata: req.metadata.unwrap_or_default(),
+        metadata: req.metadata.unwrap_or_default().into(),
+        unreadable: false,
     };
     check_channel_doc(&doc)?;
     Ok((
@@ -356,7 +410,7 @@ pub fn patch_channel(
         next.doc.permissions = Some(p.clone());
     }
     if let Some(m) = &patch.metadata {
-        next.doc.metadata = m.clone();
+        next.doc.metadata = m.clone().into();
     }
     check_channel_doc(&next.doc)?;
     let unchanged = next.tier == channel.tier && next.doc == channel.doc;
