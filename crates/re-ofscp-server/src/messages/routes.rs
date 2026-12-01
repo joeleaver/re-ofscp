@@ -29,13 +29,18 @@ use axum::routing::{get, put};
 use axum::{Json, Router};
 use ofscp_core::wire::{Message, MessagesPage, Paged, Reaction, ReactionPut};
 use serde_json::Value;
+use serde_json::value::RawValue;
 
 use super::Created;
 use super::ops::MessageError;
 use super::reactions::Added;
+use super::validate::Invalid;
 use crate::AppState;
 use crate::db::DbError;
 use crate::groups::Caller;
+use crate::json_text::Bounded;
+use crate::object_body::Object;
+use crate::optional_body;
 use crate::problem::Problem;
 use crate::signing::Authenticated;
 
@@ -127,7 +132,7 @@ async fn create(
     State(state): State<AppState>,
     auth: Authenticated,
     Path((g, c)): Path<(String, String)>,
-    Json(body): Json<Value>,
+    Json(Bounded(body)): Json<Bounded<Value>>,
 ) -> Result<Response, Problem> {
     let actor = auth.actor();
     channel_ids(&g, &c)?;
@@ -167,7 +172,7 @@ async fn edit(
     State(state): State<AppState>,
     auth: Authenticated,
     Path((g, c, m)): Path<(String, String, String)>,
-    Json(body): Json<Value>,
+    Json(Bounded(body)): Json<Bounded<Value>>,
 ) -> Result<Json<Message>, Problem> {
     let actor = auth.actor();
     channel_ids(&g, &c)?;
@@ -211,22 +216,29 @@ async fn reactions(
     ))
 }
 
-/// The optional body of `PUT …/reactions/{key}` (§7.1): an absent or
-/// empty body is not checked; any other must match
-/// `reaction-put-request.json`.
-fn reaction_put(body: &[u8]) -> Result<ReactionPut, Problem> {
-    if body.iter().all(u8::is_ascii_whitespace) {
+/// The optional body of `PUT …/reactions/{key}` (§7.1): an absent
+/// (zero-length) body is not checked; any other must match
+/// `reaction-put-request.json`. Of members with the same name the last counts
+/// (decision 0020, *Optional request bodies*), which a derived decode refuses.
+fn reaction_put(body: &[u8]) -> Result<ReactionPut, Invalid> {
+    let Some(body) = optional_body::present(body) else {
         return Ok(ReactionPut::default());
-    }
-    let bad = |e: serde_json::Error| {
-        Problem::bad_request().with_detail(format!("invalid reaction body: {e}"))
     };
-    // An object, as the schema says: serde would also read a struct from
-    // an array, field by field.
-    match serde_json::from_slice::<Value>(body).map_err(bad)? {
-        v @ Value::Object(_) => serde_json::from_value(v).map_err(bad),
-        _ => Err(Problem::bad_request().with_detail("the reaction body must be a JSON object")),
-    }
+    let read = || {
+        let Object(members): Object<HashMap<String, Box<RawValue>>> = serde_json::from_slice(body)?;
+        // A `String`, so a present `null` is refused.
+        let field = |name| {
+            members
+                .get(name)
+                .map(|raw| serde_json::from_str::<String>(raw.get()))
+                .transpose()
+        };
+        Ok(ReactionPut {
+            unicode: field("unicode")?,
+            image: field("image")?,
+        })
+    };
+    read().map_err(|e: serde_json::Error| Invalid(format!("invalid reaction body: {e}")))
 }
 
 /// `PUT …/messages/{messageId}/reactions/{key}` (§7.1): `201` with a new
@@ -239,11 +251,19 @@ async fn add_reaction(
 ) -> Result<Response, Problem> {
     let actor = auth.actor();
     channel_ids(&g, &c)?;
-    let put = reaction_put(&body)?;
+    let put = reaction_put(&body);
     Ok(
         match state
             .messages
-            .add_reaction(actor, &g, &c, &m, &key, &put, None)
+            .add_reaction(
+                actor,
+                &g,
+                &c,
+                &m,
+                &key,
+                put.as_ref().map_err(Clone::clone),
+                None,
+            )
             .await?
         {
             Added::New(r) => (StatusCode::CREATED, Json(r.to_wire())).into_response(),
@@ -308,7 +328,6 @@ mod tests {
     #[test]
     fn a_reaction_body_may_be_absent_empty_or_valid_but_not_invalid() {
         assert_eq!(reaction_put(b"").unwrap(), ReactionPut::default());
-        assert_eq!(reaction_put(b" \n").unwrap(), ReactionPut::default());
         assert_eq!(reaction_put(b"{}").unwrap(), ReactionPut::default());
         assert_eq!(
             reaction_put(br#"{"unicode":"x"}"#)
@@ -317,8 +336,31 @@ mod tests {
                 .as_deref(),
             Some("x")
         );
-        for bad in [&b"null"[..], b"[]", br#"{"unicode":null}"#, b"{"] {
+        for bad in [
+            &b"null"[..],
+            b"[]",
+            br#"{"unicode":null}"#,
+            b"{",
+            b" ",
+            b" \n",
+            br#"["x", null]"#,
+            b"{\"x\":\"\xff\"}",
+            b"{\"\xff\":1}",
+            br#"{"unicode":"x","unicode":null}"#,
+            br#"{"unicode":"\ud800"}"#,
+            br#"{"image":1e999}"#,
+        ] {
             assert!(reaction_put(bad).is_err());
         }
+        // Valid JSON, even where nothing here could represent it.
+        for ok in [&br#"{"x":1e999}"#[..], br#"{"x":"\ud800"}"#] {
+            assert_eq!(reaction_put(ok).unwrap(), ReactionPut::default());
+        }
+        // The last member of a name counts, whatever the others hold.
+        let put =
+            reaction_put(br#"{"unicode":5,"image":"a","unicode":"x","image":"b","x":1,"x":2}"#)
+                .unwrap();
+        assert_eq!(put.unicode.as_deref(), Some("x"));
+        assert_eq!(put.image.as_deref(), Some("b"));
     }
 }

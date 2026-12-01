@@ -31,7 +31,11 @@ one, and how uses are counted. rhypedb has no multi-object transactions.
 
 The caller must hold `manage`; that is checked before the body is even
 parsed (0014), so a caller without it gets `403` whatever they send and
-learns nothing from how a body would be judged. Then:
+learns nothing from how a body would be judged. The body is
+required, though every field in it is optional: `{}` is enough, and a
+zero-length or non-JSON body is `400` (§5.6, lost-conn/ofscp#50). It must be an object, and a present field must hold a value
+(`null` is `400`), as
+`invite-create-request.json` says. Then:
 
 1. **Role.**
    - It defaults to `member`.

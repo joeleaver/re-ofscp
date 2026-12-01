@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 use super::invite_store::{InviteTerms, StoredInvite};
 use super::validate::Invalid;
 use crate::db::DbError;
+use crate::object_body::Object;
 use crate::timefmt;
 
 /// Prefix of every group invite token.
@@ -51,14 +52,14 @@ pub fn token_hash(token: &str) -> Option<String> {
 }
 
 /// The body of `POST /api/groups/{groupId}/invites`: every field is
-/// optional, and so is the body itself (empty or whitespace is `{}`).
+/// optional, but the body itself is required (`{}` is enough; a zero-length
+/// one is malformed; §5.6, lost-conn/ofscp#50).
 /// Parsed only once the caller is known to hold `manage`, so an
 /// unauthorised caller learns nothing from how a body is judged.
 pub fn parse_create(body: &[u8]) -> Result<InviteCreateRequest, Invalid> {
-    if body.iter().all(u8::is_ascii_whitespace) {
-        return Ok(InviteCreateRequest::default());
-    }
-    serde_json::from_slice(body).map_err(|e| Invalid(format!("invalid request body: {e}")))
+    serde_json::from_slice::<Object<InviteCreateRequest>>(body)
+        .map(|Object(req)| req)
+        .map_err(|e| Invalid(format!("invalid request body: {e}")))
 }
 
 /// The terms of a create request that need no group to check: guests are
@@ -177,15 +178,17 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_create_body_is_an_empty_request() {
-        assert_eq!(parse_create(b"").unwrap(), InviteCreateRequest::default());
-        assert_eq!(
-            parse_create(b" \n").unwrap(),
-            InviteCreateRequest::default()
-        );
+    fn a_create_body_is_required_and_may_be_an_empty_object() {
+        assert!(parse_create(b"").is_err());
+        assert_eq!(parse_create(b"{}").unwrap(), InviteCreateRequest::default());
+        assert!(parse_create(b" ").is_err());
+        assert!(parse_create(b"{\"x\": \"\xff\"}").is_err());
+        assert!(parse_create(b" \n").is_err());
         assert_eq!(parse_create(b"{\"maxUses\": 2}").unwrap().max_uses, Some(2));
         assert!(parse_create(b"{\"maxUses\": \"two\"}").is_err());
         assert!(parse_create(b"not json").is_err());
+        assert!(parse_create(br#"[null,"member",false,2,null]"#).is_err());
+        assert!(parse_create(br#"{"maxUses": null}"#).is_err());
     }
 
     #[test]

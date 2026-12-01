@@ -6,6 +6,7 @@ use re_ofscp_types::Authority;
 use re_ofscp_types::wire::GroupPointerRequest;
 
 use crate::groups::validate::MAX_IDENT_CHARS;
+use crate::optional_body;
 use ofscp_core::{LocalId, ObjectUri};
 
 /// A `{groupRef}` that names a group: `https://{authority}/api/groups/{id}`,
@@ -60,22 +61,22 @@ pub fn group_ref(raw: &str) -> Result<GroupRef, Invalid> {
     })
 }
 
-/// Read the optional body: empty, or `{ "role": "<role>" }`. A body that
+/// Read the optional body: zero-length, or `{ "role": "<role>" }`. A body that
 /// is not a JSON object, or a `role` that is not a string, is refused; so
 /// is a role no group could define (empty, longer than a role name may be,
 /// or holding whitespace or controls, as `groups::validate` rules for role
 /// names).
 pub fn role_hint(body: &[u8]) -> Result<Option<String>, Invalid> {
-    if body.iter().all(u8::is_ascii_whitespace) {
+    let Some(body) = optional_body::present(body) else {
         return Ok(None);
-    }
+    };
     let shape = |e: serde_json::Error| {
         Invalid(format!(
             "the body must be {{\"role\": \"<role>\"}} with a string role: {e}"
         ))
     };
     // An object only: serde would also read a struct from a JSON array.
-    let value: serde_json::Value = serde_json::from_slice(body).map_err(shape)?;
+    let value: serde_json::Value = crate::json_text::from_slice(body).map_err(shape)?;
     if !value.is_object() {
         return Err(Invalid("the body must be a JSON object".to_owned()));
     }
@@ -157,6 +158,8 @@ mod tests {
             b"null",
             b"[]",
             b"not json",
+            b" ",
+            b"\r\n",
         ] {
             assert!(role_hint(bad).is_err(), "{}", String::from_utf8_lossy(bad));
         }

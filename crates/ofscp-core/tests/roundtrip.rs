@@ -117,6 +117,8 @@ rest_samples! {
     "notification.sample.json" => Notification,
     "notifications-delivery.sample.json" => Delivery,
     "notifications-endpoints-response.sample.json" => EndpointsResponse,
+    "notifications-mark-request.empty.sample.json" => NotificationsMarkRequest,
+    "notifications-mark-request.sample.json" => NotificationsMarkRequest,
     "notifications-mark-response.sample.json" => NotificationsMarkResponse,
     "notifications-response.sample.json" => NotificationsResponse,
     "notifications-webhook-registration.sample.json" => EndpointRegistration,
@@ -145,7 +147,10 @@ const INVALID: &[&str] = &[
     "device-key-registration.spki.invalid.json",
     "dm-message-create-request.reference-not-reply.invalid.json",
     "join-create-request.null-message.invalid.json",
+    "notifications-mark-request.non-string-id.invalid.json",
+    "notifications-mark-request.null-ids.invalid.json",
     "presence-update-request.offline.invalid.json",
+    "push-payload.long-body.invalid.json",
     "reaction-put-request.http-image.invalid.json",
 ];
 
@@ -171,6 +176,14 @@ const SCHEMA_CHECKED: &[(&str, &str)] = &[
         "join-create-request.json",
     ),
     ("join-requests-page.sample.json", "join-requests-page.json"),
+    (
+        "notifications-mark-request.empty.sample.json",
+        "notifications-mark-request.json",
+    ),
+    (
+        "notifications-mark-request.sample.json",
+        "notifications-mark-request.json",
+    ),
     (
         "reaction-put-request.sample.json",
         "reaction-put-request.json",
@@ -220,6 +233,27 @@ fn an_http_reaction_image_is_refused_by_the_schema() {
     assert!(serde_json::from_str::<ReactionPut>(&text).is_ok());
     let instance: Value = serde_json::from_str(&text).unwrap();
     assert!(!schema_errors("reaction-put-request.json", &instance).is_empty());
+}
+
+/// The schema refuses a push preview over 120 code points (§10.3,
+/// lost-conn/ofscp#49), and for that alone. The type decodes it: the bound
+/// is the sender's to keep (the server's `push/preview.rs`).
+#[test]
+fn a_push_preview_over_120_characters_is_refused_by_the_schema() {
+    let text = read("push-payload.long-body.invalid.json");
+    let mut payload: PushPayload = serde_json::from_str(&text).unwrap();
+    for (c, n, ok) in [
+        ('x', 121, false),
+        ('x', 120, true),
+        ('\u{1f600}', 120, true),
+    ] {
+        payload.body = c.to_string().repeat(n);
+        let instance = serde_json::to_value(&payload).unwrap();
+        let errors = schema_errors("push-payload.json", &instance);
+        assert_eq!(errors.is_empty(), ok, "{n} of {c}: {errors:?}");
+    }
+    let sample: Value = serde_json::from_str(&text).unwrap();
+    assert!(!schema_errors("push-payload.json", &sample).is_empty());
 }
 
 /// The schema refuses a DM whose reference is not a reply (§7.4,
@@ -376,6 +410,76 @@ fn a_mistyped_join_body_is_refused() {
     }
 }
 
+/// §10.1: `ids` is optional and may be empty, an id may be any string, and
+/// unknown fields are ignored.
+#[test]
+fn a_mark_body_may_name_any_ids_or_none() {
+    let schema = "notifications-mark-request.json";
+    let empty: NotificationsMarkRequest =
+        serde_json::from_str(&read("notifications-mark-request.empty.sample.json")).unwrap();
+    assert_eq!(empty, NotificationsMarkRequest::default());
+    for (body, ids) in [
+        (json!({ "ids": [] }), Some(vec![])),
+        (
+            json!({ "ids": ["ntf_1", "not an id", ""] }),
+            Some(vec!["ntf_1", "not an id", ""]),
+        ),
+        (json!({ "com.example.x": [1] }), None),
+    ] {
+        assert!(schema_errors(schema, &body).is_empty(), "{body}");
+        let decoded: NotificationsMarkRequest = serde_json::from_value(body.clone()).unwrap();
+        let text: NotificationsMarkRequest = serde_json::from_str(&body.to_string()).unwrap();
+        assert_eq!(decoded, text);
+        let want = ids.map(|ids| ids.into_iter().map(str::to_owned).collect::<Vec<_>>());
+        assert_eq!(decoded.ids, want);
+        if decoded.ids.is_some() {
+            assert_eq!(serde_json::to_value(&decoded).unwrap(), body);
+        }
+    }
+}
+
+/// A mark body is an object and its `ids` an array of strings, never `null`
+/// (§10.1): the spec's invalid samples and every other mistyped one fail both
+/// the schema and the type.
+#[test]
+fn a_mistyped_mark_body_is_refused() {
+    let sample = |name: &str| serde_json::from_str::<Value>(&read(name)).unwrap();
+    let null_ids = sample("notifications-mark-request.null-ids.invalid.json");
+    assert_eq!(null_ids, json!({ "ids": null }));
+    let non_string = sample("notifications-mark-request.non-string-id.invalid.json");
+    assert_eq!(non_string, json!({ "ids": ["ntf_1", 1] }));
+    for bad in [
+        null_ids,
+        non_string,
+        json!({ "ids": "ntf_1" }),
+        json!({ "ids": {} }),
+        json!({ "ids": 1 }),
+        json!({ "ids": false }),
+        json!({ "ids": [null] }),
+        json!({ "ids": ["ntf_1", ["ntf_2"]] }),
+        json!(null),
+        json!("ntf_1"),
+        json!(1),
+        json!([]),
+        json!([["ntf_1"]]),
+        json!([null]),
+        json!([{ "ids": ["ntf_1"] }]),
+    ] {
+        assert!(
+            !schema_errors("notifications-mark-request.json", &bad).is_empty(),
+            "{bad} passes the schema, so this test no longer checks it"
+        );
+        assert!(
+            serde_json::from_value::<NotificationsMarkRequest>(bad.clone()).is_err(),
+            "{bad} decodes"
+        );
+        assert!(
+            serde_json::from_str::<NotificationsMarkRequest>(&bad.to_string()).is_err(),
+            "{bad} decodes from text"
+        );
+    }
+}
+
 #[test]
 fn setting_yourself_offline_is_refused() {
     let text = read("presence-update-request.offline.invalid.json");
@@ -419,4 +523,47 @@ fn every_rest_sample_is_covered() {
     assert!(missing.is_empty(), "samples without a type: {missing:?}");
     let gone: Vec<_> = covered.difference(&on_disk).collect();
     assert!(gone.is_empty(), "covered samples not in the spec: {gone:?}");
+}
+
+/// An invite create body is an object, and a present field holds a value of
+/// its type, never `null` (§5.6): the schema and the type agree.
+#[test]
+fn a_mistyped_invite_create_body_is_refused() {
+    let full = json!({
+        "channelId": "chn_1", "role": "member", "grantsGuest": false,
+        "maxUses": 2, "expiresAt": "2025-03-01T12:00:00Z"
+    });
+    let mut bad = vec![
+        json!(null),
+        json!("member"),
+        json!(1),
+        json!([]),
+        json!([null, "member", false, 2, null]),
+        json!(["chn_1", "member", false, 2, "2025-03-01T12:00:00Z"]),
+        json!([full]),
+    ];
+    for field in full.as_object().unwrap().keys() {
+        let mut body = full.clone();
+        body[field] = Value::Null;
+        bad.push(body);
+        bad.push(json!({ field: null }));
+    }
+    for bad in bad {
+        assert!(
+            !schema_errors("invite-create-request.json", &bad).is_empty(),
+            "{bad} passes the schema, so this test no longer checks it"
+        );
+        assert!(
+            serde_json::from_value::<InviteCreateRequest>(bad.clone()).is_err(),
+            "{bad} decodes"
+        );
+        assert!(
+            serde_json::from_str::<InviteCreateRequest>(&bad.to_string()).is_err(),
+            "{bad} decodes from text"
+        );
+    }
+    for good in [full, json!({}), json!({ "com.example.x": [1] })] {
+        assert!(schema_errors("invite-create-request.json", &good).is_empty());
+        assert!(serde_json::from_value::<InviteCreateRequest>(good).is_ok());
+    }
 }

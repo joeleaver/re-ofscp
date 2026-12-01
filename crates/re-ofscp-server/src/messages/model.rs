@@ -12,6 +12,8 @@ use ofscp_core::wire::{
 use ofscp_core::{Actor, LocalId};
 use serde::{Deserialize, Serialize};
 
+use crate::db::stored_json::StoredList;
+use crate::db::unreadable;
 use crate::timefmt;
 
 /// The body of a message, stored as JSON in `Message.doc`. A tombstone's
@@ -41,8 +43,29 @@ pub struct MessageDoc {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cover: Option<LocalId>,
     /// Metadata objects (§5.4).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub metadata: Vec<MetadataObject>,
+    #[serde(default, skip_serializing_if = "StoredList::is_absent")]
+    pub metadata: StoredList<MetadataObject>,
+    /// Whether what is stored could not be read, and this stands in for it:
+    /// the message keeps its place in every listing, with an empty body, and
+    /// cannot be edited (docs/decisions/0025).
+    #[serde(skip)]
+    pub unreadable: bool,
+}
+
+impl MessageDoc {
+    /// The document stored as `text` in message `id`.
+    pub fn from_stored(id: &str, text: &str) -> Self {
+        let doc = serde_json::from_str(text).unwrap_or_else(|_| Self {
+            unreadable: true,
+            ..Self::default()
+        });
+        if doc.unreadable {
+            unreadable::log("message", id);
+        } else if doc.metadata.is_unreadable() {
+            unreadable::log("message metadata", id);
+        }
+        doc
+    }
 }
 
 /// A message, as stored.
@@ -131,7 +154,7 @@ impl StoredMessage {
                 }),
                 _ => None,
             },
-            metadata: doc.metadata.clone(),
+            metadata: doc.metadata.to_vec(),
         }
     }
 }

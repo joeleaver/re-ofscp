@@ -84,9 +84,8 @@ surface:
 - **Order: capacity is checked just before verification.** §4.5 settles
   steps 1–7, and §4.5 *Restarts* puts the warm-up "after steps 1–5 and the
   federation deny check (§8 *Authorization*), at the start of step 6".
-  §4.5 requires `503` for a full store but does not say where in that order
-  the refusal goes. **Neither that position nor the choice between `503`
-  and `429` (below) is in the spec text yet.** Our conservative reading, for
+  §4.5 *Replay store capacity* (lost-conn/ofscp#49, merged as f8024c7) puts
+  the refusal by a full store, or by a quota, right after that. So, for
   signed HTTP requests:
   1. Steps 1–5, with step 4 only checking freshness and replay
      (`check_unseen`), and the digest at step 5.
@@ -101,16 +100,18 @@ surface:
      for a full pool, `429` for a quota.
 
   The WebSocket handshake follows the same order, without a digest step or
-  the warm-up. **Accepted by Joe as the OFSCP oracle's Q26.** The spec
-  PR is pending (no number yet), and the wording is final when it merges.
-  Two details of the answers are **not decided**: they are pending before
-  the spec owner as Q32 and Q38, and the next two points are our reading
-  meanwhile.
+  the warm-up. **That no longer matches the spec:** §4.5 *Replay store*
+  (lost-conn/ofscp#49) says a full store or a quota does not affect the
+  handshake (the provider skips the record), and that a recorded handshake
+  does not count toward a quota. It is still to be changed here.
+
+  The first two points below are §4.5's, and the third its rule for quotas:
   - **A full pool is `503`**, even for a signer who is also over a quota
-    (from §4.5, and §11's `service_unavailable` row). `429`, with
+    (§4.5 *Replay store capacity*). `429`, with
     `Retry-After`, is only for our own per-signer and per-remote-domain
     quotas, while the pool has room.
-  - **The re-check after verification can answer either**, by the same rule.
+  - **The re-check after verification can answer either**, by the same rule,
+    after the `401` for a nonce recorded meanwhile.
   - **Only recorded entries count**, and recording follows step 7, so
     forged requests cannot use up the share of the signer they claim.
   - *Cost:* an over-quota request's body is now read (at most 30 s and the

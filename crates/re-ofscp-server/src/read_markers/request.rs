@@ -31,7 +31,7 @@ fn invalid(s: &str) -> Invalid {
 /// with one to [`MAX_MARKERS_PER_REQUEST`] markers. Unknown fields are
 /// ignored (§2.3), so a client's extra `lastReadSeq` is harmless.
 pub fn update_body(body: &[u8]) -> Result<Vec<MarkerUpdate>, Invalid> {
-    let value: serde_json::Value = serde_json::from_slice(body)
+    let value: serde_json::Value = crate::json_text::from_slice(body)
         .map_err(|e| Invalid(format!("the body must be a JSON object: {e}")))?;
     let markers = value
         .as_object()

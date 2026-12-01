@@ -19,6 +19,7 @@ re-ofscp-types = { path = "crates/re-ofscp-types" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_path_to_error = "0.1"
 thiserror = "2"
 anyhow = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "time", "sync"] }

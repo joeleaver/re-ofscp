@@ -91,6 +91,7 @@ const REPLY_TYPE: &str = "you may not reply to messages of this type in this cha
 const NOT_AUTHOR: &str = "only the author may edit a message";
 const EDIT_CLOSED: &str = "the edit window of this message has closed";
 const EDITED_MEANWHILE: &str = "the message was edited meanwhile; fetch it and retry";
+const UNREADABLE: &str = "what is stored of the message cannot be read, so it cannot be edited";
 const MAY_NOT_DELETE: &str = "only the author or a moderator may delete a message";
 
 /// How a delete was answered.
@@ -437,6 +438,10 @@ impl Messages {
         body: Value,
         origin: Option<&Origin>,
     ) -> Result<StoredMessage, MessageError> {
+        // §7.1 *Edits and deletes of a tombstone*, step 1.
+        if !body.is_object() {
+            return Err(Invalid("the body must be a JSON object".to_owned()).into());
+        }
         let caller = Caller::Actor(actor.clone());
         self.readable(&caller, group_id, channel_id).await?;
         let _turn = self.locks.lock(channel_id).await;
@@ -450,6 +455,10 @@ impl Messages {
         }
         if message.edit_until.is_some_and(|until| self.now() >= until) {
             return Err(MessageError::Forbidden(EDIT_CLOSED));
+        }
+        // Built from the stored body, an edit would lose it (decision 0025).
+        if message.doc.unreadable {
+            return Err(MessageError::Conflict(UNREADABLE));
         }
         let edit: MessageUpdate = serde_json::from_value(body).map_err(bad)?;
         validate::edit_shape(&message.kind, &edit)?;

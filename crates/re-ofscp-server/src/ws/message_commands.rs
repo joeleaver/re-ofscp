@@ -243,7 +243,7 @@ impl Session {
                 r.channel_id.as_str(),
                 r.message_id.as_str(),
                 &r.key,
-                &put,
+                Ok(&put),
                 Some(origin),
             )
             .await

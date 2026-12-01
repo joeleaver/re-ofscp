@@ -120,8 +120,24 @@ async fn seen_and_read_are_idempotent_and_ignore_foreign_ids() {
     let carols = ids(&feed(env, &cast.carol, "").await);
     let at = timefmt::rfc3339(SIGNED_AT.unix_timestamp());
 
-    // Carol's id in bob's request is ignored.
-    let body = json!({"ids": [bobs[0], carols[1]]});
+    // §10.1: ids that are not the caller's are ignored, those that are not
+    // even local ids included. Naming only such ids marks nothing: it is not
+    // the empty list, which means every entry.
+    let too_long = "x".repeat(129);
+    let no_id = ["not an id", "", "ntf/../a", &too_long];
+    for which in ["seen", "read"] {
+        for ids in no_id.iter().map(|id| json!([id])).chain([json!(no_id)]) {
+            let out = mark(env, &cast.bob, which, Some(json!({"ids": ids}))).await;
+            assert_eq!(out, json!({"affected": 0, "counts": counts(3, 0, 0)}));
+        }
+    }
+    for n in feed(env, &cast.bob, "").await["items"].as_array().unwrap() {
+        assert!(n.get("seenAt").is_none() && n.get("readAt").is_none());
+    }
+
+    // Beside such an id, bob's own is marked. Carol's id in bob's request
+    // is ignored.
+    let body = json!({"ids": [bobs[0], carols[1], "not an id"]});
     let out = mark(env, &cast.bob, "seen", Some(body.clone())).await;
     assert_eq!(out, json!({"affected": 1, "counts": counts(2, 0, 0)}));
     let again = mark(env, &cast.bob, "seen", Some(body)).await;
@@ -150,12 +166,7 @@ async fn seen_and_read_are_idempotent_and_ignore_foreign_ids() {
     assert_eq!(feed(env, &cast.carol, "").await["counts"], counts(3, 0, 0));
 
     let too_many: Vec<String> = (0..501).map(|i| format!("ntf_{i}")).collect();
-    for body in [
-        json!({"ids": too_many}),
-        json!({"ids": ["not an id"]}),
-        json!({"ids": "ntf_1"}),
-        json!([]),
-    ] {
+    for body in [json!({"ids": too_many}), json!({"ids": "ntf_1"}), json!([])] {
         let path = format!("{FEED}/seen");
         let (s, b) = call(env, Some(&cast.bob), "POST", &path, Some(body)).await;
         assert_problem(s, &b, StatusCode::BAD_REQUEST, "bad_request");

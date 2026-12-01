@@ -9,7 +9,7 @@ use std::time::Duration;
 use axum::http::StatusCode;
 use common::groups::{Party, create_channel, id, local, remote};
 use common::harness::SIGNED_AT;
-use common::messages::{Chan, call, post, reply, text, text_with_id};
+use common::messages::{Chan, call, post, raw, reply, text, text_with_id};
 use common::notifications::{Cast, FEED, SETTINGS, all_entries, set};
 use common::ws::{Client, serve};
 use common::{assert_valid, schema};
@@ -57,6 +57,17 @@ async fn remote_and_unsigned_callers_are_refused() {
         assert_problem(s, &b, StatusCode::FORBIDDEN, "forbidden");
         let (s, b) = call(&cast.env, None, method, &path, body).await;
         assert_problem(s, &b, StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    // A remote actor's `403` comes before its body's `400` (§10.1,
+    // lost-conn/ofscp#50), which the same body gets a local actor.
+    for which in ["seen", "read"] {
+        let path = format!("{FEED}/{which}");
+        for body in [r#"{"ids":null}"#, r#"{"ids":[1]}"#, "[[]]", " "] {
+            let (s, b) = raw(&cast.env, Some(&mia), "POST", &path, body).await;
+            assert_problem(s, &b, StatusCode::FORBIDDEN, "forbidden");
+            let (s, b) = raw(&cast.env, Some(&cast.bob), "POST", &path, body).await;
+            assert_problem(s, &b, StatusCode::BAD_REQUEST, "bad_request");
+        }
     }
 }
 

@@ -402,8 +402,8 @@ impl ReplayStore {
     }
 
     /// Refuse if `u`'s pool is full (`503`), or its signer or remote group is
-    /// over its share (`429`). A full pool is answered first, by our reading
-    /// of §4.5 (docs/decisions/0001, "Order"). `Retry-After` is the latest of the
+    /// over its share (`429`). A full pool is answered first
+    /// (§4.5 *Replay store capacity*, lost-conn/ofscp#49). `Retry-After` is the latest of the
     /// earliest expiries among everything that refused, so retrying then can
     /// succeed.
     fn admit(&self, inner: &Inner, u: &NonceUse<'_>, now: i64) -> Result<(), ReplayError> {

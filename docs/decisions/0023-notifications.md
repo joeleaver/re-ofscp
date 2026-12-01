@@ -5,7 +5,8 @@
 - **Spec:** §10.1 *Notification feed & mentions*, §10.2 *Notification
   settings* (lost-conn/ofscp#13), §5.3 *Mentions*, §7.2 (paging, cursors),
   §11.3 (effective read access); schemas `notification.json`,
-  `notifications-response.json`, `notifications-mark-response.json`,
+  `notifications-response.json`, `notifications-mark-request.json`,
+  `notifications-mark-response.json`,
   `notification-setting.json`, `notification-settings-response.json`,
   `ws/notification-created.json`
 - **Security requirements:** 1 (local-account endpoints refuse remote
@@ -35,11 +36,16 @@ unsigned caller `401`.
   are the default) with §10.1's default 30 and maximum 100. An unknown
   `type` is ignored. The cursor is opaque (`n{position}`).
 - `counts` always carries `message` (the schema lets it be omitted).
-- `seen`/`read` take `{ids?}`; an empty body is `{}`. More than 500 ids
-  (the whole kept feed), an id that is no local id, or a body that is not a
-  JSON object is `400`. Ids that are not the caller's visible entries are
-  ignored. `read` also sets `seenAt` where it is unset, and keeps an earlier
-  one. `affected` is the number of rows a guarded update really changed, so
+- `seen`/`read` take `{ids?}`; a zero-length body is `{}` (0020, *Optional
+  request bodies*). More than 500 ids (the whole kept feed), or a
+  body that is not a JSON object, is `400`. `ids`, when present, is an array
+  of strings; `null`, a non-array or a non-string element is `400` (§10.1,
+  lost-conn/ofscp#50, merged as c9d75e6). Reading `null` as omitted would
+  mark everything. A remote actor's `403` comes before the body's `400` (the
+  same section). Ids that are not the caller's visible entries are ignored,
+  strings that are no local id included: a request naming only such ids marks
+  nothing, where an empty list marks everything. `read` also sets `seenAt`
+  where it is unset, and keeps an earlier one. `affected` is the number of rows a guarded update really changed, so
   a repeat is `0`.
 - Settings: `scopeType` must be `group` or `channel`, `scopeId` a local id
   and `mode` one of the three; anything else is `400`. The group or channel

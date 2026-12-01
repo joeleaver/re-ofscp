@@ -13,6 +13,7 @@ use serde::Deserialize;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
+use crate::object_body::Object;
 use crate::signing::canonical::decode_public_key;
 
 /// An actor's usable keys, by key id.
@@ -54,7 +55,7 @@ struct RawUserKeys {
 /// A valid keys response for `requested`: its keys, and until when (unix
 /// seconds) it says they may be cached.
 pub fn user_keys(body: &[u8], requested: &Actor) -> Result<(KeySet, i64), Invalid> {
-    let raw: RawUserKeys =
+    let Object(raw): Object<RawUserKeys> =
         serde_json::from_slice(body).map_err(|e| invalid(format!("keys response: {e}")))?;
     // Canonicalize, then compare to exactly what we asked for (spec §4.6,
     // lost-conn/ofscp#20): keys published for anyone else are never used.
@@ -166,6 +167,22 @@ mod tests {
     }
 
     #[test]
+    fn a_keys_response_is_bounded() {
+        let with = |x: String| {
+            let doc = keys_doc("alice@remote.example", json!([entry("dk_1")]));
+            let doc = String::from_utf8(doc).unwrap();
+            let doc = doc.replacen('{', &format!(r#"{{"x":{x},"#), 1);
+            user_keys(doc.as_bytes(), &alice())
+        };
+        let nested = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
+        assert!(with(nested(63)).is_ok());
+        assert!(with(nested(64)).is_err());
+        let name = crate::json_text::RESERVED_NAMES[0];
+        assert!(with(format!(r#"{{"{name}":"1"}}"#)).is_err());
+        assert!(with(format!(r#"{{"k":"{name}"}}"#)).is_ok());
+    }
+
+    #[test]
     fn a_valid_keys_response_yields_its_keys_and_cache_until() {
         let (keys, until) = user_keys(
             &keys_doc("alice@remote.example", json!([entry("dk_1")])),
@@ -222,6 +239,14 @@ mod tests {
             );
         }
         assert!(user_keys(b"not json", &alice()).is_err());
+        // Not UTF-8, though only in a member no one reads.
+        let doc = keys_doc("alice@remote.example", json!([entry("dk_1")]));
+        assert!(user_keys(&doc, &alice()).is_ok());
+        let with_x = [b"{\"x\":\"\xff\",", &doc[1..]].concat();
+        assert!(user_keys(&with_x, &alice()).is_err());
+        // Nor is an array an object, though serde would read this one.
+        let array = json!(["alice@remote.example", [], "2026-01-01T00:00:00Z"]).to_string();
+        assert!(user_keys(array.as_bytes(), &alice()).is_err());
         let no_until = json!({ "actor": "alice@remote.example", "keys": [] }).to_string();
         assert!(user_keys(no_until.as_bytes(), &alice()).is_err());
         let bad_until =

@@ -4,12 +4,15 @@
 use std::collections::HashMap;
 
 use ofscp_core::LocalId;
-use ofscp_core::wire::{NotificationMode, NotificationScope, NotificationSetting};
+use ofscp_core::wire::{
+    NotificationMode, NotificationScope, NotificationSetting, NotificationsMarkRequest,
+};
 use serde::Deserialize;
 
 use super::settings::{mode, scope};
 use super::store::kind;
 use crate::messages::pager;
+use crate::optional_body;
 
 /// `limit` when absent or unusable (§10.1).
 pub const DEFAULT_LIMIT: usize = 30;
@@ -83,32 +86,26 @@ pub fn list_query(q: &HashMap<String, String>) -> Result<ListQuery, Invalid> {
 /// a struct from an array.
 fn object<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, Invalid> {
     let schema = |e: serde_json::Error| invalid(format!("the body does not match the schema: {e}"));
-    let value: serde_json::Value = serde_json::from_slice(body).map_err(schema)?;
+    let value: serde_json::Value = crate::json_text::from_slice(body).map_err(schema)?;
     if !value.is_object() {
         return Err(invalid("the body must be a JSON object"));
     }
     serde_json::from_value(value).map_err(schema)
 }
 
-#[derive(Deserialize)]
-struct MarkBody {
-    #[serde(default)]
-    ids: Option<Vec<String>>,
-}
-
 /// Read a `seen` or `read` body: the ids named, empty for all of the
-/// caller's entries. An empty body is `{}`.
+/// caller's entries. A zero-length body is `{}`. An id may be any string
+/// (§10.1, lost-conn/ofscp#50): one that is not a local id cannot be the
+/// caller's, so it is ignored like any other that is not. It stays in the
+/// list, which would otherwise become empty and so mean everything.
 pub fn mark_body(body: &[u8]) -> Result<Vec<String>, Invalid> {
-    if body.iter().all(u8::is_ascii_whitespace) {
+    let Some(body) = optional_body::present(body) else {
         return Ok(Vec::new());
-    }
-    let parsed: MarkBody = object(body)?;
-    let ids = parsed.ids.unwrap_or_default();
+    };
+    let NotificationsMarkRequest { ids } = object(body)?;
+    let ids = ids.unwrap_or_default();
     if ids.len() > MAX_IDS {
         return Err(invalid(format!("ids is limited to {MAX_IDS} entries")));
-    }
-    if ids.iter().any(|id| LocalId::new(id).is_err()) {
-        return Err(invalid("every id must be a local id (§2.2)"));
     }
     Ok(ids)
 }
@@ -207,9 +204,28 @@ mod tests {
         assert!(mark_body(b"").unwrap().is_empty());
         assert!(mark_body(b"{}").unwrap().is_empty());
         assert_eq!(mark_body(br#"{"ids":["ntf_a"]}"#).unwrap(), ["ntf_a"]);
-        assert!(mark_body(br#"{"ids":["not an id"]}"#).is_err());
-        assert!(mark_body(br#"{"ids":"ntf_a"}"#).is_err());
-        assert!(mark_body(b"[]").is_err());
+        assert!(mark_body(br#"{"ids":[]}"#).unwrap().is_empty());
+        // Not local ids, but kept: dropping them would leave an empty list,
+        // which means every entry.
+        for id in ["not an id", "", "ntf/../a", &"x".repeat(129)] {
+            let body = serde_json::to_vec(&serde_json::json!({ "ids": [id] })).unwrap();
+            assert_eq!(mark_body(&body).unwrap(), [id]);
+        }
+        for bad in [
+            r#"{"ids":null}"#,
+            r#"{"ids":"ntf_a"}"#,
+            r#"{"ids":{}}"#,
+            r#"{"ids":1}"#,
+            r#"{"ids":false}"#,
+            r#"{"ids":[1]}"#,
+            r#"{"ids":[null]}"#,
+            r#"{"ids":["ntf_a",["ntf_b"]]}"#,
+        ] {
+            assert!(mark_body(bad.as_bytes()).is_err(), "{bad}");
+        }
+        for bad in [&b"[]"[..], b" ", b"\r\n", b"{"] {
+            assert!(mark_body(bad).is_err(), "{bad:?}");
+        }
         let many: Vec<String> = (0..=MAX_IDS).map(|i| format!("ntf_{i}")).collect();
         let body = serde_json::to_vec(&serde_json::json!({ "ids": many })).unwrap();
         assert!(mark_body(&body).is_err());

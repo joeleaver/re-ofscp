@@ -74,7 +74,10 @@ pub fn check_put(put: &ReactionPut) -> Result<(), Invalid> {
 }
 
 impl Messages {
-    /// `PUT …/reactions/{key}` and `reaction.add`.
+    /// `PUT …/reactions/{key}` and `reaction.add`, in §7.1's order of
+    /// checks. `put` is the body as read, or why it is malformed: that is
+    /// answered only at the last step, so it tells a caller refused by an
+    /// earlier one nothing.
     #[allow(clippy::too_many_arguments)]
     pub async fn add_reaction(
         &self,
@@ -83,20 +86,21 @@ impl Messages {
         channel_id: &str,
         message_id: &str,
         key: &str,
-        put: &ReactionPut,
+        put: Result<&ReactionPut, Invalid>,
         origin: Option<&Origin>,
     ) -> Result<Added, MessageError> {
         let caller = Caller::Actor(actor.clone());
         let (g, channel) = self.readable(&caller, group_id, channel_id).await?;
+        if !access::may_react(&g.standing, &g.group.policy(), &channel.policy()) {
+            return Err(MessageError::Forbidden(MAY_NOT_REACT));
+        }
         let message = self.existing(channel_id, message_id).await?;
         // A tombstone takes no new reactions (decision 0017).
         if message.is_deleted() {
             return Err(MessageError::NotFound(NO_MESSAGE));
         }
-        if !access::may_react(&g.standing, &g.group.policy(), &channel.policy()) {
-            return Err(MessageError::Forbidden(MAY_NOT_REACT));
-        }
         check_key(key)?;
+        let put = put?;
         check_put(put)?;
         if let Some(r) = self.store.reaction(&message.id, actor, key).await? {
             return Ok(Added::Existing(r));

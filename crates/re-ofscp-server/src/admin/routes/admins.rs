@@ -10,6 +10,7 @@ use super::{internal, manage_problem, manage_why};
 use crate::AppState;
 use crate::admin::Admin;
 use crate::admin::auth::AdminCtx;
+use crate::object_body::Object;
 use crate::problem::Problem;
 
 /// An admin as the API shows them (never a hash or secret).
@@ -43,7 +44,7 @@ pub async fn list_admins(
 pub async fn create_admin(
     State(state): State<AppState>,
     ctx: AdminCtx,
-    Json(req): Json<CreateAdmin>,
+    Json(Object(req)): Json<Object<CreateAdmin>>,
 ) -> Result<Response, Problem> {
     ctx.require(&state, AdminRole::Owner, "admin.create", &req.username)
         .await?;
@@ -78,7 +79,7 @@ pub async fn update_admin(
     State(state): State<AppState>,
     ctx: AdminCtx,
     Path(username): Path<String>,
-    Json(req): Json<UpdateAdmin>,
+    Json(Object(req)): Json<Object<UpdateAdmin>>,
 ) -> Result<Json<AdminView>, Problem> {
     ctx.require(&state, AdminRole::Owner, "admin.update", &username)
         .await?;
