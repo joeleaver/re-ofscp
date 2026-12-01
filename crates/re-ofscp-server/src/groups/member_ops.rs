@@ -372,7 +372,7 @@ impl Groups {
                 .map_err(Unjoined::Unknown)?;
             return Err(match taken {
                 TakenBack::Ended => Unjoined::Out(e),
-                TakenBack::Absent | TakenBack::Lost => Unjoined::Unknown(e),
+                TakenBack::Absent | TakenBack::Lost | TakenBack::Regraded => Unjoined::Unknown(e),
             });
         }
         // A member has nothing left to ask for. They are one even if this

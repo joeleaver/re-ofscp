@@ -419,7 +419,17 @@ them deletes it, and handing the group on writes them another. So:
   was not a member at that instant. If the revision moved, it looks again,
   as for a held row. What happens after that instant is not covered: a
   kick or leave may be answered just after a join by the same actor.
-- A kick judges the target's role once, before the removal.
+- A kick ends only a row of the role it was judged against: the role is
+  part of the filter of the write that takes the row, so neither a role
+  change nor a row written meanwhile (a join's, or the one handing the
+  group back leaves) is ended on a judgement of another. If the target's
+  active row has another role, the kick judges everything again (group,
+  standing, owner, row, subset rule), at most `UPDATE_ATTEMPTS` (5) times,
+  then `409`. A pending row of another role is neither ended nor proof of
+  absence; like a held one it is waited for, and judged if it becomes
+  active. Not covered: the caller's own role and the group's policy are
+  checked before the write, so a kicker demoted, or a role redefined, after
+  the last judgement still completes that kick.
 - A row a concurrent removal holds is waited for (300 ms in all, then
   `409`), because that removal may put it back.
 - A join taken back that finds its row gone does not know either, so a

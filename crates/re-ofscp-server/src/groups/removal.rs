@@ -44,6 +44,12 @@
 //! owned nothing at the look and had no row: not a member at that instant.
 //! Otherwise it looks again, and ends what it then finds.
 //!
+//! A kick was judged against the role of the row it saw, so it retires only
+//! a row of that role, and the filter of that write says so: not a row
+//! whose role was changed, nor one of another role written since. The kick
+//! then judges again ([`Groups::kick`]). Whatever row the person has, of
+//! any role, still counts in the look above.
+//!
 //! # What this assumes
 //!
 //! By itself a removal ends only the row it retired, and one that fenced
@@ -58,11 +64,14 @@ use re_ofscp_types::Actor;
 
 use super::Groups;
 use super::claims;
+use super::join_store::Which;
 use super::members::StoredMember;
 use super::ops::{GroupError, UPDATE_ATTEMPTS, lost_claim};
 use super::store::status;
 
 const TRANSFERRED_FIRST: &str = "an ownership transfer to this member completed first";
+
+pub(super) const KEPT_CHANGING: &str = "the membership kept changing; retry";
 
 const REPLACED: &str = "the membership was replaced meanwhile; retry";
 
@@ -88,6 +97,9 @@ pub(super) enum TakenBack {
     /// The row, but it was gone by the time no transfer could delete it:
     /// what followed may be as for [`Self::Absent`].
     Lost,
+    /// An active row of another role than the one to end
+    /// ([`Which::Role`]), which it left alone.
+    Regraded,
 }
 
 impl Groups {
@@ -99,21 +111,54 @@ impl Groups {
     /// found absent; that no transfer under way follows it is assumed (the
     /// module docs). Announces the change.
     pub async fn remove_member(&self, group_id: &str, actor: &Actor) -> Result<(), GroupError> {
-        let removed = self.retire_and_remove(group_id, actor).await;
+        if self.remove(group_id, actor, Which::Any).await? {
+            Ok(())
+        } else {
+            Err(GroupError::Conflict(KEPT_CHANGING))
+        }
+    }
+
+    /// [`Self::remove_member`] for a remover whose rank was judged against
+    /// `role`: `false`, and nothing ended, if the member's active row has
+    /// another by now.
+    pub(super) async fn remove_judged(
+        &self,
+        group_id: &str,
+        actor: &Actor,
+        role: &str,
+    ) -> Result<bool, GroupError> {
+        self.remove(group_id, actor, Which::Role(role)).await
+    }
+
+    /// End the membership meant by `which`, and announce the change: `false`
+    /// if the actor's is another ([`TakenBack::Regraded`]).
+    async fn remove(
+        &self,
+        group_id: &str,
+        actor: &Actor,
+        which: Which<'_>,
+    ) -> Result<bool, GroupError> {
+        let removed = self.retire_and_remove(group_id, actor, which).await;
         // Once, whatever happened: even a failed write may have committed,
         // and a spurious announcement costs only a re-check.
         self.member_changed(group_id, actor);
         removed
     }
 
-    /// [`Self::remove_member`], unannounced.
-    async fn retire_and_remove(&self, group_id: &str, actor: &Actor) -> Result<(), GroupError> {
-        match self.retire(group_id, actor, None).await? {
-            TakenBack::Ended | TakenBack::Absent => Ok(()),
+    /// [`Self::remove`], unannounced.
+    async fn retire_and_remove(
+        &self,
+        group_id: &str,
+        actor: &Actor,
+        which: Which<'_>,
+    ) -> Result<bool, GroupError> {
+        match self.retire(group_id, actor, which).await? {
+            TakenBack::Ended | TakenBack::Absent => Ok(true),
+            TakenBack::Regraded => Ok(false),
             TakenBack::Lost => match self.store.group(group_id).await? {
                 Some(_) => Err(GroupError::Conflict(REPLACED)),
                 // Gone, and every membership with it.
-                None => Ok(()),
+                None => Ok(true),
             },
         }
     }
@@ -129,12 +174,12 @@ impl Groups {
         actor: &Actor,
         join_id: &str,
     ) -> Result<TakenBack, GroupError> {
-        let taken = self.retire(group_id, actor, Some(join_id)).await;
+        let taken = self.retire(group_id, actor, Which::Join(join_id)).await;
         self.member_changed(group_id, actor);
         taken
     }
 
-    /// Steps 1 to 3 for `actor`'s row, given a `join` only the one it wrote.
+    /// Steps 1 to 3 for `actor`'s row, if it is the one meant by `which`.
     /// An activation may land between the two guarded writes, so it looks
     /// again until neither found the row and it is gone (the module docs
     /// say how that is known), pausing in between.
@@ -142,14 +187,14 @@ impl Groups {
         &self,
         group_id: &str,
         actor: &Actor,
-        join: Option<&str>,
+        which: Which<'_>,
     ) -> Result<TakenBack, GroupError> {
         for attempt in 1..=RETIRE_ATTEMPTS {
             let retired_at = self.now();
             for from in [status::ACTIVE, status::PENDING] {
                 if let Some(retired) = self
                     .store
-                    .retire_row(from, group_id, actor, join, retired_at)
+                    .retire_row(from, group_id, actor, which, retired_at)
                     .await?
                 {
                     return self
@@ -157,8 +202,22 @@ impl Groups {
                         .await;
                 }
             }
+            let look = match which {
+                Which::Role(role) => {
+                    let row = self.store.member(group_id, actor).await?;
+                    if row.is_some_and(|m| m.role != role) {
+                        // Not a membership to judge if they own the group.
+                        self.owned_by_another(group_id, actor).await?;
+                        return Ok(TakenBack::Regraded);
+                    }
+                    // With no row of that role they may yet have another
+                    // (pending, or held by another removal).
+                    Which::Any
+                }
+                Which::Any | Which::Join(_) => which,
+            };
             let before = self.store.group(group_id).await?;
-            if !self.store.row_remains(group_id, actor, join).await? {
+            if !self.store.row_remains(group_id, actor, look).await? {
                 match (before, self.store.group(group_id).await?) {
                     // Gone, and every membership with it.
                     (_, None) => return Ok(TakenBack::Absent),
@@ -177,7 +236,7 @@ impl Groups {
                 tokio::time::sleep(RETIRE_BACKOFF * attempt).await;
             }
         }
-        Err(GroupError::Conflict("the membership kept changing; retry"))
+        Err(GroupError::Conflict(KEPT_CHANGING))
     }
 
     /// Steps 2 and 3, for a row `retired` at `retired_at`, until then in
