@@ -15,7 +15,7 @@ use crate::db::{DbError, Ql};
 
 /// A membership row as rhypedb returns it.
 #[derive(Deserialize)]
-struct MemberRow {
+pub(super) struct MemberRow {
     group_id: String,
     actor: String,
     role: String,
@@ -73,7 +73,9 @@ fn decode_all(rows: Vec<rhypedb_client::Row<MemberRow>>) -> Result<Vec<StoredMem
 }
 
 /// The first row a write returned, decoded.
-fn written(rows: Vec<rhypedb_client::Row<MemberRow>>) -> Result<Option<StoredMember>, DbError> {
+pub(super) fn written(
+    rows: Vec<rhypedb_client::Row<MemberRow>>,
+) -> Result<Option<StoredMember>, DbError> {
     rows.into_iter().next().map(|r| r.data.decode()).transpose()
 }
 
@@ -200,6 +202,21 @@ impl GroupStore {
         display_name: Option<&str>,
         now: i64,
     ) -> Result<bool, DbError> {
+        self.write_pending(group_id, actor, role, display_name, now, None)
+            .await
+    }
+
+    /// [`Self::add_member`], as the row of join `join_id` if there is one
+    /// (`join_store.rs`).
+    pub(super) async fn write_pending(
+        &self,
+        group_id: &str,
+        actor: &Actor,
+        role: &str,
+        display_name: Option<&str>,
+        now: i64,
+        join_id: Option<&str>,
+    ) -> Result<bool, DbError> {
         let mut q = Ql::new("Membership.create({ key: ")
             .str(&member_key(group_id, actor))
             .raw(", group_id: ")
@@ -216,6 +233,9 @@ impl GroupStore {
             .unix_seconds(now);
         if let Some(name) = display_name {
             q = q.raw(", display_name_override: ").str(name);
+        }
+        if let Some(join) = join_id {
+            q = q.raw(", join_id: ").str(join);
         }
         match self.db.execute(&q.raw(" })")).await {
             Ok(()) => Ok(true),
@@ -438,7 +458,8 @@ impl GroupStore {
     /// `joined_at` they hold as owner (unix seconds, kept through the
     /// transfer: lost-conn/ofscp#35), and no transfer mark (one a past
     /// transfer to them left must not let its late finisher delete this
-    /// row). The row as written, or `None` if there is no active row.
+    /// row), nor the join that wrote it (which must not take it back). The
+    /// row as written, or `None` if there is no active row.
     pub(super) async fn reset_former_owner_row(
         &self,
         group_id: &str,
@@ -458,7 +479,7 @@ impl GroupStore {
             .unix_seconds(joined_at)
             .raw(", updated_at: ")
             .unix_seconds(now)
-            .raw(", transfer_id: null, display_name_override: ");
+            .raw(", transfer_id: null, join_id: null, display_name_override: ");
         let q = match display_name {
             Some(name) => q.str(name),
             None => q.raw("null"),

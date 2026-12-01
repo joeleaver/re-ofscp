@@ -107,8 +107,9 @@ surface:
   after the signature verified (`record_handshake`), under the same keys.
   As no quota bounds them, recorded handshakes have a part of their own,
   `REPLAY_HANDSHAKES` (default 50 000), beside the pools: counted in a pool,
-  one signer's handshakes could fill it for everyone. When that part or the
-  signer's pool is full the record is skipped, never an entry evicted.
+  one signer's handshakes could fill it for everyone. When that part is full
+  the record is skipped, never an entry evicted. A full pool skips nothing:
+  a recorded handshake takes no room in it, and that part alone bounds them.
 
   The first two points below are §4.5's, and the third its rule for quotas:
   - **A full pool is `503`**, even for a signer who is also over a quota

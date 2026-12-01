@@ -332,3 +332,20 @@ mod tests {
         assert_eq!(e.code, "service_unavailable");
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn an_id_that_is_missing_or_malformed_names_nothing() {
+        let data = json!({"ok": "grp_1", "number": 7, "null": null, "space": "not an id"});
+        assert_eq!(named(&data, "ok"), "grp_1");
+        for field in ["missing", "number", "null", "space"] {
+            assert_eq!(named(&data, field), "", "{field}");
+        }
+        assert_eq!(named(&json!("grp_1"), "ok"), "");
+    }
+}

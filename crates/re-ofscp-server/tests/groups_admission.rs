@@ -21,7 +21,11 @@ use serde_json::{Value, json};
 
 /// Sends one request as soon as any membership changes, and waits for its
 /// answer before the join that made the change goes on. (Real listeners
-/// must not block; this one stands in for another process's write.)
+/// must not block; this one stands in for another process's write. It runs
+/// on the join's own task, where `block_in_place` needs the multi-threaded
+/// runtime every test using this asks for: on a current-thread one it would
+/// panic, failing the test. It cannot deadlock: no lock of its own is held
+/// across the request.)
 struct Meanwhile {
     app: Router,
     request: Mutex<Option<Request<Body>>>,

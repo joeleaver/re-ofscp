@@ -10,84 +10,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::http::StatusCode;
+use common::gated::Gated;
 use common::groups::{Env, Party, create_channel, create_group, env_with_remotes, group_body};
 use common::groups::{id, join, local};
 use common::harness::SIGNED_AT;
 use common::members::{nickname, set_role};
 use common::ws::{Client, serve};
-use re_ofscp_server::db::{Db, DbConfig};
-use re_ofscp_server::groups::Groups;
 use re_ofscp_types::wire::Member;
 use serde_json::json;
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot};
 
 const QUIET: Duration = Duration::from_millis(300);
 const GROUP_READ: &str = "Group.filter(";
 const ROLES_READ: &str = "Membership.filter(";
-
-/// The provider's groups, read through a proxy that holds every query
-/// containing a given text until it is released.
-struct Gated {
-    groups: Arc<Groups>,
-    held: mpsc::UnboundedReceiver<oneshot::Sender<()>>,
-}
-
-impl Gated {
-    async fn new(env: &Env, needle: &'static str) -> Self {
-        let upstream = env.state.config.rhypedb_addr.clone();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap().to_string();
-        let (tx, held) = mpsc::unbounded_channel();
-        tokio::spawn(async move {
-            while let Ok((client, _)) = listener.accept().await {
-                let server = TcpStream::connect(&upstream).await.unwrap();
-                tokio::spawn(forward(client, server, needle, tx.clone()));
-            }
-        });
-        let groups = Arc::new(Groups::new(
-            env.state.config.domain.clone(),
-            Arc::new(Db::new(DbConfig::new(addr))),
-            env.clock.clone(),
-        ));
-        Self { groups, held }
-    }
-
-    /// The next held query: send on (or drop) the result to release it.
-    async fn held(&mut self) -> oneshot::Sender<()> {
-        tokio::time::timeout(Duration::from_secs(10), self.held.recv())
-            .await
-            .expect("the check never ran the query")
-            .unwrap()
-    }
-}
-
-/// Copy both ways, holding what the client sends when it has `needle`.
-async fn forward(
-    client: TcpStream,
-    server: TcpStream,
-    needle: &'static str,
-    held: mpsc::UnboundedSender<oneshot::Sender<()>>,
-) {
-    let (mut client_read, mut client_write) = client.into_split();
-    let (mut server_read, mut server_write) = server.into_split();
-    tokio::spawn(async move {
-        let _ = tokio::io::copy(&mut server_read, &mut client_write).await;
-    });
-    let mut buf = vec![0; 64 * 1024];
-    while let Ok(n @ 1..) = client_read.read(&mut buf).await {
-        if String::from_utf8_lossy(&buf[..n]).contains(needle) {
-            let (release, released) = oneshot::channel();
-            if held.send(release).is_ok() {
-                let _ = released.await;
-            }
-        }
-        if server_write.write_all(&buf[..n]).await.is_err() {
-            return;
-        }
-    }
-}
 
 /// The two kinds of channel event, which share the check.
 #[derive(Debug, Clone, Copy)]

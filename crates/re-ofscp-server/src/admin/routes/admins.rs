@@ -10,7 +10,6 @@ use super::{internal, manage_problem, manage_why};
 use crate::AppState;
 use crate::admin::Admin;
 use crate::admin::auth::AdminCtx;
-use crate::object_body::Object;
 use crate::problem::Problem;
 use crate::secret_body::SecretBody;
 
@@ -80,7 +79,7 @@ pub async fn update_admin(
     State(state): State<AppState>,
     ctx: AdminCtx,
     Path(username): Path<String>,
-    Json(Object(req)): Json<Object<UpdateAdmin>>,
+    SecretBody(req): SecretBody<UpdateAdmin>,
 ) -> Result<Json<AdminView>, Problem> {
     ctx.require(&state, AdminRole::Owner, "admin.update", &username)
         .await?;

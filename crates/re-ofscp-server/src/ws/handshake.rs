@@ -256,9 +256,11 @@ impl Failure {
     fn verify(e: VerifyError) -> Self {
         let msg = e.to_string();
         Self::auth(match e {
-            // The replay store, its ledger and its quotas do not affect a
-            // handshake (§4.5), so `ws_precheck` and `ws_complete` return
-            // none of their errors; they are mapped as §7.3 has them.
+            // The replay store still answers `Replayed` and `Expired` here
+            // (both `unauthorized`, below). Its room, quotas, warm-up and
+            // ledger do not affect a handshake (§4.5), so `ws_precheck` and
+            // `ws_complete` return none of their errors; they are mapped as
+            // §7.3 has them.
             VerifyError::KeysUnavailable { retry_after }
             | VerifyError::StoreFull { retry_after }
             | VerifyError::WarmingUp { retry_after } => {

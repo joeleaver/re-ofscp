@@ -53,8 +53,8 @@
 //! touches it (§4.5, lost-conn/ofscp#49). [`ReplayStore::record_handshake`]
 //! records it under the same lock and the same keys, but in a part of its
 //! own ([`ReplayLimits::handshakes`]): it takes no room from signed requests
-//! and counts toward no quota, and with no room it is skipped rather than
-//! refused. See `docs/decisions/0001-replay-store.md`.
+//! and counts toward no quota, and with no room there it is skipped rather
+//! than refused. See `docs/decisions/0001-replay-store.md`.
 
 pub mod ledger;
 mod quota;
@@ -461,16 +461,6 @@ impl ReplayStore {
         }
     }
 
-    /// The pool `u`'s signer fills, and whether it is full.
-    fn pool<'i>(&self, inner: &'i Inner, u: &NonceUse<'_>) -> (&'i Counter, bool) {
-        let (pool, cap) = if self.is_remote(u) {
-            (&inner.remote, self.limits.remote_total)
-        } else {
-            (&inner.local, self.limits.local_total)
-        };
-        (pool, pool.total() >= cap)
-    }
-
     /// Refuse if `u`'s pool is full (`503`), or its signer or remote group is
     /// over its share (`429`). A full pool is answered first
     /// (§4.5 *Replay store capacity*, lost-conn/ofscp#49). `Retry-After` is the latest of the
@@ -478,7 +468,12 @@ impl ReplayStore {
     /// succeed.
     fn admit(&self, inner: &Inner, u: &NonceUse<'_>, now: i64) -> Result<(), ReplayError> {
         let remote = self.is_remote(u);
-        let (pool, full) = self.pool(inner, u);
+        let (pool, cap) = if remote {
+            (&inner.remote, self.limits.remote_total)
+        } else {
+            (&inner.local, self.limits.local_total)
+        };
+        let full = pool.total() >= cap;
         let signer = inner
             .signers
             .get(&(u.kind, Arc::from(u.signer)))
@@ -580,16 +575,16 @@ impl ReplayStore {
     /// After a WebSocket handshake's signature verified: atomically re-check
     /// freshness and replay, and record the use if the store has room for
     /// it, in the handshakes' own part (§4.5 *Replay store*,
-    /// lost-conn/ofscp#49). With no room (that part, or the signer's pool,
-    /// is full) the record is skipped and the handshake goes on: its
-    /// challenge nonce is what keeps it from being replayed. No warm-up and
-    /// no quota applies. Whether it was recorded.
+    /// lost-conn/ofscp#49), which alone bounds these records: they take no
+    /// room in the pools, so a full pool does not matter. With that part
+    /// full the record is skipped and the handshake goes on: its challenge
+    /// nonce is what keeps it from being replayed. No warm-up and no quota
+    /// applies. Whether it was recorded.
     pub fn record_handshake(&self, u: &NonceUse<'_>, now: i64) -> Result<bool, ReplayError> {
         let mut inner = self.lock();
         let now = inner.advance(now);
         self.unseen(&inner, u, now)?;
-        let (_, full) = self.pool(&inner, u);
-        if full || inner.handshakes.total() >= self.limits.handshakes {
+        if inner.handshakes.total() >= self.limits.handshakes {
             return Ok(false);
         }
         let expires = self.expiry(u);

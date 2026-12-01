@@ -1,4 +1,5 @@
-//! JSON request bodies that carry a password or another secret.
+//! JSON request bodies that carry a password or another secret, and every
+//! other body an admin sends (so that none of them is an exception).
 
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
@@ -10,7 +11,7 @@ use crate::object_body::Object;
 use crate::problem::Problem;
 
 /// A `T` read from a JSON object, as `Json<Object<T>>` reads it, for a body
-/// that carries a secret. Serde's error for a value of the wrong type or
+/// whose values no answer may repeat. Serde's error for a value of the wrong type or
 /// form quotes the value, and the answer's `detail` would carry it to
 /// whatever logs or shows the answer; this answers a fixed text instead.
 #[derive(Debug)]

@@ -30,7 +30,9 @@ pub(super) enum Admission {
     Open,
     /// An approved join request: the group is not invite-only.
     Approval,
-    /// This invite: it still grants its role, which the group still has.
+    /// This invite: it is neither revoked nor expired (§5.6), and still
+    /// grants its role, which the group still has. How many uses it has
+    /// left is not asked again: this join holds one of them.
     Invite(Box<StoredInvite>),
 }
 
@@ -52,7 +54,7 @@ impl Groups {
             (Admission::Approval, JoinGate::InviteOnly) => {
                 Err(GroupError::Conflict(NO_LONGER_REQUESTS))
             }
-            (Admission::Invite(invite), _) => self.still_grants(invite, group).await,
+            (Admission::Invite(invite), _) => self.still_redeems(invite, group).await,
         }
     }
 

@@ -65,7 +65,12 @@ transactions and no `ORDER BY`.
    still pending, and once more when it is active, before its pending
    request is dropped (`groups/admission.rs`). If a switch to invite-only
    landed after the first check, the new member is taken back and the
-   answer is `409`, the request kept. Deny works under any policy; under
+   answer is `409`, the request kept. A process that dies between the
+   activation and that last check leaves the member in, admitted by what
+   the check before the activation saw; with no mark on the row for the
+   sweeper to tell such a join from a settled one, nothing takes it back.
+   Their pending request is then left too. A member can be removed and a
+   request denied as usual. Deny works under any policy; under
    `open` (or `request` again) approve admits as usual.
 7. **A member has no pending request.** Becoming a member by any path
    (`add_member`: an open join, an approval, an invitation) deletes the
@@ -286,6 +291,15 @@ Recovery and races:
   release deletes only the claim with that key and stamp. It is safe
   because the compare-and-set on the revision, not the claim, refuses a
   stale edit.
+- **A join touches only its own row** (`groups/join_store.rs`). A kick or
+  a leave deletes a pending row, and the actor may then join again, so the
+  row an earlier join finds under the same key need not be the one it
+  wrote. Each join therefore writes its row with a `join_id` of its own,
+  and its activation and take-backs are guarded on it. Before the
+  activation a take-back deletes only a pending row; after it, it goes the
+  way of any removal (below), announced, and looks until the row is gone,
+  so an activation that lands late is taken back too. A former owner's row
+  made ready by a transfer drops its `join_id`.
 - **Leaving during a transfer** (`groups/removal.rs`). Removing a member
   (leave or kick) first makes the row `leaving` in one guarded write,
   which answers the row as it was. A `leaving` row is no membership, can't

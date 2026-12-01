@@ -410,15 +410,16 @@ fn record_reports_expiry_and_restore_round_trips() {
 
 #[test]
 fn a_full_store_or_a_quota_does_not_affect_a_handshake() {
-    // The signer's pool is full: not recorded, not refused.
+    // The signer's pool is full: recorded all the same, in its own part.
     let s = warm(1);
     assert_eq!(rec(&s, &alice("r", T), T), Ok(()));
-    assert_eq!(s.record_handshake(&alice("h", T), T), Ok(false));
-    assert_eq!(s.len(T), 1);
+    assert_eq!(s.record_handshake(&alice("h", T), T), Ok(true));
+    assert_eq!(s.len(T), 2);
     // Nothing was forgotten to make room, and a nonce that is in the store
     // is still refused.
     let replayed = Err(ReplayError::Replayed);
     assert_eq!(s.record_handshake(&alice("r", T), T), replayed);
+    assert_eq!(s.record_handshake(&alice("h", T), T), replayed);
 
     // The signer's and the domain's quotas are used up: recorded anyway.
     let s = warm_with(ReplayLimits {
