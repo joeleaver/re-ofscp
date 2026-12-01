@@ -25,11 +25,20 @@ async fn post(env: &Env, path: &str, body: String) -> (StatusCode, Value) {
 
 /// A number that is quoted by serde as a string is.
 const NUMBER: &str = "8675309";
-/// The only two things a refusal says of a body.
-const DETAILS: [&str; 2] = [
+/// The only things a refusal says of a body.
+const DETAILS: [&str; 4] = [
     "the body is not valid JSON",
     "the body does not match the schema",
+    "the JSON is nested too deeply",
+    "the JSON has a member with a reserved name",
 ];
+
+/// Texts beyond each bound (docs/decisions/0025), holding [`SECRET`].
+fn beyond_the_bounds() -> [Value; 2] {
+    let deep = (0..70).fold(json!(SECRET), |inner, _| json!({ SECRET: inner }));
+    let name = "$serde_json::private::RawValue";
+    [deep, json!({ "password": { name: SECRET } })]
+}
 
 /// Every refused body sent to every route that reads one, with the answer.
 struct Refusal {
@@ -57,6 +66,8 @@ async fn unauthenticated() -> Vec<Refusal> {
             format!("{{\"{SECRET}\": 1}}"),
             format!("{{\"password\": \"{SECRET}\""),
             SECRET.to_owned(),
+            beyond_the_bounds()[0].to_string(),
+            beyond_the_bounds()[1].to_string(),
             format!(
                 "{{\"password\": {NUMBER}, \"handle\": {NUMBER}, \"username\": {NUMBER}, \
                   \"setupToken\": {NUMBER}, \"publicKey\": {NUMBER}, \"keyId\": {NUMBER}}}"
@@ -90,6 +101,8 @@ async fn signed_in() -> Vec<Refusal> {
         (Method::POST, "/api/admin/federation/rules"),
     ] {
         for body in [
+            beyond_the_bounds()[0].clone(),
+            beyond_the_bounds()[1].clone(),
             json!(SECRET),
             json!([SECRET]),
             json!({ SECRET: 1 }),
@@ -142,7 +155,7 @@ fn assert_no_echo(refusals: &[Refusal]) {
     }
 }
 
-/// The answer says one of two fixed things.
+/// The answer says one of the fixed things.
 fn assert_fixed_text(refusals: &[Refusal]) {
     for r in refusals {
         let detail = r.answer["detail"].as_str().unwrap_or_default();
