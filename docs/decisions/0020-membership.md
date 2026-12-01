@@ -291,15 +291,21 @@ Recovery and races:
   release deletes only the claim with that key and stamp. It is safe
   because the compare-and-set on the revision, not the claim, refuses a
   stale edit.
-- **A join touches only its own row** (`groups/join_store.rs`). A kick or
-  a leave deletes a pending row, and the actor may then join again, so the
-  row an earlier join finds under the same key need not be the one it
-  wrote. Each join therefore writes its row with a `join_id` of its own,
+- **A join touches only its own row** (`groups/join_store.rs`). A
+  membership row can go while its join is still running (a pending one
+  expires, an active one is kicked or left, and a removal deletes a pending
+  row it finds), and the actor may then join again. So the row an earlier
+  join finds under the same key need not be the one it wrote. Each join
+  therefore writes its row with a `join_id` of its own,
   and its activation and take-backs are guarded on it. Before the
   activation a take-back deletes only a pending row; after it, it goes the
   way of any removal (below), announced, and looks until the row is gone,
   so an activation that lands late is taken back too. A former owner's row
   made ready by a transfer drops its `join_id`.
+  A pending row with no `join_id` (written before the field existed) is no
+  join's: nothing activates it, it holds off a join of that actor (`409`)
+  as any pending row does, and the sweeper deletes it after `PENDING_TTL`
+  (`tests/schema_upgrade.rs`).
 - **Leaving during a transfer** (`groups/removal.rs`). Removing a member
   (leave or kick) first makes the row `leaving` in one guarded write,
   which answers the row as it was. A `leaving` row is no membership, can't

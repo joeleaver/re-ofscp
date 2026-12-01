@@ -3,8 +3,8 @@
 //! One instance guards every surface that accepts a request signature:
 //! signed REST routes, and any route that comes to accept provider
 //! signatures (§8.1; none does today, docs/decisions/0021). WebSocket
-//! `authenticate` handshakes are recorded in it too, apart (below). Entries are keyed by *(signer kind, key id,
-//! nonce)* so actor and provider key-id spaces cannot collide.
+//! `authenticate` handshakes are recorded in it too, apart (below). Entries
+//! are keyed by *(signer kind, key id, nonce)* so actor and provider key-id spaces cannot collide.
 //!
 //! Protocol (§4.5):
 //! 1. [`ReplayStore::check_unseen`] at step 4 only *reads*: freshness and
@@ -549,8 +549,8 @@ impl ReplayStore {
         Ok(now)
     }
 
-    /// After a signed request's signature verified: atomically re-check everything, and
-    /// record. Pass a fresh clock reading; the store also never lets its
+    /// After a signed request's signature verified: atomically re-check
+    /// everything, and record. Pass a fresh clock reading; the store also never lets its
     /// clock run backwards (see `Inner::high_water`). Returns the entry's
     /// expiry and the store clock it was judged by, for the ledger.
     pub fn record(&self, u: &NonceUse<'_>, now: i64) -> Result<Recorded, ReplayError> {

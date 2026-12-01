@@ -46,14 +46,24 @@ async fn upgraded() -> Upgraded {
     let now = SIGNED_AT.unix_timestamp();
     write_active_row(&env, &g, &bob.id(), "editor", now).await;
     assert!(write_row(&env, &g, &carol.id(), "editor", now).await);
-    // It is the old schema: no row of it can name its join.
-    let named = || Ql::new("Membership.filter(.join_id == \"join_1\")");
-    let rows = env.state.db.fetch::<serde_json::Value>(&named()).await;
-    assert!(rows.is_err(), "{rows:?}");
+    // It is the old schema: no row can be written that names its join. (A
+    // filter on a field the schema does not have matches nothing instead.)
+    let named = || {
+        Ql::new("Membership.create({ key: \"k\", group_id: \"grp_probe\", actor: ")
+            .str("probe@providera.com")
+            .raw(", role: \"member\", status: \"pending\", joined_at: ")
+            .unix_seconds(now)
+            .raw(", updated_at: ")
+            .unix_seconds(now)
+            .raw(", join_id: \"join_1\" })")
+    };
+    let refused = env.state.db.execute(&named()).await;
+    assert!(refused.is_err(), "{refused:?}");
 
     env.server.upgrade();
-    let rows = env.state.db.fetch::<serde_json::Value>(&named()).await;
-    assert_eq!(rows.unwrap().len(), 0);
+    // A read reconnects; a write over a connection the restart closed fails.
+    assert!(env.state.groups.store.group(&g).await.unwrap().is_some());
+    env.state.db.execute(&named()).await.unwrap();
     Upgraded {
         env,
         olive,
@@ -88,7 +98,7 @@ async fn memberships_written_before_the_upgrade_still_read_and_end() {
     assert_eq!(leave(&env, &bob, &g).await, StatusCode::NO_CONTENT);
     assert!(store.member_row(&g, &bob.id()).await.unwrap().is_none());
     let (s, b) = join_http(&env, &bob, &g, None).await;
-    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(s, StatusCode::CREATED, "{b}");
     assert_eq!(b["role"], "member", "{b}");
 }
 
@@ -123,6 +133,6 @@ async fn a_pending_row_written_before_the_upgrade_only_expires() {
     // Bob's stays.
     assert_eq!(rows_of_group(&env, "Membership", &g).await, 1);
     let (s, b) = join_http(&env, &carol, &g, None).await;
-    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(s, StatusCode::CREATED, "{b}");
     assert_eq!(b["role"], "member", "{b}");
 }

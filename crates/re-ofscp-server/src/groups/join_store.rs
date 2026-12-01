@@ -1,8 +1,8 @@
 //! A join's own membership row in rhypedb. Every join writes its row under
 //! an id of its own, and activates and takes back only the row carrying it:
-//! another join of the same actor may have replaced the row since (a kick or
-//! a leave deletes a pending one), and that membership is not this join's to
-//! touch (docs/decisions/0020).
+//! another join of the same actor may have replaced the row since (it
+//! expired or was removed), and that membership is not this join's to touch
+//! (docs/decisions/0020).
 
 use re_ofscp_types::Actor;
 
