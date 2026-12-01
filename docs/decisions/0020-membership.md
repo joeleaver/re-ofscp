@@ -104,9 +104,8 @@ transactions and no `ORDER BY`.
 - **A join's body** (`{message?}`, `ofscp_core::wire::JoinCreate`;
   lost-conn/ofscp#44, `groups/join_body.rs`) is optional (*Optional request
   bodies*, below). The checks run in this order:
-  1. the group exists (`404`). §5.7 puts the next check before any answer
-     the join *policy* gives and does not mention this one; as for a
-     reaction add (§7.1), there is no join to judge without a group;
+  1. the group exists (`404`), before every other answer, the next check's
+     included (§5.7, lost-conn/ofscp#50);
   2. a non-empty body is JSON, else `400`, whoever the caller is and
      whatever the policy. Only the syntax is checked: white space alone
      is not JSON, while depth and number range do not matter;
@@ -154,7 +153,7 @@ transactions and no `ORDER BY`.
 - `GET /api/groups/{g}` adds the caller's own `membership` and is sent
   `Cache-Control: private, no-cache`, since the body differs per caller.
 
-### Optional request bodies (Q31)
+### Optional request bodies
 
 Four OFSCP bodies are optional: a join's, a reaction `PUT`'s (0017), a group
 pointer `PUT`'s (0018), and the one shared by notification `seen` and `read`
@@ -169,13 +168,14 @@ Each route judges a body at the point in its own order of checks that its
 decision gives (a reaction's, for one, after visibility, `react` and the
 message).
 
-The spec owner accepted this as Q31, now lost-conn/ofscp#50 (§2.5, *Optional
-request bodies*). It is final when that PR merges.
+This is the spec's own rule since lost-conn/ofscp#50 (merged as c9d75e6; §2.5,
+*Optional request bodies*).
 
 Every body, optional or not, that decodes to a struct must be a JSON object:
 serde alone would read one from an array, field by field. The server reads
 such bodies as `object_body::Object` or checks the parsed value;
-`ofscp_core`'s `JoinCreate` and `InviteCreateRequest` refuse it themselves.
+`ofscp_core`'s `JoinCreate`, `InviteCreateRequest` and
+`NotificationsMarkRequest` refuse it themselves.
 Push subscribe's nested `keys` is read as an `Object` too. (Other nested
 objects are not yet: a message's `content` and `reference`, metadata entries,
 and the keys in a remote key document.)

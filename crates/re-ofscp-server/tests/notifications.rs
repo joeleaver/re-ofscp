@@ -58,11 +58,11 @@ async fn remote_and_unsigned_callers_are_refused() {
         let (s, b) = call(&cast.env, None, method, &path, body).await;
         assert_problem(s, &b, StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    // A remote actor's `403` comes before its body's `400` (Q48,
+    // A remote actor's `403` comes before its body's `400` (§10.1,
     // lost-conn/ofscp#50), which the same body gets a local actor.
     for which in ["seen", "read"] {
         let path = format!("{FEED}/{which}");
-        for body in [r#"{"ids":null}"#, r#"{"ids":["bad id"]}"#, "[[]]", " "] {
+        for body in [r#"{"ids":null}"#, r#"{"ids":[1]}"#, "[[]]", " "] {
             let (s, b) = raw(&cast.env, Some(&mia), "POST", &path, body).await;
             assert_problem(s, &b, StatusCode::FORBIDDEN, "forbidden");
             let (s, b) = raw(&cast.env, Some(&cast.bob), "POST", &path, body).await;
