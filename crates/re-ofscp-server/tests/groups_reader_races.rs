@@ -14,6 +14,7 @@ use common::harness::SIGNED_AT;
 use common::joins::{done, group};
 use common::members::{delete_row, join_http, mark_deleting, members, write_active_row, write_row};
 use futures_util::stream::{self, StreamExt};
+use re_ofscp_server::db::Ql;
 use re_ofscp_server::groups::listing::{HostedEntry, ListingError};
 use re_ofscp_server::groups::model::{Handover, new_group};
 use re_ofscp_server::groups::{Groups, MAX_GROUPS_PER_OWNER, MAX_MEMBERSHIPS_PER_ACTOR};
@@ -23,6 +24,8 @@ use serde_json::{Value, json};
 
 /// An actor's own rows.
 const ROWS: &str = "Membership.filter(.actor == ";
+/// The groups an actor owns.
+const OWNED: &str = "Group.filter(.owner == ";
 /// The groups of those rows.
 const THEIR_GROUPS: &str = "Group.filter(.status == \"active\" && (";
 /// One group.
@@ -215,9 +218,8 @@ async fn handing_the_group_on_meanwhile_leaves_no_gap() {
     for reader in READERS {
         let s = Scene::new().await;
         s.hand_over(&s.olive, &s.mia).await;
-        // Owner at the first read and admin at the next: either would do.
         let on = s.hand_over(&s.mia, &s.olive);
-        let found = s.read_across(reader, ROWS, "owner", on).await;
+        let found = s.read_across(reader, ROWS, "admin", on).await;
         assert!(found, "{reader:?}");
     }
 }
@@ -344,17 +346,38 @@ async fn a_group_handed_over_meanwhile_counts_to_the_list_limit_on_owned_groups(
         let made = store.create_group(&s.mia.id(), &fields, now()).await;
         made.unwrap();
     }
-    let mut gated = Gated::new(&s.env, ROWS).await;
-    let (groups, who) = (gated.groups.clone(), s.mia.id());
-    let reading = tokio::spawn(async move { groups.hosted_entries(&who).await });
-    let held = gated.held().await;
+    // Exactly as many as she may own are listed, with the one she is in.
+    let list = s.groups().hosted_entries(&s.mia.id()).await.unwrap();
+    assert_eq!(list.len(), MAX_GROUPS_PER_OWNER + 1);
+    for needle in [ROWS, THEIR_GROUPS] {
+        let mut gated = Gated::new(&s.env, needle).await;
+        let (groups, who) = (gated.groups.clone(), s.mia.id());
+        let reading = tokio::spawn(async move { groups.hosted_entries(&who).await });
+        let held = gated.held().await;
+        s.commit().await;
+        resume(&gated, held);
+        let refused = done(reading).await;
+        assert!(
+            matches!(refused, Err(ListingError::TooManyOwned(_))),
+            "{needle} {refused:?}"
+        );
+        s.hand_over(&s.mia, &s.olive).await;
+    }
+}
+
+#[tokio::test]
+async fn a_new_owners_row_counts_their_group_once() {
+    let s = Scene::new().await;
+    for i in 1..MAX_GROUPS_PER_OWNER {
+        let body = json!({"name": format!("G{i}"), "tier": "public"});
+        let fields = new_group(serde_json::from_value(body).unwrap()).unwrap();
+        let store = &s.groups().store;
+        let made = store.create_group(&s.mia.id(), &fields, now()).await;
+        made.unwrap();
+    }
     s.commit().await;
-    resume(&gated, held);
-    let refused = done(reading).await;
-    assert!(
-        matches!(refused, Err(ListingError::TooManyOwned(_))),
-        "{refused:?}"
-    );
+    let list = s.groups().hosted_entries(&s.mia.id()).await.unwrap();
+    assert_eq!(list.len(), MAX_GROUPS_PER_OWNER);
 }
 
 #[tokio::test]
@@ -374,6 +397,108 @@ async fn an_owners_row_written_meanwhile_is_no_membership_to_the_join_limit() {
     let another = group(&s.env, &s.olive, "public", "open").await;
     let (status, _) = join_http(&s.env, &s.mia, &another, None).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn a_group_handed_on_and_left_meanwhile_is_theirs_no_more() {
+    for reader in READERS {
+        let s = Scene::new().await;
+        s.hand_over(&s.olive, &s.mia).await;
+        let lost = async {
+            s.hand_over(&s.mia, &s.olive).await;
+            let (by, mia) = (s.olive.id(), s.mia.id());
+            s.groups().kick(&by, &s.g, &mia).await.unwrap();
+        };
+        assert!(!s.read_across(reader, ROWS, "owner", lost).await);
+        // Nor as the admin they were in between.
+        let groups = s.groups();
+        let list = groups.hosted_entries(&s.mia.id()).await.unwrap();
+        assert_eq!(list, [], "{reader:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_group_they_deleted_meanwhile_is_theirs_no_more() {
+    for reader in READERS {
+        let s = Scene::new().await;
+        s.hand_over(&s.olive, &s.mia).await;
+        let deleted = async {
+            let groups = s.groups();
+            groups.delete_group(&s.mia.id(), &s.g).await.unwrap();
+        };
+        let found = s.read_across(reader, ROWS, "owner", deleted).await;
+        assert!(!found, "{reader:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_group_handed_on_after_the_rows_were_read_is_still_theirs_as_a_member() {
+    for reader in READERS {
+        let s = Scene::new().await;
+        s.hand_over(&s.olive, &s.mia).await;
+        let mut gated = Gated::new(&s.env, OWNED).await;
+        let groups = gated.groups.clone();
+        let reading = reader.has(groups, &s, "admin");
+        let changing = async {
+            drop(gated.held().await);
+            // The second read of them, so the rows have been read.
+            let held = gated.held().await;
+            s.hand_over(&s.mia, &s.olive).await;
+            resume(&gated, held);
+        };
+        assert!(tokio::join!(reading, changing).0, "{reader:?}");
+    }
+}
+
+#[tokio::test]
+async fn losing_groups_at_every_round_fails_the_read_rather_than_show_one() {
+    const ROUNDS: usize = 5;
+    for lost in [ROUNDS - 1, ROUNDS] {
+        let s = Scene::new().await;
+        let mut theirs = Vec::new();
+        for _ in 0..lost {
+            theirs.push(group(&s.env, &s.mia, "private", "invite").await);
+        }
+        let mut gated = Gated::new(&s.env, ROWS).await;
+        let (groups, who) = (gated.groups.clone(), s.mia.id());
+        let reading = tokio::spawn(async move { groups.hosted_entries(&who).await });
+        for (n, g) in theirs.iter().enumerate() {
+            let held = gated.held().await;
+            let groups = s.groups();
+            groups.delete_group(&s.mia.id(), g).await.unwrap();
+            if n + 1 == lost {
+                gated.hold(None);
+            }
+            drop(held);
+        }
+        let list = done(reading).await;
+        if lost < ROUNDS {
+            assert_eq!(list.unwrap().len(), 1);
+        } else {
+            assert!(matches!(list, Err(ListingError::Db(_))), "{list:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_group_that_does_not_decode_is_listed_to_its_owner_and_shared_with_no_one() {
+    let s = Scene::new().await;
+    let q = Ql::new("Group.filter(.group_id == ")
+        .str(&s.g)
+        .raw(").update({ tier: \"no-such-tier\" })");
+    s.env.state.db.execute(&q).await.unwrap();
+    let (groups, olive) = (s.groups(), s.olive.id());
+    let list = groups.hosted_entries(&olive).await.unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!((&list[0].group_id, &*list[0].role), (&s.g, "owner"));
+    let shared = groups.share_a_group(&olive, &s.bob.id()).await;
+    assert!(shared.is_err(), "{shared:?}");
+    // Though it is only among what one of them owns.
+    let shared = groups.share_a_group(&olive, &olive).await;
+    assert!(shared.is_err(), "{shared:?}");
+    let viewer = Viewer::Actor(olive.clone());
+    let visible = groups.groups_visible_to(&olive, &viewer).await;
+    assert!(visible.is_err(), "{visible:?}");
 }
 
 /// Everything that lists, counts or grants by membership, as of now.

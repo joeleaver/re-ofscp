@@ -42,21 +42,21 @@ pub(super) mod status {
 
 #[derive(Deserialize)]
 pub(super) struct GroupRow {
-    group_id: String,
+    pub group_id: String,
     owner: String,
     name: String,
     tier: String,
     join_policy: String,
     revision: i64,
     doc: String,
-    created_at: String,
+    pub created_at: String,
     updated_at: String,
     #[serde(default)]
     owner_display_name: Option<String>,
     #[serde(default)]
     owner_joined_at: Option<String>,
     #[serde(default)]
-    owner_since: Option<String>,
+    pub owner_since: Option<String>,
     #[serde(default)]
     transfer_from: Option<String>,
     #[serde(default)]
@@ -279,18 +279,21 @@ impl GroupStore {
     /// after, so concurrent transfers can leave an owner past
     /// [`super::MAX_GROUPS_PER_OWNER`]. Normally one read.
     pub async fn all_owned_groups(&self, owner: &Actor) -> Result<Vec<StoredGroup>, DbError> {
+        let rows = self.all_owned_rows(owner).await?;
+        rows.into_iter().map(GroupRow::decode).collect()
+    }
+
+    /// [`Self::all_owned_groups`], undecoded: a list that shows no more of a
+    /// group than its row says is not to fail for one that does not decode.
+    pub(super) async fn all_owned_rows(&self, owner: &Actor) -> Result<Vec<GroupRow>, DbError> {
         read_whole(super::MAX_GROUPS_PER_OWNER + 1, |cap| {
-            self.owned_groups(owner, cap)
+            self.owned_rows(owner, cap)
         })
         .await
     }
 
     /// The active groups `owner` owns, at most `cap` of them.
-    pub async fn owned_groups(
-        &self,
-        owner: &Actor,
-        cap: usize,
-    ) -> Result<Vec<StoredGroup>, DbError> {
+    async fn owned_rows(&self, owner: &Actor, cap: usize) -> Result<Vec<GroupRow>, DbError> {
         let q = Ql::new("Group.filter(.owner == ")
             .str(&owner.to_string())
             .raw(" && .status == ")
@@ -298,7 +301,8 @@ impl GroupStore {
             .raw(").limit(")
             .uint(cap as u64)
             .raw(")");
-        decode_groups(self.db.fetch::<GroupRow>(&q).await?)
+        let rows = self.db.fetch::<GroupRow>(&q).await?;
+        Ok(rows.into_iter().map(|r| r.data).collect())
     }
 
     /// Those of `ids` that are active groups, in no particular order.

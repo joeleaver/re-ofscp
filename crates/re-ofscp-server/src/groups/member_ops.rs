@@ -1,6 +1,5 @@
 //! Membership seams and reads (§5.7): adding, re-roling and removing a
-//! member, the members as `Member` objects, the caller's own
-//! `Group.membership` (§5.5), and settling a committed but unfinished
+//! member, the members as `Member` objects, and settling a committed but unfinished
 //! ownership transfer, which the endpoints' operations do first. They build
 //! on these (`member_edits.rs`, `joining.rs`, `transfer.rs`, `roster.rs`).
 //!
@@ -13,10 +12,10 @@ use std::future::Future;
 use std::time::Instant;
 
 use re_ofscp_types::Actor;
-use re_ofscp_types::wire::{Member, Membership};
+use re_ofscp_types::wire::Member;
 use tokio::sync::OwnedSemaphorePermit;
 
-use super::access::{Standing, roles};
+use super::access::roles;
 use super::admission::Admission;
 use super::members::StoredMember;
 use super::model::StoredGroup;
@@ -159,24 +158,6 @@ impl Groups {
         }
     }
 
-    /// The caller's own `Group.membership` (§5.5), for a standing already
-    /// worked out: `None` for an outsider.
-    pub(super) async fn membership(
-        &self,
-        group: &StoredGroup,
-        actor: &Actor,
-        standing: &Standing,
-    ) -> Result<Option<Membership>, GroupError> {
-        if !standing.is_member() {
-            return Ok(None);
-        }
-        Ok(self.member_of(group, actor).await?.map(|m| Membership {
-            role: m.role,
-            joined_at: m.joined_at,
-            display_name_override: m.display_name_override,
-        }))
-    }
-
     /// Record `actor` as a member of `group_id` with `role` (the §5.7
     /// seam). `Ok(false)` if they already belong to the group (the owner
     /// included). The role `owner` is refused: ownership is the group's
@@ -278,14 +259,23 @@ impl Groups {
         else {
             return Ok(None);
         };
-        // Refused here, the row is taken back before it was ever active.
-        if let Err(e) = self.still_admits(group_id, admission).await {
-            self.store
-                .delete_pending_join(group_id, actor, &join.id)
-                .await?;
-            return Err(e);
-        }
-        Ok(Some(join))
+        // Refused here, the row is taken back before it was ever active. So
+        // is one written for someone who became the owner, with no row of
+        // their own left, since the group was read above. A transfer to them
+        // needs an active row of theirs, which there cannot be beside this
+        // one, so none begins from here on.
+        let refused = match self.settled_group(group_id).await {
+            Ok(now) if now.owner == *actor => Ok(None),
+            Ok(now) => match self.admits(&now, admission).await {
+                Ok(()) => return Ok(Some(join)),
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        };
+        self.store
+            .delete_pending_join(group_id, actor, &join.id)
+            .await?;
+        refused
     }
 
     /// Activate `actor`'s pending membership of `group_id`, then settle the

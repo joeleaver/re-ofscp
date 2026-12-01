@@ -206,9 +206,17 @@ guard:
   It is one compare-and-set on the status, the owner and the revision as
   read, and moves the revision. If it finds nothing, the deletion reads and
   judges the group again: `404` if it is gone, `403` if it is another's by
-  then, else another try (at most 20, with no pause, so that edits cannot
-  hold a deletion off; then the error a conflict that outlasts its retries
-  always was). No claim is taken: a deletion waits for nobody's lease.
+  then, else another try (at most 20, so that edits cannot hold a deletion
+  off, pausing in between as an edit does, for 1.7 s in all; then the `409`
+  an edit gives on a group that kept changing, for every write is known to
+  have missed). No claim is taken: a deletion waits for nobody's lease.
+- **A create over the owner limit takes its group back by a deletion**, and
+  all that follows is the same: everyone in it is told, and a later step
+  that fails is the sweeper's, for the group is gone whatever becomes of it.
+  The answer is `403`. If the group was handed on meanwhile, it stands, is
+  another's and counts against their limit, so the create is answered as the
+  success it was. If it kept changing, it stands and is still the creator's:
+  an error, since a refusal would not be true.
 - **A first step whose outcome is unknown** (its answer was lost) is an
   error, is not sent again and is followed by nothing: the purge needs to
   know that the group is being deleted. The `Group` change and the owner's

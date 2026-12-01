@@ -44,6 +44,7 @@ use super::member_ops::{
 };
 use super::model::{Handover, StoredGroup};
 use super::ops::{GroupError, UPDATE_ATTEMPTS, announce_unless, lost_claim};
+use super::placing::GROUP_KEPT_CHANGING;
 use super::{Groups, MAX_GROUPS_PER_OWNER, MAX_MEMBERS_PER_GROUP, MAX_MEMBERSHIPS_PER_ACTOR};
 use crate::db::DbError;
 use crate::db::doc::new_id;
@@ -147,7 +148,7 @@ impl Groups {
             }
             return Ok(updated);
         }
-        Err(GroupError::Conflict("the group kept changing; retry"))
+        Err(GroupError::Conflict(GROUP_KEPT_CHANGING))
     }
 
     /// The limits a transfer of `group` to `target` must respect (`403`):

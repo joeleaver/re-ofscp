@@ -15,6 +15,7 @@
 //!   requests ([`joining`]), the member list (`roster.rs`, paged by
 //!   [`paging`]), leave, kick, role and nickname changes ([`member_edits`])
 //!   and ownership transfer (`transfer.rs`; docs/decisions/0020).
+//! - `placing.rs`: where one actor stands in one group, at one moment.
 //! - `belonging.rs`: every group a user belongs to, read so that none is
 //!   missing while it changes hands.
 //! - `deletion.rs`: deleting a group.
@@ -48,6 +49,7 @@ pub mod model;
 pub mod ops;
 mod owner_store;
 pub mod paging;
+mod placing;
 mod readable;
 mod relations;
 mod removal;
@@ -69,8 +71,6 @@ use tokio_util::task::TaskTracker;
 
 use crate::db::{Db, DbError};
 use crate::signing::Clock;
-use access::Standing;
-use model::StoredGroup;
 use store::GroupStore;
 
 /// Most groups one actor may own (provider policy, §5.5 "MAY restrict").
@@ -262,24 +262,6 @@ impl Groups {
     /// How many joins and redemptions are still being finished.
     pub fn unfinished(&self) -> usize {
         self.tasks.len()
-    }
-
-    /// Where `caller` stands with `group` right now.
-    pub async fn standing(
-        &self,
-        caller: &Caller,
-        group: &StoredGroup,
-    ) -> Result<Standing, DbError> {
-        let Caller::Actor(actor) = caller else {
-            return Ok(Standing::Outsider);
-        };
-        if *actor == group.owner {
-            return Ok(Standing::Owner);
-        }
-        Ok(match self.store.role_of(&group.id, actor).await? {
-            Some(role) => Standing::Member(role),
-            None => Standing::Outsider,
-        })
     }
 
     /// Announce a change to `actor`'s membership of `group_id`: to live

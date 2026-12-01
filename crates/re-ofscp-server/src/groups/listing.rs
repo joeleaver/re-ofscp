@@ -139,7 +139,7 @@ impl Groups {
     /// limits are `Groups::add_member`'s and `Groups::create_group`'s: a row
     /// of theirs in a group they own is not a membership.
     pub async fn hosted_entries(&self, actor: &Actor) -> Result<Vec<HostedEntry>, ListingError> {
-        let belonging = self.belonging(actor).await?;
+        let belonging = self.belonging_rows(actor).await?;
         if belonging.owned > MAX_GROUPS_PER_OWNER {
             return Err(ListingError::TooManyOwned(actor.clone()));
         }

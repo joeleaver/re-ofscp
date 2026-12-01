@@ -451,6 +451,10 @@ no group is missing for it:
 
 - The owned groups are read before the rows and again after. A group handed
   to the actor in between is in the second read even if their row is gone.
+- Only the second read says what they own. A group in the first and not in
+  it was handed on or deleted, and the rows may be too old to say which, so
+  the rows and what they own are read again (at most 5 rounds, then the read
+  fails). A group they lost is neither listed nor shared by them.
 - A row's group that turns out to be the actor's own is listed as owned.
 - A group found by several reads counts once, and a row in a group the actor
   owns is not counted as a membership, whichever read showed that they own
@@ -458,8 +462,37 @@ no group is missing for it:
   (`membership_count`).
 - One group's entry (`hosted_entry`) that finds no row reads the group again
   before answering that there is none.
+- A group whose stored row does not decode is still listed to its owner. It
+  fails what must know who may see it (`sharedGroups`, the membership
+  listing).
 
-Not covered: a group handed to the actor and back, both between two reads.
+Not covered, in these and in one group's entry: a group handed to the actor
+and back, both between two reads. It may be missing from that answer.
+
+### Where someone stands
+
+One actor's standing in one group (`placing.rs`: the group, its channels and
+what may be done in it), who of several may read a channel (`readers_among`)
+and the member list are answered as of one moment. The group is read, then
+the rows, then the group again. A change of owner, role definitions, tier or
+policy moves the group's revision, so at one revision both times the owner
+and the policy were those when the rows were read. Otherwise all of it is
+read again, at most 5 times, after 5, 10, 20 and 40 ms.
+
+- If it moved every time, reading takes the actor for an outsider, and no
+  one for a reader of the channel; acting on the group, and its member list,
+  answer `409`. A member can so be refused a read of a group under constant
+  change, but no one is granted what no moment granted.
+- The second read is one read more for a member, and for a signed outsider.
+  The owner and anonymous viewers are placed by the first read alone, and a
+  channel open to anyone needs no rows. `GET` of a group takes no more than
+  before: the row that placed the caller is the one it shows.
+- A channel's own tier and `view` are read once, outside this.
+- A join of someone handed the group since it was read answers that they
+  already belong: the group is read again once the row is written, and the
+  row is taken back before it counts. One more read for the provider's own
+  additions; every other join read it there already. (A join refused before
+  its row is written, by a limit, is still answered by the first read.)
 
 ## Consequences
 

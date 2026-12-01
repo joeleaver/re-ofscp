@@ -12,7 +12,8 @@
 use re_ofscp_types::Actor;
 
 use super::model::StoredGroup;
-use super::ops::{GroupError, NO_GROUP, announce_unless};
+use super::ops::{GroupError, NO_GROUP, UPDATE_ATTEMPTS, announce_unless, lost_claim};
+use super::placing::GROUP_KEPT_CHANGING;
 use super::store::{GroupStore, status};
 use super::{AccessChange, Groups};
 use crate::db::{DbError, Ql};
@@ -20,8 +21,9 @@ use crate::db::{DbError, Ql};
 const NOT_OWNER: &str = "only the owner may delete a group";
 
 /// How often a deletion judges a group that other writes keep changing. Each
-/// round follows another write's success. High, and without the pause an
-/// edit makes, because no edit should be able to hold a deletion off.
+/// round follows another write's success. High, because no edit should be
+/// able to hold a deletion off. It pauses in between as an edit does, for no
+/// longer than an edit's longest pause: 1.7 s in all.
 const DELETE_ATTEMPTS: usize = 20;
 
 /// What became of beginning a deletion.
@@ -33,6 +35,9 @@ pub(super) enum Begun {
     NotOwner,
     /// The group is gone, or another deletion has begun.
     Gone,
+    /// The group changed before every write. Nothing was written: each is
+    /// known to have missed.
+    KeptChanging,
 }
 
 impl GroupStore {
@@ -69,7 +74,7 @@ impl Groups {
         owner: &Actor,
         mut group: StoredGroup,
     ) -> Result<Begun, DbError> {
-        for _ in 0..DELETE_ATTEMPTS {
+        for attempt in 1..=DELETE_ATTEMPTS {
             if group.owner != *owner {
                 return Ok(Begun::NotOwner);
             }
@@ -94,11 +99,11 @@ impl Groups {
                 return Ok(Begun::Gone);
             };
             group = now;
+            if attempt < DELETE_ATTEMPTS {
+                lost_claim(attempt.min(UPDATE_ATTEMPTS)).await;
+            }
         }
-        Err(DbError::Contended(format!(
-            "group {}: it kept changing while it was being deleted",
-            group.id
-        )))
+        Ok(Begun::KeptChanging)
     }
 
     /// `DELETE /api/groups/{groupId}`: owner only. The group disappears
@@ -114,7 +119,17 @@ impl Groups {
             Begun::Deleting => {}
             Begun::NotOwner => return Err(GroupError::Forbidden(NOT_OWNER)),
             Begun::Gone => return Err(GroupError::NotFound(NO_GROUP)),
+            Begun::KeptChanging => return Err(GroupError::Conflict(GROUP_KEPT_CHANGING)),
         }
+        self.finish_own_deletion(actor, group_id).await;
+        Ok(())
+    }
+
+    /// What follows once this call has hidden group `group_id` of `owner`'s:
+    /// everyone is told, and the rows purged. The group is deleted whatever
+    /// becomes of this, so nothing that fails here is the caller's failure:
+    /// it is logged, and the sweeper finishes it.
+    pub(super) async fn finish_own_deletion(&self, owner: &Actor, group_id: &str) {
         // Live readers (WebSocket subscriptions) find a group's channels
         // through its channel rows, which the purge removes: name every
         // channel now, while the rows are still there. They are read after
@@ -131,9 +146,9 @@ impl Groups {
         self.changed(AccessChange::Group {
             group_id: group_id.to_owned(),
         });
-        // The owner still is `actor`: the mark wanted that, and no transfer
+        // The owner still is `owner`: the mark wanted that, and no transfer
         // commits on a group that is not active.
-        self.tell_listeners(group_id, actor);
+        self.tell_listeners(group_id, owner);
         // Group lists (§5.7 *My groups*, decision 0018) find members
         // through the membership rows, which the purge also removes: each
         // is ended, and its member named to the listeners, first
@@ -156,6 +171,5 @@ impl Groups {
                 );
             }
         }
-        Ok(())
     }
 }

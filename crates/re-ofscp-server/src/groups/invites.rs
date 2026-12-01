@@ -10,6 +10,7 @@
 use re_ofscp_types::Actor;
 use re_ofscp_types::wire::{Invite, InviteCreateResponse, InviteRedeemResponse, Paged};
 
+use super::Groups;
 use super::access::{self, Standing, actions, roles};
 use super::admission::Admission;
 use super::invite_model;
@@ -18,8 +19,8 @@ use super::member_ops::Unjoined;
 use super::model::StoredGroup;
 use super::ops::{GroupError, NO_GROUP, NOT_MANAGER};
 use super::paging::{self, PageQuery, SortKey};
+use super::placing::Placed;
 use super::validate::Invalid;
-use super::{Caller, Groups};
 use crate::db::DbError;
 use ofscp_core::LocalId;
 
@@ -55,7 +56,9 @@ impl Groups {
         group_id: &str,
     ) -> Result<(StoredGroup, Standing), GroupError> {
         let group = self.settled_group(group_id).await?;
-        let standing = self.standing(&Caller::Actor(actor.clone()), &group).await?;
+        let Placed {
+            group, standing, ..
+        } = self.place_to_act(actor, group).await?;
         if !access::may(&standing, &group.policy(), actions::MANAGE) {
             return Err(GroupError::Forbidden(NOT_MANAGER));
         }
@@ -207,9 +210,11 @@ impl Groups {
         {
             return Err(GroupError::Conflict(EXHAUSTED));
         }
-        if let Some(m) = self.member_of(&group, actor).await? {
+        let placed = self.place_to_act(actor, group).await?;
+        if let Some(m) = placed.member()? {
             return self.redeemed(&invite, m.role, false).await;
         }
+        let group = placed.group;
         self.still_grants(&invite, &group).await?;
         let joined = self.use_invite(&invite, actor).await?;
         // Re-read the group: an ownership change meanwhile.
@@ -340,10 +345,12 @@ impl Groups {
         invite: &StoredInvite,
         group: &StoredGroup,
     ) -> Result<(), GroupError> {
+        let Placed {
+            group,
+            standing: creator,
+            ..
+        } = self.place_to_act(&invite.created_by, group.clone()).await?;
         let policy = group.policy();
-        let creator = self
-            .standing(&Caller::Actor(invite.created_by.clone()), group)
-            .await?;
         let grants = invite.role != roles::OWNER
             && policy.knows_role(&invite.role)
             && access::may(&creator, &policy, actions::MANAGE)

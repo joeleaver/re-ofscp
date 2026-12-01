@@ -6,14 +6,15 @@
 use re_ofscp_types::Actor;
 use re_ofscp_types::wire::{JoinRequest, Member, Paged};
 
-use super::access::{self, JoinGate, Standing, actions, roles};
+use super::access::{self, JoinGate, actions, roles};
 use super::admission::{Admission, INVITE_ONLY, NO_LONGER_REQUESTS};
 use super::join_body::JoinBody;
 use super::model::StoredGroup;
 use super::ops::{GroupError, NO_GROUP};
 use super::paging::{self, PageQuery, SortKey};
+use super::placing::Placed;
 use super::requests::StoredRequest;
-use super::{Caller, Groups, MAX_PENDING_REQUESTS_PER_GROUP};
+use super::{Groups, MAX_PENDING_REQUESTS_PER_GROUP};
 
 const NOT_REVIEWER: &str = "you may not review this group's join requests";
 const NO_REQUEST: &str = "no such join request";
@@ -46,9 +47,11 @@ impl Groups {
     ) -> Result<Joined, GroupError> {
         let group = self.settled_group(group_id).await?;
         let body = JoinBody::read(body)?;
-        if let Some(m) = self.member_of(&group, actor).await? {
+        let placed = self.place_to_act(actor, group).await?;
+        if let Some(m) = placed.member()? {
             return Ok(Joined::Already(m));
         }
+        let group = placed.group;
         match access::join_gate(&group.policy()) {
             JoinGate::InviteOnly => Err(GroupError::Forbidden(INVITE_ONLY)),
             JoinGate::Open => self.join_open(&group, actor).await,
@@ -129,7 +132,7 @@ impl Groups {
         };
         // Nor its asker's joining by another path (an approval of an
         // earlier request, an invitation) since the check in `join`.
-        if let Some(m) = self.member_of(&now, actor).await? {
+        if let Some(m) = self.place_to_act(actor, now).await?.member()? {
             self.store.delete_request(&created.id).await?;
             return Ok(Joined::Already(m));
         }
@@ -140,7 +143,9 @@ impl Groups {
     /// `moderate`).
     async fn reviewing(&self, actor: &Actor, group_id: &str) -> Result<StoredGroup, GroupError> {
         let group = self.settled_group(group_id).await?;
-        let standing: Standing = self.standing(&Caller::Actor(actor.clone()), &group).await?;
+        let Placed {
+            group, standing, ..
+        } = self.place_to_act(actor, group).await?;
         let policy = group.policy();
         if !access::may(&standing, &policy, actions::MANAGE)
             && !access::may(&standing, &policy, actions::MODERATE)

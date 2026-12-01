@@ -43,22 +43,22 @@ impl Groups {
             Caller::Actor(a) => Some(self.belonging(a).await?),
             Caller::Anonymous => Some(Belonging::default()),
         };
-        Ok(of_subject
-            .groups
-            .iter()
-            .filter(|(id, g)| {
-                let standing = match &of_viewer {
-                    // The subject looking at their own list.
-                    None => g.standing.clone(),
-                    Some(v) => v
-                        .groups
-                        .get(*id)
-                        .map_or(Standing::Outsider, |g| g.standing.clone()),
-                };
-                access::can_read_group(&standing, &g.group.policy())
-            })
-            .map(|(id, _)| format!("https://{}/api/groups/{id}", self.home()))
-            .collect())
+        let mut visible = Vec::new();
+        for (id, g) in &of_subject.groups {
+            let standing = match &of_viewer {
+                // The subject looking at their own list.
+                None => g.standing.clone(),
+                Some(v) => v
+                    .groups
+                    .get(id)
+                    .map_or(Standing::Outsider, |g| g.standing.clone()),
+            };
+            let group = g.group.as_ref().map_err(Clone::clone)?;
+            if access::can_read_group(&standing, &group.policy()) {
+                visible.push(format!("https://{}/api/groups/{id}", self.home()));
+            }
+        }
+        Ok(visible)
     }
 }
 
