@@ -182,7 +182,7 @@ async fn a_removal_before_the_roles_are_read_is_seen() {
         let group = gated.held().await;
         delete_row(&w.env, &w.g, &w.mia.id()).await;
         drop(group);
-        // Mia has no role, so the group is read again, and is unchanged.
+        // After the roles, which lack mia's, the group is read again: unchanged.
         drop(gated.held().await);
         publishing.await.unwrap();
         assert!(w.receives(&mut alice, event).await, "{event:?}");
@@ -205,7 +205,7 @@ async fn a_member_removed_after_a_transfer_is_not_told_on_the_retry() {
         let roles = gated.held().await;
         delete_row(&w.env, &w.g, &w.max.id()).await;
         drop(roles);
-        // Max has no role now: the group is read again, and is unchanged.
+        // The roles read now lack max's; the group and channels are unchanged.
         publishing.await.unwrap();
         assert!(w.receives(&mut mia, event).await, "{event:?}");
         let Event::Message = event else {

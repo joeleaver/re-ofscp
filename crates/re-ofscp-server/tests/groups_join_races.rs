@@ -253,6 +253,38 @@ async fn a_redemption_that_could_not_be_taken_back_keeps_its_slot() {
     assert_eq!(s, StatusCode::CONFLICT, "{b}");
 }
 
+/// The activation never arrives, so the take-back finds the pending row:
+/// with it deleted bob is surely out, and his use is given back. (Only
+/// activations are cut: the take-back's write of a status gets through.)
+#[tokio::test]
+async fn a_redemption_never_activated_gives_its_slot_back() {
+    let env = env_with_remotes(&[]).await;
+    let (olive, bob) = (local(&env, "olive").await, local(&env, "bob").await);
+    let carol = local(&env, "carol").await;
+    let g = group(&env, &olive, "private", "invite").await;
+    let terms = json!({"role": "editor", "maxUses": 1});
+    let inv = create_invite(&env, &olive, &g, terms).await;
+    let mut gated = Gated::new(&env, ".update({ status: \"active\"").await;
+    let (groups, who, t) = (gated.groups.clone(), bob.id(), token(&inv));
+    let mut redeeming = tokio::spawn(async move { groups.redeem_invite(&who, &t).await });
+    let mut cut = 0;
+    let redeemed = loop {
+        tokio::select! {
+            redeemed = &mut redeeming => break redeemed.unwrap(),
+            activation = gated.held() => {
+                activation.cut();
+                cut += 1;
+            }
+        }
+    };
+    assert!(redeemed.is_err(), "{redeemed:?}");
+    assert!(cut > 0, "no activation was cut");
+    assert_eq!(rows_of_group(&env, "GroupInviteUse", &g).await, 0);
+    assert_eq!(rows_of_group(&env, "Membership", &g).await, 0);
+    let (s, b) = redeem(&env, Some(&carol), &token(&inv)).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+}
+
 /// The state a redemption of a `maxUses: 1` invite by bob is in once held
 /// at the last check of what admits it, past its activation.
 async fn held_at_the_final_check(

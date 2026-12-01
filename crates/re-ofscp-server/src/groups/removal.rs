@@ -121,11 +121,18 @@ impl Groups {
                     .await?;
                 return Ok(TakenBack::Ended);
             }
+            // Still pending, it was never a membership nor a transfer's
+            // target, but it is taken the same way: only an update says
+            // whether it found the row.
             if self
                 .store
-                .delete_pending_join(group_id, actor, join_id)
+                .retire_pending_join(group_id, actor, join_id, retired_at)
                 .await?
+                .is_some()
             {
+                self.store
+                    .delete_retired_member(group_id, actor, retired_at)
+                    .await?;
                 return Ok(TakenBack::Ended);
             }
             if !self.store.join_remains(group_id, actor, join_id).await? {

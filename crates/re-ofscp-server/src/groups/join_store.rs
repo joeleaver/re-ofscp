@@ -44,23 +44,19 @@ impl GroupStore {
     }
 
     /// Delete the membership join `join_id` wrote if it is still pending,
-    /// so never one that anyone was told of. Answers whether it did.
+    /// so never one that anyone was told of. (A delete does not say whether
+    /// it found a row; [`Self::retire_pending_join`] does.)
     pub(super) async fn delete_pending_join(
         &self,
         group_id: &str,
         actor: &Actor,
         join_id: &str,
-    ) -> Result<bool, DbError> {
+    ) -> Result<(), DbError> {
         let q = join_row(group_id, actor, join_id)
             .raw(" && .status == ")
             .str(status::PENDING)
             .raw(").delete()");
-        Ok(!self
-            .db
-            .write_one_object(&q)
-            .await?
-            .into_objects()
-            .is_empty())
+        self.db.write_one_object(&q).await.map(|_| ())
     }
 
     /// [`Self::retire_member`], only if join `join_id` wrote the row.
@@ -71,9 +67,34 @@ impl GroupStore {
         join_id: &str,
         now: i64,
     ) -> Result<Option<StoredMember>, DbError> {
+        self.retire_join_from(status::ACTIVE, group_id, actor, join_id, now)
+            .await
+    }
+
+    /// [`Self::retire_join`], only if the row is still pending: it can then
+    /// no longer be activated.
+    pub(super) async fn retire_pending_join(
+        &self,
+        group_id: &str,
+        actor: &Actor,
+        join_id: &str,
+        now: i64,
+    ) -> Result<Option<StoredMember>, DbError> {
+        self.retire_join_from(status::PENDING, group_id, actor, join_id, now)
+            .await
+    }
+
+    async fn retire_join_from(
+        &self,
+        from: &str,
+        group_id: &str,
+        actor: &Actor,
+        join_id: &str,
+        now: i64,
+    ) -> Result<Option<StoredMember>, DbError> {
         let q = join_row(group_id, actor, join_id)
             .raw(" && .status == ")
-            .str(status::ACTIVE)
+            .str(from)
             .raw(").update({ status: ")
             .str(status::LEAVING)
             .raw(", updated_at: ")

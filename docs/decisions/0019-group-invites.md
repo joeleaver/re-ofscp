@@ -71,7 +71,9 @@ secret, so the provider:
   recommends: a presented token is digested and looked up;
 - never logs it. `Invite`'s `Debug` redacts it. The request span and the
   signed-request rejection log pass paths through `logpath::loggable`,
-  which turns `/api/invites/{token}/…` into a placeholder;
+  which turns the token in `/api/invites/{token}/…` into a placeholder,
+  and the whole of a path that only resembles that route (a doubled slash,
+  another spelling or encoding), whose sender may have meant a live token;
 - returns it exactly once, in the create's response.
 
 A token of the wrong shape (another prefix, or longer than 128 characters)
@@ -185,7 +187,11 @@ deleting it. That covers:
 - finding the invite revoked, expired or no longer granting its role.
 
 A join that may have left a membership keeps its slot: its take-back
-failed, or the outcome of its last step is unknown (`Unjoined::Unknown`).
+failed or found the join's row already gone, or the outcome of its last
+step is unknown (`Unjoined::Unknown`).
+
+All of this, from taking the slot to counting the use, runs in a task that
+outlives a dropped request and that a graceful shutdown waits for (0020).
 
 If the process dies, or the database fails, between taking a slot and
 giving it back, the use stays consumed. That error is in the safe
