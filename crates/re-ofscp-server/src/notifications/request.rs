@@ -12,6 +12,7 @@ use serde::Deserialize;
 use super::settings::{mode, scope};
 use super::store::kind;
 use crate::messages::pager;
+use crate::object_body::Object;
 use crate::optional_body;
 
 /// `limit` when absent or unusable (§10.1).
@@ -82,15 +83,13 @@ pub fn list_query(q: &HashMap<String, String>) -> Result<ListQuery, Invalid> {
     })
 }
 
-/// A JSON object body read as `T`. Only an object: serde would also read
-/// a struct from an array.
+/// A JSON object body read as `T`, straight from the text: a member named
+/// twice is refused. Read through a `Value` its last copy would win, and
+/// `{"ids":["a"],"ids":[]}` would mark everything.
 fn object<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, Invalid> {
-    let schema = |e: serde_json::Error| invalid(format!("the body does not match the schema: {e}"));
-    let value: serde_json::Value = crate::json_text::from_slice(body).map_err(schema)?;
-    if !value.is_object() {
-        return Err(invalid("the body must be a JSON object"));
-    }
-    serde_json::from_value(value).map_err(schema)
+    serde_json::from_slice::<Object<T>>(body)
+        .map(|Object(value)| value)
+        .map_err(|e| invalid(format!("the body does not match the schema: {e}")))
 }
 
 /// Read a `seen` or `read` body: the ids named, empty for all of the
@@ -220,6 +219,10 @@ mod tests {
             r#"{"ids":[1]}"#,
             r#"{"ids":[null]}"#,
             r#"{"ids":["ntf_a",["ntf_b"]]}"#,
+            // Named twice: neither copy wins.
+            r#"{"ids":["ntf_a"],"ids":[]}"#,
+            r#"{"ids":[],"ids":["ntf_a"]}"#,
+            r#"{"ids":["ntf_a"],"\u0069ds":[]}"#,
         ] {
             assert!(mark_body(bad.as_bytes()).is_err(), "{bad}");
         }

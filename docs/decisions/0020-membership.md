@@ -60,9 +60,11 @@ transactions and no `ORDER BY`.
    a tier such as `private` that makes the group invite-only), approve
    answers `409` ("the group no longer takes join requests") and leaves
    the request pending. That check comes before the already-a-member
-   `200`. Approve checks the gate again after admitting, as joins recount
-   their limits after writing: if a switch to invite-only landed between
-   the first check and the write, the new member is taken back and the
+   `200`. What admits a join (the policy for an open join or an approval,
+   the invite for a redemption) is judged again once its row is written but
+   still pending, and once more when it is active, before its pending
+   request is dropped (`groups/admission.rs`). If a switch to invite-only
+   landed after the first check, the new member is taken back and the
    answer is `409`, the request kept. Deny works under any policy; under
    `open` (or `request` again) approve admits as usual.
 7. **A member has no pending request.** Becoming a member by any path
@@ -94,13 +96,14 @@ transactions and no `ORDER BY`.
   body but hand its error to the operation, which answers it (`400`) only
   once the caller is authorized; a caller lacking permission gets
   `403`/`404` whatever it sends. A join is the exception (next point).
-  For a role change the checks run in this order:
-  1. `manage`;
-  2. the role exists (canonical or catalogued), else `400`;
-  3. `owner` routes to a transfer;
-  4. acting on the owner (`409` for the owner, `403` for others);
-  5. the target exists (`404`);
-  6. the subset rule on the current role, then on the requested role.
+  For a role change the checks run in §5.7's order (lost-conn/ofscp#51):
+  1. `manage`, then the body's shape (`400`);
+  2. `owner` routes to a transfer (owner only, else `403`);
+  3. acting on the owner is `403`, for the owner too;
+  4. the target exists (`404`);
+  5. the subset rule on the current role;
+  6. the role exists (canonical or catalogued), else `400`;
+  7. the subset rule on the requested role.
 - **A join's body** (`{message?}`, `ofscp_core::wire::JoinCreate`;
   lost-conn/ofscp#44, `groups/join_body.rs`) is optional (*Optional request
   bodies*, below). The checks run in this order:

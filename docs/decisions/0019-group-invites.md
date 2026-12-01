@@ -128,6 +128,10 @@ lost-conn/ofscp#35). The checks run in this order:
    - the role is within the creator's permissions (the subset rule
      again).
 
+   It is judged again around the join's write (0020, *Stale join
+   requests*; `groups/admission.rs`): a role dropped meanwhile takes the
+   join back, `403`, and gives the use back.
+
    So an admin who is demoted or removed leaves no link behind that
    outranks them. If they are restored, the link works again. §5.6 allows
    `403` for "provider/group policy forbids". This is provider policy

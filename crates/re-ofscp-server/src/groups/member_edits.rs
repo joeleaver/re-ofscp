@@ -98,8 +98,10 @@ impl Groups {
     /// the subset rule against both the current and the requested role.
     /// `role` is the request body's, or why it is malformed: it is looked
     /// at only once the caller holds `manage` (authorization before body
-    /// validation, decision 0014). The role must exist in the group
-    /// (`400`). `owner` is an owner-only ownership transfer
+    /// validation, decision 0014). Then, in §5.7's order
+    /// (lost-conn/ofscp#51): the owner rules and the subset rule against
+    /// the current role, the role exists in the group (`400`), and the
+    /// subset rule against it. `owner` is an owner-only ownership transfer
     /// (`transfer.rs`). Answers each member whose role changed: the
     /// target, and for a transfer also the former owner.
     pub async fn change_role(
@@ -115,11 +117,8 @@ impl Groups {
             return Err(GroupError::Forbidden(NOT_MANAGER));
         }
         let role = role?;
-        if !policy.knows_role(role) {
-            return Err(GroupError::Invalid(Invalid(format!(
-                "the group has no role `{role}`"
-            ))));
-        }
+        // §5.7 *Order of checks*, step 1 (lost-conn/ofscp#51): the owner
+        // rules, then the target's current role.
         if role == roles::OWNER {
             return self
                 .transfer_ownership(actor, &standing, &group, target)
@@ -128,11 +127,11 @@ impl Groups {
         if group.owner == *target {
             // Only the owner may act on the owner, and even the owner
             // changes their own role only by handing ownership on.
-            return Err(if standing == Standing::Owner {
-                GroupError::Conflict(OWNER_DEMOTED)
+            return Err(GroupError::Forbidden(if standing == Standing::Owner {
+                OWNER_DEMOTED
             } else {
-                GroupError::Forbidden(OUTRANKED)
-            });
+                OUTRANKED
+            }));
         }
         let member = self
             .store
@@ -141,6 +140,13 @@ impl Groups {
             .ok_or(GroupError::NotFound(NO_MEMBER))?;
         if !access::may_act_on(&standing, &member.role, &policy) {
             return Err(GroupError::Forbidden(OUTRANKED));
+        }
+        // Step 3 (step 2 is for guest accounts, which are not offered): the
+        // role exists. Step 4: the subset rule against it.
+        if !policy.knows_role(role) {
+            return Err(GroupError::Invalid(Invalid(format!(
+                "the group has no role `{role}`"
+            ))));
         }
         if !access::may_act_on(&standing, role, &policy) {
             return Err(GroupError::Forbidden(OUTRANKED_ROLE));

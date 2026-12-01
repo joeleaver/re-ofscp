@@ -16,6 +16,7 @@ use re_ofscp_types::Actor;
 use re_ofscp_types::wire::{Member, Membership};
 
 use super::access::{Standing, roles};
+use super::admission::Admission;
 use super::members::StoredMember;
 use super::model::StoredGroup;
 use super::ops::{ACTIVATE_WITHIN, GroupError, NO_GROUP, SLOW_WRITE, announce_unless, member_role};
@@ -150,6 +151,21 @@ impl Groups {
         role: &str,
         now: i64,
     ) -> Result<bool, GroupError> {
+        self.join_member(group_id, actor, role, now, Admission::Unconditional)
+            .await
+    }
+
+    /// [`Self::add_member`] by `admission`, which must still hold once the
+    /// row is written and again once it is active: if it does not, the join
+    /// is taken back and answers why (`admission.rs`).
+    pub(super) async fn join_member(
+        &self,
+        group_id: &str,
+        actor: &Actor,
+        role: &str,
+        now: i64,
+        admission: Admission,
+    ) -> Result<bool, GroupError> {
         member_role(role)?;
         let group = self
             .store
@@ -178,7 +194,12 @@ impl Groups {
         {
             return Ok(false);
         }
-        self.finish_join(group_id, actor).await
+        // Refused here, the row is taken back before it was ever active.
+        if let Err(e) = self.still_admits(group_id, &admission).await {
+            self.store.remove_member(group_id, actor).await?;
+            return Err(e);
+        }
+        self.finish_join(group_id, actor, admission).await
     }
 
     /// Activate `actor`'s pending membership of `group_id`, then settle the
@@ -191,6 +212,7 @@ impl Groups {
         &self,
         group_id: &str,
         actor: &Actor,
+        admission: Admission,
     ) -> impl Future<Output = Result<bool, GroupError>> + Send + 'static {
         let this = self.clone();
         let (group_id, actor) = (group_id.to_owned(), actor.clone());
@@ -202,7 +224,8 @@ impl Groups {
                 // May have committed: settled (and announced) as if it had.
                 Err(e) => Err(e.into()),
             };
-            this.settle_join(&group_id, &actor, activated).await
+            this.settle_join(&group_id, &actor, &admission, activated)
+                .await
         });
         async move {
             match task.await {
@@ -221,12 +244,15 @@ impl Groups {
     /// Every exit from here announces the change, so group lists and live
     /// subscriptions never miss a membership that may exist (decision
     /// 0018). A join that cannot be confirmed (the activation or the
-    /// recount failed) or that took the actor past
-    /// [`MAX_MEMBERSHIPS_PER_ACTOR`] is taken back, which announces again.
+    /// recount failed), that took the actor past
+    /// [`MAX_MEMBERSHIPS_PER_ACTOR`], or whose `admission` no longer holds,
+    /// is taken back, which announces again. A pending request of theirs is
+    /// then kept.
     pub(super) async fn settle_join(
         &self,
         group_id: &str,
         actor: &Actor,
+        admission: &Admission,
         activated: Result<(), GroupError>,
     ) -> Result<bool, GroupError> {
         self.member_changed(group_id, actor);
@@ -237,7 +263,8 @@ impl Groups {
                 Ok(n) if n > MAX_MEMBERSHIPS_PER_ACTOR => {
                     Err(GroupError::Forbidden(MEMBER_OF_TOO_MANY))
                 }
-                Ok(_) => Ok(()),
+                // And what it was admitted by, as of now.
+                Ok(_) => self.still_admits(group_id, admission).await,
                 Err(e) => Err(e),
             },
             Err(e) => Err(e),

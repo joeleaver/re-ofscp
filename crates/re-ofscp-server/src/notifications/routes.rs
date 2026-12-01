@@ -32,8 +32,9 @@ use crate::db::DbError;
 use crate::problem::Problem;
 use crate::signing::Authenticated;
 
-/// Largest `seen`/`read` body: [`request::MAX_IDS`] ids of up to 128
-/// characters, with room for extension fields.
+/// Largest `seen`/`read` body: room for [`request::MAX_IDS`] local ids
+/// (128 characters at most, §2.2) and extension fields. An id may be any
+/// string, so fewer but longer ones can exceed it too (`413`).
 pub const MARK_BODY_LIMIT: usize = 96 * 1024;
 /// Largest settings body.
 pub const SETTING_BODY_LIMIT: usize = 4 * 1024;

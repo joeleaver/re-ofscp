@@ -9,6 +9,7 @@ use tokio::sync::broadcast::error::TryRecvError;
 use super::*;
 use crate::db::{Db, DbConfig};
 use crate::groups::MembershipListener;
+use crate::groups::admission::Admission;
 use crate::signing::SystemClock;
 
 fn actor(s: &str) -> Actor {
@@ -95,7 +96,7 @@ async fn settle(activated: Result<(), GroupError>) -> (GroupError, usize, usize)
     let mut changes = groups.subscribe_changes();
     let bob = actor("bob@providera.com");
     let err = groups
-        .settle_join("grp_1", &bob, activated)
+        .settle_join("grp_1", &bob, &Admission::Unconditional, activated)
         .await
         .unwrap_err();
     let want = AccessChange::Member {
@@ -136,7 +137,7 @@ async fn a_dropped_join_still_settles_and_announces() {
     groups.on_membership(recorder.clone());
     let mut changes = groups.subscribe_changes();
     let bob = actor("bob@providera.com");
-    drop(groups.finish_join("grp_1", &bob));
+    drop(groups.finish_join("grp_1", &bob, Admission::Unconditional));
     let settled = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         while recorder.0.lock().unwrap().len() < 2 {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -159,7 +160,10 @@ async fn a_dropped_join_still_settles_and_announces() {
 async fn an_awaited_join_answers_its_settled_result() {
     let groups = unreachable();
     let bob = actor("bob@providera.com");
-    let err = groups.finish_join("grp_1", &bob).await.unwrap_err();
+    let err = groups
+        .finish_join("grp_1", &bob, Admission::Unconditional)
+        .await
+        .unwrap_err();
     assert!(matches!(err, GroupError::Db(_)), "{err:?}");
 }
 

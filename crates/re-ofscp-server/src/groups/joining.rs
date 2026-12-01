@@ -7,6 +7,7 @@ use re_ofscp_types::Actor;
 use re_ofscp_types::wire::{JoinRequest, Member, Paged};
 
 use super::access::{self, JoinGate, Standing, actions, roles};
+use super::admission::{Admission, INVITE_ONLY, NO_LONGER_REQUESTS};
 use super::join_body::JoinBody;
 use super::model::StoredGroup;
 use super::ops::{GroupError, NO_GROUP};
@@ -14,8 +15,6 @@ use super::paging::{self, PageQuery, SortKey};
 use super::requests::StoredRequest;
 use super::{Caller, Groups, MAX_PENDING_REQUESTS_PER_GROUP};
 
-const INVITE_ONLY: &str = "this group is joined by invitation only";
-const NO_LONGER_REQUESTS: &str = "the group no longer takes join requests";
 const NOT_REVIEWER: &str = "you may not review this group's join requests";
 const NO_REQUEST: &str = "no such join request";
 const TOO_MANY_REQUESTS: &str =
@@ -63,7 +62,7 @@ impl Groups {
 
     async fn join_open(&self, group: &StoredGroup, actor: &Actor) -> Result<Joined, GroupError> {
         let added = self
-            .add_member(&group.id, actor, roles::MEMBER, self.now())
+            .join_member(&group.id, actor, roles::MEMBER, self.now(), Admission::Open)
             .await?;
         // Re-read the group: the owner's nickname, or an ownership change.
         let now = self.settled_group(&group.id).await?;
@@ -177,9 +176,10 @@ impl Groups {
     /// requester becomes a `member` (default 5 of docs/decisions/0020: no
     /// subset rule, and always that role). Someone already a member is
     /// answered as they are. A group that is joined by invitation only now
-    /// (it became private, or its policy `invite`) admits no one this way:
-    /// `409`, the request kept (security requirement 6; §5.7,
-    /// lost-conn/ofscp#35). Under `open` it still admits.
+    /// (it became private, or its policy `invite`) admits no one this way,
+    /// even when it became so while this ran ([`Admission`]): `409`, the
+    /// request kept (security requirement 6; §5.7,
+    /// lost-conn/ofscp#39). Under `open` it still admits.
     pub async fn approve_request(
         &self,
         actor: &Actor,
@@ -196,15 +196,19 @@ impl Groups {
             return Err(GroupError::Conflict(NO_LONGER_REQUESTS));
         }
         let added = self
-            .add_member(&group.id, &request.actor, roles::MEMBER, self.now())
+            .join_member(
+                &group.id,
+                &request.actor,
+                roles::MEMBER,
+                self.now(),
+                Admission::Approval,
+            )
             .await?;
-        // The gate again, after the write: a switch to invite-only that
-        // landed after the check above must not admit (as a join recounts
-        // its limits after writing). The new member is taken back.
         let now = self.settled_group(&group.id).await?;
-        if added && access::join_gate(&now.policy()) == JoinGate::InviteOnly {
-            self.remove_member(&group.id, &request.actor).await?;
-            return Err(GroupError::Conflict(NO_LONGER_REQUESTS));
+        // Nothing was written for someone already a member, so nothing
+        // judged the gate since it was read above.
+        if !added {
+            self.admits(&now, &Admission::Approval).await?;
         }
         self.store.delete_request(&request.id).await?;
         self.member_of(&now, &request.actor)

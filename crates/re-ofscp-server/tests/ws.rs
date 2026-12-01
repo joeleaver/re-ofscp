@@ -95,6 +95,54 @@ async fn the_spec_vector_verifies_and_cannot_be_replayed() {
     );
 }
 
+/// A full replay store or a used-up quota is no failure of a handshake
+/// (§7.1, §4.5 *Replay store*; lost-conn/ofscp#49).
+#[tokio::test]
+async fn a_full_store_or_a_quota_does_not_fail_a_handshake() {
+    use re_ofscp_server::replay::{NonceUse, ReplayLimits, SignerKind};
+    let v = spec_json("ws-signing-vector.json");
+    let sample = spec_json("ws-authenticate.sample.json");
+    let at = time::OffsetDateTime::parse(
+        v["challenge"]["timestamp"].as_str().unwrap(),
+        &time::format_description::well_known::Rfc3339,
+    )
+    .unwrap();
+    let quota = ReplayLimits {
+        per_signer: 1,
+        ..common::harness::limits(1000)
+    };
+    for limits in [common::harness::limits(1), quota] {
+        let h = common::harness::harness_with(Arc::new(alice_keys()), at, limits);
+        let used = NonceUse {
+            kind: SignerKind::Actor,
+            signer: ALICE,
+            domain: "providera.com",
+            key_id: KEY_ID,
+            nonce: "an-earlier-request",
+            signed_at: at.unix_timestamp(),
+        };
+        h.replay.end_warm_up();
+        h.replay.record(&used, at.unix_timestamp()).unwrap();
+        let another = NonceUse {
+            nonce: "another-request",
+            ..used
+        };
+        assert!(h.replay.check(&another, at.unix_timestamp()).is_err());
+        let d = &sample["data"];
+        let auth = WsAuthenticate {
+            actor: d["actor"].as_str().unwrap(),
+            key_id: d["keyId"].as_str().unwrap(),
+            timestamp: d["timestamp"].as_str().unwrap(),
+            signature: d["signature"].as_str().unwrap(),
+        };
+        let nonce = v["challenge"]["challengeNonce"].as_str().unwrap();
+        let pre = h.verifier.ws_precheck(&auth, nonce).unwrap();
+        let requester = Requester::new("203.0.113.7");
+        let done = h.verifier.ws_complete(pre, &requester);
+        assert!(done.await.is_ok(), "{limits:?}");
+    }
+}
+
 #[tokio::test]
 async fn the_handshake_challenges_and_authenticates() {
     let p = provider().await;

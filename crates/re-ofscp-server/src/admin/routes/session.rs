@@ -16,8 +16,8 @@ use crate::admin::auth::{Restricted, check_origin, disabled};
 use crate::admin::sessions::{clear_cookie, csrf_token, set_cookie};
 use crate::admin::{Admin, LoginError, SetupError};
 use crate::client::{Peer, client_key};
-use crate::object_body::Object;
 use crate::problem::Problem;
+use crate::secret_body::SecretBody;
 use crate::timefmt::rfc3339;
 
 fn info(admin: &Admin, token: &str, expires_at: i64) -> AdminSessionInfo {
@@ -53,7 +53,7 @@ pub async fn setup(
     State(state): State<AppState>,
     peer: Peer,
     headers: HeaderMap,
-    Json(Object(req)): Json<Object<AdminSetupRequest>>,
+    SecretBody(req): SecretBody<AdminSetupRequest>,
 ) -> Result<Response, Problem> {
     let now = state.verifier.now();
     let source = admit(&state, &headers, &peer, now)?;
@@ -88,7 +88,7 @@ pub async fn login(
     State(state): State<AppState>,
     peer: Peer,
     headers: HeaderMap,
-    Json(Object(req)): Json<Object<AdminLoginRequest>>,
+    SecretBody(req): SecretBody<AdminLoginRequest>,
 ) -> Result<Response, Problem> {
     let now = state.verifier.now();
     let source = admit(&state, &headers, &peer, now)?;
@@ -212,7 +212,7 @@ pub async fn totp_enroll(
 pub async fn totp_confirm(
     State(state): State<AppState>,
     Restricted(ctx): Restricted,
-    Json(Object(req)): Json<Object<TotpConfirm>>,
+    SecretBody(req): SecretBody<TotpConfirm>,
 ) -> Result<StatusCode, Problem> {
     let entry = ctx
         .begin(&state, "totp.confirm", &ctx.admin.username, "")
@@ -238,7 +238,7 @@ pub async fn totp_confirm(
 pub async fn change_password(
     State(state): State<AppState>,
     Restricted(ctx): Restricted,
-    Json(Object(req)): Json<Object<PasswordChange>>,
+    SecretBody(req): SecretBody<PasswordChange>,
 ) -> Result<StatusCode, Problem> {
     let entry = ctx
         .begin(&state, "password.change", &ctx.admin.username, "")

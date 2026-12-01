@@ -12,7 +12,7 @@ use axum::http::StatusCode;
 use common::harness::*;
 use common::ws::denying;
 use re_ofscp_server::federation::FederationPolicy;
-use re_ofscp_server::replay::{NonceUse, ReplayLimits, ReplayStore, SignerKind, Surface};
+use re_ofscp_server::replay::{NonceUse, ReplayLimits, ReplayStore, SignerKind};
 use re_ofscp_server::signing::canonical::{sign, ws_canonical_string};
 use re_ofscp_server::signing::{
     KeyFuture, KeyResolver, Requester, Resolved, VerifyError, WsAuthenticate, WsVerified,
@@ -118,9 +118,7 @@ fn nonce_use<'a>(signer: &'a str, key_id: &'a str, nonce: &'a str) -> NonceUse<'
 
 fn record(store: &ReplayStore, signer: &str, key_id: &str, nonce: &str) {
     let u = nonce_use(signer, key_id, nonce);
-    store
-        .record(Surface::SignedRequest, &u, SIGNED_AT.unix_timestamp())
-        .unwrap();
+    store.record(&u, SIGNED_AT.unix_timestamp()).unwrap();
 }
 
 /// One way the store refuses for want of room.

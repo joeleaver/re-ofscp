@@ -23,7 +23,6 @@ use ofscp_core::ws::{
     ChannelMessageDelete, ReactionAdd, ReactionAdded, ReactionRemove, ReactionRemoved,
     Typing as TypingCommand,
 };
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
@@ -46,23 +45,16 @@ pub const MESSAGE_COMMANDS: &[&str] = &[
     "typing.stop",
 ];
 
-/// The channel a `message.create` names; the rest of its `data` is the
-/// `MessageCreate`, checked by [`Messages::create`] in §7.1's order.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ChannelTarget {
-    group_id: LocalId,
-    channel_id: LocalId,
-}
-
-/// The message a `message.update` names; the rest of its `data` is the
-/// `MessageUpdate`.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct MessageTarget {
-    group_id: LocalId,
-    channel_id: LocalId,
-    message_id: LocalId,
+/// The local id `data` names in `field`, for the commands whose §7.1 order
+/// of checks decides when a malformed one is answered (`message.create` and
+/// `message.update`). One that is missing or no local id names nothing, as
+/// the empty string does, so the visibility (or message) step answers it
+/// `not_found`.
+fn named<'a>(data: &'a Value, field: &str) -> &'a str {
+    data.get(field)
+        .and_then(Value::as_str)
+        .filter(|id| LocalId::new(id).is_ok())
+        .unwrap_or_default()
 }
 
 /// The WebSocket answer to a failed message operation (§7.3).
@@ -162,13 +154,12 @@ impl Session {
         cmd: &Command,
         origin: &Origin,
     ) -> Result<(), WsError> {
-        let t: ChannelTarget = parse(cmd)?;
         let body = body_without(&cmd.data, &["groupId", "channelId"]);
         let created = messages
             .create(
                 &self.actor,
-                t.group_id.as_str(),
-                t.channel_id.as_str(),
+                named(&cmd.data, "groupId"),
+                named(&cmd.data, "channelId"),
                 body,
                 Some(origin),
             )
@@ -186,14 +177,13 @@ impl Session {
         cmd: &Command,
         origin: &Origin,
     ) -> Result<(), WsError> {
-        let t: MessageTarget = parse(cmd)?;
         let body = body_without(&cmd.data, &["groupId", "channelId", "messageId"]);
         messages
             .edit(
                 &self.actor,
-                t.group_id.as_str(),
-                t.channel_id.as_str(),
-                t.message_id.as_str(),
+                named(&cmd.data, "groupId"),
+                named(&cmd.data, "channelId"),
+                named(&cmd.data, "messageId"),
                 body,
                 Some(origin),
             )

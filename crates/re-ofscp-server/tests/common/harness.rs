@@ -61,6 +61,7 @@ pub fn limits(capacity: usize) -> ReplayLimits {
         remote_total: capacity,
         per_signer: usize::MAX,
         per_remote_domain: usize::MAX,
+        handshakes: usize::MAX,
     }
 }
 

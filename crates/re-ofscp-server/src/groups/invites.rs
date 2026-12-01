@@ -11,6 +11,7 @@ use re_ofscp_types::Actor;
 use re_ofscp_types::wire::{Invite, InviteCreateResponse, InviteRedeemResponse, Paged};
 
 use super::access::{self, Standing, actions, roles};
+use super::admission::Admission;
 use super::invite_model;
 use super::invite_store::StoredInvite;
 use super::model::StoredGroup;
@@ -272,15 +273,23 @@ impl Groups {
         {
             return Err(GroupError::NotFound(NO_INVITE));
         }
-        self.add_member(&invite.group_id, actor, &invite.role, self.now())
-            .await
+        self.join_member(
+            &invite.group_id,
+            actor,
+            &invite.role,
+            self.now(),
+            Admission::Invite(Box::new(invite.clone())),
+        )
+        .await
     }
 
     /// `403` unless `invite` still grants its role: the role exists, and
     /// its creator still holds `manage` and every permission the role
     /// carries (the subset rule, as at creation). Someone demoted or
-    /// removed leaves no invite behind that outranks them.
-    async fn still_grants(
+    /// removed leaves no invite behind that outranks them. Judged again
+    /// around the join's write ([`Admission::Invite`]), so a role dropped
+    /// meanwhile leaves no member holding it.
+    pub(super) async fn still_grants(
         &self,
         invite: &StoredInvite,
         group: &StoredGroup,

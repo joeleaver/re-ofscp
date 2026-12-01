@@ -186,6 +186,45 @@ async fn the_requester_gets_its_copy_unsubscribed_and_errors_correlated() {
             "forbidden",
         ),
         ("message.delete", json!({"groupId": gid}), "bad_request"),
+        // §7.1 Order of checks: a create or an edit judges its ids at the
+        // steps that use them, so a malformed one names nothing there.
+        ("message.create", hello("m1"), "not_found"),
+        (
+            "message.create",
+            json!({"groupId": gid, "channelId": 7, "content": 1}),
+            "not_found",
+        ),
+        (
+            "message.create",
+            target("not an id", &cid, hello("m2")),
+            "not_found",
+        ),
+        // Step 1 still comes first.
+        ("message.create", json!({"type": 7}), "bad_request"),
+        ("message.update", json!({"content": 1}), "not_found"),
+        (
+            "message.update",
+            target(&gid, &cid, json!({"messageId": null, "content": 1})),
+            "not_found",
+        ),
+        (
+            "reaction.add",
+            target(
+                &gid,
+                &cid,
+                json!({"messageId": msg, "key": "heart", "unicode": null}),
+            ),
+            "bad_request",
+        ),
+        (
+            "reaction.add",
+            target(
+                &gid,
+                &cid,
+                json!({"messageId": msg, "key": "heart", "image": null}),
+            ),
+            "bad_request",
+        ),
         (
             "typing.start",
             json!({"channelId": "chn_nope"}),

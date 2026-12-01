@@ -77,9 +77,24 @@ async fn managers_change_roles_within_the_subset_rule() {
     let (s, _) = call(&env, Some(&alice), "PATCH", &path, Some(json!({}))).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
 
-    // Nobody demotes the owner: the owner gets 409, others 403.
-    let (s, _) = set_role(&env, &alice, &g, "alice", "admin").await;
-    assert_eq!(s, StatusCode::CONFLICT);
+    // Nobody demotes the owner, whatever the role.
+    for role in ["admin", "wizard"] {
+        let (s, _) = set_role(&env, &alice, &g, "alice", role).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{role}");
+        let (s, _) = set_role(&env, &bob, &g, "alice", role).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{role}");
+    }
+    // §5.7 Order of checks (lost-conn/ofscp#51): the member and the subset
+    // rule on their current role come before the role's existence, which
+    // comes before the rule on the role asked for.
+    let (s, _) = set_role(&env, &alice, &g, "nobody", "wizard").await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _) = set_role(&env, &bob, &g, "carol", "wizard").await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _) = set_role(&env, &bob, &g, "dave", "wizard").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _) = set_role(&env, &bob, &g, "carol", "owner").await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
     let (s, _) = set_role(&env, &bob, &g, "alice", "member").await;
     assert_eq!(s, StatusCode::FORBIDDEN);
 }

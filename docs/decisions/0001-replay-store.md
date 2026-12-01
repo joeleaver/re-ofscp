@@ -78,9 +78,9 @@ surface:
   requests timestamped **at or before** `T0 + skew`, with
   `503 service_unavailable` and `Retry-After`. "At" matters: a predecessor
   running in that same second accepted timestamps that also floor to
-  `T0 + 300`. The WebSocket handshake is exempt, and callers must name the
-  surface (`Surface::SignedRequest` or `Surface::WsHandshake`) so the
-  exemption can't be applied by accident.
+  `T0 + 300`. The WebSocket handshake is exempt, and is
+  recorded by its own `record_handshake`, so the exemption can't be applied
+  to a request by accident.
 - **Order: capacity is checked just before verification.** §4.5 settles
   steps 1–7, and §4.5 *Restarts* puts the warm-up "after steps 1–5 and the
   federation deny check (§8 *Authorization*), at the start of step 6".
@@ -99,11 +99,16 @@ surface:
      It can still find no room, and then answers as `check` would: `503`
      for a full pool, `429` for a quota.
 
-  The WebSocket handshake follows the same order, without a digest step or
-  the warm-up. **That no longer matches the spec:** §4.5 *Replay store*
-  (lost-conn/ofscp#49) says a full store or a quota does not affect the
-  handshake (the provider skips the record), and that a recorded handshake
-  does not count toward a quota. It is still to be changed here.
+  The WebSocket handshake is checked the same way without a digest step,
+  the warm-up or this capacity check: §4.5 *Replay store*
+  (lost-conn/ofscp#49) says its challenge nonce protects it, that a full
+  store or a quota does not affect it (the record is skipped), and that a
+  recorded handshake counts toward no quota. We still record it, atomically
+  after the signature verified (`record_handshake`), under the same keys.
+  As no quota bounds them, recorded handshakes have a part of their own,
+  `REPLAY_HANDSHAKES` (default 50 000), beside the pools: counted in a pool,
+  one signer's handshakes could fill it for everyone. When that part or the
+  signer's pool is full the record is skipped, never an entry evicted.
 
   The first two points below are §4.5's, and the third its rule for quotas:
   - **A full pool is `503`**, even for a signer who is also over a quota

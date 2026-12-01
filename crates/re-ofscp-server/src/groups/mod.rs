@@ -24,6 +24,7 @@
 //! also build on.
 
 pub mod access;
+mod admission;
 mod claims;
 mod ending;
 pub mod invite_model;
