@@ -19,6 +19,7 @@ use common::groups::{
     Env, Party, call, create_channel, create_group, env_with_remotes, group_body, id, join, local,
 };
 use common::harness::SIGNED_AT;
+use common::members::delete_row;
 use common::ws::{Client, serve};
 use common::{assert_valid, schema};
 use serde_json::{Value, json};
@@ -186,6 +187,45 @@ async fn the_requester_gets_its_copy_unsubscribed_and_errors_correlated() {
             "forbidden",
         ),
         ("message.delete", json!({"groupId": gid}), "bad_request"),
+        // §7.1 Order of checks: a create or an edit judges its ids at the
+        // steps that use them, so a malformed one names nothing there.
+        ("message.create", hello("m1"), "not_found"),
+        (
+            "message.create",
+            json!({"groupId": gid, "channelId": 7, "content": 1}),
+            "not_found",
+        ),
+        (
+            "message.create",
+            target("not an id", &cid, hello("m2")),
+            "not_found",
+        ),
+        // Step 1 still comes first.
+        ("message.create", json!({"type": 7}), "bad_request"),
+        ("message.update", json!({"content": 1}), "not_found"),
+        (
+            "message.update",
+            target(&gid, &cid, json!({"messageId": null, "content": 1})),
+            "not_found",
+        ),
+        (
+            "reaction.add",
+            target(
+                &gid,
+                &cid,
+                json!({"messageId": msg, "key": "heart", "unicode": null}),
+            ),
+            "bad_request",
+        ),
+        (
+            "reaction.add",
+            target(
+                &gid,
+                &cid,
+                json!({"messageId": msg, "key": "heart", "image": null}),
+            ),
+            "bad_request",
+        ),
         (
             "typing.start",
             json!({"channelId": "chn_nope"}),
@@ -358,12 +398,7 @@ async fn a_revoked_reader_gets_nothing_before_its_subscription_is_held() {
     // Commit the revocation without announcing it: the follower that
     // would hold mia's subscription never runs (decision 0010, "The
     // window between a commit and its hold").
-    env.state
-        .groups
-        .store
-        .remove_member(&gid, &mia.id())
-        .await
-        .unwrap();
+    delete_row(&env, &gid, &mia.id()).await;
     let path = format!("/api/groups/{gid}/channels/{cid}/messages");
     let (s, _) = call(&env, Some(&olive), "POST", &path, Some(hello("c1"))).await;
     assert_eq!(s, StatusCode::CREATED);

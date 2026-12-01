@@ -32,8 +32,8 @@ being ported from Postrinch's client (decision 0011) once they land.
   authentication gets `1009`.
 - `authenticate` is verified by the same `Verifier` as signed HTTP, under
   the §4.5 rules for the WS-auth canonical string. It uses the same
-  provider-wide replay store, under its own surface (`Surface::WsHandshake`),
-  namespaced by signer kind. The nonce is checked first and recorded only
+  provider-wide replay store, namespaced by signer kind; a full store or a
+  quota does not affect it, and it counts toward no quota (0001). The nonce is checked first and recorded only
   after the signature verifies. The spec's WS-auth vector reproduces
   byte-for-byte (`tests/ws.rs`).
 - Identity is `(handle, domain)`. A remote actor's keys come from the

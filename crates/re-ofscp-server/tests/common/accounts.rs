@@ -1,6 +1,7 @@
 //! A provider over a real rhypedb-server, and requests against its account
 //! endpoints (tests/accounts.rs, tests/registration.rs).
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::Router;
@@ -26,7 +27,8 @@ pub const NOW: &str = "2026-01-01T12:00:00Z";
 
 /// A running provider and its database.
 pub struct Env {
-    _server: RhypeServer,
+    /// Its database server.
+    pub server: RhypeServer,
     /// The provider's state.
     pub state: AppState,
     /// Its router.
@@ -38,6 +40,8 @@ pub struct Env {
 /// How to build an [`Env`].
 #[derive(Default)]
 pub struct EnvOptions {
+    /// The database's schema, if not the repository's.
+    pub schema: Option<PathBuf>,
     /// Resolver for remote signers.
     pub remote: Option<StaticKeys>,
     /// `REGISTRATION`, when set.
@@ -92,7 +96,9 @@ fn config(
 
 /// A provider for `providera.com`, past its replay warm-up.
 pub async fn env_with(opts: EnvOptions) -> Env {
-    let server = RhypeServer::start();
+    let server = opts
+        .schema
+        .map_or_else(RhypeServer::start, RhypeServer::start_with);
     let clock = SettableClock::at(SIGNED_AT - time::Duration::seconds(400));
     let config = config(&server, opts.registration, !opts.no_admin, opts.vapid);
     let mut b = AppState::builder(config).clock(clock.clone());
@@ -123,7 +129,7 @@ pub async fn env_with(opts: EnvOptions) -> Env {
     clock.set(SIGNED_AT);
     let app = router(state.clone());
     Env {
-        _server: server,
+        server,
         state,
         app,
         clock,
@@ -144,7 +150,7 @@ pub async fn restarted_with(
     outbound: Option<Arc<OutboundClient>>,
     push_hosts: Vec<Authority>,
 ) -> AppState {
-    let mut b = AppState::builder(config(&env._server, None, true, vapid));
+    let mut b = AppState::builder(config(&env.server, None, true, vapid));
     if let Some(o) = outbound {
         b = b.outbound(o);
     }

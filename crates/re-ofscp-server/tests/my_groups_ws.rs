@@ -13,11 +13,13 @@ use common::groups::{
     Env, Party, call, create_group, env_with_remotes, group_body, id, join, local,
 };
 use common::harness::SIGNED_AT;
+use common::invites::rows_of_group;
 use common::my_groups::{delete, hosted, put};
 use common::ws::{Client, serve};
 use common::{assert_valid, schema};
 use futures_util::stream::{self, StreamExt};
 use re_ofscp_server::db::Ql;
+use re_ofscp_server::groups::Groups;
 use re_ofscp_types::Actor;
 use serde_json::{Value, json};
 
@@ -274,7 +276,16 @@ async fn the_sweeper_names_members_an_interrupted_deletion_ended() {
         .raw(").update({ status: \"ended\" })");
     env.state.db.execute(&q).await.unwrap();
     // Removing an ended membership leaves it for the sweeper to name.
-    groups.store.remove_member(&gid, &bob.id()).await.unwrap();
+    // (Over groups no connection here listens to, so only the sweep names
+    // him.)
+    let state = &env.state;
+    let unheard = Groups::new(
+        state.config.domain.clone(),
+        state.db.clone(),
+        env.clock.clone(),
+    );
+    unheard.remove_member(&gid, &bob.id()).await.unwrap();
+    assert_eq!(rows_of_group(&env, "Membership", &gid).await, 2);
 
     assert_eq!(groups.sweep(SIGNED_AT.unix_timestamp()).await.unwrap(), 1);
     for c in [&mut ended, &mut active, &mut owner] {

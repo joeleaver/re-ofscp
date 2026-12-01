@@ -10,7 +10,9 @@ mod common;
 use axum::http::StatusCode;
 use common::groups::{Env, Party, call, create_group, env_with_remotes, id, join, local, remote};
 use common::harness::SIGNED_AT;
-use common::members::{group_with_policy, kick, leave, members, nickname, roster, set_role};
+use common::members::{
+    group_with_policy, kick, leave, members, nickname, roster, set_role, write_active_row,
+};
 use common::{assert_valid, schema};
 use re_ofscp_server::db::Ql;
 use re_ofscp_server::groups::access::Standing;
@@ -77,13 +79,7 @@ async fn stored(env: &Env, g: &str) -> StoredGroup {
 async fn commit_by_hand(env: &Env, g: &str, from: &Party, to: &Party) -> StoredGroup {
     let store = &env.state.groups.store;
     let marked = store.mark_transfer(g, &to.id(), T).await.unwrap().unwrap();
-    assert!(
-        store
-            .add_member(g, &from.id(), "admin", None, now())
-            .await
-            .unwrap()
-    );
-    assert!(store.activate_member(g, &from.id()).await.unwrap());
+    write_active_row(env, g, &from.id(), "admin", now()).await;
     let before = stored(env, g).await;
     let joined = timefmt::unix(&marked.joined_at).unwrap();
     store
@@ -242,16 +238,9 @@ async fn a_row_left_for_the_owner_by_a_crash_before_the_commit_is_ignored() {
     let created = create_group(&env, &alice, group_with_policy("group", "open", json!({}))).await;
     let g = id(&created);
     join(&env, &g, &bob, "member").await;
-    let store = &env.state.groups.store;
     // Step 3 of a transfer, an hour on, then a crash.
     let later = now() + 3600;
-    assert!(
-        store
-            .add_member(&g, &alice.id(), "admin", None, later)
-            .await
-            .unwrap()
-    );
-    assert!(store.activate_member(&g, &alice.id()).await.unwrap());
+    write_active_row(&env, &g, &alice.id(), "admin", later).await;
 
     let group = stored(&env, &g).await;
     assert_eq!(standing(&env, &group, &alice).await, Standing::Owner);
@@ -460,13 +449,7 @@ async fn nicknames_set_during_a_transfer_are_kept() {
     // Bob, owning, renames himself while his own transfer to carol has
     // written his row and read the group: the rename moves the revision,
     // so the transfer's commit fails (it retries with the new name).
-    assert!(
-        store
-            .add_member(&g, &bob.id(), "admin", None, now())
-            .await
-            .unwrap()
-    );
-    assert!(store.activate_member(&g, &bob.id()).await.unwrap());
+    write_active_row(&env, &g, &bob.id(), "admin", now()).await;
     let read = stored(&env, &g).await;
     let (s, _) = nickname(&env, &bob, &g, "bob", json!({"displayNameOverride": "B"})).await;
     assert_eq!(s, StatusCode::OK);
@@ -510,7 +493,6 @@ async fn a_transfer_respects_both_parties_limits() {
     let g = open_group(&env, &alice).await;
     join(&env, &g, &bob, "member").await;
     join(&env, &g, &carol, "member").await;
-    let store = &env.state.groups.store;
 
     // Bob owns as many groups as allowed: he may not be handed another.
     for _ in 0..MAX_GROUPS_PER_OWNER {
@@ -523,13 +505,7 @@ async fn a_transfer_respects_both_parties_limits() {
     // make it one more.
     for i in 0..MAX_MEMBERSHIPS_PER_ACTOR {
         let other = format!("grp_elsewhere{i}");
-        assert!(
-            store
-                .add_member(&other, &alice.id(), "member", None, now())
-                .await
-                .unwrap()
-        );
-        assert!(store.activate_member(&other, &alice.id()).await.unwrap());
+        write_active_row(&env, &other, &alice.id(), "member", now()).await;
     }
     let (s, p) = set_role(&env, &alice, &g, "carol", "owner").await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{p}");

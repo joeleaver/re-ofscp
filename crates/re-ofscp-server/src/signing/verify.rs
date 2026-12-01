@@ -31,7 +31,7 @@ use super::keys::{KeyError, KeyResolver, Requester, Resolved};
 use crate::federation::{Decision, FederationPolicy, UNKNOWN_RETRY_SECS};
 use crate::problem::Problem;
 use crate::replay::{
-    LedgerError, NonceLedger, NonceUse, ReplayError, ReplayStore, SignerKind, StoredNonce, Surface,
+    LedgerError, NonceLedger, NonceUse, ReplayError, ReplayStore, SignerKind, StoredNonce,
 };
 
 /// Header names (§4.4.1, §8.1), defined by the protocol core.
@@ -406,7 +406,7 @@ impl Verifier {
                 // fetched.
                 let entry = ActorNonce::new(&actor, &pre.key_id, &pre.nonce, pre.signed_at);
                 self.replay
-                    .check(Surface::SignedRequest, &entry.nonce_use(), self.now())
+                    .check(&entry.nonce_use(), self.now())
                     .map_err(replay_error)?;
                 actor
             }
@@ -444,7 +444,7 @@ impl Verifier {
         let entry = ActorNonce::new(&actor, &pre.key_id, &pre.nonce, pre.signed_at);
         let recorded = self
             .replay
-            .record(Surface::SignedRequest, &entry.nonce_use(), now)
+            .record(&entry.nonce_use(), now)
             .map_err(replay_error)?;
 
         // Make it durable before accepting. The in-memory entry stays even if

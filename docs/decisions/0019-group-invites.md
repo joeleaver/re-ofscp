@@ -128,6 +128,12 @@ lost-conn/ofscp#35). The checks run in this order:
    - the role is within the creator's permissions (the subset rule
      again).
 
+   It is judged again around the join's write (0020, *Stale join
+   requests*; `groups/admission.rs`): a role dropped meanwhile takes the
+   join back, `403`, and gives the use back. So is the invite itself: one
+   revoked or expired meanwhile takes the join back too, `404`. The uses
+   left are not asked again, as the redemption holds one of them.
+
    So an admin who is demoted or removed leaves no link behind that
    outranks them. If they are restored, the link works again. §5.6 allows
    `403` for "provider/group policy forbids". This is provider policy
@@ -173,9 +179,13 @@ are kept from both joining. Following 0012, a limited invite's uses are
 A redemption that took a slot but did not join gives the slot back by
 deleting it. That covers:
 
-- `add_member` failing (for example, the group is full);
+- the join failing without leaving a membership (for example, the group is
+  full, or the join was taken back);
 - finding the caller already a member (a concurrent redemption or join);
-- finding the invite revoked.
+- finding the invite revoked, expired or no longer granting its role.
+
+A join that may have left a membership keeps its slot: its take-back
+failed, or the outcome of its last step is unknown (`Unjoined::Unknown`).
 
 If the process dies, or the database fails, between taking a slot and
 giving it back, the use stays consumed. That error is in the safe

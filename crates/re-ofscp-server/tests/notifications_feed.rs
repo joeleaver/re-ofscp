@@ -8,7 +8,7 @@ use axum::http::StatusCode;
 use common::groups::{Party, id};
 use common::harness::SIGNED_AT;
 use common::members::kick;
-use common::messages::{call, post, text};
+use common::messages::{call, post, raw, text};
 use common::notifications::{
     Cast, FEED, SETTINGS, all_entries, counts, entries, feed, mark, prefs, set,
 };
@@ -119,6 +119,15 @@ async fn seen_and_read_are_idempotent_and_ignore_foreign_ids() {
     let bobs = ids(&feed(env, &cast.bob, "").await);
     let carols = ids(&feed(env, &cast.carol, "").await);
     let at = timefmt::rfc3339(SIGNED_AT.unix_timestamp());
+
+    // A body that repeats `ids` is refused: read last-wins, it would mark
+    // the whole feed.
+    for path in ["seen", "read"] {
+        let path = format!("{FEED}/{path}");
+        let twice = r#"{"ids":["a"],"ids":[]}"#;
+        let (s, p) = raw(env, Some(&cast.bob), "POST", &path, twice).await;
+        assert_problem(s, &p, StatusCode::BAD_REQUEST, "bad_request");
+    }
 
     // §10.1: ids that are not the caller's are ignored, those that are not
     // even local ids included. Naming only such ids marks nothing: it is not

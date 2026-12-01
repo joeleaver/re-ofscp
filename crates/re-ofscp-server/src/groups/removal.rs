@@ -22,6 +22,9 @@
 //! With no active row at step 1, a pending one (a join still being
 //! recorded) is deleted instead.
 //!
+//! A join that does not hold once it may be active is taken back the same
+//! way, but touches only the row it wrote ([`Groups::take_back_join`]).
+//!
 //! A row without a mark at step 1 cannot be the target of a transfer that
 //! still commits: any transfer that checked it had marked it first.
 
@@ -29,9 +32,13 @@ use re_ofscp_types::Actor;
 
 use super::Groups;
 use super::claims;
+use super::members::StoredMember;
 use super::ops::{GroupError, UPDATE_ATTEMPTS, lost_claim};
 
 const TRANSFERRED_FIRST: &str = "an ownership transfer to this member completed first";
+
+/// How many times taking a join back looks for its row.
+const TAKE_BACK_ATTEMPTS: usize = 3;
 
 impl Groups {
     /// End a membership (the §5.7 seam), pending or active; a no-op if
@@ -56,6 +63,68 @@ impl Groups {
         else {
             return Ok(self.store.delete_pending_member(group_id, actor).await?);
         };
+        self.remove_retired(group_id, actor, &retired, retired_at)
+            .await
+    }
+
+    /// End the membership join `join_id` wrote for `actor`, pending or
+    /// active, as [`Self::remove_member`] does (announcing the change), but
+    /// never a row another join wrote. Once this answers `Ok`, that join
+    /// leaves no membership, even if its activation had an unknown outcome;
+    /// an error leaves that unknown.
+    pub(super) async fn take_back_join(
+        &self,
+        group_id: &str,
+        actor: &Actor,
+        join_id: &str,
+    ) -> Result<(), GroupError> {
+        let taken = self.retire_join(group_id, actor, join_id).await;
+        self.member_changed(group_id, actor);
+        taken
+    }
+
+    /// Steps 1 to 3 for the row of join `join_id`. An activation whose
+    /// reply was lost may land between the two guarded writes, so it looks
+    /// again until neither found the row and it is gone.
+    async fn retire_join(
+        &self,
+        group_id: &str,
+        actor: &Actor,
+        join_id: &str,
+    ) -> Result<(), GroupError> {
+        for _ in 0..TAKE_BACK_ATTEMPTS {
+            let retired_at = self.now();
+            if let Some(retired) = self
+                .store
+                .retire_join(group_id, actor, join_id, retired_at)
+                .await?
+            {
+                return self
+                    .remove_retired(group_id, actor, &retired, retired_at)
+                    .await;
+            }
+            self.store
+                .delete_pending_join(group_id, actor, join_id)
+                .await?;
+            if !self.store.join_remains(group_id, actor, join_id).await? {
+                // A transfer to them also ends with their row removed.
+                return match self.store.group(group_id).await? {
+                    Some(g) if g.owner == *actor => Err(GroupError::Conflict(TRANSFERRED_FIRST)),
+                    _ => Ok(()),
+                };
+            }
+        }
+        Err(GroupError::Conflict("the membership kept changing; retry"))
+    }
+
+    /// Steps 2 and 3, for a row `retired` at `retired_at`.
+    async fn remove_retired(
+        &self,
+        group_id: &str,
+        actor: &Actor,
+        retired: &StoredMember,
+        retired_at: i64,
+    ) -> Result<(), GroupError> {
         if retired.transfer_id.is_some()
             && let Err(e) = self.fence_transfer(group_id, actor).await
         {

@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::wire::some;
 use crate::wire::{MessageCreate, MessageUpdate, PresenceUpdate};
 use crate::{Actor, LocalId};
 
@@ -136,11 +137,19 @@ pub struct ReactionAdd {
     pub message_id: LocalId,
     /// Which reaction, such as `heart`.
     pub key: String,
-    /// Its emoji.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Its emoji. `null` is refused, as the schema has no such value.
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub unicode: Option<String>,
-    /// A picture of it (HTTPS).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// A picture of it (HTTPS). `null` is refused, as for `unicode`.
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub image: Option<String>,
 }
 

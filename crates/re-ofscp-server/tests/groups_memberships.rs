@@ -9,6 +9,7 @@ use axum::http::StatusCode;
 use common::groups::{
     Env, Party, call, create_group, env_with_remotes, group_body, id, join, local, remote,
 };
+use common::members::write_row;
 use re_ofscp_server::groups::MAX_GROUPS_PER_OWNER;
 use re_ofscp_server::groups::model::new_group;
 use re_ofscp_server::privacy::Viewer;
@@ -149,13 +150,7 @@ async fn pending_memberships_and_deleted_groups_share_nothing() {
     // Bob's membership is written but never confirmed (a writer that died).
     let g = id(&create_group(&env, &alice, group_body("G", "group")).await);
     let now = common::harness::SIGNED_AT.unix_timestamp();
-    assert!(
-        groups
-            .store
-            .add_member(&g, &bob.id(), "member", None, now)
-            .await
-            .unwrap()
-    );
+    assert!(write_row(&env, &g, &bob.id(), "member", now).await);
     assert!(!groups.share_a_group(&alice.id(), &bob.id()).await.unwrap());
     // Carol is a member until the group is deleted.
     join(&env, &g, &carol, "member").await;

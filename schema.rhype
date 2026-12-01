@@ -277,6 +277,9 @@ type Membership {
     // The ownership transfer to this member in progress, if any (the
     // group's `transfer_id`; docs/decisions/0020). Absent = none.
     transfer_id: String
+    // The join that wrote this row: that join activates and takes back no
+    // other (docs/decisions/0020). Absent = none may.
+    join_id: String
 }
 
 // A pending request to join a group whose policy is `request` (spec §5.7).

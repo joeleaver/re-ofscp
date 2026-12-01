@@ -27,9 +27,9 @@ use super::{
 };
 use crate::AppState;
 use crate::client::{Peer, client_key};
-use crate::object_body::Object;
 use crate::problem::Problem;
 use crate::ratelimit::Limited;
+use crate::secret_body::SecretBody;
 use crate::signing::Authenticated;
 use crate::signing::canonical::decode_public_key;
 use crate::timefmt::timestamp;
@@ -67,7 +67,7 @@ pub async fn register(
     State(state): State<AppState>,
     peer: Peer,
     headers: HeaderMap,
-    Json(Object(req)): Json<Object<RegistrationRequest>>,
+    SecretBody(req): SecretBody<RegistrationRequest>,
 ) -> Result<Response, Problem> {
     let accounts = &state.accounts;
     let now = state.verifier.now();
@@ -110,7 +110,7 @@ pub async fn login(
     State(state): State<AppState>,
     peer: Peer,
     headers: HeaderMap,
-    Json(Object(req)): Json<Object<LoginRequest>>,
+    SecretBody(req): SecretBody<LoginRequest>,
 ) -> Result<Json<BootstrapResponse>, Problem> {
     let accounts = &state.accounts;
     let now = state.verifier.now();
@@ -180,7 +180,7 @@ pub async fn register_device_key(
     State(state): State<AppState>,
     peer: Peer,
     headers: HeaderMap,
-    Json(Object(req)): Json<Object<DeviceKeyRegistration>>,
+    SecretBody(req): SecretBody<DeviceKeyRegistration>,
 ) -> Result<Response, Problem> {
     let accounts = &state.accounts;
     let now = state.verifier.now();

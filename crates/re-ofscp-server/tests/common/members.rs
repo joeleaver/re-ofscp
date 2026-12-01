@@ -3,6 +3,8 @@
 //! tests/ws_members.rs).
 
 use axum::http::StatusCode;
+use re_ofscp_server::db::{DbError, Ql};
+use re_ofscp_types::Actor;
 use serde_json::{Value, json};
 
 use super::groups::{Env, Party, call};
@@ -108,4 +110,58 @@ pub fn group_with_policy(tier: &str, join_policy: &str, extra: Value) -> Value {
         b.extend(e.clone());
     }
     body
+}
+
+/// Write a pending membership row with `role` straight to the database, as
+/// a join recorded before rows carried their join's id. `false` if `actor`
+/// has a row there already.
+pub async fn write_row(env: &Env, group: &str, actor: &Actor, role: &str, now: i64) -> bool {
+    let q = Ql::new("Membership.create({ key: ")
+        .str(&row_key(group, actor))
+        .raw(", group_id: ")
+        .str(group)
+        .raw(", actor: ")
+        .str(&actor.to_string())
+        .raw(", role: ")
+        .str(role)
+        .raw(", status: \"pending\", joined_at: ")
+        .unix_seconds(now)
+        .raw(", updated_at: ")
+        .unix_seconds(now)
+        .raw(" })");
+    match env.state.db.execute(&q).await {
+        Ok(()) => true,
+        Err(DbError::Conflict(_) | DbError::Contended(_)) => false,
+        Err(e) => panic!("writing a membership row failed: {e}"),
+    }
+}
+
+/// Make a pending membership row active, whichever join wrote it. `false`
+/// if there is none.
+pub async fn activate_row(env: &Env, group: &str, actor: &Actor) -> bool {
+    let q = Ql::new("Membership.filter(.key == ")
+        .str(&row_key(group, actor))
+        .raw(" && .status == \"pending\").update({ status: \"active\" })");
+    let written = env.state.db.write_one_object(&q).await.unwrap();
+    !written.into_objects().is_empty()
+}
+
+/// Write an active membership row straight to the database: no announcement,
+/// no limit, and a pending request left as it is.
+pub async fn write_active_row(env: &Env, group: &str, actor: &Actor, role: &str, now: i64) {
+    assert!(write_row(env, group, actor, role, now).await);
+    assert!(activate_row(env, group, actor).await);
+}
+
+/// Delete a membership row, whatever its status, announcing nothing.
+pub async fn delete_row(env: &Env, group: &str, actor: &Actor) {
+    let q = Ql::new("Membership.filter(.key == ")
+        .str(&row_key(group, actor))
+        .raw(").delete()");
+    env.state.db.write_one_object(&q).await.unwrap();
+}
+
+/// A membership row's key, as `groups/members.rs` writes it.
+fn row_key(group: &str, actor: &Actor) -> String {
+    format!("{group} {actor}")
 }

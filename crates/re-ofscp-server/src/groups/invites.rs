@@ -11,8 +11,10 @@ use re_ofscp_types::Actor;
 use re_ofscp_types::wire::{Invite, InviteCreateResponse, InviteRedeemResponse, Paged};
 
 use super::access::{self, Standing, actions, roles};
+use super::admission::Admission;
 use super::invite_model;
 use super::invite_store::StoredInvite;
+use super::member_ops::Unjoined;
 use super::model::StoredGroup;
 use super::ops::{GroupError, NO_GROUP, NOT_MANAGER};
 use super::paging::{self, PageQuery, SortKey};
@@ -219,17 +221,17 @@ impl Groups {
             ),
         };
         let joined = self.join_by_invite(&invite, actor).await;
+        // Given back only when this use is known to have admitted no one:
+        // a slot kept in doubt, as one whose giving back fails, only ever
+        // admits fewer.
         let joined = match (joined, slot) {
-            (Ok(true), _) => true,
-            (outcome, Some(n)) => {
-                // Not joined by this use: give the slot back. A failure
-                // here leaves the slot taken, which only ever admits fewer.
+            (outcome @ (Ok(false) | Err(Unjoined::Out(_))), Some(n)) => {
                 if let Err(e) = self.store.give_back_slot(&invite.id, n).await {
                     tracing::warn!(invite = %invite.id, error = %e, "giving back an invite slot failed");
                 }
                 outcome?
             }
-            (outcome, None) => outcome?,
+            (outcome, _) => outcome?,
         };
         // The display count, for limited invites too (their slots, not
         // this count, enforce `maxUses`).
@@ -258,28 +260,48 @@ impl Groups {
     /// Join `invite`'s group with its role, once its slot (if any) is
     /// held. `Ok(false)`: the caller already belonged (a concurrent
     /// redemption or join). An invite revoked meanwhile is `404`: a slot
-    /// taken after the revocation's deletes must not admit anyone.
-    async fn join_by_invite(
-        &self,
-        invite: &StoredInvite,
-        actor: &Actor,
-    ) -> Result<bool, GroupError> {
-        if self
-            .store
+    /// taken after the revocation's deletes must not admit anyone (and the
+    /// same is asked again around the join's write).
+    async fn join_by_invite(&self, invite: &StoredInvite, actor: &Actor) -> Result<bool, Unjoined> {
+        self.unrevoked(invite).await.map_err(Unjoined::Out)?;
+        self.join_member(
+            &invite.group_id,
+            actor,
+            &invite.role,
+            self.now(),
+            Admission::Invite(Box::new(invite.clone())),
+        )
+        .await
+    }
+
+    /// `404` if `invite` has been revoked, or has expired, since it was
+    /// read (§5.6: such a token is unknown).
+    async fn unrevoked(&self, invite: &StoredInvite) -> Result<(), GroupError> {
+        self.store
             .invite(&invite.group_id, &invite.id)
             .await?
-            .is_none()
-        {
-            return Err(GroupError::NotFound(NO_INVITE));
-        }
-        self.add_member(&invite.group_id, actor, &invite.role, self.now())
-            .await
+            .filter(|i| !i.expired(self.now()))
+            .map(|_| ())
+            .ok_or(GroupError::NotFound(NO_INVITE))
+    }
+
+    /// Whether `invite` still admits to `group`: judged around the join's
+    /// write ([`Admission::Invite`]).
+    pub(super) async fn still_redeems(
+        &self,
+        invite: &StoredInvite,
+        group: &StoredGroup,
+    ) -> Result<(), GroupError> {
+        self.unrevoked(invite).await?;
+        self.still_grants(invite, group).await
     }
 
     /// `403` unless `invite` still grants its role: the role exists, and
     /// its creator still holds `manage` and every permission the role
     /// carries (the subset rule, as at creation). Someone demoted or
-    /// removed leaves no invite behind that outranks them.
+    /// removed leaves no invite behind that outranks them. Judged again
+    /// around the join's write ([`Admission::Invite`]), so a role dropped
+    /// meanwhile leaves no member holding it.
     async fn still_grants(
         &self,
         invite: &StoredInvite,

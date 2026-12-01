@@ -42,7 +42,9 @@ pub struct Config {
     /// * `REPLAY_PER_SIGNER`: per signer (default 6 000, about 10 signed
     ///   requests/s sustained; over → `429`);
     /// * `REPLAY_PER_REMOTE_DOMAIN`: per remote registrable domain (default
-    ///   25 000; over → `429`).
+    ///   25 000; over → `429`);
+    /// * `REPLAY_HANDSHAKES`: recorded WebSocket handshakes, beside both
+    ///   (default 50 000); past it they are not recorded.
     pub replay: ReplayLimits,
     /// Seals admin TOTP secrets at rest (`ADMIN_SECRET_KEY`: 32 random
     /// bytes, base64). Unset: the admin API is off (docs/decisions/0005).
@@ -133,6 +135,7 @@ impl Config {
             remote_total: positive(&get, "REPLAY_REMOTE_TOTAL", 250_000)?,
             per_signer: positive(&get, "REPLAY_PER_SIGNER", 6_000)?,
             per_remote_domain: positive(&get, "REPLAY_PER_REMOTE_DOMAIN", 25_000)?,
+            handshakes: positive(&get, "REPLAY_HANDSHAKES", 50_000)?,
         };
         let client_ip_header = get("CLIENT_IP_HEADER")
             .map(|h| h.trim().to_ascii_lowercase())
@@ -427,6 +430,7 @@ mod tests {
                 remote_total: 250_000,
                 per_signer: 6_000,
                 per_remote_domain: 25_000,
+                handshakes: 50_000,
             }
         );
         assert_eq!(c.bind.to_string(), "0.0.0.0:8080");

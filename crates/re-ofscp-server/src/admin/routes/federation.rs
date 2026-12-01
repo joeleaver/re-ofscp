@@ -20,8 +20,8 @@ use crate::AppState;
 use crate::admin::auth::AdminCtx;
 use crate::federation::store::PolicyError;
 use crate::federation::{Rule, RuleSet, UNKNOWN_RETRY_SECS};
-use crate::object_body::Object;
 use crate::problem::Problem;
+use crate::secret_body::SecretBody;
 use crate::timefmt::rfc3339;
 
 fn rule_view(r: &Rule) -> FederationRuleView {
@@ -95,7 +95,7 @@ pub async fn get_policy(
 pub async fn set_mode(
     State(state): State<AppState>,
     ctx: AdminCtx,
-    Json(Object(req)): Json<Object<SetFederationMode>>,
+    SecretBody(req): SecretBody<SetFederationMode>,
 ) -> Result<StatusCode, Problem> {
     let mode = req.mode.as_str();
     ctx.require(&state, AdminRole::Owner, "federation.mode", mode)
@@ -121,7 +121,7 @@ pub async fn set_mode(
 pub async fn add_rule(
     State(state): State<AppState>,
     ctx: AdminCtx,
-    Json(Object(req)): Json<Object<AddFederationRule>>,
+    SecretBody(req): SecretBody<AddFederationRule>,
 ) -> Result<Response, Problem> {
     // The canonical value when it is one, so refusals and successes name
     // a rule the same way; the trimmed input otherwise.

@@ -60,10 +60,17 @@ transactions and no `ORDER BY`.
    a tier such as `private` that makes the group invite-only), approve
    answers `409` ("the group no longer takes join requests") and leaves
    the request pending. That check comes before the already-a-member
-   `200`. Approve checks the gate again after admitting, as joins recount
-   their limits after writing: if a switch to invite-only landed between
-   the first check and the write, the new member is taken back and the
-   answer is `409`, the request kept. Deny works under any policy; under
+   `200`. What admits a join (the policy for an open join or an approval,
+   the invite for a redemption) is judged again once its row is written but
+   still pending, and once more when it is active, before its pending
+   request is dropped (`groups/admission.rs`). If a switch to invite-only
+   landed after the first check, the new member is taken back and the
+   answer is `409`, the request kept. A process that dies between the
+   activation and that last check leaves the member in, admitted by what
+   the check before the activation saw; with no mark on the row for the
+   sweeper to tell such a join from a settled one, nothing takes it back.
+   Their pending request is then left too. A member can be removed and a
+   request denied as usual. Deny works under any policy; under
    `open` (or `request` again) approve admits as usual.
 7. **A member has no pending request.** Becoming a member by any path
    (`add_member`: an open join, an approval, an invitation) deletes the
@@ -94,13 +101,14 @@ transactions and no `ORDER BY`.
   body but hand its error to the operation, which answers it (`400`) only
   once the caller is authorized; a caller lacking permission gets
   `403`/`404` whatever it sends. A join is the exception (next point).
-  For a role change the checks run in this order:
-  1. `manage`;
-  2. the role exists (canonical or catalogued), else `400`;
-  3. `owner` routes to a transfer;
-  4. acting on the owner (`409` for the owner, `403` for others);
-  5. the target exists (`404`);
-  6. the subset rule on the current role, then on the requested role.
+  For a role change the checks run in §5.7's order (lost-conn/ofscp#51):
+  1. `manage`, then the body's shape (`400`);
+  2. `owner` routes to a transfer (owner only, else `403`);
+  3. acting on the owner is `403`, for the owner too;
+  4. the target exists (`404`);
+  5. the subset rule on the current role;
+  6. the role exists (canonical or catalogued), else `400`;
+  7. the subset rule on the requested role.
 - **A join's body** (`{message?}`, `ofscp_core::wire::JoinCreate`;
   lost-conn/ofscp#44, `groups/join_body.rs`) is optional (*Optional request
   bodies*, below). The checks run in this order:
@@ -283,6 +291,21 @@ Recovery and races:
   release deletes only the claim with that key and stamp. It is safe
   because the compare-and-set on the revision, not the claim, refuses a
   stale edit.
+- **A join touches only its own row** (`groups/join_store.rs`). A
+  membership row can go while its join is still running (a pending one
+  expires, an active one is kicked or left, and a removal deletes a pending
+  row it finds), and the actor may then join again. So the row an earlier
+  join finds under the same key need not be the one it wrote. Each join
+  therefore writes its row with a `join_id` of its own,
+  and its activation and take-backs are guarded on it. Before the
+  activation a take-back deletes only a pending row; after it, it goes the
+  way of any removal (below), announced, and looks until the row is gone,
+  so an activation that lands late is taken back too. A former owner's row
+  made ready by a transfer drops its `join_id`.
+  A pending row with no `join_id` (written before the field existed) is no
+  join's: nothing activates it, it holds off a join of that actor (`409`)
+  as any pending row does, and the sweeper deletes it after `PENDING_TTL`
+  (`tests/schema_upgrade.rs`).
 - **Leaving during a transfer** (`groups/removal.rs`). Removing a member
   (leave or kick) first makes the row `leaving` in one guarded write,
   which answers the row as it was. A `leaving` row is no membership, can't

@@ -24,6 +24,7 @@
 //! also build on.
 
 pub mod access;
+mod admission;
 mod claims;
 mod ending;
 pub mod invite_model;
@@ -31,6 +32,7 @@ pub mod invite_routes;
 mod invite_store;
 pub mod invites;
 pub mod join_body;
+mod join_store;
 pub mod joining;
 pub mod listing;
 pub mod member_edits;

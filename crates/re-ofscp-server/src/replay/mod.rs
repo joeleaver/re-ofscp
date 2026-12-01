@@ -1,10 +1,10 @@
 //! The provider-wide replay store (spec §4.5 "Replay store", §8, §7.1).
 //!
-//! One instance guards every surface that accepts a signature: signed REST
-//! routes and the WebSocket `authenticate` handshake, and any route that
-//! comes to accept provider signatures (§8.1; none does today,
-//! docs/decisions/0021). Entries are keyed by *(signer kind, key id,
-//! nonce)* so actor and provider key-id spaces cannot collide.
+//! One instance guards every surface that accepts a request signature:
+//! signed REST routes, and any route that comes to accept provider
+//! signatures (§8.1; none does today, docs/decisions/0021). WebSocket
+//! `authenticate` handshakes are recorded in it too, apart (below). Entries
+//! are keyed by *(signer kind, key id, nonce)* so actor and provider key-id spaces cannot collide.
 //!
 //! Protocol (§4.5):
 //! 1. [`ReplayStore::check_unseen`] at step 4 only *reads*: freshness and
@@ -45,10 +45,16 @@
 //! timestamp up to one skew window *after* it, so the store refuses every
 //! signed request timestamped at or before `T0 + skew` (`T0` = the second the
 //! store began; "at" because the previous process may have run in that same
-//! second), answering `503` with `Retry-After` (spec §4.5 "Restarts"). The
-//! WebSocket `authenticate` handshake is exempt: its nonce is server-issued
-//! for one connection and dies with it. See
-//! `docs/decisions/0001-replay-store.md`.
+//! second), answering `503` with `Retry-After` (spec §4.5 "Restarts").
+//!
+//! **Handshakes.** What protects a WebSocket `authenticate` is its
+//! challenge nonce, server-issued for one connection and gone with it; the
+//! record of it is optional, so neither the warm-up, a full pool nor a quota
+//! touches it (§4.5, lost-conn/ofscp#49). [`ReplayStore::record_handshake`]
+//! records it under the same lock and the same keys, but in a part of its
+//! own ([`ReplayLimits::handshakes`]): it takes no room from signed requests
+//! and counts toward no quota, and with no room there it is skipped rather
+//! than refused. See `docs/decisions/0001-replay-store.md`.
 
 pub mod ledger;
 mod quota;
@@ -71,19 +77,6 @@ pub enum SignerKind {
     Actor,
     /// A provider signing key (§8.1).
     Provider,
-}
-
-/// Which kind of signature is being checked. Decides whether the restart
-/// warm-up applies.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Surface {
-    /// A signed HTTP request (§4.4; §8.1, once a route accepts it). Its
-    /// nonce is client-chosen, so the warm-up applies.
-    SignedRequest,
-    /// The WebSocket `authenticate` handshake (§7.1). Its nonce is a
-    /// server-issued per-connection challenge that cannot outlive a restart,
-    /// so the warm-up does not apply.
-    WsHandshake,
 }
 
 /// One nonce use, as presented to the store.
@@ -125,6 +118,9 @@ pub struct ReplayLimits {
     pub per_signer: usize,
     /// Live entries per remote registrable domain. Past this: `429` for it.
     pub per_remote_domain: usize,
+    /// Live entries of WebSocket handshakes, beside the two pools. Past
+    /// this, a handshake is not recorded (and not refused).
+    pub handshakes: usize,
 }
 
 /// Why a nonce was refused.
@@ -154,15 +150,34 @@ pub enum ReplayError {
 }
 
 /// A stored entry. Equality and hashing use only *(kind, key id, nonce)*;
-/// the signer and domain are carried for quota bookkeeping.
+/// the share is carried for bookkeeping.
 #[derive(Debug)]
 struct Entry {
     kind: SignerKind,
     key_id: Box<str>,
     nonce: Box<str>,
-    signer: Arc<str>,
-    /// The registrable-domain group of a remote signer; `None` if local.
-    remote_group: Option<Arc<str>>,
+    share: Share,
+}
+
+/// What an entry is counted against.
+#[derive(Debug, Clone)]
+enum Share {
+    /// A local signer's request: the local pool and the signer's quota.
+    Local { signer: Arc<str> },
+    /// A remote signer's request: the remote pool, and the quotas of the
+    /// signer and of their registrable-domain group.
+    Remote { signer: Arc<str>, group: Arc<str> },
+    /// A WebSocket handshake: the handshakes' own part, and no quota.
+    Handshake,
+}
+
+impl Share {
+    fn signer(&self) -> Option<&Arc<str>> {
+        match self {
+            Self::Local { signer } | Self::Remote { signer, .. } => Some(signer),
+            Self::Handshake => None,
+        }
+    }
 }
 
 impl PartialEq for Entry {
@@ -189,6 +204,7 @@ struct Inner {
     groups: HashMap<Arc<str>, Counter>,
     local: Counter,
     remote: Counter,
+    handshakes: Counter,
     /// The latest "now" the store has been given. Every decision uses
     /// `max(now, high_water)`, so the store's clock never runs backwards:
     /// a caller holding an older reading (it read the clock, then waited for
@@ -257,16 +273,18 @@ impl Inner {
                 break;
             };
             self.entries.remove(&entry);
-            let signer_key = (entry.kind, entry.signer.clone());
-            if self
-                .signers
-                .get_mut(&signer_key)
-                .is_some_and(|c| c.remove(expires))
-            {
-                self.signers.remove(&signer_key);
+            if let Some(signer) = entry.share.signer() {
+                let signer_key = (entry.kind, signer.clone());
+                if self
+                    .signers
+                    .get_mut(&signer_key)
+                    .is_some_and(|c| c.remove(expires))
+                {
+                    self.signers.remove(&signer_key);
+                }
             }
-            match &entry.remote_group {
-                Some(group) => {
+            match &entry.share {
+                Share::Remote { group, .. } => {
                     self.remote.remove(expires);
                     if self
                         .groups
@@ -276,10 +294,39 @@ impl Inner {
                         self.groups.remove(group);
                     }
                 }
-                None => {
+                Share::Local { .. } => {
                     self.local.remove(expires);
                 }
+                Share::Handshake => {
+                    self.handshakes.remove(expires);
+                }
             }
+        }
+    }
+
+    /// Insert `u` expiring at `expires`, with all bookkeeping.
+    fn insert(&mut self, u: &NonceUse<'_>, share: Share, expires: i64) {
+        let entry = Arc::new(Entry {
+            kind: u.kind,
+            key_id: u.key_id.into(),
+            nonce: u.nonce.into(),
+            share: share.clone(),
+        });
+        self.entries.insert(entry.clone(), expires);
+        self.expiry.push(Reverse((expires, ArcByAddr(entry))));
+        if let Some(signer) = share.signer() {
+            self.signers
+                .entry((u.kind, signer.clone()))
+                .or_default()
+                .add(expires);
+        }
+        match share {
+            Share::Remote { group, .. } => {
+                self.remote.add(expires);
+                self.groups.entry(group).or_default().add(expires);
+            }
+            Share::Local { .. } => self.local.add(expires),
+            Share::Handshake => self.handshakes.add(expires),
         }
     }
 
@@ -288,14 +335,13 @@ impl Inner {
     }
 }
 
-/// A lookup key for `u` (signer/domain are irrelevant to equality).
+/// A lookup key for `u` (the share is irrelevant to equality).
 fn probe(u: &NonceUse<'_>) -> Entry {
     Entry {
         kind: u.kind,
         key_id: u.key_id.into(),
         nonce: u.nonce.into(),
-        signer: Arc::from(""),
-        remote_group: None,
+        share: Share::Handshake,
     }
 }
 
@@ -343,9 +389,9 @@ impl ReplayStore {
 
     /// The restart warm-up gate alone (§4.5 *Restarts*): `WarmingUp` for a
     /// signed request whose timestamp is not past T₀ + skew.
-    fn warm_up(&self, surface: Surface, u: &NonceUse<'_>, now: i64) -> Result<(), ReplayError> {
+    fn warm_up(&self, u: &NonceUse<'_>, now: i64) -> Result<(), ReplayError> {
         let warm_until = self.warm_until.load(Ordering::SeqCst);
-        if surface == Surface::SignedRequest && u.signed_at <= warm_until {
+        if u.signed_at <= warm_until {
             return Err(ReplayError::WarmingUp {
                 retry_after: secs_until(warm_until.saturating_add(1), now),
             });
@@ -391,7 +437,8 @@ impl ReplayStore {
             if n.expires <= now || inner.contains(&u) {
                 continue;
             }
-            self.insert(&mut inner, &u, n.expires);
+            let share = self.share(&u);
+            inner.insert(&u, share, n.expires);
             restored += 1;
         }
         restored
@@ -399,6 +446,19 @@ impl ReplayStore {
 
     fn is_remote(&self, u: &NonceUse<'_>) -> bool {
         *u.domain != *self.local_domain
+    }
+
+    /// What a signed request's use counts against.
+    fn share(&self, u: &NonceUse<'_>) -> Share {
+        let signer = Arc::from(u.signer);
+        if self.is_remote(u) {
+            Share::Remote {
+                signer,
+                group: Arc::from(registrable_group(u.domain)),
+            }
+        } else {
+            Share::Local { signer }
+        }
     }
 
     /// Refuse if `u`'s pool is full (`503`), or its signer or remote group is
@@ -463,8 +523,8 @@ impl ReplayStore {
     /// Would [`record`](Self::record) accept this use now? Records nothing.
     /// For the start of step 6: once the request is known to need its
     /// signature verified, and before any key is resolved for it.
-    pub fn check(&self, surface: Surface, u: &NonceUse<'_>, now: i64) -> Result<(), ReplayError> {
-        self.vet(&mut self.lock(), surface, u, now).map(|_| ())
+    pub fn check(&self, u: &NonceUse<'_>, now: i64) -> Result<(), ReplayError> {
+        self.vet(&mut self.lock(), u, now).map(|_| ())
     }
 
     fn unseen(&self, inner: &Inner, u: &NonceUse<'_>, now: i64) -> Result<(), ReplayError> {
@@ -478,16 +538,10 @@ impl ReplayStore {
     /// Every check on a use, in order: freshness and replay (step 4), the
     /// warm-up, then quotas and capacity. Returns the store clock it was
     /// judged by.
-    fn vet(
-        &self,
-        inner: &mut Inner,
-        surface: Surface,
-        u: &NonceUse<'_>,
-        now: i64,
-    ) -> Result<i64, ReplayError> {
+    fn vet(&self, inner: &mut Inner, u: &NonceUse<'_>, now: i64) -> Result<i64, ReplayError> {
         // Read before looking the nonce up: if the warm-up has ended by
         // here, every restored nonce is already in the store.
-        let warm_up = self.warm_up(surface, u, now);
+        let warm_up = self.warm_up(u, now);
         let now = inner.advance(now);
         self.unseen(inner, u, now)?;
         warm_up?;
@@ -495,55 +549,47 @@ impl ReplayStore {
         Ok(now)
     }
 
-    /// After the signature verified: atomically re-check everything, and
-    /// record. Pass a fresh clock reading; the store also never lets its
+    /// After a signed request's signature verified: atomically re-check
+    /// everything, and record. Pass a fresh clock reading; the store also never lets its
     /// clock run backwards (see `Inner::high_water`). Returns the entry's
     /// expiry and the store clock it was judged by, for the ledger.
-    pub fn record(
-        &self,
-        surface: Surface,
-        u: &NonceUse<'_>,
-        now: i64,
-    ) -> Result<Recorded, ReplayError> {
+    pub fn record(&self, u: &NonceUse<'_>, now: i64) -> Result<Recorded, ReplayError> {
         let mut inner = self.lock();
-        let now = self.vet(&mut inner, surface, u, now)?;
-        // Accepted while `now <= signed_at + skew` (checked just above), so
-        // gone at the second after; that is always later than `now`.
-        let expires = u.signed_at + self.skew_secs + 1;
-        self.insert(&mut inner, u, expires);
+        let now = self.vet(&mut inner, u, now)?;
+        let expires = self.expiry(u);
+        let share = self.share(u);
+        inner.insert(u, share, expires);
         Ok(Recorded {
             expires,
             clock: now,
         })
     }
 
-    /// Insert `u` expiring at `expires`, with all bookkeeping.
-    fn insert(&self, inner: &mut Inner, u: &NonceUse<'_>, expires: i64) {
-        let signer: Arc<str> = Arc::from(u.signer);
-        let remote_group = self
-            .is_remote(u)
-            .then(|| Arc::<str>::from(registrable_group(u.domain)));
-        let entry = Arc::new(Entry {
-            kind: u.kind,
-            key_id: u.key_id.into(),
-            nonce: u.nonce.into(),
-            signer: signer.clone(),
-            remote_group: remote_group.clone(),
-        });
-        inner.entries.insert(entry.clone(), expires);
-        inner.expiry.push(Reverse((expires, ArcByAddr(entry))));
-        inner
-            .signers
-            .entry((u.kind, signer))
-            .or_default()
-            .add(expires);
-        match remote_group {
-            Some(group) => {
-                inner.remote.add(expires);
-                inner.groups.entry(group).or_default().add(expires);
-            }
-            None => inner.local.add(expires),
+    /// When `u`'s entry expires: accepted while `now <= signed_at + skew`,
+    /// so gone at the second after. Later than any `now` at which `u` is
+    /// fresh.
+    fn expiry(&self, u: &NonceUse<'_>) -> i64 {
+        u.signed_at + self.skew_secs + 1
+    }
+
+    /// After a WebSocket handshake's signature verified: atomically re-check
+    /// freshness and replay, and record the use if the store has room for
+    /// it, in the handshakes' own part (§4.5 *Replay store*,
+    /// lost-conn/ofscp#49), which alone bounds these records: they take no
+    /// room in the pools, so a full pool does not matter. With that part
+    /// full the record is skipped and the handshake goes on: its challenge
+    /// nonce is what keeps it from being replayed. No warm-up and no quota
+    /// applies. Whether it was recorded.
+    pub fn record_handshake(&self, u: &NonceUse<'_>, now: i64) -> Result<bool, ReplayError> {
+        let mut inner = self.lock();
+        let now = inner.advance(now);
+        self.unseen(&inner, u, now)?;
+        if inner.handshakes.total() >= self.limits.handshakes {
+            return Ok(false);
         }
+        let expires = self.expiry(u);
+        inner.insert(u, Share::Handshake, expires);
+        Ok(true)
     }
 
     /// Number of live entries (for metrics and tests).

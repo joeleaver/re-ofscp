@@ -12,7 +12,7 @@ use axum::http::StatusCode;
 use common::harness::*;
 use common::ws::denying;
 use re_ofscp_server::federation::FederationPolicy;
-use re_ofscp_server::replay::{NonceUse, ReplayLimits, ReplayStore, SignerKind, Surface};
+use re_ofscp_server::replay::{NonceUse, ReplayLimits, ReplayStore, SignerKind};
 use re_ofscp_server::signing::canonical::{sign, ws_canonical_string};
 use re_ofscp_server::signing::{
     KeyFuture, KeyResolver, Requester, Resolved, VerifyError, WsAuthenticate, WsVerified,
@@ -71,15 +71,6 @@ const OVER_QUOTA: Answer = (
     Some("301"),
 );
 
-/// Whether the handshake's `err` is the refusal for want of room `want`.
-fn no_room(err: &VerifyError, want: Answer) -> bool {
-    if want == OVER_QUOTA {
-        matches!(err, VerifyError::RateLimited { retry_after: 301 })
-    } else {
-        matches!(err, VerifyError::StoreFull { retry_after: 301 })
-    }
-}
-
 /// Every actor's key is the vector key. Counts lookups; with `fill` set, a
 /// lookup also records a nonce of the named local signer there.
 #[derive(Default)]
@@ -118,9 +109,7 @@ fn nonce_use<'a>(signer: &'a str, key_id: &'a str, nonce: &'a str) -> NonceUse<'
 
 fn record(store: &ReplayStore, signer: &str, key_id: &str, nonce: &str) {
     let u = nonce_use(signer, key_id, nonce);
-    store
-        .record(Surface::SignedRequest, &u, SIGNED_AT.unix_timestamp())
-        .unwrap();
+    store.record(&u, SIGNED_AT.unix_timestamp()).unwrap();
 }
 
 /// One way the store refuses for want of room.
@@ -334,7 +323,8 @@ async fn during_the_warm_up_a_permitted_actor_gets_each_earlier_steps_error() {
 }
 
 /// Fill the store with `filler`'s entry between `check` and `record`: the
-/// re-check must answer `want`, over HTTP and in the handshake.
+/// re-check must answer `want` over HTTP, and let a handshake through
+/// (§4.5 *Replay store*: a full store or a quota does not affect it).
 async fn re_check_answers(case: &str, limits: ReplayLimits, filler: &'static str, want: Answer) {
     let at = SIGNED_AT.unix_timestamp();
     let filled_late = || {
@@ -356,9 +346,10 @@ async fn re_check_answers(case: &str, limits: ReplayLimits, filler: &'static str
     assert!(s.h.replay.check_unseen(&held, at).is_err(), "{case}");
 
     let s = filled_late();
-    let err = s.handshake(ALICE, NOW).await.unwrap_err();
-    assert!(no_room(&err, want), "{case}: {err:?}");
-    assert_eq!((s.lookups(), s.held()), (1, 1), "{case}");
+    let verified = s.handshake(ALICE, NOW).await;
+    assert!(verified.is_ok(), "{case}: {:?}", verified.err());
+    // The filler's entry and the handshake's own.
+    assert_eq!((s.lookups(), s.held()), (1, 2), "{case}");
 }
 
 #[tokio::test]
@@ -395,17 +386,23 @@ async fn forged_requests_do_not_use_up_the_claimed_signers_share() {
 async fn the_websocket_handshake_follows_the_same_order() {
     for room in rooms() {
         let s = Setup::full(&room);
-        let err = s.handshake(room.signer, NOW).await.unwrap_err();
-        assert!(no_room(&err, room.answer), "{}: {err:?}", room.name);
-        if room.signer == BOB {
-            s.deny_bob();
-            let err = s.handshake(BOB, NOW).await.unwrap_err();
-            assert!(
-                matches!(err, VerifyError::Forbidden),
-                "{}: {err:?}",
-                room.name
-            );
+        // §4.5 *Replay store*: want of room does not affect a handshake. It
+        // is recorded beside the filler, in the handshakes' own part.
+        let verified = s.handshake(room.signer, NOW).await;
+        assert!(verified.is_ok(), "{}: {:?}", room.name, verified.err());
+        assert_eq!((s.lookups(), s.held()), (1, 2), "{}", room.name);
+        if room.signer != BOB {
+            continue;
         }
+        // The deny check comes before the key, room or not.
+        let s = Setup::full(&room);
+        s.deny_bob();
+        let err = s.handshake(BOB, NOW).await.unwrap_err();
+        assert!(
+            matches!(err, VerifyError::Forbidden),
+            "{}: {err:?}",
+            room.name
+        );
         assert_eq!((s.lookups(), s.held()), (0, 1), "{}", room.name);
     }
     // A replay of the challenge is found at step 4, room or not.

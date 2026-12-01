@@ -15,7 +15,7 @@ use crate::db::{DbError, Ql};
 
 /// A membership row as rhypedb returns it.
 #[derive(Deserialize)]
-struct MemberRow {
+pub(super) struct MemberRow {
     group_id: String,
     actor: String,
     role: String,
@@ -73,7 +73,9 @@ fn decode_all(rows: Vec<rhypedb_client::Row<MemberRow>>) -> Result<Vec<StoredMem
 }
 
 /// The first row a write returned, decoded.
-fn written(rows: Vec<rhypedb_client::Row<MemberRow>>) -> Result<Option<StoredMember>, DbError> {
+pub(super) fn written(
+    rows: Vec<rhypedb_client::Row<MemberRow>>,
+) -> Result<Option<StoredMember>, DbError> {
     rows.into_iter().next().map(|r| r.data.decode()).transpose()
 }
 
@@ -190,15 +192,17 @@ impl GroupStore {
     }
 
     /// Write a `pending` membership of `actor` in `group_id` with `role`
-    /// and nickname `display_name`; [`Self::activate_member`] makes it
-    /// count. `false` if a membership (pending or active) already exists.
-    pub async fn add_member(
+    /// and nickname `display_name`, as the row of join `join_id`
+    /// ([`Self::activate_join`] makes it count). `false` if a membership
+    /// (pending or active) already exists.
+    pub(super) async fn write_pending(
         &self,
         group_id: &str,
         actor: &Actor,
         role: &str,
         display_name: Option<&str>,
         now: i64,
+        join_id: &str,
     ) -> Result<bool, DbError> {
         let mut q = Ql::new("Membership.create({ key: ")
             .str(&member_key(group_id, actor))
@@ -213,7 +217,9 @@ impl GroupStore {
             .raw(", joined_at: ")
             .unix_seconds(now)
             .raw(", updated_at: ")
-            .unix_seconds(now);
+            .unix_seconds(now)
+            .raw(", join_id: ")
+            .str(join_id);
         if let Some(name) = display_name {
             q = q.raw(", display_name_override: ").str(name);
         }
@@ -223,24 +229,6 @@ impl GroupStore {
             Err(DbError::Conflict(_) | DbError::Contended(_)) => Ok(false),
             Err(e) => Err(e),
         }
-    }
-
-    /// Make a pending membership count. `false` if it is gone (its group
-    /// was purged, or it expired) or already active.
-    pub async fn activate_member(&self, group_id: &str, actor: &Actor) -> Result<bool, DbError> {
-        let q = Ql::new("Membership.filter(.key == ")
-            .str(&member_key(group_id, actor))
-            .raw(" && .status == ")
-            .str(status::PENDING)
-            .raw(").update({ status: ")
-            .str(status::ACTIVE)
-            .raw(" })");
-        Ok(!self
-            .db
-            .write_one_object(&q)
-            .await?
-            .into_objects()
-            .is_empty())
     }
 
     /// Change an active member's role at `now`: the row as written, or
@@ -287,18 +275,6 @@ impl GroupStore {
                 .write_one_object_as::<MemberRow>(&q.raw(" })"))
                 .await?,
         )
-    }
-
-    /// End `actor`'s membership of `group_id`, pending or active (a no-op
-    /// if there is none). An `ended` row (a deleting group's, `ending.rs`)
-    /// is left for the purge, so the sweeper can still name its member.
-    pub async fn remove_member(&self, group_id: &str, actor: &Actor) -> Result<(), DbError> {
-        let q = Ql::new("Membership.filter(.key == ")
-            .str(&member_key(group_id, actor))
-            .raw(" && .status != ")
-            .str(status::ENDED)
-            .raw(").delete()");
-        self.db.write_one_object(&q).await.map(|_| ())
     }
 
     /// Begin removing `actor`'s active membership of `group_id` at `now`:
@@ -438,7 +414,8 @@ impl GroupStore {
     /// `joined_at` they hold as owner (unix seconds, kept through the
     /// transfer: lost-conn/ofscp#35), and no transfer mark (one a past
     /// transfer to them left must not let its late finisher delete this
-    /// row). The row as written, or `None` if there is no active row.
+    /// row), nor the join that wrote it (which must not take it back). The
+    /// row as written, or `None` if there is no active row.
     pub(super) async fn reset_former_owner_row(
         &self,
         group_id: &str,
@@ -458,7 +435,7 @@ impl GroupStore {
             .unix_seconds(joined_at)
             .raw(", updated_at: ")
             .unix_seconds(now)
-            .raw(", transfer_id: null, display_name_override: ");
+            .raw(", transfer_id: null, join_id: null, display_name_override: ");
         let q = match display_name {
             Some(name) => q.str(name),
             None => q.raw("null"),

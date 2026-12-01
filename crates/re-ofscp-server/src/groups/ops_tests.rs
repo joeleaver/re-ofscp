@@ -9,6 +9,8 @@ use tokio::sync::broadcast::error::TryRecvError;
 use super::*;
 use crate::db::{Db, DbConfig};
 use crate::groups::MembershipListener;
+use crate::groups::admission::Admission;
+use crate::groups::member_ops::{PendingJoin, Unjoined};
 use crate::signing::SystemClock;
 
 fn actor(s: &str) -> Actor {
@@ -84,18 +86,28 @@ impl MembershipListener for Recorder {
     }
 }
 
+fn join() -> PendingJoin {
+    PendingJoin::begin().unwrap()
+}
+
 /// Settle a join whose activation answered `activated`, over a database
 /// that fails every query (so the recount and the take-back fail too):
-/// the answer, then how many member changes the broadcast carried and the
+/// the failure, then how many member changes the broadcast carried and the
 /// listener was told of.
-async fn settle(activated: Result<(), GroupError>) -> (GroupError, usize, usize) {
+async fn settle(activated: Result<(), GroupError>) -> (Unjoined, usize, usize) {
     let groups = unreachable();
     let recorder = Arc::new(Recorder::default());
     groups.on_membership(recorder.clone());
     let mut changes = groups.subscribe_changes();
     let bob = actor("bob@providera.com");
     let err = groups
-        .settle_join("grp_1", &bob, activated)
+        .settle_join(
+            "grp_1",
+            &bob,
+            "join_1",
+            &Admission::Unconditional,
+            activated,
+        )
         .await
         .unwrap_err();
     let want = AccessChange::Member {
@@ -120,7 +132,10 @@ async fn a_failed_activation_is_announced_and_taken_back() {
     // The activation's write may have committed although it failed.
     let lost = GroupError::Db(DbError::Contended("reply lost".into()));
     let (err, broadcast, told) = settle(Err(lost)).await;
-    assert!(matches!(err, GroupError::Db(_)), "{err:?}");
+    assert!(
+        matches!(err, Unjoined::Unknown(GroupError::Db(_))),
+        "{err:?}"
+    );
     // Once for the join, once for the take-back (whose write failed too).
     assert_eq!((broadcast, told), (2, 2));
 }
@@ -136,7 +151,7 @@ async fn a_dropped_join_still_settles_and_announces() {
     groups.on_membership(recorder.clone());
     let mut changes = groups.subscribe_changes();
     let bob = actor("bob@providera.com");
-    drop(groups.finish_join("grp_1", &bob));
+    drop(groups.finish_join("grp_1", &bob, join(), Admission::Unconditional));
     let settled = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         while recorder.0.lock().unwrap().len() < 2 {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -159,13 +174,42 @@ async fn a_dropped_join_still_settles_and_announces() {
 async fn an_awaited_join_answers_its_settled_result() {
     let groups = unreachable();
     let bob = actor("bob@providera.com");
-    let err = groups.finish_join("grp_1", &bob).await.unwrap_err();
-    assert!(matches!(err, GroupError::Db(_)), "{err:?}");
+    let err = groups
+        .finish_join("grp_1", &bob, join(), Admission::Unconditional)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Unjoined::Unknown(GroupError::Db(_))),
+        "{err:?}"
+    );
 }
 
 #[tokio::test]
 async fn a_failed_recount_after_activation_is_announced_and_taken_back() {
     let (err, broadcast, told) = settle(Ok(())).await;
-    assert!(matches!(err, GroupError::Db(_)), "{err:?}");
+    assert!(
+        matches!(err, Unjoined::Unknown(GroupError::Db(_))),
+        "{err:?}"
+    );
     assert_eq!((broadcast, told), (2, 2));
+}
+
+#[tokio::test]
+async fn a_join_too_slow_to_activate_is_never_activated() {
+    let groups = unreachable();
+    let mut changes = groups.subscribe_changes();
+    let slow = std::time::Duration::from_secs(1);
+    let join = PendingJoin {
+        started: join().started.checked_sub(ACTIVATE_WITHIN + slow).unwrap(),
+        ..join()
+    };
+    let bob = actor("bob@providera.com");
+    let err = groups
+        .finish_join("grp_1", &bob, join, Admission::Unconditional)
+        .await
+        .unwrap_err();
+    // Its take-back failed here, but an activation that was never tried
+    // admitted no one and has nothing to announce.
+    assert!(matches!(err, Unjoined::Out(GroupError::Db(_))), "{err:?}");
+    assert_eq!(changes.try_recv(), Err(TryRecvError::Empty));
 }

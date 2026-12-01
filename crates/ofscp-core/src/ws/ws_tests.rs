@@ -205,3 +205,21 @@ fn an_other_with_a_known_kind_decodes_as_that_kind() {
     let back = Envelope::<Command>::decode(&frame.encode().unwrap()).unwrap();
     assert_eq!(back.body, Command::Ping(Empty {}));
 }
+
+/// `ws/reaction-add.json`: an optional field that is present holds a value.
+#[test]
+fn a_reaction_add_refuses_null_fields() {
+    let read = |field: Option<(&str, serde_json::Value)>| {
+        let mut data = json!({"groupId": "g", "channelId": "c", "messageId": "m", "key": "heart"});
+        if let Some((name, value)) = field {
+            data[name] = value;
+        }
+        serde_json::from_value::<ReactionAdd>(data)
+    };
+    let bare = read(None).unwrap();
+    assert_eq!((&bare.unicode, &bare.image), (&None, &None));
+    for name in ["unicode", "image"] {
+        assert!(read(Some((name, json!("https://a.example/x")))).is_ok());
+        assert!(read(Some((name, json!(null)))).is_err(), "{name}");
+    }
+}
