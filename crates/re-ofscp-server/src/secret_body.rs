@@ -4,6 +4,7 @@
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{FromRequest, Request};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
@@ -38,18 +39,82 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for SecretBody<T> {
     }
 }
 
+/// The answer to a body that gave no JSON text. Every `detail` is fixed: an
+/// error that came with the body says whatever its stream put in it.
 fn refusal(rejection: JsonRejection) -> Response {
     match rejection {
-        // Says what is wrong with the request's headers or its transfer.
         JsonRejection::MissingJsonContentType(e) => e.into_response(),
-        JsonRejection::BytesRejection(e) => e.into_response(),
-        // `JsonSyntaxError`, and any kind axum comes to add: any JSON value
-        // is a raw one.
-        _ => refused("the body is not valid JSON"),
+        JsonRejection::JsonSyntaxError(_) => refused("the body is not valid JSON"),
+        JsonRejection::BytesRejection(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            Problem::payload_too_large().into_response()
+        }
+        JsonRejection::BytesRejection(_) => refused("the body could not be read"),
+        // Any JSON value is a raw one, so this is a kind axum came to add.
+        _ => refused("the body was refused"),
     }
 }
 
 /// A `400` that says `detail`, which must quote nothing of the body.
 fn refused(detail: &str) -> Response {
     Problem::bad_request().with_detail(detail).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::{Body, to_bytes};
+    use serde::Deserialize;
+
+    use super::*;
+
+    const SECRET: &str = "hunter2hunter2";
+
+    #[derive(Debug, Deserialize)]
+    struct Login {
+        #[allow(dead_code)]
+        password: String,
+    }
+
+    async fn refuse(content_type: Option<&str>, body: Body) -> (StatusCode, String) {
+        let mut req = Request::post("/");
+        if let Some(content_type) = content_type {
+            req = req.header("content-type", content_type);
+        }
+        let req = req.body(body).unwrap();
+        let res = SecretBody::<Login>::from_request(req, &()).await;
+        let res = res.unwrap_err();
+        let status = res.status();
+        let problem = res.extensions().get::<Problem>().map(|p| format!("{p:?}"));
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        (status, body + &problem.unwrap_or_default())
+    }
+
+    #[tokio::test]
+    async fn a_failed_transfer_is_refused_without_its_error() {
+        let failed = futures_util::stream::once(async {
+            Err::<Vec<u8>, _>(std::io::Error::other(format!("{SECRET} inner")))
+        });
+        let (s, text) = refuse(Some("application/json"), Body::from_stream(failed)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert!(text.contains("the body could not be read"), "{text}");
+        assert!(!text.contains(SECRET), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_body_over_the_size_limit_is_413() {
+        let long = format!("{{\"password\": \"{}\"}}", SECRET.repeat(1 << 18));
+        let (s, text) = refuse(Some("application/json"), long.into()).await;
+        assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(!text.contains(SECRET), "{}", &text[..200]);
+    }
+
+    #[tokio::test]
+    async fn a_body_without_a_json_content_type_is_415() {
+        for content_type in [None, Some("text/plain")] {
+            let body = format!("{{\"password\": \"{SECRET}\"}}");
+            let (s, text) = refuse(content_type, body.into()).await;
+            assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{content_type:?}");
+            assert!(!text.contains(SECRET), "{text}");
+        }
+    }
 }

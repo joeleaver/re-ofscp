@@ -9,6 +9,7 @@ use common::accounts::env;
 use common::admin;
 use common::groups::{Env, env_with_remotes};
 use common::harness::send;
+use common::json_text::RESERVED;
 use serde_json::{Value, json};
 
 const SECRET: &str = "hunter2hunter2";
@@ -25,24 +26,29 @@ async fn post(env: &Env, path: &str, body: String) -> (StatusCode, Value) {
 
 /// A number that is quoted by serde as a string is.
 const NUMBER: &str = "8675309";
-/// The only things a refusal says of a body.
-const DETAILS: [&str; 4] = [
+/// What a refusal says of a body within the bounds.
+const DETAILS: [&str; 2] = [
     "the body is not valid JSON",
     "the body does not match the schema",
-    "the JSON is nested too deeply",
-    "the JSON has a member with a reserved name",
 ];
 
-/// Texts beyond each bound (docs/decisions/0025), holding [`SECRET`].
-fn beyond_the_bounds() -> [Value; 2] {
+/// Bodies beyond each bound (docs/decisions/0025), holding [`SECRET`], and
+/// what their refusal says.
+fn beyond_the_bounds() -> [(Value, &'static str); 3] {
     let deep = (0..70).fold(json!(SECRET), |inner, _| json!({ SECRET: inner }));
-    let name = "$serde_json::private::RawValue";
-    [deep, json!({ "password": { name: SECRET } })]
+    let [raw, number] = RESERVED.map(|name| json!({ "password": { name: SECRET } }));
+    let reserved = "the JSON has a member with a reserved name";
+    [
+        (deep, "the JSON is nested too deeply"),
+        (raw, reserved),
+        (number, reserved),
+    ]
 }
 
 /// Every refused body sent to every route that reads one, with the answer.
 struct Refusal {
     case: String,
+    body: String,
     status: StatusCode,
     answer: Value,
 }
@@ -57,7 +63,8 @@ async fn unauthenticated() -> Vec<Refusal> {
         "/api/admin/setup",
         "/api/admin/login",
     ] {
-        for body in [
+        let bounds = beyond_the_bounds().map(|(body, _)| body.to_string());
+        let bodies = [
             // A bare string, and one where an object or another type is due.
             format!("\"{SECRET}\""),
             format!("[\"{SECRET}\"]"),
@@ -66,16 +73,16 @@ async fn unauthenticated() -> Vec<Refusal> {
             format!("{{\"{SECRET}\": 1}}"),
             format!("{{\"password\": \"{SECRET}\""),
             SECRET.to_owned(),
-            beyond_the_bounds()[0].to_string(),
-            beyond_the_bounds()[1].to_string(),
             format!(
                 "{{\"password\": {NUMBER}, \"handle\": {NUMBER}, \"username\": {NUMBER}, \
                   \"setupToken\": {NUMBER}, \"publicKey\": {NUMBER}, \"keyId\": {NUMBER}}}"
             ),
-        ] {
+        ];
+        for body in bodies.into_iter().chain(bounds) {
             let (status, answer) = post(&env, path, body.clone()).await;
             refusals.push(Refusal {
                 case: format!("{path} {body}"),
+                body,
                 status,
                 answer,
             });
@@ -100,9 +107,8 @@ async fn signed_in() -> Vec<Refusal> {
         (Method::PUT, "/api/admin/federation/mode"),
         (Method::POST, "/api/admin/federation/rules"),
     ] {
-        for body in [
-            beyond_the_bounds()[0].clone(),
-            beyond_the_bounds()[1].clone(),
+        let bounds = beyond_the_bounds().map(|(body, _)| body);
+        let bodies = [
             json!(SECRET),
             json!([SECRET]),
             json!({ SECRET: 1 }),
@@ -126,10 +132,12 @@ async fn signed_in() -> Vec<Refusal> {
             json!({ "scope": SECRET }),
             json!({ "value": number }),
             json!({ "note": number }),
-        ] {
+        ];
+        for body in bodies.into_iter().chain(bounds) {
             let res = admin::call(&env, method.clone(), path, Some(body.clone()), &owner).await;
             refusals.push(Refusal {
                 case: format!("{method} {path} {body}"),
+                body: body.to_string(),
                 status: res.status,
                 answer: res.json,
             });
@@ -155,11 +163,15 @@ fn assert_no_echo(refusals: &[Refusal]) {
     }
 }
 
-/// The answer says one of the fixed things.
+/// The answer says one of two fixed things, or which bound is exceeded.
 fn assert_fixed_text(refusals: &[Refusal]) {
+    let bounds = beyond_the_bounds().map(|(body, detail)| (body.to_string(), detail));
     for r in refusals {
         let detail = r.answer["detail"].as_str().unwrap_or_default();
-        assert!(DETAILS.contains(&detail), "{}: {}", r.case, r.answer);
+        match bounds.iter().find(|(body, _)| *body == r.body) {
+            Some((_, bound)) => assert_eq!(detail, *bound, "{}", r.case),
+            None => assert!(DETAILS.contains(&detail), "{}: {}", r.case, r.answer),
+        }
     }
 }
 
