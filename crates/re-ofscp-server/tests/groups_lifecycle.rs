@@ -9,7 +9,7 @@ use common::groups::{
     Env, call, create_channel, create_group, env_with_remotes, group_body, id, local, request,
 };
 use common::harness::{SIGNED_AT, send};
-use common::members::{activate_row, write_row};
+use common::members::{activate_row, mark_deleting, write_row};
 use re_ofscp_server::groups::ops::GroupError;
 use re_ofscp_server::groups::{MAX_CHANNELS_PER_GROUP, MAX_GROUPS_PER_OWNER, PENDING_TTL, model};
 use re_ofscp_types::groups::ChannelCreateRequest;
@@ -144,7 +144,7 @@ async fn the_sweeper_finishes_an_interrupted_deletion() {
     let c = id(&create_channel(&env, &alice, &gid, json!({"type": "text"})).await);
     let groups = &env.state.groups;
     // As if the process died between marking the group and purging it.
-    assert!(groups.store.mark_deleting(&gid).await.unwrap());
+    mark_deleting(&env, &gid).await;
     let (s, _) = call(
         &env,
         Some(&alice),
@@ -311,6 +311,6 @@ async fn a_channel_names_its_group_only_while_active() {
     // A group being deleted names none of its channels, though their rows
     // stay active until the purge.
     let live = id(&create_channel(&env, &alice, &gid, json!({"type": "text"})).await);
-    assert!(groups.store.mark_deleting(&gid).await.unwrap());
+    mark_deleting(&env, &gid).await;
     assert_eq!(groups.channel_group(&live).await.unwrap(), None);
 }

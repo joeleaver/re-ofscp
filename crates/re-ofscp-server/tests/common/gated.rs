@@ -2,6 +2,7 @@
 //! test can make a change (through the real database) between two
 //! statements of one operation: the interleaving is forced, not raced.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -24,13 +25,25 @@ pub struct Gated {
 }
 
 /// A held query: dropping this lets it through.
-pub struct Held(oneshot::Sender<()>);
+pub struct Held(oneshot::Sender<Fault>);
+
+/// What becomes of a held query that is not simply let through.
+enum Fault {
+    Cut,
+    LoseAnswer,
+}
 
 impl Held {
     /// Close the query's connection instead: the query fails, never having
     /// reached the database.
     pub fn cut(self) {
-        let _ = self.0.send(());
+        let _ = self.0.send(Fault::Cut);
+    }
+
+    /// Let the query reach the database and take effect, then close its
+    /// connection instead of passing its answer on.
+    pub fn lose_answer(self) {
+        let _ = self.0.send(Fault::LoseAnswer);
     }
 }
 
@@ -91,17 +104,37 @@ async fn forward(
 ) {
     let (mut client_read, mut client_write) = client.into_split();
     let (mut server_read, mut server_write) = server.into_split();
-    tokio::spawn(async move {
-        let _ = tokio::io::copy(&mut server_read, &mut client_write).await;
+    let losing = Arc::new(AtomicBool::new(false));
+    let lose = losing.clone();
+    let answers = tokio::spawn(async move {
+        let mut buf = vec![0; 64 * 1024];
+        while let Ok(n @ 1..) = server_read.read(&mut buf).await {
+            // An answer to lose: dropping the client's half closes it.
+            if lose.load(Ordering::SeqCst) || client_write.write_all(&buf[..n]).await.is_err() {
+                return;
+            }
+        }
     });
     let mut buf = vec![0; 64 * 1024];
     while let Ok(n @ 1..) = client_read.read(&mut buf).await {
         let needle = *needle.lock().unwrap();
         if needle.is_some_and(|text| String::from_utf8_lossy(&buf[..n]).contains(text)) {
             let (release, released) = oneshot::channel();
-            if held.send(Held(release)).is_ok() && released.await.is_ok() {
-                // Cut: dropping both halves closes the connection.
-                return;
+            if held.send(Held(release)).is_ok() {
+                match released.await {
+                    // Let through.
+                    Err(_) => {}
+                    // Dropping both halves closes the connection.
+                    Ok(Fault::Cut) => return,
+                    Ok(Fault::LoseAnswer) => {
+                        losing.store(true, Ordering::SeqCst);
+                        if server_write.write_all(&buf[..n]).await.is_ok() {
+                            // It came, so the query is done.
+                            let _ = answers.await;
+                        }
+                        return;
+                    }
+                }
             }
         }
         if server_write.write_all(&buf[..n]).await.is_err() {

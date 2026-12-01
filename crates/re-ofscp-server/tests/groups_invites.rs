@@ -16,7 +16,7 @@ use common::harness::{SIGNED_AT, new_key, send, signed, signed_as};
 use common::invites::{
     create_invite, create_invite_http, list_invites, redeem, rows_of_group, token, uses,
 };
-use common::members::{group_with_policy, join_http, leave, roster, set_role};
+use common::members::{group_with_policy, join_http, leave, mark_deleting, roster, set_role};
 use common::{assert_valid, schema};
 use re_ofscp_server::groups::invites::MAX_INVITES_PER_GROUP;
 use serde_json::{Value, json};
@@ -508,7 +508,7 @@ async fn a_deleted_groups_invites_go_with_it() {
     );
     assert_eq!(rows_of_group(&env, "GroupInviteUse", &g).await, 1);
     // As if the process died between marking the group and purging it.
-    assert!(env.state.groups.store.mark_deleting(&g).await.unwrap());
+    mark_deleting(&env, &g).await;
     assert_eq!(
         redeem(&env, Some(&carol), &token(&inv)).await.0,
         StatusCode::NOT_FOUND

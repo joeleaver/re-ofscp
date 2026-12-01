@@ -15,6 +15,9 @@
 //!   requests ([`joining`]), the member list (`roster.rs`, paged by
 //!   [`paging`]), leave, kick, role and nickname changes ([`member_edits`])
 //!   and ownership transfer (`transfer.rs`; docs/decisions/0020).
+//! - `belonging.rs`: every group a user belongs to, read so that none is
+//!   missing while it changes hands.
+//! - `deletion.rs`: deleting a group.
 //! - `ending.rs`: ending a deleted group's memberships, announcing each to
 //!   the [`MembershipListener`]s, before the purge.
 //!
@@ -25,7 +28,9 @@
 
 pub mod access;
 mod admission;
+mod belonging;
 mod claims;
+mod deletion;
 mod ending;
 pub mod invite_model;
 pub mod invite_routes;

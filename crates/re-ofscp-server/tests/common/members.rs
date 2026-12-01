@@ -153,6 +153,13 @@ pub async fn write_active_row(env: &Env, group: &str, actor: &Actor, role: &str,
     assert!(activate_row(env, group, actor).await);
 }
 
+/// Hide a group as its deletion does first, and stop there.
+pub async fn mark_deleting(env: &Env, group: &str) {
+    let store = &env.state.groups.store;
+    let read = store.group(group).await.unwrap().unwrap();
+    assert!(store.mark_deleting(&read).await.unwrap());
+}
+
 /// Delete a membership row, whatever its status, announcing nothing.
 pub async fn delete_row(env: &Env, group: &str, actor: &Actor) {
     let q = Ql::new("Membership.filter(.key == ")

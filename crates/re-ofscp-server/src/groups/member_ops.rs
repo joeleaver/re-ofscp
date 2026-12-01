@@ -22,7 +22,7 @@ use super::members::StoredMember;
 use super::model::StoredGroup;
 use super::ops::{ACTIVATE_WITHIN, GroupError, NO_GROUP, SLOW_WRITE, announce_unless, member_role};
 use super::removal::TakenBack;
-use super::{Groups, MAX_MEMBERS_PER_GROUP, MAX_MEMBERSHIPS_PER_ACTOR};
+use super::{Groups, MAX_GROUPS_PER_OWNER, MAX_MEMBERS_PER_GROUP, MAX_MEMBERSHIPS_PER_ACTOR};
 use crate::db::DbError;
 use crate::db::doc::new_id;
 use crate::timefmt;
@@ -385,10 +385,14 @@ impl Groups {
     }
 
     /// How many groups `actor` is a member of, counted up to one past
-    /// [`MAX_MEMBERSHIPS_PER_ACTOR`]. A row left for them in a group they
-    /// own is not a membership and does not count; every owned group is
-    /// read (`all_owned_groups`), so no such row can pass for one.
+    /// [`MAX_MEMBERSHIPS_PER_ACTOR`]. A row of theirs in a group they own is
+    /// not a membership and does not count. The owned groups are read after
+    /// the rows, so a group they were handed meanwhile is known for theirs;
+    /// every one is read, as are all the rows, so that no such row passes
+    /// for a membership or hides one.
     pub(super) async fn membership_count(&self, actor: &Actor) -> Result<usize, GroupError> {
+        let expected = MAX_MEMBERSHIPS_PER_ACTOR + MAX_GROUPS_PER_OWNER + 1;
+        let rows = self.store.all_memberships_of(actor, expected).await?;
         let owned: HashSet<String> = self
             .store
             .all_owned_groups(actor)
@@ -396,14 +400,9 @@ impl Groups {
             .into_iter()
             .map(|g| g.id)
             .collect();
-        // Enough rows that strays in owned groups cannot hide real ones.
-        let cap = MAX_MEMBERSHIPS_PER_ACTOR + 1 + owned.len();
-        Ok(self
-            .store
-            .memberships_of(actor, cap)
-            .await?
-            .into_iter()
-            .filter(|(group_id, _)| !owned.contains(group_id))
+        Ok(rows
+            .iter()
+            .filter(|m| !owned.contains(&m.group_id))
             .take(MAX_MEMBERSHIPS_PER_ACTOR + 1)
             .count())
     }

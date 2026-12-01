@@ -99,6 +99,9 @@ pub struct StoredGroup {
     /// their membership's `joinedAt`, kept (lost-conn/ofscp#35). `None` for
     /// the creator, who joined at `created_at`.
     pub owner_joined_at: Option<i64>,
+    /// RFC 3339 time the owner was handed the group, if they were: their
+    /// group-list entry dates from it (§5.7, decision 0018).
+    pub owner_since: Option<String>,
     /// The ownership transfer to the owner not yet finished, if any
     /// (`transfer.rs`).
     pub transfer: Option<PendingTransfer>,
@@ -439,6 +442,7 @@ mod tests {
             updated_at: "2026-01-01T12:00:00Z".into(),
             owner_display_name: None,
             owner_joined_at: None,
+            owner_since: None,
             transfer: None,
         }
     }

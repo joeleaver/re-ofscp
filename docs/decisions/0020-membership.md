@@ -442,6 +442,25 @@ them deletes it, and handing the group on writes them another. So:
   person back, or makes them the owner, is assumed (*What removal assumes
   of transfers*), not ensured here.
 
+### Who belongs to what
+
+An actor's groups take several reads: the groups they own, their rows, and
+those rows' groups. Ownership can move between any two, so `belonging.rs`
+(the group list, `sharedGroups`, the membership listing) reads them so that
+no group is missing for it:
+
+- The owned groups are read before the rows and again after. A group handed
+  to the actor in between is in the second read even if their row is gone.
+- A row's group that turns out to be the actor's own is listed as owned.
+- A group found by several reads counts once, and a row in a group the actor
+  owns is not counted as a membership, whichever read showed that they own
+  it. The limits on joins and transfers count the same way
+  (`membership_count`).
+- One group's entry (`hosted_entry`) that finds no row reads the group again
+  before answering that there is none.
+
+Not covered: a group handed to the actor and back, both between two reads.
+
 ## Consequences
 
 - A stray owner row can exist. Every membership read and count ignores
