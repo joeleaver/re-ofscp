@@ -225,7 +225,8 @@ async fn a_deletion_of_a_group_that_never_holds_still_gives_up() {
     let outcome = done(delete).await;
     assert_kept_changing(outcome);
     assert!(gated.none_held());
-    // It paused between its tries, for 1.7 s in all, and no longer.
+    // It paused between its tries, 1.7 s in all. Only the lower bound is
+    // checked: the edits above take wall-clock time of their own.
     let took = begun.elapsed();
     assert!(took >= Duration::from_millis(1700), "{took:?}");
     s.assert_whole(&s.olive, &[&s.mia, &s.bob]).await;
