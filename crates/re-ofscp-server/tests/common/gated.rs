@@ -64,6 +64,11 @@ impl Gated {
         *self.needle.lock().unwrap() = needle;
     }
 
+    /// Whether no query is held that [`Self::held`] has not answered.
+    pub fn none_held(&self) -> bool {
+        self.held.is_empty()
+    }
+
     /// The next held query: drop the result to release it.
     pub async fn held(&mut self) -> Held {
         tokio::time::timeout(Duration::from_secs(10), self.held.recv())

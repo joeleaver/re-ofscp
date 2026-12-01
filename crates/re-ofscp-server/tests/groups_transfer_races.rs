@@ -12,7 +12,7 @@ use std::time::Duration;
 use axum::http::StatusCode;
 use common::groups::{Env, Party, call, create_group, env_with_remotes, id, join, local};
 use common::harness::SIGNED_AT;
-use common::members::{group_with_policy, kick, nickname, set_role};
+use common::members::{group_with_policy, kick, nickname, set_role, write_active_row};
 use re_ofscp_server::groups::model::{Handover, StoredGroup};
 use re_ofscp_server::timefmt;
 use serde_json::json;
@@ -71,13 +71,7 @@ async fn an_owner_rename_waits_for_a_transfer_holding_the_claim() {
         .unwrap()
         .unwrap();
     let read = stored(&env, &g).await;
-    assert!(
-        store
-            .add_member(&g, &alice.id(), "admin", None, now())
-            .await
-            .unwrap()
-    );
-    assert!(store.activate_member(&g, &alice.id()).await.unwrap());
+    write_active_row(&env, &g, &alice.id(), "admin", now()).await;
     // The claim key's format is claims.rs's `group_key`.
     let key = format!("group:{g}:{}", read.revision + 1);
     assert!(store.claim(&key, now()).await.unwrap());

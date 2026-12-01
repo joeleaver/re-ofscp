@@ -192,22 +192,9 @@ impl GroupStore {
     }
 
     /// Write a `pending` membership of `actor` in `group_id` with `role`
-    /// and nickname `display_name`; [`Self::activate_member`] makes it
-    /// count. `false` if a membership (pending or active) already exists.
-    pub async fn add_member(
-        &self,
-        group_id: &str,
-        actor: &Actor,
-        role: &str,
-        display_name: Option<&str>,
-        now: i64,
-    ) -> Result<bool, DbError> {
-        self.write_pending(group_id, actor, role, display_name, now, None)
-            .await
-    }
-
-    /// [`Self::add_member`], as the row of join `join_id` if there is one
-    /// (`join_store.rs`).
+    /// and nickname `display_name`, as the row of join `join_id`
+    /// ([`Self::activate_join`] makes it count). `false` if a membership
+    /// (pending or active) already exists.
     pub(super) async fn write_pending(
         &self,
         group_id: &str,
@@ -215,7 +202,7 @@ impl GroupStore {
         role: &str,
         display_name: Option<&str>,
         now: i64,
-        join_id: Option<&str>,
+        join_id: &str,
     ) -> Result<bool, DbError> {
         let mut q = Ql::new("Membership.create({ key: ")
             .str(&member_key(group_id, actor))
@@ -230,12 +217,11 @@ impl GroupStore {
             .raw(", joined_at: ")
             .unix_seconds(now)
             .raw(", updated_at: ")
-            .unix_seconds(now);
+            .unix_seconds(now)
+            .raw(", join_id: ")
+            .str(join_id);
         if let Some(name) = display_name {
             q = q.raw(", display_name_override: ").str(name);
-        }
-        if let Some(join) = join_id {
-            q = q.raw(", join_id: ").str(join);
         }
         match self.db.execute(&q.raw(" })")).await {
             Ok(()) => Ok(true),
@@ -243,24 +229,6 @@ impl GroupStore {
             Err(DbError::Conflict(_) | DbError::Contended(_)) => Ok(false),
             Err(e) => Err(e),
         }
-    }
-
-    /// Make a pending membership count. `false` if it is gone (its group
-    /// was purged, or it expired) or already active.
-    pub async fn activate_member(&self, group_id: &str, actor: &Actor) -> Result<bool, DbError> {
-        let q = Ql::new("Membership.filter(.key == ")
-            .str(&member_key(group_id, actor))
-            .raw(" && .status == ")
-            .str(status::PENDING)
-            .raw(").update({ status: ")
-            .str(status::ACTIVE)
-            .raw(" })");
-        Ok(!self
-            .db
-            .write_one_object(&q)
-            .await?
-            .into_objects()
-            .is_empty())
     }
 
     /// Change an active member's role at `now`: the row as written, or
@@ -307,18 +275,6 @@ impl GroupStore {
                 .write_one_object_as::<MemberRow>(&q.raw(" })"))
                 .await?,
         )
-    }
-
-    /// End `actor`'s membership of `group_id`, pending or active (a no-op
-    /// if there is none). An `ended` row (a deleting group's, `ending.rs`)
-    /// is left for the purge, so the sweeper can still name its member.
-    pub async fn remove_member(&self, group_id: &str, actor: &Actor) -> Result<(), DbError> {
-        let q = Ql::new("Membership.filter(.key == ")
-            .str(&member_key(group_id, actor))
-            .raw(" && .status != ")
-            .str(status::ENDED)
-            .raw(").delete()");
-        self.db.write_one_object(&q).await.map(|_| ())
     }
 
     /// Begin removing `actor`'s active membership of `group_id` at `now`:

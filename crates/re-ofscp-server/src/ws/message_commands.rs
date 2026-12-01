@@ -306,18 +306,20 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     #[test]
     fn the_target_fields_are_not_part_of_the_body() {
-        let data = serde_json::json!({
+        let data = json!({
             "groupId": "g", "channelId": "c", "messageId": "m",
             "content": { "mime": "text/plain", "text": "hi" }
         });
         let body = body_without(&data, &["groupId", "channelId", "messageId"]);
         assert_eq!(
             body,
-            serde_json::json!({ "content": { "mime": "text/plain", "text": "hi" } })
+            json!({ "content": { "mime": "text/plain", "text": "hi" } })
         );
     }
 
@@ -331,13 +333,6 @@ mod tests {
         let e = ws_error(MessageError::Db(DbError::Contended("busy".into())));
         assert_eq!(e.code, "service_unavailable");
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use serde_json::json;
-
-    use super::*;
 
     #[test]
     fn an_id_that_is_missing_or_malformed_names_nothing() {

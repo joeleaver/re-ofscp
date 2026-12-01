@@ -9,6 +9,7 @@ use common::groups::{
     Env, call, create_channel, create_group, env_with_remotes, group_body, id, local, request,
 };
 use common::harness::{SIGNED_AT, send};
+use common::members::{activate_row, write_row};
 use re_ofscp_server::groups::ops::GroupError;
 use re_ofscp_server::groups::{MAX_CHANNELS_PER_GROUP, MAX_GROUPS_PER_OWNER, PENDING_TTL, model};
 use re_ofscp_types::groups::ChannelCreateRequest;
@@ -174,13 +175,7 @@ async fn pending_rows_are_invisible_and_expire() {
     let gid = id(&create_group(&env, &alice, group_body("G", "public")).await);
     let groups = &env.state.groups;
     let cid = pending_channel(&env, &gid).await;
-    assert!(
-        groups
-            .store
-            .add_member(&gid, &bob.id(), "admin", None, now())
-            .await
-            .unwrap()
-    );
+    assert!(write_row(&env, &gid, &bob.id(), "admin", now()).await);
 
     // Neither counts before it is confirmed.
     let (s, list) = call(
@@ -203,7 +198,7 @@ async fn pending_rows_are_invisible_and_expire() {
     let later = now() + PENDING_TTL.as_secs() as i64 + 1;
     groups.sweep(later).await.unwrap();
     assert!(!groups.store.activate_channel(&gid, &cid).await.unwrap());
-    assert!(!groups.store.activate_member(&gid, &bob.id()).await.unwrap());
+    assert!(!activate_row(&env, &gid, &bob.id()).await);
     // The expired membership no longer blocks a real one.
     assert!(
         groups
@@ -292,13 +287,7 @@ async fn a_pending_membership_is_not_reported_as_one() {
     let gid = id(&create_group(&env, &alice, group_body("G", "group")).await);
     let groups = &env.state.groups;
     // A writer died after writing, before confirming.
-    assert!(
-        groups
-            .store
-            .add_member(&gid, &bob.id(), "member", None, now())
-            .await
-            .unwrap()
-    );
+    assert!(write_row(&env, &gid, &bob.id(), "member", now()).await);
     let retry = groups.add_member(&gid, &bob.id(), "member", now()).await;
     assert!(matches!(retry, Err(GroupError::Conflict(_))), "{retry:?}");
 }

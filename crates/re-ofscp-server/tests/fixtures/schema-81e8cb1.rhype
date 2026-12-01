@@ -1,0 +1,656 @@
+// re-ofscp database schema (rhypedb SDL). Deployed by jkbase via `[database]`.
+// Starter types only — the build grows this to the full OFSCP data model.
+
+// An OFSCP account on this provider (spec §5.1). Admins are a separate
+// identity system (CLAUDE.md) and are not stored here. Accounts are created
+// by admins or by invitation only (docs/decisions/0004).
+type User {
+    handle: String @unique
+    display_name: String
+    // Argon2id PHC string (§4.1.4).
+    password_hash: String
+    // "active" or "disabled". A disabled account cannot log in and its keys
+    // do not verify.
+    status: String
+    created_at: DateTime @indexed
+    // Public profile (§5.1.1, §6.3; docs/decisions/0009). Added after the
+    // first deploy: accounts created before then lack these fields, which
+    // read back as absent and mean "none" (`profile_updated_at` falls back
+    // to `created_at`). The empty string also means "none" for `avatar` and
+    // `bio`.
+    avatar: String
+    bio: String
+    // The profile's metadata list (§5.4), as a JSON array.
+    profile_metadata: String
+    profile_updated_at: DateTime
+    // A registration in flight (docs/decisions/0012). Registration creates
+    // the account first, with `pending: true`, so the `@unique` handle is
+    // the first thing it holds; it then redeems the invite and activates the
+    // account by setting `pending` to false (never back). A pending account
+    // is invisible: it cannot log in, has no keys or profile, and the admin
+    // lists mark it. `invite_hash` is the invite it registers with, and
+    // `pending_key` (random) names its `AccountSettlement`. Accounts created
+    // by admins, or before this field existed, have none of the three.
+    pending: Bool
+    invite_hash: String
+    pending_key: String
+}
+
+// A device key (§4.3.2), owned by the account with `handle`. Keys are found
+// by (handle, key_id) with one indexed lookup. (No relation field: rhypedb at
+// the pinned commit cannot link an object inside `create`, and linking
+// afterwards would be a second, non-atomic statement. Accounts are disabled,
+// not deleted; deleting one later removes its keys by handle.)
+type DeviceKey {
+    key_id: String @unique
+    handle: String @indexed
+    public_key: String
+    algorithm: String
+    device_name: String
+    created_at: DateTime
+    revoked: Bool
+    revoked_at: DateTime
+}
+
+// An account invite (§4.1.1, lost-conn/ofscp#18): single-use, time-limited,
+// optionally pinned to a handle. Only the token's SHA-256 is stored.
+// `used_at` and `used_by` describe the use only while `used` is true
+// (`used` mirrors the `InviteRedemption`; an earlier version could set it
+// back to false).
+type RegistrationInvite {
+    token_hash: String @unique
+    // The pinned handle, absent when the invite is for any handle.
+    handle: String
+    // The admin who issued it.
+    created_by: String
+    created_at: DateTime
+    expires_at: DateTime @indexed
+    used: Bool
+    used_at: DateTime
+    used_by: String
+}
+
+// The redemption of an invite (docs/decisions/0012): created by the
+// registration holding the (pending) account for `handle`, before it is
+// activated, and never updated, deleted or taken over. The `@unique` create
+// decides which registration redeems a `RegistrationInvite`, and `handle`
+// is the only account it can ever make, so one invite makes at most one
+// account however requests race, stall or crash. `RegistrationInvite.used`
+// mirrors it.
+type InviteRedemption {
+    token_hash: String @unique
+    handle: String
+    redeemed_at: DateTime
+}
+
+// How a pending account was settled (docs/decisions/0012): `key` is its
+// `User.pending_key`, `outcome` is "activate" or "discard". Created once,
+// never updated or deleted. Only the creator of "activate" (or anyone
+// finishing it) clears `User.pending`; only "discard" lets anyone delete the
+// pending row. So a row being activated is never deleted, however late
+// either write lands.
+type AccountSettlement {
+    key: String @unique
+    outcome: String
+    settled_at: DateTime
+}
+
+// The persistent replay ledger (spec §4.5 "Restarts"; docs/decisions/0001).
+// One row per accepted nonce, written before the request is accepted and
+// purged once expired. `key` is SHA-256 over (signer kind, key id, nonce).
+type ReplayNonce {
+    key: String @unique
+    kind: String
+    signer: String
+    domain: String
+    key_id: String
+    nonce: String
+    signed_at: DateTime
+    expires_at: DateTime @indexed
+}
+
+// The replay store's clock, persisted before the ledger deletes anything, so
+// a nonce purged as expired stays expired after a restart even if the wall
+// clock had stepped forward and was corrected (docs/decisions/0001). The
+// type holds only this clock: one row per persisted value ("replay@{secs}";
+// the first deployments kept a single row, "replay"), and the clock is the
+// highest. Rows are created, never updated, and those below the newest are
+// deleted, so the clock never goes down however writers race
+// (docs/decisions/0012).
+type ReplayClock {
+    name: String @unique
+    high_water: DateTime
+}
+
+// An admin of this provider (docs/decisions/0005). Admins are a separate
+// identity system from `User`: they are not OFSCP actors, are never
+// federated and never sign OFSCP requests.
+type Admin {
+    username: String @unique
+    // Argon2id PHC string.
+    password_hash: String
+    // "owner", "operator" or "read_only".
+    role: String
+    // "active" or "disabled". Disabling is final.
+    status: String
+    // The TOTP secret, sealed with ADMIN_SECRET_KEY (XChaCha20-Poly1305,
+    // bound to the username). Empty until enrollment is confirmed.
+    totp_secret: String
+    // A secret awaiting confirmation (sealed likewise), or empty.
+    totp_pending: String
+    // The highest TOTP time step used; a code is accepted only for a later
+    // step. Each code works once because using it first claims its step in
+    // `AdminClaim` (docs/decisions/0012); this field also refuses older
+    // steps once their claims are gone.
+    totp_last_step: i64
+    // Set when another admin chose the password.
+    password_change_required: Bool
+    // Bumped whenever the admin's credentials change (TOTP confirmed or
+    // reset, password changed). Each session records the value it was
+    // opened under and ends once it differs. Only the holder of the
+    // `AdminClaim` on the next value may write it (docs/decisions/0012).
+    credential_epoch: i64
+    // The admin who created this one, or "setup".
+    created_by: String
+    created_at: DateTime
+}
+
+// A claim that serializes competing admin writes (docs/decisions/0012):
+// A guarded update is compare-and-set per object since rhypedb #59, but a
+// `@unique` create also serializes multi-statement sequences and supports
+// leases, so only the request that creates the claim proceeds. Keys are
+// "totp-step:{username}:{step}" (each TOTP code is accepted once) and
+// "epoch:{username}:{epoch}" (one credential change per epoch). Claims are
+// never updated; expired ones may be taken over, and are purged.
+type AdminClaim {
+    key: String @unique
+    username: String @indexed
+    created_at: DateTime
+    expires_at: DateTime @indexed
+}
+
+// A signed-in admin's session. Only the token's SHA-256 is stored.
+type AdminSession {
+    token_hash: String @unique
+    username: String @indexed
+    // The admin's credential_epoch when the session was opened.
+    credential_epoch: i64
+    created_at: DateTime
+    last_seen_at: DateTime
+    // Absolute end, whatever the activity.
+    expires_at: DateTime @indexed
+}
+
+// The admin audit log: one entry per admin action, written before the
+// action runs (outcome "pending") and completed after it.
+type AdminAudit {
+    at: DateTime @indexed
+    admin: String @indexed
+    action: String
+    target: String
+    outcome: String
+    source: String
+    detail: String
+}
+
+// A group (spec §5.2), hosted here. Channels and memberships refer to it by
+// `group_id` (its local id), not by a relation field: rhypedb at the pinned
+// commit cannot link inside `create`, so a relation would make every channel
+// create two non-atomic statements (docs/decisions/0014). Groups are deleted
+// in two steps: `status` goes to "deleting" (the group disappears from every
+// surface at once), then its channels, memberships and finally the group row
+// are removed; a sweeper finishes any deletion a crash interrupted.
+type Group {
+    group_id: String @unique
+    // The owner's canonical actor (`handle@domain`, §2.2).
+    owner: String @indexed
+    name: String
+    tier: String
+    join_policy: String
+    // "active" or "deleting".
+    status: String @indexed
+    // Bumped by every update. Only the edit holding the `GroupClaim` on the
+    // next revision writes it (docs/decisions/0014).
+    revision: i64
+    // JSON: description, permissions, roles, metadata (model::GroupDoc).
+    doc: String
+    created_at: DateTime
+    updated_at: DateTime
+    // The owner's group-scoped nickname (§5.7 `displayNameOverride`): the
+    // owner has no Membership row to hold it. Absent = none.
+    owner_display_name: String
+    // When the owner joined the group (§5.7 `joinedAt`), kept through an
+    // ownership transfer (lost-conn/ofscp#35). Absent = `created_at`: the
+    // creator.
+    owner_joined_at: DateTime
+    // When the current owner became the owner: written by an ownership
+    // transfer, and the owner's group-list `updatedAt` (§5.7,
+    // docs/decisions/0018). Absent = `created_at`: the creator.
+    owner_since: DateTime
+    // The former owner of an ownership transfer not yet finished
+    // (docs/decisions/0020). Absent = no transfer in progress.
+    transfer_from: String
+    // That transfer's id (`xfr_…`), also on the new owner's old Membership
+    // row. Set and cleared with `transfer_from`.
+    transfer_id: String @indexed
+}
+
+// A channel of a group (spec §5.2, §5.2.1).
+type Channel {
+    channel_id: String @unique
+    group_id: String @indexed
+    // "text" or "call"; immutable.
+    kind: String
+    tier: String
+    // "pending" (written, not yet confirmed: invisible) or "active"; the
+    // sweeper removes pending rows older than groups::PENDING_TTL.
+    status: String @indexed
+    // As Group.revision: written only under its `GroupClaim`.
+    revision: i64
+    // JSON: name, topic, tags, permissions, metadata (model::ChannelDoc).
+    doc: String
+    created_at: DateTime
+    updated_at: DateTime
+}
+
+// A non-owner member of a group (spec §5.7). The owner is `Group.owner` and
+// has no row here (a row left for the owner by an ownership transfer is
+// ignored by every read; docs/decisions/0020). `key` is `group_id` + " " + the canonical actor, so one
+// actor holds at most one membership per group. Actors may be remote
+// (§8.2): identity is the full `handle@domain` (security requirement 1).
+type Membership {
+    key: String @unique
+    group_id: String @indexed
+    actor: String @indexed
+    role: String
+    // "pending" or "active", as for Channel.status; "leaving": being
+    // removed (docs/decisions/0020), and no longer a membership; or
+    // "ended": a membership of a group being deleted, named to group lists
+    // before the purge (docs/decisions/0018).
+    status: String @indexed
+    joined_at: DateTime
+    // When the role last changed, or when the row began leaving. Absent =
+    // `joined_at`.
+    updated_at: DateTime
+    // The member's group-scoped nickname (§5.7). Absent = none.
+    display_name_override: String
+    // The ownership transfer to this member in progress, if any (the
+    // group's `transfer_id`; docs/decisions/0020). Absent = none.
+    transfer_id: String
+}
+
+// A pending request to join a group whose policy is `request` (spec §5.7).
+// `key` is `group_id` + " " + the canonical actor, so an actor has at most
+// one pending request per group. Approving or denying deletes the row; a
+// group's purge deletes its requests.
+type JoinRequest {
+    request_id: String @unique
+    key: String @unique
+    group_id: String @indexed
+    actor: String
+    // Absent when the requester sent none.
+    message: String
+    requested_at: DateTime
+}
+
+// An invite to a group (spec §5.6; docs/decisions/0019). Only the token's
+// SHA-256 is stored: the token is a bearer secret, shown once by the create.
+// Revoking deletes the row; so does expiry (the sweeper) and the group's
+// purge. `uses` counts joins by the invite, for display only (the list
+// reads it); a limited invite's `GroupInviteUse` slots enforce `max_uses`.
+type GroupInvite {
+    invite_id: String @unique
+    token_hash: String @unique
+    group_id: String @indexed
+    // Absent: the whole group, no channel to land in.
+    channel_id: String
+    role: String
+    // Absent: unlimited.
+    max_uses: i64
+    uses: i64
+    // Absent: never expires.
+    expires_at: DateTime @indexed
+    created_by: String
+    created_at: DateTime
+}
+
+// One use of a limited group invite (docs/decisions/0019, 0012): `slot` is
+// the invite id + " " + n, for n < max_uses, so the `@unique` create decides
+// which redemption holds each slot and concurrent redemptions never use
+// more than exist. Created and deleted (given back by a redemption that did
+// not join), never updated; deleted with the invite and the group.
+type GroupInviteUse {
+    slot: String @unique
+    invite_id: String @indexed
+    group_id: String @indexed
+    actor: String
+    used_at: DateTime
+}
+
+// A claim on the next revision of a group or channel (docs/decisions/0014):
+// A guarded update is compare-and-set per object since rhypedb #59, so the
+// claim could be simplified away (decision 0012); until then a `@unique`
+// create is atomic, so only the edit that creates the claim writes that
+// revision. Keys are
+// "group:{group_id}:{revision}" and "channel:{channel_id}:{revision}".
+// Claims are never updated; expired ones may be taken over, and are purged.
+type GroupClaim {
+    key: String @unique
+    created_at: DateTime
+    expires_at: DateTime @indexed
+}
+
+// The federation policy's mode (spec §8 Authorization,
+// docs/decisions/0008). One row, "federation"; absent means "open".
+type FederationSetting {
+    name: String @unique
+    // "open", "allowlist" or "denylist".
+    mode: String
+    // The admin who last set it.
+    updated_by: String
+    updated_at: DateTime
+}
+
+// One rule of the federation policy. Both lists are kept whatever the
+// mode; the mode says which is in force. `rule_id` is derived from
+// (list, scope, value), so the same rule cannot be stored twice.
+type FederationRule {
+    rule_id: String @unique
+    // "allow" or "deny".
+    list: String
+    // "authority" (exactly that host[:port]) or "domain" (that name and
+    // every name under it, any port).
+    scope: String
+    // The canonical authority or domain.
+    value: String
+    note: String
+    // The admin who added it.
+    created_by: String
+    created_at: DateTime
+}
+
+// A user's privacy settings (§6.1, §6.6; docs/decisions/0009). One row per
+// account, created on its first `PUT /api/me/privacy`; an account without
+// one has the defaults. The lists hold canonical actors (§2.2) as JSON
+// arrays of strings.
+type PrivacySettings {
+    handle: String @unique
+    // §6.1 visibility values: "public", "authenticated", "sharedGroups",
+    // "contacts" or "nobody".
+    presence_visibility: String
+    profile_visibility: String
+    membership_visibility: String
+    allow_list: String
+    deny_list: String
+    // The settings' metadata list (§5.4), as a JSON array.
+    metadata: String
+    updated_at: DateTime
+}
+
+// A user's stored presence (§6.4, §7.5). One row per account, created on
+// its first `PUT /api/me/presence`. `availability` is the explicit value
+// ("online", "away" or "dnd"); what viewers see is derived from it and
+// connection liveness. `status` is empty when unset; `last_seen` is set when
+// the user's last connection ends.
+type Presence {
+    handle: String @unique
+    availability: String
+    status: String
+    // The presence metadata list (§5.4), as a JSON array.
+    metadata: String
+    last_seen: DateTime
+    updated_at: DateTime
+}
+
+// ---- Channel messages (spec §5.3, §7.1, §7.2; docs/decisions/0017) ----
+//
+// Every channel has one timeline: a sequence of positions 1, 2, 3, ...
+// handed out by `ChannelLog`. Each create, edit and delete takes the next
+// position. A create's position is its `Message.pos`; an edit's or a
+// delete's is a `TimelineEvent.pos`. Positions are written as
+// "{channel_id}:{seq}" in `@unique` fields, so a page of history or a
+// resume replay is a set of exact lookups (no ordered scan is needed), and
+// a REST cursor and a live event's cursor are the same kind of value.
+// A position whose write failed is simply a gap.
+
+// The next free position of a channel's timeline. Created with the
+// channel's first message; advanced by a compare-and-set on `last_seq`
+// that also requires `state == "open"`.
+//
+// It also counts the channel's messages for exact unread counts (§7.7,
+// lost-conn/ofscp#41; docs/decisions/0022). `message_count` is how many
+// messages the channel holds, tombstones included: a create takes its
+// position and the next count in one compare-and-set, which also requires
+// `counted == 1` and no pending create (`pending_id == ""`). The create
+// leaves its message id and author in `pending_id` / `pending_author`
+// until its message is written, so a create that failed, or a process that
+// stopped, part-way is settled exactly by the next writer or reader: the
+// message exists, or its count and its author's tally are given back.
+// `counted` is absent on logs from before message ordinals, until the
+// channel's messages are numbered (`messages::numbering`).
+//
+// Deleting a channel or its group closes its log (`state: "closed"`,
+// created closed if the channel had none), so no position can be taken
+// after it. The messages sweeper then removes the channel's rows, stamps
+// `purged_at` (unix seconds), and after a grace period removes them once
+// more, catching a write that took its position before the close, and
+// deletes the log (docs/decisions/0017).
+type ChannelLog {
+    channel_id: String @unique
+    group_id: String @indexed
+    last_seq: i64
+    // "open" or "closed".
+    state: String @indexed
+    // 0 until the sweeper's first purge of a closed log.
+    purged_at: i64
+    // 1 once every message of the channel has its ordinals; absent before.
+    counted: i64
+    // How many messages the channel holds (counted logs only).
+    message_count: i64
+    // The message and author of the create in flight, or "" for none.
+    pending_id: String
+    pending_author: String
+}
+
+// A message in a channel (§5.3). `doc` holds the body as JSON
+// (messages::model::MessageDoc): content, attachments, tags, mentions,
+// article fields, metadata, clientMessageId. A delete tombstones the row:
+// `deleted_at` is set and `doc` is emptied (§7.1).
+type Message {
+    message_id: String @unique
+    channel_id: String @indexed
+    group_id: String @indexed
+    // Creation position: "{channel_id}:{seq}".
+    pos: String @unique
+    seq: i64
+    // Idempotency key (§7.1): "c {channel_id} {author} {clientMessageId}",
+    // or "m {message_id}" when the create had no clientMessageId, so the
+    // insert itself refuses a duplicate.
+    client_key: String @unique
+    // The canonical author (§2.2), local or remote.
+    author: String
+    // "message", "memo" or "article".
+    kind: String
+    // The reply's parent message id, or "" for a top-level message.
+    parent_id: String
+    // The reply's position among its parent's replies: "{parent_id}:{n}",
+    // or "m {message_id}" for a top-level message (kept unique).
+    reply_pos: String @unique
+    // How many reply positions and reaction positions this message has
+    // handed out (compare-and-set counters, as ChannelLog.last_seq).
+    reply_seq: i64
+    reaction_seq: i64
+    doc: String
+    created_at: DateTime
+    // Unix seconds; 0 when the message has no edit window (articles) or
+    // has not been edited or deleted.
+    edit_until: i64
+    edited_at: i64
+    // How many edits it has had: each edit is a compare-and-set on it, so
+    // two edits racing from different processes cannot both apply to the
+    // same body (decision 0017).
+    revision: i64
+    deleted_at: i64
+    // Exact unread counts (§7.7; docs/decisions/0022). `n` is the message's
+    // 1-based creation ordinal among the channel's messages (replies and
+    // tombstones included), `author_n` its ordinal among its author's
+    // messages in the channel, and `apos` is "{channel_id} {author}
+    // {author_n}", so the reader's own messages can be found by ordinal.
+    // Absent on messages from before ordinals until their channel is
+    // numbered (`messages::numbering`).
+    n: i64
+    author_n: i64
+    apos: String @unique
+}
+
+// How many messages an author has in a channel (§7.7; docs/decisions/0022):
+// `key` is "{channel_id} {author}". Taken by a compare-and-set on `count`
+// with the author's next `Message.author_n`; given back with a create that
+// failed. Purged with the channel's messages.
+type MessageTally {
+    key: String @unique
+    channel_id: String @indexed
+    count: i64
+}
+
+// An edit or a delete, at its own timeline position, for resume replay
+// (§7.1 "Resuming after a disconnect"). It names the message; replay sends
+// the message as it now stands.
+type TimelineEvent {
+    pos: String @unique
+    channel_id: String @indexed
+    group_id: String @indexed
+    seq: i64
+    // "updated" or "deleted".
+    kind: String
+    message_id: String
+    at: DateTime
+}
+
+// A reaction (§5.3, §7.1): at most one per (message, author, key).
+type Reaction {
+    // "{message_id} {author} {key}".
+    key: String @unique
+    // The reaction's position among the message's reactions:
+    // "{message_id}:{n}".
+    rpos: String @unique
+    reaction_id: String @unique
+    message_id: String @indexed
+    channel_id: String @indexed
+    group_id: String @indexed
+    author: String
+    rkey: String
+    // "" when absent.
+    unicode: String
+    image: String
+    created_at: DateTime
+}
+
+// A membership pointer (§5.7 *My groups*, docs/decisions/0018): a remote
+// group one of the owner's clients recorded. Never written for a group this
+// provider hosts. `key` is "{owner} {group}"; `group` is the canonical
+// object URI; `role` is the client's hint, empty when it gave none.
+type GroupPointer {
+    key: String @unique
+    owner: String @indexed
+    group: String
+    role: String
+    updated_at: DateTime
+}
+
+// A follow (§7.6, docs/decisions/0022): a channel one of the owner's
+// clients asked to see in their feed. `key` is "{owner} {channel}";
+// `channel` is a local channel's id, or a remote channel's canonical object
+// URI, so each channel is followed at most once. `slot` is "{owner} {i}"
+// for i below the per-user limit, so the `@unique` create itself keeps a
+// user's follows within the limit, however many creates race.
+type Follow {
+    key: String @unique
+    slot: String @unique
+    owner: String @indexed
+    channel: String
+    created_at: DateTime
+}
+
+// A read marker (§7.7, docs/decisions/0022): the newest message the owner
+// has read in a scope (a local channel's id). `key` is "{owner} {scope}";
+// `n` is that message's creation ordinal (`Message.n`), so a marker only
+// moves forward, and `own` is how many of the owner's messages in the scope
+// have an ordinal of at most `n`. The unread count is then
+// `(message_count - n) - (owner's tally - own)`. Purged with the channel's
+// messages when it is deleted.
+type ReadMarker {
+    key: String @unique
+    owner: String @indexed
+    scope_id: String @indexed
+    message_id: String
+    n: i64
+    own: i64
+    updated_at: DateTime
+}
+
+// The notification feed (§10.1, docs/decisions/0023). Each local user's
+// entries are numbered 1, 2, 3… by a compare-and-set on
+// `NotificationFeed.last_n`; only the newest 500 positions are kept (older
+// rows are pruned when a new entry is made, and never read), so a feed is
+// read whole with one bounded query and sorted by `n`.
+type NotificationFeed {
+    owner: String @unique
+    last_n: i64
+}
+
+// One feed entry. `source_key` is "{owner} {message_id}": at most one
+// entry per user per message. `kind` is "mention", "reply" or "message";
+// `seen_at` and `read_at` are unix seconds, 0 while unset. Purged with the
+// channel's messages when the channel is deleted.
+type Notification {
+    id: String @unique
+    source_key: String @unique
+    owner: String @indexed
+    n: i64
+    kind: String
+    message_id: String
+    channel_id: String @indexed
+    group_id: String
+    author: String
+    created_at: i64
+    seen_at: i64
+    read_at: i64
+}
+
+// A notification setting (§10.2): `key` is "{owner} {scope_type}
+// {scope_id}"; `scope_type` is "group" or "channel", `mode` is "all",
+// "mentions" or "none". Channel settings are purged with the channel.
+type NotificationSetting {
+    key: String @unique
+    owner: String @indexed
+    scope_type: String
+    scope_id: String @indexed
+    mode: String
+    updated_at: i64
+}
+
+// A Web Push subscription (§10.3, docs/decisions/0024), one per push
+// endpoint: `key` is the SHA-256 of the endpoint, hex, so subscribing the
+// same endpoint again updates this row and moves it to the new owner.
+// `endpoint` and `auth` are secrets and are never logged. `vapid` is the
+// public key the browser subscribed with; a row made with another key is
+// not sent to. `key_id` is the device key that signed the latest subscribe:
+// once it is revoked nothing is sent. `rev` is new on every subscribe, so a verdict about an older
+// subscription never touches a newer one. After failures nothing is sent
+// before `skip_until` (unix seconds). `updated_at` (unix milliseconds) orders
+// a user's subscriptions by when each was last subscribed.
+type PushSubscription {
+    key: String @unique
+    id: String @unique
+    owner: String @indexed
+    endpoint: String
+    p256dh: String
+    auth: String
+    vapid: String
+    key_id: String
+    rev: String
+    failures: i64
+    skip_until: i64
+    updated_at: i64
+}

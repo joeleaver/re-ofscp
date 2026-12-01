@@ -14,7 +14,7 @@ use common::gated::Gated;
 use common::groups::{Env, Party, create_channel, create_group, env_with_remotes, group_body};
 use common::groups::{id, join, local};
 use common::harness::SIGNED_AT;
-use common::members::{nickname, set_role};
+use common::members::{delete_row, nickname, set_role};
 use common::ws::{Client, serve};
 use re_ofscp_types::wire::Member;
 use serde_json::json;
@@ -146,8 +146,7 @@ async fn a_removal_before_the_roles_are_read_is_seen() {
         let mut gated = Gated::new(&w.env, GROUP_READ).await;
         let publishing = w.publish(&gated, event);
         let group = gated.held().await;
-        let store = &w.env.state.groups.store;
-        store.remove_member(&w.g, &w.mia.id()).await.unwrap();
+        delete_row(&w.env, &w.g, &w.mia.id()).await;
         drop(group);
         // Mia has no role, so the group is read again, and is unchanged.
         drop(gated.held().await);
@@ -170,8 +169,7 @@ async fn a_member_removed_after_a_transfer_is_not_told_on_the_retry() {
         drop(roles);
         // The first check found max's role; only the last one counts.
         let roles = gated.held().await;
-        let store = &w.env.state.groups.store;
-        store.remove_member(&w.g, &w.max.id()).await.unwrap();
+        delete_row(&w.env, &w.g, &w.max.id()).await;
         drop(roles);
         // Max has no role now: the group is read again, and is unchanged.
         publishing.await.unwrap();
@@ -206,7 +204,7 @@ async fn a_group_that_keeps_changing_is_checked_three_times_then_delivered() {
         drop(roles);
     }
     publishing.await.unwrap();
-    assert!(gated.held.try_recv().is_err(), "no fourth check");
+    assert!(gated.none_held(), "no fourth check");
     assert!(w.receives(&mut mia, Event::Member).await);
     assert_eq!(
         outsider.events_for(QUIET).await,

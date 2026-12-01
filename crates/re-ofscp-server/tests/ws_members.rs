@@ -16,7 +16,7 @@ use common::groups::{
     Env, Party, call, create_channel, create_group, env_with_remotes, id, join, local, remote,
 };
 use common::harness::SIGNED_AT;
-use common::members::{group_with_policy, kick, leave, members, nickname, set_role};
+use common::members::{delete_row, group_with_policy, kick, leave, members, nickname, set_role};
 use common::ws::{Client, serve};
 use common::{assert_valid, schema};
 use re_ofscp_types::wire::Member;
@@ -220,15 +220,10 @@ async fn an_event_published_before_the_follower_applies_a_revocation_is_not_leak
     subscribed(&mut o, &ch).await;
     let bob_member = as_member(&env, &alice, &g, &bob).await;
 
-    // Commit the removal through the store alone: no announcement, so the
+    // Commit the removal in the database alone: no announcement, so the
     // follower never holds mia's subscription (as if it were paused). Her
     // subscription is still registered when bob's `member.updated` goes out.
-    env.state
-        .groups
-        .store
-        .remove_member(&g, &mia.id())
-        .await
-        .unwrap();
+    delete_row(&env, &g, &mia.id()).await;
     env.state
         .ws
         .member_updated(&env.state.groups, &g, &bob_member)

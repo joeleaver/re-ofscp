@@ -423,7 +423,7 @@ impl Groups {
         let join = PendingJoin::begin()?;
         if !self
             .store
-            .write_pending(group_id, actor, role, display_name, now, Some(&join.id))
+            .write_pending(group_id, actor, role, display_name, now, &join.id)
             .await?
         {
             return match self.store.member(group_id, actor).await? {

@@ -9,7 +9,7 @@ mod common;
 use axum::http::StatusCode;
 use common::groups::{Env, Party, call, create_group, id, local};
 use common::harness::SIGNED_AT;
-use common::members::{group_with_policy, join_http};
+use common::members::{group_with_policy, join_http, write_active_row};
 use re_ofscp_server::groups::MAX_PENDING_REQUESTS_PER_GROUP;
 use re_ofscp_types::Actor;
 use serde_json::{Value, json};
@@ -169,15 +169,8 @@ async fn an_invite_only_group_refuses_approval_even_for_a_member() {
     let (_, r) = join_http(&env, &bob, &g, None).await;
     // Bob became a member while his request stayed pending (written
     // straight to the store: every route drops the request).
-    let store = &env.state.groups.store;
     let now = SIGNED_AT.unix_timestamp();
-    assert!(
-        store
-            .add_member(&g, &bob.id(), "member", None, now)
-            .await
-            .unwrap()
-    );
-    assert!(store.activate_member(&g, &bob.id()).await.unwrap());
+    write_active_row(&env, &g, &bob.id(), "member", now).await;
 
     // The policy is checked first (lost-conn/ofscp#39).
     edit(&env, &alice, &g, json!({"joinPolicy": "invite"})).await;

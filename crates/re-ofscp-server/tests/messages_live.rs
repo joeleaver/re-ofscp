@@ -19,6 +19,7 @@ use common::groups::{
     Env, Party, call, create_channel, create_group, env_with_remotes, group_body, id, join, local,
 };
 use common::harness::SIGNED_AT;
+use common::members::delete_row;
 use common::ws::{Client, serve};
 use common::{assert_valid, schema};
 use serde_json::{Value, json};
@@ -397,12 +398,7 @@ async fn a_revoked_reader_gets_nothing_before_its_subscription_is_held() {
     // Commit the revocation without announcing it: the follower that
     // would hold mia's subscription never runs (decision 0010, "The
     // window between a commit and its hold").
-    env.state
-        .groups
-        .store
-        .remove_member(&gid, &mia.id())
-        .await
-        .unwrap();
+    delete_row(&env, &gid, &mia.id()).await;
     let path = format!("/api/groups/{gid}/channels/{cid}/messages");
     let (s, _) = call(&env, Some(&olive), "POST", &path, Some(hello("c1"))).await;
     assert_eq!(s, StatusCode::CREATED);

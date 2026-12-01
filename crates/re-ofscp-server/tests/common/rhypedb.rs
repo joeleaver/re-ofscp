@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 pub struct RhypeServer {
     child: Option<Child>,
     dir: tempfile::TempDir,
+    schema: PathBuf,
     http_port: u16,
     tcp_port: u16,
 }
@@ -84,8 +85,14 @@ fn free_port() -> u16 {
 impl RhypeServer {
     /// Start a server with the repository's `schema.rhype`.
     pub fn start() -> Self {
+        Self::start_with(schema_path())
+    }
+
+    /// Start a server with the schema at `schema`.
+    pub fn start_with(schema: PathBuf) -> Self {
         let mut s = Self {
             child: None,
+            schema,
             dir: tempfile::tempdir().expect("tempdir"),
             http_port: 0,
             tcp_port: 0,
@@ -111,7 +118,7 @@ impl RhypeServer {
         let bin = binary();
         let child = Command::new(&bin)
             .arg("--schema")
-            .arg(schema_path())
+            .arg(&self.schema)
             .arg("--data-dir")
             .arg(self.dir.path().join("data"))
             .arg("--listen")
@@ -197,6 +204,12 @@ impl RhypeServer {
             let _ = c.kill();
             let _ = c.wait();
         }
+    }
+
+    /// [`Self::restart`] with the repository's schema, as a deploy does.
+    pub fn upgrade(&mut self) {
+        self.schema = schema_path();
+        self.restart();
     }
 
     /// Start it again on the same ports and data.

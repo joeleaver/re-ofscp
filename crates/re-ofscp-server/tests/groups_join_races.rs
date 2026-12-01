@@ -14,7 +14,7 @@ use common::gated::Gated;
 use common::groups::{Env, Party, call, create_group, env_with_remotes, id, join, local};
 use common::harness::SIGNED_AT;
 use common::invites::{create_invite, redeem, rows_of_group, token};
-use common::members::{group_with_policy, join_http};
+use common::members::{group_with_policy, join_http, write_active_row, write_row};
 use re_ofscp_server::groups::AccessChange;
 use re_ofscp_server::groups::ops::GroupError;
 use serde_json::{Value, json};
@@ -106,11 +106,8 @@ async fn approving_a_member_judges_the_policy_again() {
     let (_, r) = join_http(&env, &bob, &g, None).await;
     // A member with a request still pending: written straight to the
     // store, as every route drops the request.
-    let store = &env.state.groups.store;
     let now = SIGNED_AT.unix_timestamp();
-    let added = store.add_member(&g, &bob.id(), "member", None, now).await;
-    assert!(added.unwrap());
-    assert!(store.activate_member(&g, &bob.id()).await.unwrap());
+    write_active_row(&env, &g, &bob.id(), "member", now).await;
 
     // Held once the group, and so its policy, has been read.
     let mut gated = Gated::new(&env, "JoinRequest.filter(").await;
@@ -256,8 +253,10 @@ async fn a_join_touches_no_row_but_its_own() {
                 join(&env, &g, &bob, "editor").await;
             } else {
                 let now = SIGNED_AT.unix_timestamp();
-                let added = store.add_member(&g, &bob.id(), "editor", None, now).await;
-                assert!(added.unwrap(), "{case}");
+                assert!(
+                    write_row(&env, &g, &bob.id(), "editor", now).await,
+                    "{case}"
+                );
             }
             let other = store.member_row(&g, &bob.id()).await.unwrap();
             if refused {
