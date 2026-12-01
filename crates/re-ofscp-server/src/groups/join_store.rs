@@ -69,8 +69,9 @@ impl GroupStore {
     /// Begin removing `actor`'s membership of `group_id` at `now`, only if
     /// its row is in status `from` and, given a `join`, that join wrote it:
     /// from this write on it is `leaving`, so neither a membership nor able
-    /// to become one. Answers the row as written, so with the transfer mark
-    /// it carried at that instant, or `None` if there was no such row.
+    /// to become one, unless [`Self::restore_member`] puts it back. Answers
+    /// the row as written, so with the transfer mark it carried at that
+    /// instant, or `None` if there was no such row.
     pub(super) async fn retire_row(
         &self,
         from: &'static str,

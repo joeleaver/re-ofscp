@@ -120,8 +120,8 @@ pub struct Handover<'a> {
 }
 
 /// An ownership transfer that has committed (the group names its new
-/// owner) but is not finished: the new owner's old membership row, which
-/// carries the same id, is still to be removed (`transfer.rs`).
+/// owner) but is not finished: the new owner's old membership row, if it
+/// carries the same id, may still have to be removed (`transfer.rs`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingTransfer {
     /// The former owner.

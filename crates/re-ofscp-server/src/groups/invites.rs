@@ -260,9 +260,9 @@ impl Groups {
             ),
         };
         let joined = self.join_by_invite(invite, actor).await;
-        // Given back only when this use is known to have admitted no one:
-        // a slot kept in doubt, as one whose giving back fails, only ever
-        // admits fewer.
+        // Given back only when this use is known to have admitted no one
+        // (a join taken back: as far as `removal.rs` can tell). A slot kept
+        // in doubt, as one whose giving back fails, only ever admits fewer.
         let joined = match (joined, slot) {
             (outcome @ (Ok(false) | Err(Unjoined::Out(_))), Some(n)) => {
                 if let Err(e) = self.store.give_back_slot(&invite.id, n).await {

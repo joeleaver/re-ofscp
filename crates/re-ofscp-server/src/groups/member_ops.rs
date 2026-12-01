@@ -1,7 +1,7 @@
 //! Membership seams and reads (§5.7): adding, re-roling and removing a
 //! member, the members as `Member` objects, the caller's own
-//! `Group.membership` (§5.5), and settling an unfinished ownership
-//! transfer before any membership change. The endpoints' operations build
+//! `Group.membership` (§5.5), and settling a committed but unfinished
+//! ownership transfer, which the endpoints' operations do first. They build
 //! on these (`member_edits.rs`, `joining.rs`, `transfer.rs`, `roster.rs`).
 //!
 //! The owner is `Group.owner`, never a membership row (decision 0014). A
@@ -105,7 +105,8 @@ impl PendingJoin {
 /// Why a join failed, and what that leaves.
 #[derive(Debug)]
 pub(super) enum Unjoined {
-    /// The join left no membership.
+    /// The join left no membership. After a take-back this is as far as
+    /// `removal.rs` can tell (its "What this assumes").
     Out(GroupError),
     /// It may have left one: a take-back failed or found the join's row
     /// already gone, or the last step of a join that held failed.
@@ -121,9 +122,10 @@ impl From<Unjoined> for GroupError {
 }
 
 impl Groups {
-    /// Active group `group_id` (`404` otherwise), with any unfinished
-    /// ownership transfer finished first, so a membership change never
-    /// races the transfer's own row writes (docs/decisions/0020).
+    /// Active group `group_id` (`404` otherwise), with any committed but
+    /// unfinished ownership transfer finished first, so a membership change
+    /// starts from a group whose last transfer is finished. One not
+    /// yet committed is not waited for (0020).
     pub(super) async fn settled_group(&self, group_id: &str) -> Result<StoredGroup, GroupError> {
         for _ in 0..SETTLE_ATTEMPTS {
             let group = self

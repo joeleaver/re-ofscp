@@ -192,15 +192,18 @@ deleting it. That covers:
 A join that may have left a membership keeps its slot: its take-back
 failed or found the join's row already gone (also when a transfer took it
 while it was being taken back), or the outcome of its last
-step is unknown (`Unjoined::Unknown`).
+step is unknown (`Unjoined::Unknown`). One whose row was taken back is
+counted as having left none. Like any removal's success, that assumes that
+ownership transfers keep marks and rows consistent, which they do not yet
+enforce (0020, *What removal assumes of transfers*).
 
 All of this, from taking the slot to counting the use, runs in a task that
 outlives a dropped request and that a graceful shutdown waits for (0020).
 
 If the process dies, or the database fails, between taking a slot and
 giving it back, the use stays consumed. That error is in the safe
-direction: an invite can only ever admit fewer people than it allows,
-never more. Each slot records its actor and time, so a consumed use can
+direction: it makes an invite admit fewer people than it allows, never
+more. Each slot records its actor and time, so a consumed use can
 always be accounted for.
 
 Leaving a group does not return the use. `maxUses` counts redemptions,

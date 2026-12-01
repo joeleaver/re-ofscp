@@ -1,6 +1,7 @@
-//! Ending a membership (the §5.7 seam behind leave and kick), safe against
-//! an ownership transfer to the same member running at the same time
-//! (docs/decisions/0020, "Leaving during a transfer").
+//! Ending a membership (the §5.7 seam behind leave and kick), and what it
+//! does about an ownership transfer to the same member running at the same
+//! time (docs/decisions/0020, "Leaving during a transfer"). It relies on
+//! transfers for the rest; see "What this assumes" below.
 //!
 //! A transfer to member B marks B's row, reads the group, checks B's row is
 //! still active, and commits with a compare-and-set on the revision it read
@@ -8,16 +9,16 @@
 //!
 //! 1. **Retire** B's row: one guarded write makes it `leaving`, which is no
 //!    longer a membership, and answers the row as it was at that instant.
-//!    From here on no transfer can mark B nor pass its check.
+//!    While it is `leaving`, no transfer can mark it nor pass its check.
 //! 2. If the row carried a transfer's mark, **fence** the group: move it to
 //!    its next revision under that revision's claim, guarded on the owner.
-//!    A transfer that passed its check read an older revision, so it can no
-//!    longer commit. If one committed first, B owns the group: the row is
-//!    made active again (the transfer's finisher removes it) and the
-//!    answer is `409`.
+//!    A transfer that passed its check before step 1 read an older
+//!    revision, so it can no longer commit. If one committed first and B
+//!    owns the group, the row is made active again (for the transfer's
+//!    finisher) and the answer is `409`.
 //!    It may also have committed, and B handed the group back, before the
 //!    fence read it: the transfer's finisher then deleted the retired row,
-//!    and B is a member by the row the handing back wrote. So the fence is
+//!    and B may be a member by the row the handing back wrote. So the fence is
 //!    followed by a guarded update that says whether the retired row is
 //!    still there. If not, this ended no membership (`409`).
 //! 3. **Delete** the row, guarded on it still being the `leaving` row step
@@ -32,18 +33,24 @@
 //! A join that does not hold once it may be active is taken back the same
 //! way, but touches only the row it wrote ([`Groups::take_back_join`]).
 //!
-//! A row without a mark at step 1 cannot be the target of a transfer that
-//! still commits: any transfer that checked it had marked it first. But it
-//! can be the one an owner handing the group on is given before that
-//! commits, which is no membership to end. So instead of the fence the
-//! owner is read, `409` if it is B; then too the row is confirmed.
+//! A row without a mark at step 1 can be the one an owner handing the group
+//! on is given before that commits, which is no membership to end. So
+//! the owner is read, `409` if it is B; then too the row is confirmed.
 //!
 //! No row ends nothing by itself: B may own the group, or have owned it
 //! when the row was looked for and been given another since. Every change
 //! of owner moves the group's revision, so the group is read before the
 //! look and after it. At one revision with another owner both times, B
 //! owned nothing at the look and had no row: not a member at that instant.
-//! Otherwise it looks again.
+//! Otherwise it looks again, and ends what it then finds.
+//!
+//! # What this assumes
+//!
+//! By itself a removal ends only the row it retired, and one that fenced
+//! stops the transfers that had passed their check by then. That its
+//! success also means B neither stays nor becomes the owner by a transfer
+//! already under way relies on transfers, which do not yet fully ensure it
+//! (0020).
 
 use std::time::Duration;
 
@@ -69,14 +76,16 @@ const RETIRE_BACKOFF: Duration = Duration::from_millis(20);
 /// What ending a membership found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TakenBack {
-    /// The row, which it ended: that row leaves no membership.
+    /// The row, which it ended: that row leaves no membership. (Not that
+    /// no transfer under way gives the actor another, or the group: the
+    /// module docs, "What this assumes".)
     Ended,
     /// No such row, and the actor did not own the group when it was looked
     /// for. Looked for whatever join wrote it, that proves they were not a
     /// member. Looked for as one join's, it does not: something else ended
     /// that row, and they may be a member by another that followed.
     Absent,
-    /// The row, but it was gone by the time no transfer could take it:
+    /// The row, but it was gone by the time no transfer could delete it:
     /// what followed may be as for [`Self::Absent`].
     Lost,
 }
@@ -86,7 +95,9 @@ impl Groups {
     /// there is none. `409` if an ownership transfer to `actor` committed
     /// first (they own the group now, or did and may be a member by what
     /// followed), or the group or the row kept changing while this made
-    /// sure of it. Announces the change.
+    /// sure of it. Success is about the row and the instant it was ended or
+    /// found absent; that no transfer under way follows it is assumed (the
+    /// module docs). Announces the change.
     pub async fn remove_member(&self, group_id: &str, actor: &Actor) -> Result<(), GroupError> {
         let removed = self.retire_and_remove(group_id, actor).await;
         // Once, whatever happened: even a failed write may have committed,
@@ -110,8 +121,8 @@ impl Groups {
     /// End the membership join `join_id` wrote for `actor`, pending or
     /// active, as [`Self::remove_member`] does (announcing the change), but
     /// never a row another join wrote. Only [`TakenBack::Ended`] says that
-    /// the join, even one whose activation had an unknown outcome, leaves
-    /// no membership; the others and an error leave that unknown.
+    /// the join's row, even one whose activation had an unknown outcome,
+    /// leaves no membership; the others and an error leave that unknown.
     pub(super) async fn take_back_join(
         &self,
         group_id: &str,
@@ -206,7 +217,7 @@ impl Groups {
             }
             return Err(e);
         }
-        // From here on no transfer can end with it deleted.
+        // From here on no transfer can end with this row deleted.
         if !self
             .store
             .still_retired(group_id, actor, retired_at, mark)
@@ -228,8 +239,8 @@ impl Groups {
         }
     }
 
-    /// Step 2: make sure no transfer of `group_id` to `actor` prepared
-    /// before now can commit. `409` if one already has.
+    /// Step 2: make sure no transfer of `group_id` that read the group
+    /// before now can commit. `409` if `actor` already owns it.
     async fn fence_transfer(&self, group_id: &str, actor: &Actor) -> Result<(), GroupError> {
         for attempt in 1..=UPDATE_ATTEMPTS {
             let Some(group) = self.store.group(group_id).await? else {

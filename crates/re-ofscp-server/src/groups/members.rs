@@ -295,9 +295,9 @@ impl GroupStore {
     }
 
     /// Finish removing the membership [`Self::retire_row`] began
-    /// removing at `retired_at`, marked `transfer_id` or not at all. Never deletes a row written since: a
-    /// removal stalled past `PENDING_TTL` has had its row swept, and the
-    /// actor may have joined again.
+    /// removing at `retired_at`, marked `transfer_id` or not at all. Never
+    /// deletes a row written since: a removal stalled past `PENDING_TTL`
+    /// has had its row swept, and the actor may have joined again.
     pub(super) async fn delete_retired_member(
         &self,
         group_id: &str,

@@ -67,8 +67,8 @@ impl Groups {
     }
 
     /// `DELETE /api/groups/{groupId}/members/{userRef}`: needs `moderate`
-    /// and the subset rule against the target's role. The owner is never
-    /// removed.
+    /// and the subset rule against the target's role, as read here.
+    /// The owner is never removed.
     pub async fn kick(
         &self,
         actor: &Actor,
@@ -216,9 +216,8 @@ impl Groups {
             .await?
             .ok_or(GroupError::NotFound(NO_MEMBER))?;
         // An ownership transfer to the target may have committed meanwhile:
-        // the nickname then belongs on the group. Finish the transfer first
-        // (it carries this row's nickname over), so that no finisher still
-        // running can overwrite the write below.
+        // the nickname then belongs on the group. Finish the transfer first,
+        // so that no finisher still running can overwrite the write below.
         if self
             .store
             .group(group_id)
@@ -259,7 +258,7 @@ impl Groups {
         for attempt in 1..=UPDATE_ATTEMPTS {
             if read.owner != *owner {
                 // Handed on (and, read through `settled_group`, finished):
-                // the former owner's row is final.
+                // the nickname is the former owner's row's.
                 let row = self
                     .store
                     .set_member_display_name(&read.id, owner, name.as_deref())

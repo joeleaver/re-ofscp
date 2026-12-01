@@ -154,8 +154,9 @@ transactions and no `ORDER BY`.
   `MAX_MEMBERSHIPS_PER_ACTOR` for the other just before its commit
   (`403`). It cannot take itself back after committing; a group create or
   a join by the same actor racing it recounts after its own write and
-  backs out instead, so only a create or join whose recount ran before
-  the commit can overshoot, by one. This small window is accepted as is
+  backs out instead, so a create or join can overshoot only if its
+  recount ran before the commit, by one; so can transfers checked at the
+  same time (0014). This small window is accepted as is
   (`groups/transfer.rs`, `check_transfer_limits`): closing it would need a
   multi-object transaction.
 - `GET /api/groups/{g}` adds the caller's own `membership` and is sent
@@ -245,7 +246,7 @@ transfer id (`xfr_…`; `groups/transfer.rs`):
 3. **Write A's row**: an active `admin` membership with A's nickname and
    A's `joinedAt`, and no mark. While A owns the group every read and
    count ignores it (standing checks the owner first), so a crash here
-   changes nothing anyone sees.
+   changes nothing anyone sees while A owns it.
 4. **Check B's row** is still active. This comes after the read in
    step 2, which is what lets a removal fence the transfer (below).
 5. **Commit**: one compare-and-set of the group under the next revision's
@@ -259,30 +260,30 @@ transfer id (`xfr_…`; `groups/transfer.rs`):
 
 Recovery and races:
 
-- Every membership change first finishes a marked transfer
-  (`Groups::settled_group`), and so does each sweeper pass.
+- Every membership endpoint first finishes a committed transfer the group
+  records (`Groups::settled_group`), and so does each sweeper pass. A
+  transfer that has not committed is not waited for.
 - **A late finisher never deletes a newer row.** It deletes only the row
   carrying its transfer id. A later transfer away from B resets B's row
   with no mark, and a rejoin writes a fresh row with none. Finishing
-  never writes A's row, so it cannot undo B demoting or kicking A.
-- **Nicknames.** Every write of the owner's nickname bumps the revision
-  under its claim, so the commit's guard is the revision alone. A nickname
-  A sets after step 2 fails the commit, and the retry (on the new
-  revision) carries it to A's row. A rename that finds the transfer
-  holding the next revision's claim waits for it; if the transfer then
-  commits, the rename lands on A's new row. An earlier design guarded the
-  commit on the nickname instead, without bumping the revision. A rename
-  between the read and the commit then failed the commit while the
+  never writes A's row, so finishing cannot undo B demoting or kicking A.
+  (That covers finishing only; see *What removal assumes of transfers*.)
+- **Nicknames.** Every rename of the owner bumps the revision under its
+  claim, so the commit's guard is the revision alone. A
+  nickname A sets after step 2 fails the commit, and the retry (on the new revision) carries it to A's row. A rename that finds the
+  transfer holding the next revision's claim waits for it; if the transfer
+  then commits, the rename lands on A's new row. An earlier design guarded
+  the commit on the nickname instead, without bumping the revision. A
+  rename between the read and the commit then failed the commit while the
   revision stayed put, so the retry found its own claim still leased and
   every group edit, transfer and fence answered `409` for `LEASE_SECS`.
   - Groups created before `owner_display_name` was written at creation
     have no such field. Production has such groups, so their path stays:
     no backfill. A guard on the revision covers them like any other
     group, so they no longer need a path of their own.
-  - A nickname B sets on their old row after step 4 is carried over by
-    step 6. B's own write, seeing that B now owns the group, finishes the
-    transfer first and then writes the group, so no finisher still running
-    overwrites it.
+  - A nickname B sets on their old row after step 4 is carried over as
+    step 6 describes. B's own write, seeing that B now owns the group, finishes the transfer first and then
+    writes the group, so no finisher still running overwrites it.
 - **A claim whose write wrote nothing is released** (claims.rs,
   `GroupStore::release`), for every claimed edit: group and channel
   PATCH, transfer commit, fence and owner nickname. A write that misses
@@ -308,27 +309,31 @@ Recovery and races:
   (`tests/schema_upgrade.rs`).
 - **Leaving during a transfer** (`groups/removal.rs`). Removing a member
   (leave or kick) first makes the row `leaving` in one guarded write,
-  which answers the row as it was. A `leaving` row is no membership, can't
-  be marked, and fails step 4. If that row carried a mark, the remover
-  fences the group: it bumps the revision (claim plus compare-and-set,
-  guarded on the owner) so that a transfer that passed step 4, having
-  read an older revision, can no longer commit. Then it deletes the row,
-  guarded on its status still being `leaving` and its stamp the one the
-  retire wrote. A removal that stalled past `PENDING_TTL`, whose row the
-  sweeper already deleted, so never deletes a row a rejoin wrote since.
-  If the fence fails, the row is put back (guarded the same way). A
-  failure to put it back is logged, and the fence's error is the answer;
-  the sweeper deletes the `leaving` row. With no active row to retire, a
-  pending one (a join still being recorded) is retired the same way, but
-  deleted rather than put back if that fails.
-  If the transfer committed first, B owns the group: the row is made
-  active again for the finisher, and the removal answers `409`. A row
-  without a mark can't be the target of a transfer that still commits,
-  because any transfer that passed step 4 marked it first, but it can be
-  the one step 3 wrote for an owner B, so the owner is read (*Ending a
-  membership*). The sweeper deletes `leaving` rows a crashed remover left
-  (older than `PENDING_TTL`). Until then such a row blocks a rejoin with
-  `409`.
+  which answers the row as it was. While `leaving` it is no membership,
+  can't be marked, and fails step 4. If that row carried a mark, the
+  remover fences the group: it bumps the revision (claim plus
+  compare-and-set, guarded on the owner) so that a transfer that passed
+  step 4 before the row was retired, having read an older revision, can no
+  longer commit. Then it deletes the row, guarded on its status still
+  being `leaving` and its stamp the one the retire wrote. A removal that
+  stalled past `PENDING_TTL`, whose row the sweeper already deleted, so
+  never deletes a row a rejoin wrote since. If the fence fails, the row is
+  put back (guarded the same way). A failure to put it back is logged, and
+  the fence's error is the answer; the sweeper deletes the `leaving` row.
+  With no active row to retire, a pending one (a join still being
+  recorded) is retired the same way, but deleted rather than put back if
+  that fails. If the transfer committed first and B owns the group, the
+  row is made active again for the finisher, and the removal answers
+  `409`. A row without a mark can be the one step 3 wrote
+  for an owner B, so the owner is read (*Ending a membership*). The sweeper deletes `leaving` rows a crashed remover left (older than
+  `PENDING_TTL`). Until then such a row blocks a rejoin with `409`.
+- **What removal assumes of transfers.** By itself a removal ends only the
+  row it retired, and one that fenced stops every transfer that had passed
+  step 4 by then. That its success also means the person neither stays nor
+  becomes the owner by a transfer already under way is *not* guaranteed at
+  present. It relies on transfers keeping their rows and marks
+  consistent, which they do not yet fully enforce. A reworked transfer is
+  to.
 - A stray owner row left by an attempt that lost or crashed is ignored
   while its actor owns the group, and the next transfer from them resets
   it.
@@ -414,10 +419,14 @@ them deletes it, and handing the group on writes them another. So:
   was not a member at that instant. If the revision moved, it looks again,
   as for a held row. What happens after that instant is not covered: a
   kick or leave may be answered just after a join by the same actor.
+- A kick judges the target's role once, before the removal.
 - A row a concurrent removal holds is waited for (300 ms in all, then
   `409`), because that removal may put it back.
 - A join taken back that finds its row gone does not know either, so a
   redemption then keeps its slot.
+- All of this is about the row. That no transfer under way brings the
+  person back, or makes them the owner, is assumed (*What removal assumes
+  of transfers*), not ensured here.
 
 ## Consequences
 
