@@ -42,19 +42,21 @@ pub(super) mod status {
 
 #[derive(Deserialize)]
 pub(super) struct GroupRow {
-    group_id: String,
+    pub group_id: String,
     owner: String,
     name: String,
     tier: String,
     join_policy: String,
     revision: i64,
     doc: String,
-    created_at: String,
+    pub created_at: String,
     updated_at: String,
     #[serde(default)]
     owner_display_name: Option<String>,
     #[serde(default)]
     owner_joined_at: Option<String>,
+    #[serde(default)]
+    pub owner_since: Option<String>,
     #[serde(default)]
     transfer_from: Option<String>,
     #[serde(default)]
@@ -83,6 +85,7 @@ impl GroupRow {
                 _ => return Err(bad("transfer")),
             },
             owner_display_name: self.owner_display_name,
+            owner_since: self.owner_since,
             id: self.group_id,
             name: self.name,
             revision: self.revision,
@@ -156,12 +159,13 @@ where
 }
 
 impl GroupStore {
-    /// The one write a revision claim's holder makes. Run once, never
-    /// retried, so that it falls within the claim's lease, assuming the
-    /// server applies it promptly (claims.rs). A write that
-    /// lost a conflict, or met its object deleted, wrote nothing and
-    /// returns no rows, and the edit retries from a fresh read.
-    pub(super) async fn claimed_write(
+    /// A write conditional on what was read, such as the one a revision
+    /// claim's holder makes. Run once, never retried, so that it falls
+    /// within the claim's lease, assuming the server applies it promptly
+    /// (claims.rs). A write that lost a conflict, or met its object deleted,
+    /// wrote nothing and returns no rows, and the caller retries from a
+    /// fresh read.
+    pub(super) async fn guarded_write(
         &self,
         q: &Ql,
     ) -> Result<rhypedb_client::QueryResult, DbError> {
@@ -275,18 +279,21 @@ impl GroupStore {
     /// after, so concurrent transfers can leave an owner past
     /// [`super::MAX_GROUPS_PER_OWNER`]. Normally one read.
     pub async fn all_owned_groups(&self, owner: &Actor) -> Result<Vec<StoredGroup>, DbError> {
+        let rows = self.all_owned_rows(owner).await?;
+        rows.into_iter().map(GroupRow::decode).collect()
+    }
+
+    /// [`Self::all_owned_groups`], undecoded: a list that shows no more of a
+    /// group than its row says is not to fail for one that does not decode.
+    pub(super) async fn all_owned_rows(&self, owner: &Actor) -> Result<Vec<GroupRow>, DbError> {
         read_whole(super::MAX_GROUPS_PER_OWNER + 1, |cap| {
-            self.owned_groups(owner, cap)
+            self.owned_rows(owner, cap)
         })
         .await
     }
 
     /// The active groups `owner` owns, at most `cap` of them.
-    pub async fn owned_groups(
-        &self,
-        owner: &Actor,
-        cap: usize,
-    ) -> Result<Vec<StoredGroup>, DbError> {
+    async fn owned_rows(&self, owner: &Actor, cap: usize) -> Result<Vec<GroupRow>, DbError> {
         let q = Ql::new("Group.filter(.owner == ")
             .str(&owner.to_string())
             .raw(" && .status == ")
@@ -294,7 +301,8 @@ impl GroupStore {
             .raw(").limit(")
             .uint(cap as u64)
             .raw(")");
-        decode_groups(self.db.fetch::<GroupRow>(&q).await?)
+        let rows = self.db.fetch::<GroupRow>(&q).await?;
+        Ok(rows.into_iter().map(|r| r.data).collect())
     }
 
     /// Those of `ids` that are active groups, in no particular order.
@@ -361,25 +369,7 @@ impl GroupStore {
             .raw(", updated_at: ")
             .unix_seconds(now)
             .raw(" })");
-        decode_updated(self.claimed_write(&q).await?, GroupRow::decode)
-    }
-
-    /// Begin deleting `group_id`: from now on it is invisible. `false` if
-    /// it was not active.
-    pub async fn mark_deleting(&self, group_id: &str) -> Result<bool, DbError> {
-        let q = Ql::new("Group.filter(.group_id == ")
-            .str(group_id)
-            .raw(" && .status == ")
-            .str(status::ACTIVE)
-            .raw(").update({ status: ")
-            .str(status::DELETING)
-            .raw(" })");
-        Ok(!self
-            .db
-            .write_one_object(&q)
-            .await?
-            .into_objects()
-            .is_empty())
+        decode_updated(self.guarded_write(&q).await?, GroupRow::decode)
     }
 
     /// Remove a group being deleted: close its channels' message logs
@@ -630,7 +620,7 @@ impl GroupStore {
             .raw(", updated_at: ")
             .unix_seconds(now)
             .raw(" })");
-        decode_updated(self.claimed_write(&q).await?, ChannelRow::decode)
+        decode_updated(self.guarded_write(&q).await?, ChannelRow::decode)
     }
 
     /// Delete channel `channel_id` of `group_id`, pending or active (a

@@ -43,6 +43,24 @@ impl MemberRow {
     }
 }
 
+/// Where an actor is a member, and as what, as their group list shows it.
+#[derive(Debug, Deserialize)]
+pub(super) struct Membership {
+    pub group_id: String,
+    pub role: String,
+    joined_at: String,
+    #[serde(default)]
+    updated_at: Option<String>,
+}
+
+impl Membership {
+    /// When the entry last changed: `updated_at`, or `joined_at` in a row
+    /// that has none.
+    pub fn changed_at(&self) -> &str {
+        self.updated_at.as_deref().unwrap_or(&self.joined_at)
+    }
+}
+
 /// A membership, as stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredMember {
@@ -159,25 +177,20 @@ impl GroupStore {
             .collect())
     }
 
-    /// Every one of `actor`'s active memberships as `(group_id, role)`,
-    /// however many (their groups may be active or being deleted): read
-    /// `expected` at a time first, more only when that comes back full
-    /// (`read_whole` in `store.rs`).
-    pub async fn all_memberships_of(
+    /// Every one of `actor`'s active memberships, however many (their groups
+    /// may be active or being deleted, or owned by them): read `expected` at
+    /// a time first, more only when that comes back full (`read_whole` in
+    /// `store.rs`).
+    pub(super) async fn all_memberships_of(
         &self,
         actor: &Actor,
         expected: usize,
-    ) -> Result<Vec<(String, String)>, DbError> {
+    ) -> Result<Vec<Membership>, DbError> {
         super::store::read_whole(expected, |cap| self.memberships_of(actor, cap)).await
     }
 
-    /// `actor`'s active memberships as `(group_id, role)`, at most `cap`
-    /// (their groups may be active or being deleted).
-    pub async fn memberships_of(
-        &self,
-        actor: &Actor,
-        cap: usize,
-    ) -> Result<Vec<(String, String)>, DbError> {
+    /// `actor`'s active memberships, at most `cap`.
+    async fn memberships_of(&self, actor: &Actor, cap: usize) -> Result<Vec<Membership>, DbError> {
         let q = Ql::new("Membership.filter(.actor == ")
             .str(&actor.to_string())
             .raw(" && .status == ")
@@ -185,10 +198,8 @@ impl GroupStore {
             .raw(").limit(")
             .uint(cap as u64)
             .raw(")");
-        Ok(decode_all(self.db.fetch::<MemberRow>(&q).await?)?
-            .into_iter()
-            .map(|m| (m.group_id, m.role))
-            .collect())
+        let rows = self.db.fetch::<Membership>(&q).await?;
+        Ok(rows.into_iter().map(|r| r.data).collect())
     }
 
     /// Write a `pending` membership of `actor` in `group_id` with `role`

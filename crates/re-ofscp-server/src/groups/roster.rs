@@ -18,7 +18,8 @@ use super::members::StoredMember;
 use super::model::StoredGroup;
 use super::ops::GroupError;
 use super::paging::{self, PageQuery, SortKey};
-use super::{Caller, Groups, MAX_MEMBERS_PER_GROUP};
+use super::placing::{GROUP_KEPT_CHANGING, LOOKS, look_again};
+use super::{Groups, MAX_MEMBERS_PER_GROUP};
 
 const MEMBERS_ONLY: &str = "only members may list this group's members";
 
@@ -63,25 +64,52 @@ impl Groups {
         group_id: &str,
         query: &PageQuery,
     ) -> Result<Paged<Member>, GroupError> {
+        for attempt in 1..=LOOKS {
+            if let Some(page) = self.look_for_members(actor, group_id, query).await? {
+                return Ok(page);
+            }
+            look_again(attempt).await;
+        }
+        Err(GroupError::Conflict(GROUP_KEPT_CHANGING))
+    }
+
+    /// [`Self::list_members`] once: `None` if the group changed meanwhile,
+    /// so that the owner it was read with may be another's by the time the
+    /// rows were.
+    async fn look_for_members(
+        &self,
+        actor: &Actor,
+        group_id: &str,
+        query: &PageQuery,
+    ) -> Result<Option<Paged<Member>>, GroupError> {
         let group = self.settled_group(group_id).await?;
-        let standing = self.standing(&Caller::Actor(actor.clone()), &group).await?;
-        if !Self::may_list_members(&standing, &group) {
+        let standing = if group.owner == *actor {
+            Standing::Owner
+        } else {
+            let role = self.store.role_of(&group.id, actor).await?;
+            role.map_or(Standing::Outsider, Standing::Member)
+        };
+        let listed = Self::may_list_members(&standing, &group);
+        let rows = if listed {
+            let most = MAX_MEMBERS_PER_GROUP + 2;
+            self.store.members(&group.id, most).await?
+        } else {
+            Vec::new()
+        };
+        // Who may list them, and whom there is to list.
+        if !self.unmoved(&group).await? {
+            return Ok(None);
+        }
+        if !listed {
             return Err(GroupError::Forbidden(MEMBERS_ONLY));
         }
-        let rows = self
-            .store
-            .members(&group.id, MAX_MEMBERS_PER_GROUP + 2)
-            .await?;
         let mut items = Vec::with_capacity(rows.len() + 1);
         items.push((owner_key(&group)?, owner_member(&group)?));
         // A row left for the owner by a transfer is not a membership.
         for m in rows.iter().filter(|m| m.actor != group.owner) {
             items.push((row_key(m)?, row_member(m)?));
         }
-        Ok(paging::page(
-            &format!("members {}", group.id),
-            items,
-            query,
-        )?)
+        let scope = format!("members {}", group.id);
+        Ok(Some(paging::page(&scope, items, query)?))
     }
 }

@@ -46,7 +46,7 @@ impl GroupStore {
             .int(group.revision.saturating_add(1))
             .raw(", owner_display_name: ");
         let q = str_or_null(q, display_name).raw(" })");
-        decode_updated(self.claimed_write(&q).await?, GroupRow::decode)
+        decode_updated(self.guarded_write(&q).await?, GroupRow::decode)
     }
 
     /// Hand `group` (as read, owned by `group.owner`) to `to` as its next
@@ -95,7 +95,7 @@ impl GroupStore {
             .unix_seconds(now)
             .raw(", owner_display_name: ");
         let q = str_or_null(q, to_display_name).raw(" })");
-        decode_updated(self.claimed_write(&q).await?, GroupRow::decode)
+        decode_updated(self.guarded_write(&q).await?, GroupRow::decode)
     }
 
     /// Move `group` (as read) to its next revision, changing nothing else,
@@ -114,7 +114,7 @@ impl GroupStore {
             .raw(").update({ revision: ")
             .int(group.revision.saturating_add(1))
             .raw(" })");
-        decode_updated(self.claimed_write(&q).await?, GroupRow::decode)
+        decode_updated(self.guarded_write(&q).await?, GroupRow::decode)
     }
 
     /// While transfer `transfer_id` of `group_id` to `owner` is unfinished,

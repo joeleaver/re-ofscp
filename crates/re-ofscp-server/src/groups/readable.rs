@@ -7,7 +7,7 @@
 //! as they are at the call, never cached, so a change in tier, `view` or
 //! membership takes effect on the next request.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use futures_util::stream::{self, StreamExt, TryStreamExt};
 use re_ofscp_types::Actor;
@@ -15,6 +15,7 @@ use re_ofscp_types::Actor;
 use super::access::Standing;
 use super::listing::ListingError;
 use super::model::StoredChannel;
+use super::placing::{LOOKS, Placed, look_again};
 use super::{Caller, Groups, access};
 use crate::db::DbError;
 
@@ -69,7 +70,13 @@ impl Groups {
         let Some(group) = self.store.group(&group_id).await? else {
             return Ok(None);
         };
-        let standing = self.standing(&Caller::Actor(actor.clone()), &group).await?;
+        let caller = Caller::Actor(actor.clone());
+        let Some(Placed {
+            group, standing, ..
+        }) = self.place(&caller, group).await?
+        else {
+            return Ok(None);
+        };
         let policy = group.policy();
         if (member_only && !standing.is_member()) || !access::can_read_group(&standing, &policy) {
             return Ok(None);
@@ -85,7 +92,9 @@ impl Groups {
     /// checks of [`Self::readable_channel`], with the group and channel read
     /// once and every actor's membership in one batched lookup (none at all
     /// when anyone may read the channel). Nobody, when the channel is
-    /// missing or its group is being deleted.
+    /// missing or its group is being deleted, and nobody when the group
+    /// changed at every look: who owns it, and so who can read it, is then
+    /// not known for any one moment.
     pub async fn readers_among(
         &self,
         channel_id: &str,
@@ -97,23 +106,49 @@ impl Groups {
         let Some(group_id) = self.store.channel_group(channel_id).await? else {
             return Ok(BTreeSet::new());
         };
-        let Some(group) = self.store.group(&group_id).await? else {
-            return Ok(BTreeSet::new());
+        for attempt in 1..=LOOKS {
+            if let Some(readers) = self.look_for_readers(&group_id, channel_id, actors).await? {
+                return Ok(readers);
+            }
+            look_again(attempt).await;
+        }
+        tracing::warn!(
+            group_id,
+            "the group kept changing while a channel's readers were looked for; taking nobody for one"
+        );
+        Ok(BTreeSet::new())
+    }
+
+    /// [`Self::readers_among`] once: `None` if the group changed meanwhile.
+    async fn look_for_readers(
+        &self,
+        group_id: &str,
+        channel_id: &str,
+        actors: &[Actor],
+    ) -> Result<Option<BTreeSet<Actor>>, DbError> {
+        let Some(group) = self.store.group(group_id).await? else {
+            return Ok(Some(BTreeSet::new()));
         };
-        let Some(channel) = self.store.channel(&group_id, channel_id).await? else {
-            return Ok(BTreeSet::new());
+        let Some(channel) = self.store.channel(group_id, channel_id).await? else {
+            return Ok(Some(BTreeSet::new()));
         };
         let (policy, cpolicy) = (group.policy(), channel.policy());
         if access::can_read_channel(&Standing::Outsider, &policy, &cpolicy) {
-            return Ok(actors.iter().cloned().collect());
+            return Ok(Some(actors.iter().cloned().collect()));
         }
         let members: Vec<Actor> = actors
             .iter()
             .filter(|a| **a != group.owner)
             .cloned()
             .collect();
-        let roles = self.store.roles_of(&group.id, &members).await?;
-        Ok(actors
+        let mut roles = HashMap::new();
+        if !members.is_empty() {
+            roles = self.store.roles_of(&group.id, &members).await?;
+            if !self.unmoved(&group).await? {
+                return Ok(None);
+            }
+        }
+        let readers = actors
             .iter()
             .filter(|a| {
                 let standing = if **a == group.owner {
@@ -126,7 +161,8 @@ impl Groups {
                 access::can_read_channel(&standing, &policy, &cpolicy)
             })
             .cloned()
-            .collect())
+            .collect();
+        Ok(Some(readers))
     }
 
     /// Whether active channel `channel_id` exists at all, readable or not.
@@ -171,7 +207,12 @@ impl Groups {
         let Some(group) = self.store.group(group_id).await? else {
             return Ok(Vec::new());
         };
-        let standing = self.standing(caller, &group).await?;
+        let Some(Placed {
+            group, standing, ..
+        }) = self.place(caller, group).await?
+        else {
+            return Ok(Vec::new());
+        };
         let policy = group.policy();
         // The membership was read a moment ago; re-check it against the
         // standing read now, so a removal in between leaves the group out.
@@ -202,10 +243,10 @@ impl Groups {
         for channel in found {
             if !groups.contains_key(&channel.group_id) {
                 let entry = match self.store.group(&channel.group_id).await? {
-                    Some(g) => {
-                        let standing = self.standing(&caller, &g).await?;
-                        Some((g.policy(), standing))
-                    }
+                    Some(g) => self
+                        .place(&caller, g)
+                        .await?
+                        .map(|p| (p.group.policy(), p.standing)),
                     None => None,
                 };
                 groups.insert(channel.group_id.clone(), entry);

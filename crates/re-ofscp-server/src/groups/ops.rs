@@ -10,10 +10,13 @@ use re_ofscp_types::groups::{
     Channel, ChannelCreateRequest, ChannelUpdateRequest, Group, GroupCreateRequest,
     GroupUpdateRequest,
 };
+use re_ofscp_types::wire::Membership;
 
 use super::access::{self, Standing, actions, roles};
 use super::claims;
+use super::deletion::Begun;
 use super::model::{self, StoredChannel, StoredGroup};
+use super::placing::{GROUP_KEPT_CHANGING, Placed};
 use super::validate::Invalid;
 use super::{
     AccessChange, Caller, Groups, MAX_CHANNELS_PER_GROUP, MAX_GROUPS_PER_OWNER, PENDING_TTL,
@@ -104,11 +107,28 @@ impl Groups {
             .group(group_id)
             .await?
             .ok_or(GroupError::NotFound(NO_GROUP))?;
-        let standing = self.standing(caller, &group).await?;
-        if !access::can_read_group(&standing, &group.policy()) {
+        let placed = self.place_to_read(caller, group).await?;
+        Ok(ReadableGroup {
+            group: placed.group,
+            standing: placed.standing,
+        })
+    }
+
+    /// Where `caller` stands with `group` (as just read), if it is still
+    /// there (`404`) and they may read it (`403`).
+    async fn place_to_read(
+        &self,
+        caller: &Caller,
+        group: StoredGroup,
+    ) -> Result<Placed, GroupError> {
+        let placed = self
+            .place(caller, group)
+            .await?
+            .ok_or(GroupError::NotFound(NO_GROUP))?;
+        if !access::can_read_group(&placed.standing, &placed.group.policy()) {
             return Err(GroupError::Forbidden(GROUP_HIDDEN));
         }
-        Ok(ReadableGroup { group, standing })
+        Ok(placed)
     }
 
     /// The group id of active channel `channel_id`, for callers that know
@@ -186,11 +206,11 @@ impl Groups {
             .group(group_id)
             .await?
             .ok_or(GroupError::NotFound(NO_GROUP))?;
-        let standing = self.standing(&Caller::Actor(actor.clone()), &group).await?;
-        if !access::may(&standing, &group.policy(), action) {
+        let placed = self.place_to_act(actor, group).await?;
+        if !access::may(&placed.standing, &placed.group.policy(), action) {
             return Err(GroupError::Forbidden(NOT_MANAGER));
         }
-        Ok(group)
+        Ok(placed.group)
     }
 
     /// `POST /api/groups`: `owner` (a local actor; the route checks) creates
@@ -210,8 +230,21 @@ impl Groups {
         // Checked again after the write, as for channels: a create that
         // finds its owner over the limit takes its group back.
         if self.store.owned_count(owner, cap + 1).await? > cap {
-            if self.store.mark_deleting(&group.id).await? {
-                self.store.purge_group(&group.id).await?;
+            match self.begin_deletion(owner, group.clone()).await? {
+                Begun::Deleting => self.finish_own_deletion(owner, &group.id).await,
+                // Gone by another's hand, so taken back all the same.
+                Begun::Gone => {}
+                // Handed on meanwhile: it stands, as another's, and no
+                // longer counts as theirs.
+                Begun::NotOwner => return Ok(group.to_wire()),
+                // It stands, and is theirs. Neither a refusal nor a success
+                // would be true.
+                Begun::KeptChanging => {
+                    return Err(GroupError::Db(DbError::Contended(format!(
+                        "group {}: it kept changing while it was being taken back",
+                        group.id
+                    ))));
+                }
             }
             return Err(GroupError::Forbidden(GROUP_LIMIT));
         }
@@ -221,11 +254,18 @@ impl Groups {
     /// `GET /api/groups/{groupId}`, with the caller's own `membership`
     /// when they are a member (§5.5).
     pub async fn get_group(&self, caller: &Caller, group_id: &str) -> Result<Group, GroupError> {
-        let g = self.read_group(caller, group_id).await?;
-        let mut wire = g.group.to_wire();
-        if let Caller::Actor(actor) = caller {
-            wire.membership = self.membership(&g.group, actor, &g.standing).await?;
-        }
+        let group = self
+            .store
+            .group(group_id)
+            .await?
+            .ok_or(GroupError::NotFound(NO_GROUP))?;
+        let placed = self.place_to_read(caller, group).await?;
+        let mut wire = placed.group.to_wire();
+        wire.membership = placed.member()?.map(|m| Membership {
+            role: m.role,
+            joined_at: m.joined_at,
+            display_name_override: m.display_name_override,
+        });
         Ok(wire)
     }
 
@@ -278,80 +318,7 @@ impl Groups {
             // Wrote nothing: free the revision for the retry (claims.rs).
             self.store.release(&next, claimed_at).await?;
         }
-        Err(GroupError::Conflict("the group kept changing; retry"))
-    }
-
-    /// `DELETE /api/groups/{groupId}`: owner only. The group disappears
-    /// at once; its channels and memberships are purged after, and the
-    /// sweeper finishes the purge if this one is interrupted.
-    pub async fn delete_group(&self, actor: &Actor, group_id: &str) -> Result<(), GroupError> {
-        let group = self
-            .store
-            .group(group_id)
-            .await?
-            .ok_or(GroupError::NotFound(NO_GROUP))?;
-        if group.owner != *actor {
-            return Err(GroupError::Forbidden("only the owner may delete a group"));
-        }
-        // A failed mark may have committed (the group is then hidden): tell
-        // live readers now, as every revoking write does. On success the
-        // channels and the group are announced below, in that order.
-        // A failed mark may also have taken the group from its owner's
-        // group list (§5.7, decision 0018).
-        let marked = self.store.mark_deleting(group_id).await;
-        announce_unless(
-            &marked,
-            |_| true,
-            || {
-                self.changed(AccessChange::Group {
-                    group_id: group_id.to_owned(),
-                });
-                self.tell_listeners(group_id, &group.owner);
-            },
-        );
-        if !marked? {
-            return Err(GroupError::NotFound(NO_GROUP));
-        }
-        // Live readers (WebSocket subscriptions) find a group's channels
-        // through its channel rows, which the purge removes: name every
-        // channel now, while the rows are still there. They are read after
-        // `mark_deleting`, so none that was readable is missed (none
-        // becomes readable afterwards). If they cannot be read, the purge
-        // is left to the sweeper, so whoever receives the `Group` change
-        // can still find them.
-        let channels = self.store.channel_ids(group_id).await;
-        if let Ok(ids) = &channels {
-            for channel_id in ids {
-                self.channel_changed(group_id, channel_id);
-            }
-        }
-        self.changed(AccessChange::Group {
-            group_id: group_id.to_owned(),
-        });
-        self.tell_listeners(group_id, &group.owner);
-        // Group lists (§5.7 *My groups*, decision 0018) find members
-        // through the membership rows, which the purge also removes: each
-        // is ended, and its member named to the listeners, first
-        // (`ending.rs`). Live subscriptions need no per-member change: the
-        // channel changes above already re-check every one.
-        let ended = self.end_memberships(group_id).await;
-        match (channels, ended) {
-            (Ok(_), Ok(true)) => {
-                if let Err(e) = self.store.purge_group(group_id).await {
-                    tracing::warn!(error = %e, group_id, "purging a deleted group failed; the sweeper will finish it");
-                }
-            }
-            (Err(e), _) | (_, Err(e)) => {
-                tracing::warn!(error = %e, group_id, "listing a deleted group's channels or ending its memberships failed; the sweeper will purge it");
-            }
-            (Ok(_), Ok(false)) => {
-                tracing::warn!(
-                    group_id,
-                    "a deleted group's memberships kept changing; the sweeper will end them and purge it"
-                );
-            }
-        }
-        Ok(())
+        Err(GroupError::Conflict(GROUP_KEPT_CHANGING))
     }
 
     /// `GET /api/groups/{groupId}/channels`: only the channels the caller
@@ -524,7 +491,7 @@ impl Groups {
             .await?)
     }
 
-    fn channel_changed(&self, group_id: &str, channel_id: &str) {
+    pub(super) fn channel_changed(&self, group_id: &str, channel_id: &str) {
         self.changed(AccessChange::Channel {
             group_id: group_id.to_owned(),
             channel_id: channel_id.to_owned(),

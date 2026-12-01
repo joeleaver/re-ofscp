@@ -1,6 +1,5 @@
 //! Membership seams and reads (§5.7): adding, re-roling and removing a
-//! member, the members as `Member` objects, the caller's own
-//! `Group.membership` (§5.5), and settling a committed but unfinished
+//! member, the members as `Member` objects, and settling a committed but unfinished
 //! ownership transfer, which the endpoints' operations do first. They build
 //! on these (`member_edits.rs`, `joining.rs`, `transfer.rs`, `roster.rs`).
 //!
@@ -13,16 +12,16 @@ use std::future::Future;
 use std::time::Instant;
 
 use re_ofscp_types::Actor;
-use re_ofscp_types::wire::{Member, Membership};
+use re_ofscp_types::wire::Member;
 use tokio::sync::OwnedSemaphorePermit;
 
-use super::access::{Standing, roles};
+use super::access::roles;
 use super::admission::Admission;
 use super::members::StoredMember;
 use super::model::StoredGroup;
 use super::ops::{ACTIVATE_WITHIN, GroupError, NO_GROUP, SLOW_WRITE, announce_unless, member_role};
 use super::removal::TakenBack;
-use super::{Groups, MAX_MEMBERS_PER_GROUP, MAX_MEMBERSHIPS_PER_ACTOR};
+use super::{Groups, MAX_GROUPS_PER_OWNER, MAX_MEMBERS_PER_GROUP, MAX_MEMBERSHIPS_PER_ACTOR};
 use crate::db::DbError;
 use crate::db::doc::new_id;
 use crate::timefmt;
@@ -159,24 +158,6 @@ impl Groups {
         }
     }
 
-    /// The caller's own `Group.membership` (§5.5), for a standing already
-    /// worked out: `None` for an outsider.
-    pub(super) async fn membership(
-        &self,
-        group: &StoredGroup,
-        actor: &Actor,
-        standing: &Standing,
-    ) -> Result<Option<Membership>, GroupError> {
-        if !standing.is_member() {
-            return Ok(None);
-        }
-        Ok(self.member_of(group, actor).await?.map(|m| Membership {
-            role: m.role,
-            joined_at: m.joined_at,
-            display_name_override: m.display_name_override,
-        }))
-    }
-
     /// Record `actor` as a member of `group_id` with `role` (the §5.7
     /// seam). `Ok(false)` if they already belong to the group (the owner
     /// included). The role `owner` is refused: ownership is the group's
@@ -278,14 +259,23 @@ impl Groups {
         else {
             return Ok(None);
         };
-        // Refused here, the row is taken back before it was ever active.
-        if let Err(e) = self.still_admits(group_id, admission).await {
-            self.store
-                .delete_pending_join(group_id, actor, &join.id)
-                .await?;
-            return Err(e);
-        }
-        Ok(Some(join))
+        // Refused here, the row is taken back before it was ever active. So
+        // is one written for someone who became the owner, with no row of
+        // their own left, since the group was read above. A transfer to them
+        // needs an active row of theirs, which there cannot be beside this
+        // one, so none begins from here on.
+        let refused = match self.settled_group(group_id).await {
+            Ok(now) if now.owner == *actor => Ok(None),
+            Ok(now) => match self.admits(&now, admission).await {
+                Ok(()) => return Ok(Some(join)),
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        };
+        self.store
+            .delete_pending_join(group_id, actor, &join.id)
+            .await?;
+        refused
     }
 
     /// Activate `actor`'s pending membership of `group_id`, then settle the
@@ -385,10 +375,14 @@ impl Groups {
     }
 
     /// How many groups `actor` is a member of, counted up to one past
-    /// [`MAX_MEMBERSHIPS_PER_ACTOR`]. A row left for them in a group they
-    /// own is not a membership and does not count; every owned group is
-    /// read (`all_owned_groups`), so no such row can pass for one.
+    /// [`MAX_MEMBERSHIPS_PER_ACTOR`]. A row of theirs in a group they own is
+    /// not a membership and does not count. The owned groups are read after
+    /// the rows, so a group they were handed meanwhile is known for theirs;
+    /// every one is read, as are all the rows, so that no such row passes
+    /// for a membership or hides one.
     pub(super) async fn membership_count(&self, actor: &Actor) -> Result<usize, GroupError> {
+        let expected = MAX_MEMBERSHIPS_PER_ACTOR + MAX_GROUPS_PER_OWNER + 1;
+        let rows = self.store.all_memberships_of(actor, expected).await?;
         let owned: HashSet<String> = self
             .store
             .all_owned_groups(actor)
@@ -396,14 +390,9 @@ impl Groups {
             .into_iter()
             .map(|g| g.id)
             .collect();
-        // Enough rows that strays in owned groups cannot hide real ones.
-        let cap = MAX_MEMBERSHIPS_PER_ACTOR + 1 + owned.len();
-        Ok(self
-            .store
-            .memberships_of(actor, cap)
-            .await?
-            .into_iter()
-            .filter(|(group_id, _)| !owned.contains(group_id))
+        Ok(rows
+            .iter()
+            .filter(|m| !owned.contains(&m.group_id))
             .take(MAX_MEMBERSHIPS_PER_ACTOR + 1)
             .count())
     }

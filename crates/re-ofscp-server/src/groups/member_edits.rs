@@ -6,6 +6,7 @@
 
 use re_ofscp_types::Actor;
 
+use super::Groups;
 use super::access::{self, Standing, actions, roles};
 use super::claims;
 use super::member_ops::{NO_MEMBER, Updated, owner_member, row_member};
@@ -13,7 +14,6 @@ use super::model::StoredGroup;
 use super::ops::{GroupError, NOT_MANAGER, UPDATE_ATTEMPTS, lost_claim};
 use super::removal::KEPT_CHANGING;
 use super::validate::Invalid;
-use super::{Caller, Groups};
 
 /// Longest nickname, in characters, after trimming (§5.7).
 pub const MAX_DISPLAY_NAME: usize = 64;
@@ -49,8 +49,8 @@ impl Groups {
         group_id: &str,
     ) -> Result<(StoredGroup, Standing), GroupError> {
         let group = self.settled_group(group_id).await?;
-        let standing = self.standing(&Caller::Actor(actor.clone()), &group).await?;
-        Ok((group, standing))
+        let placed = self.place_to_act(actor, group).await?;
+        Ok((placed.group, placed.standing))
     }
 
     /// `POST /api/groups/{groupId}/leave`: end the caller's own

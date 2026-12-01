@@ -8,11 +8,10 @@
 //! optional: where one is absent the entry dates from `joined_at` or the
 //! group's `created_at`.
 
-use std::collections::BTreeMap;
-
 use re_ofscp_types::Actor;
 use serde::Deserialize;
 
+use super::access::{Standing, roles};
 use super::store::{GroupStore, status};
 use super::{Groups, MAX_GROUPS_PER_OWNER, MAX_MEMBERSHIPS_PER_ACTOR};
 use crate::db::{DbError, Ql};
@@ -46,18 +45,10 @@ pub enum ListingError {
 
 #[derive(Deserialize)]
 struct MembershipRow {
-    group_id: String,
     role: String,
     joined_at: String,
     #[serde(default)]
     updated_at: Option<String>,
-}
-
-impl MembershipRow {
-    fn changed_at(self) -> (String, String, String) {
-        let at = self.updated_at.unwrap_or(self.joined_at);
-        (self.group_id, self.role, at)
-    }
 }
 
 #[derive(Deserialize)]
@@ -75,7 +66,7 @@ impl OwnerRow {
         HostedEntry {
             updated_at: self.owner_since.unwrap_or(self.created_at),
             group_id: self.group_id,
-            role: super::access::roles::OWNER.to_owned(),
+            role: roles::OWNER.to_owned(),
         }
     }
 }
@@ -90,47 +81,6 @@ pub struct GroupOwner {
 }
 
 impl GroupStore {
-    /// The active groups `owner` owns, as owner entries: at most one past
-    /// [`MAX_GROUPS_PER_OWNER`], so the caller can tell a list over it.
-    async fn owner_entries(&self, owner: &Actor) -> Result<Vec<HostedEntry>, DbError> {
-        let q = Ql::new("Group.filter(.owner == ")
-            .str(&owner.to_string())
-            .raw(" && .status == ")
-            .str(status::ACTIVE)
-            .raw(").limit(")
-            .uint(MAX_GROUPS_PER_OWNER as u64 + 1)
-            .raw(")");
-        Ok(self
-            .db
-            .fetch::<OwnerRow>(&q)
-            .await?
-            .into_iter()
-            .map(|r| r.data.owner_entry())
-            .collect())
-    }
-
-    /// `actor`'s active memberships, at most `cap`.
-    async fn membership_rows(
-        &self,
-        actor: &Actor,
-        cap: usize,
-    ) -> Result<Vec<(String, String, String)>, DbError> {
-        let q = Ql::new("Membership.filter(.actor == ")
-            .str(&actor.to_string())
-            .raw(" && .status == ")
-            .str(status::ACTIVE)
-            .raw(").limit(")
-            .uint(cap as u64)
-            .raw(")");
-        Ok(self
-            .db
-            .fetch::<MembershipRow>(&q)
-            .await?
-            .into_iter()
-            .map(|r| r.data.changed_at())
-            .collect())
-    }
-
     /// `actor`'s active membership of `group_id`: role and change time.
     async fn membership_row(
         &self,
@@ -151,9 +101,20 @@ impl GroupStore {
             .into_iter()
             .next()
             .map(|r| {
-                let (_, role, at) = r.data.changed_at();
-                (role, at)
+                let at = r.data.updated_at.unwrap_or(r.data.joined_at);
+                (r.data.role, at)
             }))
+    }
+
+    /// The row of group `group_id`, if it is active.
+    async fn active_owner_row(&self, group_id: &str) -> Result<Option<OwnerRow>, DbError> {
+        let q = Ql::new("Group.filter(.group_id == ")
+            .str(group_id)
+            .raw(" && .status == ")
+            .str(status::ACTIVE)
+            .raw(")");
+        let rows = self.db.fetch::<OwnerRow>(&q).await?;
+        Ok(rows.into_iter().next().map(|r| r.data))
     }
 
     /// The row of group `group_id` in any status, if it still exists.
@@ -174,53 +135,29 @@ impl GroupStore {
 impl Groups {
     /// Every active group hosted here that `actor` owns or is an active
     /// member of, by group id. Fails with [`ListingError::TooMany`] or
-    /// [`ListingError::TooManyOwned`] rather than leave a group out.
+    /// [`ListingError::TooManyOwned`] rather than leave a group out. The
+    /// limits are `Groups::add_member`'s and `Groups::create_group`'s: a row
+    /// of theirs in a group they own is not a membership.
     pub async fn hosted_entries(&self, actor: &Actor) -> Result<Vec<HostedEntry>, ListingError> {
-        let mut entries: BTreeMap<String, HostedEntry> = BTreeMap::new();
-        let owned = self.store.owner_entries(actor).await?;
-        if owned.len() > MAX_GROUPS_PER_OWNER {
+        let belonging = self.belonging_rows(actor).await?;
+        if belonging.owned > MAX_GROUPS_PER_OWNER {
             return Err(ListingError::TooManyOwned(actor.clone()));
         }
-        for e in owned {
-            entries.insert(e.group_id.clone(), e);
-        }
-        // A row left in a group they own (by an ownership transfer,
-        // docs/decisions/0020) is not a membership: read enough rows that
-        // such strays cannot hide real ones, and leave them out of the
-        // bound, as `Groups::add_member` counts.
-        let cap = MAX_MEMBERSHIPS_PER_ACTOR + 1 + entries.len();
-        let rows: Vec<_> = self
-            .store
-            .membership_rows(actor, cap)
-            .await?
-            .into_iter()
-            .filter(|(id, _, _)| !entries.contains_key(id))
-            .collect();
-        if rows.len() > MAX_MEMBERSHIPS_PER_ACTOR {
+        if belonging.memberships > MAX_MEMBERSHIPS_PER_ACTOR {
             return Err(ListingError::TooMany(actor.clone()));
         }
-        let ids: Vec<String> = rows.iter().map(|(id, _, _)| id.clone()).collect();
-        let mut by_id: BTreeMap<String, (String, String)> = rows
+        Ok(belonging
+            .groups
             .into_iter()
-            .map(|(id, role, at)| (id, (role, at)))
-            .collect();
-        for group in self.store.active_groups(&ids).await? {
-            // The owner is never also a member; a stray row is ignored.
-            if group.owner == *actor {
-                continue;
-            }
-            if let Some((role, updated_at)) = by_id.remove(&group.id) {
-                entries.insert(
-                    group.id.clone(),
-                    HostedEntry {
-                        group_id: group.id,
-                        role,
-                        updated_at,
-                    },
-                );
-            }
-        }
-        Ok(entries.into_values().collect())
+            .map(|(group_id, g)| HostedEntry {
+                group_id,
+                role: match g.standing {
+                    Standing::Member(role) => role,
+                    _ => roles::OWNER.to_owned(),
+                },
+                updated_at: g.changed_at,
+            })
+            .collect())
     }
 
     /// `actor`'s entry for the hosted group `group_id` as it is now: `None`
@@ -230,32 +167,26 @@ impl Groups {
         actor: &Actor,
         group_id: &str,
     ) -> Result<Option<HostedEntry>, DbError> {
-        let q = Ql::new("Group.filter(.group_id == ")
-            .str(group_id)
-            .raw(" && .status == ")
-            .str(status::ACTIVE)
-            .raw(")");
-        let Some(group) = self
-            .store
-            .db
-            .fetch::<OwnerRow>(&q)
-            .await?
-            .into_iter()
-            .next()
-        else {
+        let Some(group) = self.store.active_owner_row(group_id).await? else {
             return Ok(None);
         };
-        if group.data.owner == actor.to_string() {
-            return Ok(Some(group.data.owner_entry()));
+        if group.owner == actor.to_string() {
+            return Ok(Some(group.owner_entry()));
         }
-        Ok(self
-            .store
-            .membership_row(group_id, actor)
-            .await?
-            .map(|(role, updated_at)| HostedEntry {
+        if let Some((role, updated_at)) = self.store.membership_row(group_id, actor).await? {
+            return Ok(Some(HostedEntry {
                 group_id: group_id.to_owned(),
                 role,
                 updated_at,
-            }))
+            }));
+        }
+        // No row is no answer if they became the owner since the group was
+        // read: a transfer to them may already have removed it.
+        Ok(self
+            .store
+            .active_owner_row(group_id)
+            .await?
+            .filter(|g| g.owner == actor.to_string())
+            .map(OwnerRow::owner_entry))
     }
 }

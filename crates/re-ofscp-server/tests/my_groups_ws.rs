@@ -14,6 +14,7 @@ use common::groups::{
 };
 use common::harness::SIGNED_AT;
 use common::invites::rows_of_group;
+use common::members::mark_deleting;
 use common::my_groups::{delete, hosted, put};
 use common::ws::{Client, serve};
 use common::{assert_valid, schema};
@@ -273,7 +274,7 @@ async fn the_sweeper_names_members_an_interrupted_deletion_ended() {
     // A deletion that stopped after hiding the group and ending bob's
     // membership, without naming him (its write failed after committing).
     let groups = &env.state.groups;
-    assert!(groups.store.mark_deleting(&gid).await.unwrap());
+    mark_deleting(&env, &gid).await;
     let q = Ql::new("Membership.filter(.group_id == ")
         .str(&gid)
         .raw(" && .actor == ")

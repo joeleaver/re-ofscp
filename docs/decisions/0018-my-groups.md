@@ -69,7 +69,7 @@ An entry's `role` is `owner` for the group's owner (`Group.owner`, not a
 `Group.owner_since` (written by an ownership transfer). Where one is absent
 (old rows, or a creator who still owns the group) the entry dates from
 `joined_at` or the group's `created_at`. The reads are in
-`groups/listing.rs`, so they stay with the rest of the group storage.
+`groups/listing.rs` and `groups/belonging.rs`, so they stay with the rest of the group storage.
 
 ### Bounds
 
@@ -85,6 +85,8 @@ An entry's `role` is `owner` for the group's owner (`Group.owner`, not a
   500 by offset. Each page begins with the last row of the one before, so
   a pointer deleted meanwhile, which could move another past the read, is
   noticed and the read starts over (lost-conn/ofscp#56).
+- **No gap while a group changes hands:** see decision 0020, *Who belongs
+  to what*.
 - **Hosted memberships:** at most `MAX_MEMBERSHIPS_PER_ACTOR` (1,000, in
   `groups/mod.rs`) per actor, owned groups aside, enforced in
   `Groups::add_member`, the seam every join goes through. An existing

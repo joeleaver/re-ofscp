@@ -175,6 +175,8 @@ guard:
   (`pending → active`, `active → deleting`), deletes are final, and no edit
   writes `status`. So a guarded update that runs after its guard stopped
   holding either writes the same thing again or finds the object gone.
+  Beginning a group's deletion is the exception: whether it may happen
+  depends on the owner, so it is guarded on that too (below).
   Edits (`PATCH`, `set_role`) never write `status`, so a group being
   deleted stays deleting. Membership roles are last-writer-wins.
 - **Expiry vs. activation.** The sweeper's delete of pending rows older
@@ -200,6 +202,27 @@ guard:
   once purged, a receiver could no longer find which channels the group
   had (decision 0010). If the channel rows cannot be read, the purge is
   left to the sweeper.
+- **The first step takes only the group it was judged on** (`deletion.rs`).
+  It is one compare-and-set on the status, the owner and the revision as
+  read, and moves the revision. If it finds nothing, the deletion reads and
+  judges the group again: `404` if it is gone, `403` if it is another's by
+  then, else another try (at most 20, so that edits cannot hold a deletion
+  off, pausing in between as an edit does, for 1.7 s in all; then the `409`
+  an edit gives on a group that kept changing, for every write is known to
+  have missed). No claim is taken: a deletion waits for nobody's lease.
+- **A create over the owner limit takes its group back by a deletion**, and
+  all that follows is the same: everyone in it is told, and a later step
+  that fails is the sweeper's, for the group is gone whatever becomes of it.
+  The answer is `403`. If the group was handed on meanwhile, it stands, is
+  another's and counts against their limit, so the create is answered as the
+  success it was. If it kept changing, it stands and is still the creator's:
+  an error, since a refusal would not be true.
+- **A first step whose outcome is unknown** (its answer was lost) is an
+  error, is not sent again and is followed by nothing: the purge needs to
+  know that the group is being deleted. The `Group` change and the owner's
+  list change are announced in case. If it was applied, the sweeper does the
+  rest. Until then nobody can tell; if it is applied late, it is under the
+  same guard, so only to a group nothing has changed in since.
 - A sweeper task (`Groups::sweep_forever`, every 300 s, stopped at
   shutdown) finishes any purge a crash interrupted.
 - **No row outlives its group.** A channel or membership is written with
