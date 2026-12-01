@@ -46,7 +46,7 @@ pub struct Browser {
     pub endpoint: String,
     pub path: String,
     key: SecretKey,
-    auth: [u8; 16],
+    pub auth: [u8; 16],
 }
 
 /// A payload as a browser sees it.
@@ -64,6 +64,16 @@ impl Browser {
             path: path.to_owned(),
             key: SecretKey::from_slice(&super::harness::new_key().to_bytes()).unwrap(),
             auth: *b"0123456789abcdef",
+        }
+    }
+
+    /// The same endpoint with new keys.
+    pub fn rekeyed(&self, auth: [u8; 16]) -> Self {
+        Self {
+            endpoint: self.endpoint.clone(),
+            path: self.path.clone(),
+            key: SecretKey::from_slice(&super::harness::new_key().to_bytes()).unwrap(),
+            auth,
         }
     }
 

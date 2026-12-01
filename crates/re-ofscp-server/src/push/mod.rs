@@ -156,6 +156,9 @@ pub enum SubscribeError {
     /// We would never connect there (`400`).
     #[error("endpoint's host is not a public push service")]
     Refused,
+    /// It is another user's, and the caller does not have its secret (`409`).
+    #[error("the endpoint is bound to another user")]
+    Taken,
     /// The user subscribes too often (`429`).
     #[error("too many subscriptions")]
     Limited(Limited),
@@ -298,8 +301,8 @@ impl Push {
             .map_err(SubscribeError::Limited)?;
         // Also if this fails or its client goes away: the write may happen
         // all the same.
-        let _told = self.nobody.told_on_drop(actor.to_string());
-        Ok(self
+        let told = self.nobody.told_on_drop(actor.to_string());
+        let bound = self
             .store
             .subscribe(
                 (actor, key_id),
@@ -308,7 +311,11 @@ impl Push {
                 self.public_key(),
                 unix_ms(now),
             )
-            .await?)
+            .await?;
+        bound.ok_or_else(|| {
+            told.withdraw();
+            SubscribeError::Taken
+        })
     }
 
     /// `POST /api/push/unsubscribe`: remove `actor`'s subscription of

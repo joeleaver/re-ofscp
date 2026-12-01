@@ -69,7 +69,10 @@ impl Nobody {
     /// Report that `user` has subscribed when the result is dropped, also by
     /// a cancelled request.
     pub fn told_on_drop(&self, user: String) -> Told<'_> {
-        Told { nobody: self, user }
+        Told {
+            nobody: self,
+            user: Some(user),
+        }
     }
 
     /// `user` has subscribed (after the row is written).
@@ -80,15 +83,25 @@ impl Nobody {
     }
 }
 
-/// Reports that a user subscribed when dropped.
+/// Reports that a user subscribed when dropped, unless withdrawn.
 pub struct Told<'a> {
     nobody: &'a Nobody,
-    user: String,
+    /// `None` once there is nothing to report.
+    user: Option<String>,
+}
+
+impl Told<'_> {
+    /// Report nothing: it is certain that nothing was written.
+    pub fn withdraw(mut self) {
+        self.user = None;
+    }
 }
 
 impl Drop for Told<'_> {
     fn drop(&mut self) {
-        self.nobody.subscribed(&self.user);
+        if let Some(user) = &self.user {
+            self.nobody.subscribed(user);
+        }
     }
 }
 
@@ -132,6 +145,9 @@ mod tests {
         n.none_at("bob", n.epoch(), t);
         n.none_at("carol", n.epoch(), t);
         assert!(n.contains("bob", t));
+        let epoch = n.epoch();
+        n.told_on_drop("bob".to_owned()).withdraw();
+        assert!(n.contains("bob", t) && n.epoch() == epoch);
         drop(n.told_on_drop("bob".to_owned()));
         assert!(!n.contains("bob", t) && n.contains("carol", t));
         // Nor is it believed for ever.
