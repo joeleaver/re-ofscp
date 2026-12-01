@@ -317,7 +317,7 @@ connect and disconnect comes with the presence commands (follow-ups).
 ### Shutdown
 
 On SIGTERM the hub refuses new upgrades (`503`), closes every connection
-with `1001` (flushing each queue first), and waits up to 5 s for them
+with `1001` (flushing each queue first), and waits up to 2 s for them
 before the HTTP server finishes its graceful shutdown.
 
 ## Follow-ups

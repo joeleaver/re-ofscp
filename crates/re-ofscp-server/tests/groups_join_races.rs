@@ -10,31 +10,19 @@ mod common;
 use std::time::Duration;
 
 use axum::http::StatusCode;
-use common::gated::{Gated, Held};
-use common::groups::{Env, Party, call, create_group, env_with_remotes, id, join, local};
+use common::gated::Gated;
+use common::groups::{Env, Party, call, env_with_remotes, id, join, local};
 use common::harness::SIGNED_AT;
 use common::invites::{create_invite, redeem, rows_of_group, token, uses};
-use common::members::{group_with_policy, join_http, set_role, write_active_row, write_row};
+use common::joins::{ACTIVATE, CREATE, GROUP_READ, done, group, held_at_the_final_check, patch};
+use common::members::{join_http, set_role, write_active_row, write_row};
 use re_ofscp_server::groups::AccessChange;
-use re_ofscp_server::groups::invites::Redeemed;
+use re_ofscp_server::groups::MAX_JOINS_AT_ONCE;
 use re_ofscp_server::groups::model::Handover;
 use re_ofscp_server::groups::ops::GroupError;
 use re_ofscp_server::timefmt;
 use serde_json::{Value, json};
 use tokio::sync::broadcast::Receiver;
-
-/// Writes a join's pending row.
-const CREATE: &str = "Membership.create(";
-/// Makes it active. (Nothing else a join sends writes a status first.)
-const ACTIVATE: &str = ".update({ status: ";
-const GROUP_READ: &str = "Group.filter(";
-
-async fn done<T>(task: tokio::task::JoinHandle<T>) -> T {
-    tokio::time::timeout(Duration::from_secs(20), task)
-        .await
-        .expect("the join never ended")
-        .unwrap()
-}
 
 fn announced(changes: &mut Receiver<AccessChange>) -> usize {
     let mut n = 0;
@@ -42,17 +30,6 @@ fn announced(changes: &mut Receiver<AccessChange>) -> usize {
         n += 1;
     }
     n
-}
-
-async fn group(env: &Env, owner: &Party, tier: &str, policy: &str) -> String {
-    let extra = json!({"roles": [{"name": "editor"}]});
-    id(&create_group(env, owner, group_with_policy(tier, policy, extra)).await)
-}
-
-async fn patch(env: &Env, owner: &Party, g: &str, body: Value) {
-    let path = format!("/api/groups/{g}");
-    let (s, b) = call(env, Some(owner), "PATCH", &path, Some(body)).await;
-    assert_eq!(s, StatusCode::OK, "{b}");
 }
 
 async fn pending_requests(env: &Env, owner: &Party, g: &str) -> Value {
@@ -285,28 +262,6 @@ async fn a_redemption_never_activated_gives_its_slot_back() {
     assert_eq!(s, StatusCode::OK, "{b}");
 }
 
-/// The state a redemption of a `maxUses: 1` invite by bob is in once held
-/// at the last check of what admits it, past its activation.
-async fn held_at_the_final_check(
-    env: &Env,
-    olive: &Party,
-    bob: &Party,
-) -> (String, String, Gated, Held, Redeeming) {
-    let g = group(env, olive, "private", "invite").await;
-    let terms = json!({"role": "editor", "maxUses": 1});
-    let inv = create_invite(env, olive, &g, terms).await;
-    let mut gated = Gated::new(env, ACTIVATE).await;
-    let (groups, who, t) = (gated.groups.clone(), bob.id(), token(&inv));
-    let redeeming = tokio::spawn(async move { groups.redeem_invite(&who, &t).await });
-    let activation = gated.held().await;
-    gated.hold(Some(GROUP_READ));
-    drop(activation);
-    let read = gated.held().await;
-    (g, token(&inv), gated, read, redeeming)
-}
-
-type Redeeming = tokio::task::JoinHandle<Result<Redeemed, GroupError>>;
-
 /// Bob became the owner and handed the group on before his redemption was
 /// settled: its final check refuses, but he is a member by his use of the
 /// invite, which stays spent.
@@ -381,10 +336,12 @@ async fn a_redemption_dropped_midway_gives_its_slot_back() {
     redeeming.abort();
     assert!(redeeming.await.unwrap_err().is_cancelled());
     assert_eq!(gated.groups.unfinished(), 1);
+    assert_eq!(gated.groups.joins_free(), MAX_JOINS_AT_ONCE - 1);
     patch(&env, &olive, &g, json!({"roles": []})).await;
     gated.hold(None);
     drop(create);
     gated.groups.flush().await;
+    assert_eq!(gated.groups.joins_free(), MAX_JOINS_AT_ONCE);
     assert_eq!(rows_of_group(&env, "GroupInviteUse", &g).await, 0);
 }
 
@@ -401,6 +358,8 @@ async fn a_redemption_dropped_midway_is_counted() {
     let activation = gated.held().await;
     redeeming.abort();
     assert!(redeeming.await.unwrap_err().is_cancelled());
+    // The redemption and the join within it count once.
+    assert_eq!(gated.groups.joins_free(), MAX_JOINS_AT_ONCE - 1);
     gated.hold(None);
     drop(activation);
     gated.groups.flush().await;
@@ -420,6 +379,7 @@ async fn a_flush_waits_until_a_join_is_announced() {
     let activation = gated.held().await;
     joining.abort();
     assert!(joining.await.unwrap_err().is_cancelled());
+    assert_eq!(gated.groups.joins_free(), MAX_JOINS_AT_ONCE - 1);
     let groups = gated.groups.clone();
     let mut flushing = tokio::spawn(async move { groups.flush().await });
     let early = tokio::time::timeout(Duration::from_millis(100), &mut flushing).await;
@@ -427,6 +387,7 @@ async fn a_flush_waits_until_a_join_is_announced() {
     gated.hold(None);
     drop(activation);
     done(flushing).await;
+    assert_eq!(gated.groups.joins_free(), MAX_JOINS_AT_ONCE);
     assert!(announced(&mut changes) > 0);
 }
 

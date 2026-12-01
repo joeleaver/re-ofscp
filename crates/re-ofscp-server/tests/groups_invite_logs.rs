@@ -97,6 +97,8 @@ async fn invite_tokens_never_reach_the_logs() {
         format!("/api/invites//{t}/redeem"),
         format!("/api/invites/x/{t}"),
         format!("/api//invites/{t}/redeem"),
+        format!("/api/invites{t}/redeem"),
+        format!("/api/invite-{t}"),
         format!("/api/%69nvites/{t}/redeem"),
     ] {
         let (s, _, _, _) = send(

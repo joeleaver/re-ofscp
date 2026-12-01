@@ -42,6 +42,9 @@ use crate::signing::{Authenticated, Verified};
 /// Longest local id (§2.2); longer path segments cannot name anything.
 const MAX_LOCAL_ID: usize = 128;
 
+/// `Retry-After` while as many joins as may run at once are running.
+const BUSY_RETRY_SECS: u64 = 1;
+
 impl From<GroupError> for Problem {
     fn from(e: GroupError) -> Self {
         match e {
@@ -49,6 +52,8 @@ impl From<GroupError> for Problem {
             GroupError::Forbidden(d) => Problem::forbidden().with_detail(d),
             GroupError::Invalid(i) => Problem::bad_request().with_detail(i.0),
             GroupError::Conflict(d) => Problem::conflict().with_detail(d),
+            GroupError::Busy => Problem::service_unavailable(BUSY_RETRY_SECS)
+                .with_detail(GroupError::Busy.to_string()),
             GroupError::Db(e) => {
                 tracing::error!(error = %e, "group operation failed");
                 Problem::internal()

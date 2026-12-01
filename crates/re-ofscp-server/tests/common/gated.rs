@@ -17,6 +17,8 @@ use super::groups::Env;
 /// containing a given text until it is released.
 pub struct Gated {
     pub groups: Arc<Groups>,
+    /// The database as they read it, through the proxy.
+    pub db: Arc<Db>,
     needle: Arc<Mutex<Option<&'static str>>>,
     held: mpsc::UnboundedReceiver<Held>,
 }
@@ -46,13 +48,15 @@ impl Gated {
                 tokio::spawn(forward(client, server, gate.clone(), tx.clone()));
             }
         });
+        let db = Arc::new(Db::new(DbConfig::new(addr)));
         let groups = Arc::new(Groups::new(
             env.state.config.domain.clone(),
-            Arc::new(Db::new(DbConfig::new(addr))),
+            db.clone(),
             env.clock.clone(),
         ));
         Self {
             groups,
+            db,
             needle,
             held,
         }

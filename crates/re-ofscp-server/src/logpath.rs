@@ -15,6 +15,11 @@ const INVITE_TOKEN_ROUTES: &str = "/api/invites/";
 const INVITE_TOKEN_TAILS: [&str; 3] = ["", "/redeem", "/guest"];
 /// Logged for a path that is none of our routes but may hold a token.
 const MALFORMED: &str = "{malformed invite path}";
+/// The prefixes, up to their `_`, of the ids that paths name.
+const ID_PREFIXES: [&str; 5] = ["grp", "chn", "msg", "inv", "jrq"];
+/// How long such an id is: its prefix and 22 characters of base64url
+/// (`db::doc`). A token's own part is 43 (`groups::invite_model`).
+const ID_LEN: usize = 26;
 /// How many layers of percent-encoding are looked through. A path with
 /// more is treated as if it held a token.
 const DECODINGS: usize = 3;
@@ -48,24 +53,35 @@ pub fn loggable(path: &str) -> Cow<'_, str> {
     Cow::Borrowed(MALFORMED)
 }
 
-/// Whether `path` holds something that reads as a group invite's token, or
-/// anything where one would stand. Group and admin routes name invites by
-/// id there.
+/// Whether `path` may hold a group invite's token: it names one's prefix
+/// anywhere but inside an id, or mentions invites and is none of the paths
+/// that name them by id.
 fn may_hold_token(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
-    // Not inside an id, which is base64url too.
-    let starts_token = |(at, _): (usize, &str)| {
-        !lower[..at].ends_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-    };
-    if lower.match_indices(TOKEN_PREFIX).any(starts_token) {
+    let segments: Vec<&str> = lower.split('/').filter(|s| !s.is_empty()).collect();
+    if segments.iter().any(|s| names_token(s)) {
         return true;
     }
-    let segments: Vec<&str> = lower.split('/').filter(|s| !s.is_empty()).collect();
     match segments.as_slice() {
-        ["api", "groups", _, "invites", ..] | ["api", "admin", "invites", ..] => false,
-        [leading @ .., _] => leading.contains(&"invites"),
-        [] => false,
+        ["api", "groups", _, "invites"]
+        | ["api", "groups", _, "invites", _]
+        | ["api", "admin", "invites"]
+        | ["api", "admin", "invites", _]
+        | ["api" | "admin", "invites"] => false,
+        all => all.iter().any(|s| s.contains("invite")),
     }
+}
+
+/// Whether the lower-case path segment has a token's prefix in it, anywhere.
+/// An id is base64url, so one may have it by chance: a segment that begins
+/// with an id's prefix and is no longer than an id is one, with no room for
+/// a token.
+fn names_token(segment: &str) -> bool {
+    let is_id = segment.len() <= ID_LEN
+        && segment
+            .split_once('_')
+            .is_some_and(|(prefix, _)| ID_PREFIXES.contains(&prefix));
+    !is_id && segment.contains(TOKEN_PREFIX)
 }
 
 #[cfg(test)]
@@ -89,7 +105,10 @@ mod tests {
         for path in [
             "/",
             "/api/groups/grp_gi_1/invites/inv_1",
+            "/api/admin/invites",
             "/api/admin/invites/inv_1",
+            "/admin/invites",
+            "/api/groups/grp_AAAAAAAgi_AAAAAAAAAAAA/channels",
             "/api/invites",
             "/api/users/a%40b.example/profile",
         ] {
@@ -115,6 +134,40 @@ mod tests {
             "/api/invite/gi_secret",
             "/api/invite/%67i_secret",
             "/api/groups/grp_1/gi_secret",
+            // The token run into what precedes it, whatever that is.
+            "/api/invitesgi_secret/redeem",
+            "/api/invitesgi_secret",
+            "/api/invite-gi_secret/redeem",
+            "/api/invites_gi_secret/redeem",
+            "/api/InvitesGI_SECRET/redeem",
+            "/api/invites%67i%5Fsecret/redeem",
+            "/api/invites%2567i_secret/redeem",
+            "/invitesgi_secret",
+            "gi_secret",
+            "/api/xgi_secret",
+            "/api/groupsgi_secret",
+            "/api/groups/grp_1gi_0123456789012345678901234567890123456789012",
+            "/api/groups/grp_gi_0123456789012345678901234567890123456789012",
+            "/api/groups/xgi_secret/invites/inv_1",
+            "/api/groups/grp_1/invites/gi_secret",
+            "/api/groups/grp_1/invites/inv_1/gi_secret",
+            // The prefix left out, or put elsewhere.
+            "/api/invitesecret/redeem",
+            "/api/invite/secret",
+            "/api/invitessecret",
+            "/api/groups/invites/secret",
+            "/api/groups/invites/secret/redeem",
+            "/api/groups/grp_1/secret/invites",
+            "/api/groups/grp_1/invites/inv_1/secret",
+            "/api/groups/grp_1/x/invites/secret",
+            "/api/groups/grp_1/Invites%2Finv_1%2Fsecret",
+            "/api/x/grp_1/invites/secret",
+            "/x/groups/grp_1/invites/secret",
+            "/groups/grp_1/invites/secret",
+            "/api/admin/invites/inv_1/secret",
+            "/api/x/invites/secret",
+            "/admin/invites/secret",
+            "/x/invites",
             "/%25252541",
         ] {
             assert_eq!(loggable(path), MALFORMED, "{path}");

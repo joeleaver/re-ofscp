@@ -13,10 +13,17 @@ use crate::db::{DbError, Ql};
 /// The open filter (no closing parenthesis) for the row join `join_id`
 /// wrote for `actor` in `group_id`, whatever its status.
 fn join_row(group_id: &str, actor: &Actor, join_id: &str) -> Ql {
-    Ql::new("Membership.filter(.key == ")
-        .str(&member_key(group_id, actor))
-        .raw(" && .join_id == ")
-        .str(join_id)
+    row_of(group_id, actor, Some(join_id))
+}
+
+/// The open filter for `actor`'s row of `group_id`, whatever its status,
+/// and given a `join` only if that join wrote it.
+fn row_of(group_id: &str, actor: &Actor, join: Option<&str>) -> Ql {
+    let q = Ql::new("Membership.filter(.key == ").str(&member_key(group_id, actor));
+    match join {
+        Some(join_id) => q.raw(" && .join_id == ").str(join_id),
+        None => q,
+    }
 }
 
 impl GroupStore {
@@ -45,7 +52,7 @@ impl GroupStore {
 
     /// Delete the membership join `join_id` wrote if it is still pending,
     /// so never one that anyone was told of. (A delete does not say whether
-    /// it found a row; [`Self::retire_pending_join`] does.)
+    /// it found a row; [`Self::retire_row`] does.)
     pub(super) async fn delete_pending_join(
         &self,
         group_id: &str,
@@ -59,40 +66,20 @@ impl GroupStore {
         self.db.write_one_object(&q).await.map(|_| ())
     }
 
-    /// [`Self::retire_member`], only if join `join_id` wrote the row.
-    pub(super) async fn retire_join(
+    /// Begin removing `actor`'s membership of `group_id` at `now`, only if
+    /// its row is in status `from` and, given a `join`, that join wrote it:
+    /// from this write on it is `leaving`, so neither a membership nor able
+    /// to become one. Answers the row as written, so with the transfer mark
+    /// it carried at that instant, or `None` if there was no such row.
+    pub(super) async fn retire_row(
         &self,
+        from: &'static str,
         group_id: &str,
         actor: &Actor,
-        join_id: &str,
+        join: Option<&str>,
         now: i64,
     ) -> Result<Option<StoredMember>, DbError> {
-        self.retire_join_from(status::ACTIVE, group_id, actor, join_id, now)
-            .await
-    }
-
-    /// [`Self::retire_join`], only if the row is still pending: it can then
-    /// no longer be activated.
-    pub(super) async fn retire_pending_join(
-        &self,
-        group_id: &str,
-        actor: &Actor,
-        join_id: &str,
-        now: i64,
-    ) -> Result<Option<StoredMember>, DbError> {
-        self.retire_join_from(status::PENDING, group_id, actor, join_id, now)
-            .await
-    }
-
-    async fn retire_join_from(
-        &self,
-        from: &str,
-        group_id: &str,
-        actor: &Actor,
-        join_id: &str,
-        now: i64,
-    ) -> Result<Option<StoredMember>, DbError> {
-        let q = join_row(group_id, actor, join_id)
+        let q = row_of(group_id, actor, join)
             .raw(" && .status == ")
             .str(from)
             .raw(").update({ status: ")
@@ -103,15 +90,15 @@ impl GroupStore {
         written(self.db.write_one_object_as::<MemberRow>(&q).await?)
     }
 
-    /// Whether the row join `join_id` wrote still exists. An `ended` one (a
-    /// deleting group's) does not count.
-    pub(super) async fn join_remains(
+    /// Whether `actor` still has a row in `group_id`, given a `join` only
+    /// the one it wrote. An `ended` one (a deleting group's) does not count.
+    pub(super) async fn row_remains(
         &self,
         group_id: &str,
         actor: &Actor,
-        join_id: &str,
+        join: Option<&str>,
     ) -> Result<bool, DbError> {
-        let q = join_row(group_id, actor, join_id)
+        let q = row_of(group_id, actor, join)
             .raw(" && .status != ")
             .str(status::ENDED)
             .raw(")");

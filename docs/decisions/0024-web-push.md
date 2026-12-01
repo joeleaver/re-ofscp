@@ -213,8 +213,8 @@ them from `Debug`.
 ## What this does not do
 
 - **It is best effort.** What is queued or being sent when the process
-  crashes is lost. A graceful shutdown waits 10 s for the queue, after the
-  feed's own drain, and logs how many pushes it gives up. Their feed entries
+  crashes is lost. A graceful shutdown waits for the queue after the
+  feed's own drain, until 9 s after the signal (0020), and logs how many pushes it gives up. Their feed entries
   are stored all the same.
 - **A push service cannot be asked back for what it has taken.** A push it
   holds for a browser that is offline (up to 24 hours) is shown even if the

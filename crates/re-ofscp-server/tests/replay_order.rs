@@ -427,3 +427,28 @@ async fn the_websocket_handshake_is_exempt_from_the_warm_up() {
         assert_eq!((s.lookups(), s.held()), (1, 1), "{signer}");
     }
 }
+
+/// One store for both (requirement 2): a nonce a handshake used is a
+/// replay for a signed request by the same signer and key.
+#[tokio::test]
+async fn a_nonce_used_by_a_handshake_is_a_replay_for_a_request() {
+    let same = || Req {
+        nonce: CHALLENGE.into(),
+        ..from(ALICE, NOW)
+    };
+    let (status, json, _, _) = send(&Setup::new(limits(8)).h.app, same().build()).await;
+    assert!(status.is_success(), "unused, the nonce is fine: {json}");
+
+    let s = Setup::new(limits(8));
+    s.handshake(ALICE, NOW).await.unwrap();
+    let lookups = s.lookups();
+    let (status, json, _, _) = send(&s.h.app, same().build()).await;
+    assert_eq!(
+        (status, json["detail"].as_str()),
+        (REPLAYED.0, Some(REPLAYED.1))
+    );
+    assert_eq!((s.lookups(), s.held()), (lookups, 1));
+    // Another nonce of the same signer is not.
+    let (status, json, _, _) = send(&s.h.app, from(ALICE, NOW).build()).await;
+    assert!(status.is_success(), "{json}");
+}

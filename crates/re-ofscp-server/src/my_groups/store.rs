@@ -39,6 +39,11 @@ impl PointerRow {
     }
 }
 
+/// Pointers read at a time.
+const PAGE: usize = 500;
+/// How many times a listing starts over when its pages moved under it.
+const LIST_ATTEMPTS: usize = 5;
+
 fn key(owner: &Actor, group: &str) -> String {
     format!("{owner} {group}")
 }
@@ -64,10 +69,55 @@ impl PointerStore {
         Self { db }
     }
 
+    /// Every one of `owner`'s pointers, however many, read in pages of
+    /// [`PAGE`]. rhypedb pages by offset, in an order in which rows keep
+    /// their places until one before them is deleted, so each page begins
+    /// with the last row of the one before: if it does not, a delete may
+    /// have moved a row past the read, which starts over (at most
+    /// [`LIST_ATTEMPTS`] times in all).
+    pub async fn all(&self, owner: &Actor) -> Result<Vec<StoredPointer>, DbError> {
+        'read: for _ in 0..LIST_ATTEMPTS {
+            let mut out: Vec<StoredPointer> = Vec::new();
+            loop {
+                let mut page = self
+                    .page(owner, out.len().saturating_sub(1), PAGE)
+                    .await?
+                    .into_iter();
+                if let Some(last) = out.last()
+                    && page.next().is_none_or(|first| first.group != last.group)
+                {
+                    continue 'read;
+                }
+                // Only a page with nothing new is the end: a row deleted
+                // while its page was read leaves that page short.
+                let before = out.len();
+                out.extend(page);
+                if out.len() == before {
+                    return Ok(out);
+                }
+            }
+        }
+        Err(DbError::Contended(format!(
+            "the pointers of {owner} kept changing while they were listed"
+        )))
+    }
+
     /// `owner`'s pointers, at most `cap`.
     pub async fn list(&self, owner: &Actor, cap: usize) -> Result<Vec<StoredPointer>, DbError> {
+        self.page(owner, 0, cap).await
+    }
+
+    /// Up to `cap` of `owner`'s pointers, from `offset`.
+    async fn page(
+        &self,
+        owner: &Actor,
+        offset: usize,
+        cap: usize,
+    ) -> Result<Vec<StoredPointer>, DbError> {
         let q = Ql::new("GroupPointer.filter(.owner == ")
             .str(&owner.to_string())
+            .raw(").offset(")
+            .uint(offset as u64)
             .raw(").limit(")
             .uint(cap as u64)
             .raw(")");

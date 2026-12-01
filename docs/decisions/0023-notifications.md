@@ -171,7 +171,8 @@ work they leave behind is queued under explicit bounds:
   applies as changed. If the check itself fails, the message is queued
   anyway.
 - **Shutdown and crashes.** The queue lives in memory. Graceful shutdown
-  waits up to 10 s for it to drain (`Notifications::flush`). Ids still
+  waits for it to drain (`Notifications::flush`), until 8 s after the
+  signal (0020). Ids still
   queued after that, or at a crash, are lost: those messages get no
   `message` entries. Shutdown logs how many. Their mention and reply
   entries are unaffected, since the create made those before answering.

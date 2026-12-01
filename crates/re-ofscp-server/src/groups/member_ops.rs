@@ -14,6 +14,7 @@ use std::time::Instant;
 
 use re_ofscp_types::Actor;
 use re_ofscp_types::wire::{Member, Membership};
+use tokio::sync::OwnedSemaphorePermit;
 
 use super::access::{Standing, roles};
 use super::admission::Admission;
@@ -207,13 +208,32 @@ impl Groups {
         now: i64,
         admission: Admission,
     ) -> Result<bool, Unjoined> {
+        let permit = self.begin_join().map_err(Unjoined::Out)?;
+        self.join_permitted(group_id, actor, role, now, admission, Some(permit))
+            .await
+    }
+
+    /// [`Self::join_member`] once it may run. It keeps `permit` until it
+    /// has ended; with none, its caller holds one.
+    pub(super) async fn join_permitted(
+        &self,
+        group_id: &str,
+        actor: &Actor,
+        role: &str,
+        now: i64,
+        admission: Admission,
+        permit: Option<OwnedSemaphorePermit>,
+    ) -> Result<bool, Unjoined> {
         // Nothing this leaves is active, whatever it answers.
         let prepared = self
             .prepare_join(group_id, actor, role, now, &admission)
             .await
             .map_err(Unjoined::Out)?;
         match prepared {
-            Some(join) => self.finish_join(group_id, actor, join, admission).await,
+            Some(join) => {
+                self.finish_join(group_id, actor, join, admission, permit)
+                    .await
+            }
             None => Ok(false),
         }
     }
@@ -278,10 +298,13 @@ impl Groups {
         actor: &Actor,
         join: PendingJoin,
         admission: Admission,
+        permit: Option<OwnedSemaphorePermit>,
     ) -> impl Future<Output = Result<bool, Unjoined>> + Send + 'static {
         let this = self.clone();
         let (group_id, actor) = (group_id.to_owned(), actor.clone());
         let task = self.tasks.spawn(async move {
+            // Held until the task ends, whoever still waits for it.
+            let _permit = permit;
             this.in_time(&group_id, &actor, &join)
                 .await
                 .map_err(Unjoined::Out)?;
@@ -347,7 +370,7 @@ impl Groups {
                 .map_err(Unjoined::Unknown)?;
             return Err(match taken {
                 TakenBack::Ended => Unjoined::Out(e),
-                TakenBack::Gone => Unjoined::Unknown(e),
+                TakenBack::Absent | TakenBack::Lost => Unjoined::Unknown(e),
             });
         }
         // A member has nothing left to ask for. They are one even if this

@@ -360,7 +360,10 @@ committing, and deleting the new owner's row, between the two reads leaves
 the new owner in neither. And a channel or group closed between its read
 and the roles' is judged open still. So once the roles are read, the group
 and the channels are read again. If a revision moved, the whole check runs
-again, subscribers and channels included, at most three times. If it moved
+again, subscribers and channels included, at most five times, after 5, 10,
+20 and 40 ms. A message event waits under its channel's write lock, so a
+group that keeps moving delays that channel's writers by those 75 ms more,
+and no other channel or connection. If it moved
 every time, the event goes to no subscriber (fail closed, logged).
 `tests/ws_member_reads.rs` forces these interleavings.
 
@@ -372,12 +375,38 @@ connection may subscribe to several of the group's channels.
 
 A join's activation and settling, and all of a redemption from taking its
 slot on, run in tasks that outlive a dropped request. Graceful shutdown
-waits up to 10 s for them (`Groups::flush`), after the HTTP server has
-drained and before the notification queue, so each is announced or taken
-back. Taking a join back pauses while a concurrent removal holds its row
-(300 ms in all, then `409`). If it finds the row already gone, the actor
-may be a member all the same (they owned the group and handed it on), so a
-redemption then keeps its slot.
+waits for them (`Groups::flush`), after the HTTP server has drained and
+before the notification queue, so each is announced or taken back.
+
+Nothing else bounds these tasks: a client that sends a join and drops the
+connection frees every slot its connection held, and could pile them up as
+fast as it can sign. So at most `MAX_JOINS_AT_ONCE` (256, over all callers)
+run at a time, and one more is refused before it writes anything: `503` with
+`Retry-After`. A redemption and the join within it count once.
+
+**A whole shutdown ends within 10 s of the signal** (`shutdown.rs`). Every
+step ends by a time counted from the signal: the HTTP server (2 s of it for
+WebSockets) at 4 s, these tasks at 7 s, the notification queue at 8 s, the
+push queue at 9 s. jkbase itself sends no signal: it stops an app by killing
+its VM, so there it never runs, and what it would have drained is recovered
+as after a crash. The 10 s is what other supervisors commonly allow.
+
+### Ending a membership
+
+Whether a membership has ended is never inferred from a delete or from a
+row's absence (`removal.rs`). A delete does not say whether it found the
+row, and an absent row can have been an owner's for a while: a transfer to
+them deletes it, and handing the group on writes them another. So:
+
+- A row is taken by an update that says whether it found it, whether active
+  or pending.
+- A row a transfer had marked is fenced, then confirmed still there by
+  another such update. If it is not, a kick or leave answers `409`, and a
+  join does not know that it left no membership.
+- A row a concurrent removal holds is waited for (300 ms in all, then
+  `409`), because that removal may put it back.
+- A join taken back that finds its row gone does not know either, so a
+  redemption then keeps its slot.
 
 ## Consequences
 

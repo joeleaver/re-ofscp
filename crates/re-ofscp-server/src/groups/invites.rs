@@ -227,11 +227,18 @@ impl Groups {
     /// (the client went away) cannot leave a slot taken by a use that
     /// admitted no one, nor a use uncounted. A shutdown waits for it
     /// ([`Groups::flush`]).
-    async fn use_invite(&self, invite: &StoredInvite, actor: &Actor) -> Result<bool, GroupError> {
+    pub(super) async fn use_invite(
+        &self,
+        invite: &StoredInvite,
+        actor: &Actor,
+    ) -> Result<bool, GroupError> {
+        let permit = self.begin_join()?;
         let (this, invite, actor) = (self.clone(), invite.clone(), actor.clone());
-        let task = self
-            .tasks
-            .spawn(async move { this.spend_use(&invite, &actor).await });
+        let task = self.tasks.spawn(async move {
+            let used = this.spend_use(&invite, &actor).await;
+            drop(permit);
+            used
+        });
         task.await.unwrap_or_else(|e| {
             Err(GroupError::Db(DbError::Query(format!(
                 "redeeming an invite failed: {e}"
@@ -288,12 +295,14 @@ impl Groups {
     /// same is asked again around the join's write).
     async fn join_by_invite(&self, invite: &StoredInvite, actor: &Actor) -> Result<bool, Unjoined> {
         self.unrevoked(invite).await.map_err(Unjoined::Out)?;
-        self.join_member(
+        // Under the redemption's own permit.
+        self.join_permitted(
             &invite.group_id,
             actor,
             &invite.role,
             self.now(),
             Admission::Invite(Box::new(invite.clone())),
+            None,
         )
         .await
     }

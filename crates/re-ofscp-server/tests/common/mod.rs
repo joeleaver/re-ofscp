@@ -8,6 +8,7 @@ pub mod gated;
 pub mod groups;
 pub mod harness;
 pub mod invites;
+pub mod joins;
 pub mod json_text;
 pub mod key_setup;
 pub mod members;

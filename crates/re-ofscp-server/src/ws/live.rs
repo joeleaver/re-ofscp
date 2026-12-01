@@ -43,7 +43,8 @@
 //! So the order stays, and once the roles are read the group and the
 //! channels are read again ([`unchanged`]). If any changed, the whole check
 //! (subscribers, channels, group, roles) runs again from the start, at most
-//! [`CHECK_ATTEMPTS`] times. If they changed every time, the event goes to
+//! [`CHECK_ATTEMPTS`] times, after a pause that grows ([`CHECK_BACKOFF`],
+//! 75 ms in all). If they changed every time, the event goes to
 //! no subscriber: no check can say who may read it (fail closed, logged;
 //! they backfill through history). Every check that decides is thus a
 //! complete one over settings that held while the roles were read, and
@@ -51,6 +52,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock, Weak};
+use std::time::Duration;
 
 use re_ofscp_types::Actor;
 
@@ -159,9 +161,9 @@ impl Hub {
     /// [`Hub::publish_to_readers`] of an event of type `kind` with `data`
     /// on every active channel of group `group_id`, each with an id of its
     /// own (a connection may subscribe to several, and an event's id must be
-    /// unique within a connection, §7.1), for an event about its members (`member.updated`): only
-    /// to subscribers the group's members are listed to
-    /// ([`Groups::may_list_members`], §5.7). The group and the subscribers'
+    /// unique within a connection, §7.1), for an event about its members
+    /// (`member.updated`): only to subscribers the group's members are
+    /// listed to ([`Groups::may_list_members`], §5.7). The group and the subscribers'
     /// roles are read once for all its channels, not once per channel. If
     /// a read fails, the event goes to no subscriber (fail closed, logged).
     pub async fn publish_to_group_readers(
@@ -198,7 +200,7 @@ impl Hub {
         channel_id: &str,
     ) -> Result<HashSet<ConnId>, DbError> {
         let store = &groups.store;
-        for _ in 0..CHECK_ATTEMPTS {
+        for attempt in 1..=CHECK_ATTEMPTS {
             let subscribers = self.registry().subscribers(channel_id);
             if subscribers.is_empty() {
                 return Ok(HashSet::new());
@@ -215,6 +217,7 @@ impl Hub {
             if unchanged(groups, &audience.group, &views, now.as_slice()).await? {
                 return Ok(audience.readers(&channel, &subscribers));
             }
+            back_off(attempt).await;
         }
         warn_unsettled(group_id);
         Ok(HashSet::new())
@@ -228,7 +231,7 @@ impl Hub {
         group_id: &str,
     ) -> Result<Vec<(String, HashSet<ConnId>)>, DbError> {
         let store = &groups.store;
-        for _ in 0..CHECK_ATTEMPTS {
+        for attempt in 1..=CHECK_ATTEMPTS {
             let channels = store.channels(group_id, MAX_CHANNELS_PER_GROUP).await?;
             let subscribed: Vec<(StoredChannel, Vec<(ConnId, Actor)>)> = channels
                 .into_iter()
@@ -255,6 +258,7 @@ impl Hub {
                     .map(|(c, s)| (c.id.clone(), audience.readers(c, s)))
                     .collect());
             }
+            back_off(attempt).await;
         }
         warn_unsettled(group_id);
         Ok(Vec::new())
@@ -266,7 +270,21 @@ type Subscribed<'a> = (&'a StoredChannel, &'a [(ConnId, Actor)]);
 
 /// How many times a delivery runs its access check in all while the group
 /// keeps changing under it (the module docs, "The order of the reads").
-const CHECK_ATTEMPTS: usize = 3;
+const CHECK_ATTEMPTS: u32 = 5;
+/// The pause after the first check that found the group changed; each later
+/// one is twice as long (5, 10, 20 and 40 ms), and the last check has none.
+/// A delivery can hold its channel's write lock (decision 0017), so this is
+/// all a moving group ever adds to it: 75 ms, felt only by that channel's
+/// writers and the connection whose command it was. Nothing is held that
+/// another channel or connection waits for.
+const CHECK_BACKOFF: Duration = Duration::from_millis(5);
+
+/// Pause after check `attempt` (from 1) found the group changed.
+async fn back_off(attempt: u32) {
+    if attempt < CHECK_ATTEMPTS {
+        tokio::time::sleep(CHECK_BACKOFF * (1 << (attempt - 1))).await;
+    }
+}
 
 /// Whether the group and the channels of `views`, read before the roles,
 /// are as they were now that the roles are read: `channels` is the latter's

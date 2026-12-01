@@ -7,7 +7,7 @@
 mod common;
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
 use common::gated::Gated;
@@ -260,24 +260,49 @@ async fn a_group_closed_after_it_was_read_is_seen() {
     assert!(!w.receives(&mut outsider, Event::Message).await);
 }
 
+/// A group that settles before the last check loses no event.
 #[tokio::test]
-async fn a_group_that_keeps_changing_is_checked_three_times_then_told_to_no_one() {
+async fn a_group_edited_four_times_in_a_row_loses_no_event() {
+    for event in EVENTS {
+        let w = World::new("group").await;
+        let mut mia = w.watching(&w.mia).await;
+        let mut gated = Gated::new(&w.env, ROLES_READ).await;
+        let publishing = w.publish(&gated, event);
+        for name in ["A", "B", "C", "D"] {
+            let roles = gated.held().await;
+            let body = json!({ "displayNameOverride": name });
+            let (s, m) = nickname(&w.env, &w.alice, &w.g, "alice", body).await;
+            assert_eq!(s, StatusCode::OK, "{m}");
+            drop(roles);
+        }
+        drop(gated.held().await);
+        publishing.await.unwrap();
+        assert!(w.receives(&mut mia, event).await, "{event:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_group_that_keeps_changing_is_checked_five_times_then_told_to_no_one() {
     for event in EVENTS {
         let w = World::new("group").await;
         let mut mia = w.watching(&w.mia).await;
         let mut max = w.watching(&w.max).await;
         let mut gated = Gated::new(&w.env, ROLES_READ).await;
         let publishing = w.publish(&gated, event);
-        for name in ["A", "B", "C"] {
+        let mut released = Instant::now();
+        for (name, pause) in [("A", 0), ("B", 5), ("C", 10), ("D", 20), ("E", 40)] {
             let roles = gated.held().await;
+            let paused = released.elapsed();
+            assert!(paused >= Duration::from_millis(pause), "{name}: {paused:?}");
             // The owner's nickname moves the group's revision.
             let body = json!({ "displayNameOverride": name });
             let (s, m) = nickname(&w.env, &w.alice, &w.g, "alice", body).await;
             assert_eq!(s, StatusCode::OK, "{m}");
+            released = Instant::now();
             drop(roles);
         }
         publishing.await.unwrap();
-        assert!(gated.none_held(), "no fourth check");
+        assert!(gated.none_held(), "no sixth check");
         assert!(!w.receives(&mut mia, event).await, "{event:?}");
         // The member concerned is told directly, whatever the check says.
         let told = w.receives(&mut max, event).await;

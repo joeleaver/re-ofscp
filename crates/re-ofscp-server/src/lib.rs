@@ -33,6 +33,7 @@ pub mod remote_keys;
 pub mod replay;
 mod router;
 pub mod secret_body;
+pub mod shutdown;
 pub mod signing;
 pub mod timefmt;
 pub mod ws;

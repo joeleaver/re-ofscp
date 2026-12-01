@@ -69,6 +69,8 @@ impl From<GroupError> for MessageError {
             GroupError::Forbidden(d) => Self::Forbidden(d),
             GroupError::Invalid(i) => Self::Invalid(Invalid(i.0)),
             GroupError::Conflict(d) => Self::Conflict(d),
+            // Only joins answer it, and no message operation joins.
+            GroupError::Busy => Self::Db(DbError::Query(e.to_string())),
             GroupError::Db(e) => Self::Db(e),
         }
     }

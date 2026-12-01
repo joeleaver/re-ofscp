@@ -187,7 +187,8 @@ deleting it. That covers:
 - finding the invite revoked, expired or no longer granting its role.
 
 A join that may have left a membership keeps its slot: its take-back
-failed or found the join's row already gone, or the outcome of its last
+failed or found the join's row already gone (also when a transfer took it
+while it was being taken back), or the outcome of its last
 step is unknown (`Unjoined::Unknown`).
 
 All of this, from taking the slot to counting the use, runs in a task that

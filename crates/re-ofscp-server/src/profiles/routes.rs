@@ -17,9 +17,9 @@
 //! and unsigned callers (an anonymous viewer, which satisfies only
 //! `public`). A signature that fails verification is still `401`, and so is
 //! a provider signature (docs/decisions/0021). What each viewer sees follows
-//! the subject's privacy settings (§6.1). A viewer who may not see something gets the same answer as if there
-//! were nothing to see, never `403`, so a refusal reveals nothing
-//! (docs/decisions/0009; spec behaviour settled in lost-conn/ofscp#26).
+//! the subject's privacy settings (§6.1). A viewer who may not see something
+//! gets the same answer as if there were nothing to see, never `403`, so a
+//! refusal reveals nothing (docs/decisions/0009; spec behaviour settled in lost-conn/ofscp#26).
 
 use axum::Json;
 use axum::extract::{Path, State};
