@@ -355,13 +355,29 @@ demotions end subscriptions with `access_revoked`.
 leave or demotion committed before the roles are read is then always seen.
 The other order would pair an old role with a newer policy or owner, and
 so admit someone who could not read the channel at any time (kicked, then
-the channel's `view` widened). The price is that a transfer committing,
-and deleting the new owner's row, between the two reads leaves the new
-owner in neither. So when a subscriber has no role, the group is read
-again. If its revision moved, the whole check runs again, subscribers and
-channels included, at most three times; the last check stands. A retry is
-the same check run later, so it admits no one a publish at that moment
-would not. `tests/ws_member_reads.rs` forces these interleavings.
+the channel's `view` widened). Two prices are paid for it. A transfer
+committing, and deleting the new owner's row, between the two reads leaves
+the new owner in neither. And a channel or group closed between its read
+and the roles' is judged open still. So once the roles are read, the group
+and the channels are read again. If a revision moved, the whole check runs
+again, subscribers and channels included, at most three times. If it moved
+every time, the event goes to no subscriber (fail closed, logged).
+`tests/ws_member_reads.rs` forces these interleavings.
+
+Each channel's event has an id of its own, and so has the member's own
+copy: an event's `id` must be unique within a connection (§7.1), and one
+connection may subscribe to several of the group's channels.
+
+### Joins finished in tasks of their own
+
+A join's activation and settling, and all of a redemption from taking its
+slot on, run in tasks that outlive a dropped request. Graceful shutdown
+waits up to 10 s for them (`Groups::flush`), after the HTTP server has
+drained and before the notification queue, so each is announced or taken
+back. Taking a join back pauses while a concurrent removal holds its row
+(300 ms in all, then `409`). If it finds the row already gone, the actor
+may be a member all the same (they owned the group and handed it on), so a
+redemption then keeps its slot.
 
 ## Consequences
 

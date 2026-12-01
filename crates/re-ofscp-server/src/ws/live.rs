@@ -36,13 +36,18 @@
 //!   leaves the new owner in neither, and they would miss an event they may
 //!   receive. Roles first could miss the former owner instead.
 //!
-//! So the order stays, and when a subscriber has no role the group is read
-//! again ([`Audience::knows_the_owner`]). If it changed, the whole check
+//! - **It can pair old settings with newer roles.** A channel or group
+//!   closed between its read and the roles' would still be judged open, and
+//!   someone promoted only after it was closed admitted by both.
+//!
+//! So the order stays, and once the roles are read the group and the
+//! channels are read again ([`unchanged`]). If any changed, the whole check
 //! (subscribers, channels, group, roles) runs again from the start, at most
-//! [`CHECK_ATTEMPTS`] times; the last one stands. Every check that decides
-//! is thus a complete one in the order above, only later, and nothing is
-//! ever combined across checks: the retry admits no one that a publish at
-//! that moment would not.
+//! [`CHECK_ATTEMPTS`] times. If they changed every time, the event goes to
+//! no subscriber: no check can say who may read it (fail closed, logged;
+//! they backfill through history). Every check that decides is thus a
+//! complete one over settings that held while the roles were read, and
+//! nothing is ever combined across checks.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock, Weak};
@@ -151,8 +156,10 @@ impl Hub {
             .publish_to(channel_id, kind, text, |id| readers.contains(&id), own);
     }
 
-    /// [`Hub::publish_to_readers`] on every active channel of group
-    /// `group_id`, for an event about its members (`member.updated`): only
+    /// [`Hub::publish_to_readers`] of an event of type `kind` with `data`
+    /// on every active channel of group `group_id`, each with an id of its
+    /// own (a connection may subscribe to several, and an event's id must be
+    /// unique within a connection, §7.1), for an event about its members (`member.updated`): only
     /// to subscribers the group's members are listed to
     /// ([`Groups::may_list_members`], §5.7). The group and the subscribers'
     /// roles are read once for all its channels, not once per channel. If
@@ -162,7 +169,7 @@ impl Hub {
         groups: &Groups,
         group_id: &str,
         kind: &str,
-        text: &Arc<str>,
+        data: &serde_json::Value,
     ) {
         let channels = match self.group_readers(groups, group_id).await {
             Ok(c) => c,
@@ -176,8 +183,9 @@ impl Hub {
             }
         };
         for (channel, readers) in channels {
+            let text: Arc<str> = protocol::event(kind, None, data.clone(), self.now()).into();
             self.registry()
-                .publish_to(&channel, kind, text, |id| readers.contains(&id), None);
+                .publish_to(&channel, kind, &text, |id| readers.contains(&id), None);
         }
     }
 
@@ -190,8 +198,7 @@ impl Hub {
         channel_id: &str,
     ) -> Result<HashSet<ConnId>, DbError> {
         let store = &groups.store;
-        let mut attempt = 1;
-        loop {
+        for _ in 0..CHECK_ATTEMPTS {
             let subscribers = self.registry().subscribers(channel_id);
             if subscribers.is_empty() {
                 return Ok(HashSet::new());
@@ -204,11 +211,13 @@ impl Hub {
             };
             let views = [(&channel, subscribers.as_slice())];
             let audience = Audience::read(groups, group, Scope::Channel, &views).await?;
-            if attempt == CHECK_ATTEMPTS || audience.knows_the_owner(groups).await? {
+            let now = store.channel(group_id, channel_id).await?;
+            if unchanged(groups, &audience.group, &views, now.as_slice()).await? {
                 return Ok(audience.readers(&channel, &subscribers));
             }
-            attempt += 1;
         }
+        warn_unsettled(group_id);
+        Ok(HashSet::new())
     }
 
     /// Each active channel of `group_id` that has subscribers, and which of
@@ -219,8 +228,7 @@ impl Hub {
         group_id: &str,
     ) -> Result<Vec<(String, HashSet<ConnId>)>, DbError> {
         let store = &groups.store;
-        let mut attempt = 1;
-        loop {
+        for _ in 0..CHECK_ATTEMPTS {
             let channels = store.channels(group_id, MAX_CHANNELS_PER_GROUP).await?;
             let subscribed: Vec<(StoredChannel, Vec<(ConnId, Actor)>)> = channels
                 .into_iter()
@@ -240,14 +248,16 @@ impl Hub {
                 return Ok(Vec::new());
             };
             let audience = Audience::read(groups, group, Scope::Members, &views).await?;
-            if attempt == CHECK_ATTEMPTS || audience.knows_the_owner(groups).await? {
+            let now = store.channels(group_id, MAX_CHANNELS_PER_GROUP).await?;
+            if unchanged(groups, &audience.group, &views, &now).await? {
                 return Ok(views
                     .into_iter()
                     .map(|(c, s)| (c.id.clone(), audience.readers(c, s)))
                     .collect());
             }
-            attempt += 1;
         }
+        warn_unsettled(group_id);
+        Ok(Vec::new())
     }
 }
 
@@ -257,6 +267,36 @@ type Subscribed<'a> = (&'a StoredChannel, &'a [(ConnId, Actor)]);
 /// How many times a delivery runs its access check in all while the group
 /// keeps changing under it (the module docs, "The order of the reads").
 const CHECK_ATTEMPTS: usize = 3;
+
+/// Whether the group and the channels of `views`, read before the roles,
+/// are as they were now that the roles are read: `channels` is the latter's
+/// second read, and the group is read again here. Compares revisions, which
+/// every edit and ownership transfer moves, so one there and back is seen.
+async fn unchanged(
+    groups: &Groups,
+    group: &StoredGroup,
+    views: &[Subscribed<'_>],
+    channels: &[StoredChannel],
+) -> Result<bool, DbError> {
+    let held = views.iter().all(|(was, _)| {
+        channels
+            .iter()
+            .any(|now| now.id == was.id && now.revision == was.revision)
+    });
+    if !held {
+        return Ok(false);
+    }
+    let now = groups.store.group(&group.id).await?;
+    Ok(now.is_some_and(|g| g.revision == group.revision))
+}
+
+fn warn_unsettled(group_id: &str) {
+    tracing::warn!(
+        group_id,
+        "the group kept changing during the access check for live delivery; \
+         delivering to no subscriber"
+    );
+}
 
 /// What an event tells about, which decides who may receive it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -276,9 +316,6 @@ struct Audience {
     policy: GroupPolicy,
     scope: Scope,
     roles: HashMap<Actor, String>,
-    /// Whether some subscriber looked up has no role: an outsider, or the
-    /// new owner of a group handed on since it was read.
-    unplaced: bool,
 }
 
 impl Audience {
@@ -296,7 +333,6 @@ impl Audience {
             group,
             scope,
             roles: HashMap::new(),
-            unplaced: false,
         };
         let mut actors: Vec<Actor> = subscribed
             .iter()
@@ -309,22 +345,8 @@ impl Audience {
         actors.dedup();
         if !actors.is_empty() {
             audience.roles = groups.store.roles_of(&audience.group.id, &actors).await?;
-            audience.unplaced = actors.iter().any(|a| !audience.roles.contains_key(a));
         }
         Ok(audience)
-    }
-
-    /// Whether no subscriber can have been taken for an outsider because
-    /// the group was handed to them between the two reads (the module docs,
-    /// "The order of the reads"). Reads the group again, but only when some
-    /// subscriber has no role. Compares the revision, not the owner: every
-    /// transfer moves it, and so a transfer there and back is seen too.
-    async fn knows_the_owner(&self, groups: &Groups) -> Result<bool, DbError> {
-        if !self.unplaced {
-            return Ok(true);
-        }
-        let now = groups.store.group(&self.group.id).await?;
-        Ok(now.is_some_and(|g| g.revision == self.group.revision))
     }
 
     /// Whether someone of `standing` receives the event on a channel with

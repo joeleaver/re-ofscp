@@ -26,11 +26,10 @@ async fn post(env: &Env, path: &str, body: String) -> (StatusCode, Value) {
 
 /// A number that is quoted by serde as a string is.
 const NUMBER: &str = "8675309";
-/// What a refusal says of a body within the bounds.
-const DETAILS: [&str; 2] = [
-    "the body is not valid JSON",
-    "the body does not match the schema",
-];
+/// What a refusal says of a body that is not JSON.
+const NOT_JSON: &str = "the body is not valid JSON";
+/// And of JSON within the bounds.
+const NOT_THE_SCHEMA: &str = "the body does not match the schema";
 
 /// Bodies beyond each bound (docs/decisions/0025), holding [`SECRET`], and
 /// what their refusal says.
@@ -48,7 +47,8 @@ fn beyond_the_bounds() -> [(Value, &'static str); 3] {
 /// Every refused body sent to every route that reads one, with the answer.
 struct Refusal {
     case: String,
-    body: String,
+    /// What the answer must say.
+    detail: &'static str,
     status: StatusCode,
     answer: Value,
 }
@@ -63,7 +63,7 @@ async fn unauthenticated() -> Vec<Refusal> {
         "/api/admin/setup",
         "/api/admin/login",
     ] {
-        let bounds = beyond_the_bounds().map(|(body, _)| body.to_string());
+        let bounds = beyond_the_bounds().map(|(body, detail)| (body.to_string(), detail));
         let bodies = [
             // A bare string, and one where an object or another type is due.
             format!("\"{SECRET}\""),
@@ -71,18 +71,22 @@ async fn unauthenticated() -> Vec<Refusal> {
             format!("{{\"handle\": {{\"{SECRET}\": 1}}}}"),
             format!("{{\"password\": [\"{SECRET}\"]}}"),
             format!("{{\"{SECRET}\": 1}}"),
-            format!("{{\"password\": \"{SECRET}\""),
-            SECRET.to_owned(),
             format!(
                 "{{\"password\": {NUMBER}, \"handle\": {NUMBER}, \"username\": {NUMBER}, \
                   \"setupToken\": {NUMBER}, \"publicKey\": {NUMBER}, \"keyId\": {NUMBER}}}"
             ),
         ];
-        for body in bodies.into_iter().chain(bounds) {
+        let bodies = bodies.map(|body| (body, NOT_THE_SCHEMA));
+        // A text cut short, and one that is no JSON at all.
+        let broken = [
+            (format!("{{\"password\": \"{SECRET}\""), NOT_JSON),
+            (SECRET.to_owned(), NOT_JSON),
+        ];
+        for (body, detail) in bodies.into_iter().chain(broken).chain(bounds) {
             let (status, answer) = post(&env, path, body.clone()).await;
             refusals.push(Refusal {
                 case: format!("{path} {body}"),
-                body,
+                detail,
                 status,
                 answer,
             });
@@ -107,7 +111,6 @@ async fn signed_in() -> Vec<Refusal> {
         (Method::PUT, "/api/admin/federation/mode"),
         (Method::POST, "/api/admin/federation/rules"),
     ] {
-        let bounds = beyond_the_bounds().map(|(body, _)| body);
         let bodies = [
             json!(SECRET),
             json!([SECRET]),
@@ -133,11 +136,12 @@ async fn signed_in() -> Vec<Refusal> {
             json!({ "value": number }),
             json!({ "note": number }),
         ];
-        for body in bodies.into_iter().chain(bounds) {
+        let bodies = bodies.map(|body| (body, NOT_THE_SCHEMA));
+        for (body, detail) in bodies.into_iter().chain(beyond_the_bounds()) {
             let res = admin::call(&env, method.clone(), path, Some(body.clone()), &owner).await;
             refusals.push(Refusal {
                 case: format!("{method} {path} {body}"),
-                body: body.to_string(),
+                detail,
                 status: res.status,
                 answer: res.json,
             });
@@ -163,15 +167,10 @@ fn assert_no_echo(refusals: &[Refusal]) {
     }
 }
 
-/// The answer says one of two fixed things, or which bound is exceeded.
+/// The answer says exactly which fixed thing was wrong.
 fn assert_fixed_text(refusals: &[Refusal]) {
-    let bounds = beyond_the_bounds().map(|(body, detail)| (body.to_string(), detail));
     for r in refusals {
-        let detail = r.answer["detail"].as_str().unwrap_or_default();
-        match bounds.iter().find(|(body, _)| *body == r.body) {
-            Some((_, bound)) => assert_eq!(detail, *bound, "{}", r.case),
-            None => assert!(DETAILS.contains(&detail), "{}: {}", r.case, r.answer),
-        }
+        assert_eq!(r.answer["detail"], r.detail, "{}", r.case);
     }
 }
 

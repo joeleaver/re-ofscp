@@ -37,6 +37,7 @@ mod membership;
 mod message;
 mod my_groups;
 mod notify;
+mod object_struct;
 mod open_enum;
 mod privacy;
 mod problem;
@@ -64,4 +65,5 @@ pub use profile::*;
 /// An RFC 3339 instant (§2.5).
 pub use jiff::Timestamp;
 
+use object_struct::object_struct;
 pub(crate) use open_enum::open_enum;

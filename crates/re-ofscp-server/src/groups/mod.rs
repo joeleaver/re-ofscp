@@ -60,6 +60,7 @@ use std::time::Duration;
 
 use re_ofscp_types::{Actor, Authority};
 use tokio::sync::broadcast;
+use tokio_util::task::TaskTracker;
 
 use crate::db::{Db, DbError};
 use crate::signing::Clock;
@@ -158,6 +159,8 @@ pub struct Groups {
     clock: Arc<dyn Clock>,
     changes: broadcast::Sender<AccessChange>,
     listeners: Arc<RwLock<Vec<Arc<dyn MembershipListener>>>>,
+    /// Joins and redemptions being finished, which a shutdown waits for.
+    tasks: TaskTracker,
 }
 
 impl std::fmt::Debug for Groups {
@@ -176,6 +179,7 @@ impl Groups {
             clock,
             changes: broadcast::channel(CHANGE_BUFFER).0,
             listeners: Arc::new(RwLock::new(Vec::new())),
+            tasks: TaskTracker::new(),
         }
     }
 
@@ -217,6 +221,18 @@ impl Groups {
     fn changed(&self, change: AccessChange) {
         // No receivers is normal (nothing live yet).
         let _ = self.changes.send(change);
+    }
+
+    /// Wait until no join or redemption is still being finished in a task of
+    /// its own. For shutdown, once no request can start another.
+    pub async fn flush(&self) {
+        self.tasks.close();
+        self.tasks.wait().await;
+    }
+
+    /// How many joins and redemptions are still being finished.
+    pub fn unfinished(&self) -> usize {
+        self.tasks.len()
     }
 
     /// Where `caller` stands with `group` right now.

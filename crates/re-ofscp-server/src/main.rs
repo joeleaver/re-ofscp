@@ -5,7 +5,9 @@ use tracing_subscriber::EnvFilter;
 /// How long startup waits for the replay ledger and the federation policy
 /// before serving (both keep retrying in the background after that).
 const STARTUP_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
-/// How long shutdown waits for the notification queue to drain.
+/// How long shutdown waits for joins and redemptions to settle.
+const JOIN_DRAIN: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long shutdown then waits for the notification queue to drain.
 const NOTIFICATION_DRAIN: std::time::Duration = std::time::Duration::from_secs(10);
 /// How long shutdown then waits for the push queue to drain.
 const PUSH_DRAIN: std::time::Duration = std::time::Duration::from_secs(10);
@@ -118,6 +120,7 @@ async fn main() -> anyhow::Result<()> {
     let number_messages = tokio::spawn(state.messages.clone().number_forever());
     let ws_recheck = tokio::spawn(state.ws.clone().recheck_forever());
     let hub = state.ws.clone();
+    let groups = state.groups.clone();
     let notifications = state.notifications.clone();
     let push = state.push.clone();
     let app = router(state);
@@ -131,6 +134,17 @@ async fn main() -> anyhow::Result<()> {
         hub.shutdown().await;
     })
     .await?;
+    // Joins and redemptions whose requests are gone (docs/decisions/0020):
+    // each is announced or taken back.
+    if tokio::time::timeout(JOIN_DRAIN, groups.flush())
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            joins = groups.unfinished(),
+            "shutting down with joins not settled"
+        );
+    }
     // Messages the drained requests queued for their `message` feed
     // entries (docs/decisions/0023), given a bounded time; what is still
     // queued after it is lost, and counted here.

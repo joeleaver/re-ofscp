@@ -9,7 +9,6 @@ use ofscp_core::ws::MemberUpdated;
 use re_ofscp_types::wire::Member;
 
 use super::Hub;
-use super::protocol;
 use crate::groups::Groups;
 
 /// The event type (§5.7).
@@ -42,8 +41,7 @@ impl Hub {
                 return;
             }
         };
-        let text: Arc<str> = protocol::event(MEMBER_UPDATED, None, data.clone(), self.now()).into();
-        self.publish_to_group_readers(groups, group_id, MEMBER_UPDATED, &text)
+        self.publish_to_group_readers(groups, group_id, MEMBER_UPDATED, &data)
             .await;
         self.send_to_actor(&member.user, MEMBER_UPDATED, data);
     }

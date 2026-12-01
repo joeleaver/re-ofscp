@@ -105,6 +105,8 @@ mod tests {
         let long = format!("{{\"password\": \"{}\"}}", SECRET.repeat(1 << 18));
         let (s, text) = refuse(Some("application/json"), long.into()).await;
         assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE);
+        let fixed = Problem::payload_too_large();
+        assert_eq!(text, format!("{fixed:?}"));
         assert!(!text.contains(SECRET), "{}", &text[..200]);
     }
 

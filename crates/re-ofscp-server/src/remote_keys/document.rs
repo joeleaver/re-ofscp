@@ -48,7 +48,7 @@ struct RawKey {
 #[derive(Deserialize)]
 struct RawUserKeys {
     actor: String,
-    keys: Vec<RawKey>,
+    keys: Vec<Object<RawKey>>,
     cache_until: String,
 }
 
@@ -80,10 +80,10 @@ pub fn user_keys(body: &[u8], requested: &Actor) -> Result<(KeySet, i64), Invali
 /// `created_at`. A repeated
 /// `key_id` makes the whole document invalid too, since we could not tell
 /// which key it means.
-fn key_set(entries: Vec<RawKey>) -> Result<KeySet, Invalid> {
+fn key_set(entries: Vec<Object<RawKey>>) -> Result<KeySet, Invalid> {
     let mut seen = std::collections::HashSet::new();
     let mut keys = KeySet::new();
-    for entry in entries {
+    for Object(entry) in entries {
         if entry.key_id.is_empty() {
             return Err(invalid("empty key_id"));
         }
@@ -247,6 +247,10 @@ mod tests {
         // Nor is an array an object, though serde would read this one.
         let array = json!(["alice@remote.example", [], "2026-01-01T00:00:00Z"]).to_string();
         assert!(user_keys(array.as_bytes(), &alice()).is_err());
+        // Nor is an entry's, with one good entry beside it.
+        let entry_array = json!(["dk_2", "Ed25519", KEY, "2026-01-01T00:00:00Z"]);
+        let doc = keys_doc("alice@remote.example", json!([entry("dk_1"), entry_array]));
+        assert!(user_keys(&doc, &alice()).is_err());
         let no_until = json!({ "actor": "alice@remote.example", "keys": [] }).to_string();
         assert!(user_keys(no_until.as_bytes(), &alice()).is_err());
         let bad_until =

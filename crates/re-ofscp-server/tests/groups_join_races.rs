@@ -10,12 +10,13 @@ mod common;
 use std::time::Duration;
 
 use axum::http::StatusCode;
-use common::gated::Gated;
+use common::gated::{Gated, Held};
 use common::groups::{Env, Party, call, create_group, env_with_remotes, id, join, local};
 use common::harness::SIGNED_AT;
-use common::invites::{create_invite, redeem, rows_of_group, token};
+use common::invites::{create_invite, redeem, rows_of_group, token, uses};
 use common::members::{group_with_policy, join_http, set_role, write_active_row, write_row};
 use re_ofscp_server::groups::AccessChange;
+use re_ofscp_server::groups::invites::Redeemed;
 use re_ofscp_server::groups::model::Handover;
 use re_ofscp_server::groups::ops::GroupError;
 use re_ofscp_server::timefmt;
@@ -250,6 +251,151 @@ async fn a_redemption_that_could_not_be_taken_back_keeps_its_slot() {
     assert_eq!(rows_of_group(&env, "GroupInviteUse", &g).await, 1);
     let (s, b) = redeem(&env, Some(&carol), &token(&inv)).await;
     assert_eq!(s, StatusCode::CONFLICT, "{b}");
+}
+
+/// The state a redemption of a `maxUses: 1` invite by bob is in once held
+/// at the last check of what admits it, past its activation.
+async fn held_at_the_final_check(
+    env: &Env,
+    olive: &Party,
+    bob: &Party,
+) -> (String, String, Gated, Held, Redeeming) {
+    let g = group(env, olive, "private", "invite").await;
+    let terms = json!({"role": "editor", "maxUses": 1});
+    let inv = create_invite(env, olive, &g, terms).await;
+    let mut gated = Gated::new(env, ACTIVATE).await;
+    let (groups, who, t) = (gated.groups.clone(), bob.id(), token(&inv));
+    let redeeming = tokio::spawn(async move { groups.redeem_invite(&who, &t).await });
+    let activation = gated.held().await;
+    gated.hold(Some(GROUP_READ));
+    drop(activation);
+    let read = gated.held().await;
+    (g, token(&inv), gated, read, redeeming)
+}
+
+type Redeeming = tokio::task::JoinHandle<Result<Redeemed, GroupError>>;
+
+/// Bob became the owner and handed the group on before his redemption was
+/// settled: its final check refuses, but he is a member by his use of the
+/// invite, which stays spent.
+#[tokio::test]
+async fn a_redeemer_who_owned_the_group_meanwhile_keeps_their_slot() {
+    let env = env_with_remotes(&[]).await;
+    let (olive, bob) = (local(&env, "olive").await, local(&env, "bob").await);
+    let carol = local(&env, "carol").await;
+    let (g, t, gated, read, redeeming) = held_at_the_final_check(&env, &olive, &bob).await;
+    let (s, b) = set_role(&env, &olive, &g, "bob", "owner").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (s, b) = set_role(&env, &bob, &g, "olive", "owner").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    patch(&env, &olive, &g, json!({"roles": []})).await;
+    gated.hold(None);
+    drop(read);
+    let err = done(redeeming).await.unwrap_err();
+    assert!(matches!(err, GroupError::Forbidden(_)), "{err:?}");
+    let store = &env.state.groups.store;
+    assert!(store.member(&g, &bob.id()).await.unwrap().is_some());
+    assert_eq!(rows_of_group(&env, "GroupInviteUse", &g).await, 1);
+    let (s, b) = redeem(&env, Some(&carol), &t).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{b}");
+}
+
+/// A kick that holds the row `leaving` for a moment does not turn the
+/// join's own refusal into a conflict; one that never lets go does, in
+/// bounded time.
+#[tokio::test]
+async fn a_join_taken_back_during_a_kick_waits_for_it() {
+    for finishes in [true, false] {
+        let env = env_with_remotes(&[]).await;
+        let (olive, bob) = (local(&env, "olive").await, local(&env, "bob").await);
+        let (g, _, gated, read, redeeming) = held_at_the_final_check(&env, &olive, &bob).await;
+        patch(&env, &olive, &g, json!({"roles": []})).await;
+        let mut kicking = Gated::new(&env, ".delete()").await;
+        let (groups, by, gid, who) = (kicking.groups.clone(), olive.id(), g.clone(), bob.id());
+        let kick = tokio::spawn(async move { groups.kick(&by, &gid, &who).await });
+        // The row is `leaving` now.
+        let delete = kicking.held().await;
+        gated.hold(None);
+        drop(read);
+        let held = if finishes {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            drop(delete);
+            done(kick).await.unwrap();
+            None
+        } else {
+            Some(delete)
+        };
+        let err = done(redeeming).await.unwrap_err();
+        let refused = matches!(err, GroupError::Forbidden(_));
+        let conflict = matches!(err, GroupError::Conflict(_));
+        assert_eq!((refused, conflict), (finishes, !finishes), "{err:?}");
+        drop(held);
+    }
+}
+
+/// The client goes away mid-redemption: a use that admits no one is given
+/// back all the same, and [`Groups::flush`] waits for that.
+#[tokio::test]
+async fn a_redemption_dropped_midway_gives_its_slot_back() {
+    let env = env_with_remotes(&[]).await;
+    let (olive, bob) = (local(&env, "olive").await, local(&env, "bob").await);
+    let g = group(&env, &olive, "private", "invite").await;
+    let terms = json!({"role": "editor", "maxUses": 1});
+    let inv = create_invite(&env, &olive, &g, terms).await;
+    let mut gated = Gated::new(&env, CREATE).await;
+    let (groups, who, t) = (gated.groups.clone(), bob.id(), token(&inv));
+    let redeeming = tokio::spawn(async move { groups.redeem_invite(&who, &t).await });
+    let create = gated.held().await;
+    redeeming.abort();
+    assert!(redeeming.await.unwrap_err().is_cancelled());
+    assert_eq!(gated.groups.unfinished(), 1);
+    patch(&env, &olive, &g, json!({"roles": []})).await;
+    gated.hold(None);
+    drop(create);
+    gated.groups.flush().await;
+    assert_eq!(rows_of_group(&env, "GroupInviteUse", &g).await, 0);
+}
+
+/// And one that does admit is counted.
+#[tokio::test]
+async fn a_redemption_dropped_midway_is_counted() {
+    let env = env_with_remotes(&[]).await;
+    let (olive, bob) = (local(&env, "olive").await, local(&env, "bob").await);
+    let g = group(&env, &olive, "private", "invite").await;
+    let inv = create_invite(&env, &olive, &g, json!({})).await;
+    let mut gated = Gated::new(&env, ACTIVATE).await;
+    let (groups, who, t) = (gated.groups.clone(), bob.id(), token(&inv));
+    let redeeming = tokio::spawn(async move { groups.redeem_invite(&who, &t).await });
+    let activation = gated.held().await;
+    redeeming.abort();
+    assert!(redeeming.await.unwrap_err().is_cancelled());
+    gated.hold(None);
+    drop(activation);
+    gated.groups.flush().await;
+    assert_eq!(uses(&env, &olive, &g, &id(&inv)).await, 1);
+}
+
+/// A shutdown waits for a join whose request is gone, so it is announced.
+#[tokio::test]
+async fn a_flush_waits_until_a_join_is_announced() {
+    let env = env_with_remotes(&[]).await;
+    let (olive, bob) = (local(&env, "olive").await, local(&env, "bob").await);
+    let g = group(&env, &olive, "group", "open").await;
+    let mut gated = Gated::new(&env, ACTIVATE).await;
+    let mut changes = gated.groups.subscribe_changes();
+    let (groups, who, gid) = (gated.groups.clone(), bob.id(), g.clone());
+    let joining = tokio::spawn(async move { groups.join(&who, &gid, b"").await });
+    let activation = gated.held().await;
+    joining.abort();
+    assert!(joining.await.unwrap_err().is_cancelled());
+    let groups = gated.groups.clone();
+    let mut flushing = tokio::spawn(async move { groups.flush().await });
+    let early = tokio::time::timeout(Duration::from_millis(100), &mut flushing).await;
+    assert!(early.is_err(), "flushed with a join unsettled");
+    gated.hold(None);
+    drop(activation);
+    done(flushing).await;
+    assert!(announced(&mut changes) > 0);
 }
 
 /// A join whose row was removed and replaced by another join's while it was

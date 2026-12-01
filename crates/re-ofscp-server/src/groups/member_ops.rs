@@ -20,6 +20,7 @@ use super::admission::Admission;
 use super::members::StoredMember;
 use super::model::StoredGroup;
 use super::ops::{ACTIVATE_WITHIN, GroupError, NO_GROUP, SLOW_WRITE, announce_unless, member_role};
+use super::removal::TakenBack;
 use super::{Groups, MAX_MEMBERS_PER_GROUP, MAX_MEMBERSHIPS_PER_ACTOR};
 use crate::db::DbError;
 use crate::db::doc::new_id;
@@ -105,8 +106,8 @@ impl PendingJoin {
 pub(super) enum Unjoined {
     /// The join left no membership.
     Out(GroupError),
-    /// It may have left one: a take-back failed, or the last step of a join
-    /// that held did.
+    /// It may have left one: a take-back failed or found the join's row
+    /// already gone, or the last step of a join that held failed.
     Unknown(GroupError),
 }
 
@@ -269,8 +270,8 @@ impl Groups {
     /// join ([`Self::settle_join`]), in a task of its own, spawned before
     /// this returns: a request dropped meanwhile (the client went away)
     /// cannot stop a membership that may be active from being announced,
-    /// counted and, if need be, taken back. The returned future answers
-    /// the task's result.
+    /// counted and, if need be, taken back. A shutdown waits for it
+    /// ([`Groups::flush`]). The returned future answers the task's result.
     pub(super) fn finish_join(
         &self,
         group_id: &str,
@@ -280,7 +281,7 @@ impl Groups {
     ) -> impl Future<Output = Result<bool, Unjoined>> + Send + 'static {
         let this = self.clone();
         let (group_id, actor) = (group_id.to_owned(), actor.clone());
-        let task = tokio::spawn(async move {
+        let task = self.tasks.spawn(async move {
             this.in_time(&group_id, &actor, &join)
                 .await
                 .map_err(Unjoined::Out)?;
@@ -340,10 +341,14 @@ impl Groups {
         if let Err(e) = confirmed {
             // A take-back that fails leaves the join's state unknown: its
             // error is the answer then.
-            self.take_back_join(group_id, actor, join_id)
+            let taken = self
+                .take_back_join(group_id, actor, join_id)
                 .await
                 .map_err(Unjoined::Unknown)?;
-            return Err(Unjoined::Out(e));
+            return Err(match taken {
+                TakenBack::Ended => Unjoined::Out(e),
+                TakenBack::Gone => Unjoined::Unknown(e),
+            });
         }
         // A member has nothing left to ask for. They are one even if this
         // fails.

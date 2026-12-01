@@ -28,6 +28,8 @@
 //! A row without a mark at step 1 cannot be the target of a transfer that
 //! still commits: any transfer that checked it had marked it first.
 
+use std::time::Duration;
+
 use re_ofscp_types::Actor;
 
 use super::Groups;
@@ -38,7 +40,22 @@ use super::ops::{GroupError, UPDATE_ATTEMPTS, lost_claim};
 const TRANSFERRED_FIRST: &str = "an ownership transfer to this member completed first";
 
 /// How many times taking a join back looks for its row.
-const TAKE_BACK_ATTEMPTS: usize = 3;
+const TAKE_BACK_ATTEMPTS: u32 = 6;
+/// The pause after the first look that found the row but could not take it
+/// (a concurrent removal holds it `leaving`); each later pause is longer by
+/// as much, 300 ms in all.
+const TAKE_BACK_BACKOFF: Duration = Duration::from_millis(20);
+
+/// What taking a join back found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TakenBack {
+    /// The join's row, which it ended: that join leaves no membership.
+    Ended,
+    /// No row of the join's. Something else ended it, and the actor may be
+    /// a member by what followed: an ownership transfer to them deletes
+    /// their row, and handing the group on writes them another.
+    Gone,
+}
 
 impl Groups {
     /// End a membership (the §5.7 seam), pending or active; a no-op if
@@ -69,15 +86,15 @@ impl Groups {
 
     /// End the membership join `join_id` wrote for `actor`, pending or
     /// active, as [`Self::remove_member`] does (announcing the change), but
-    /// never a row another join wrote. Once this answers `Ok`, that join
-    /// leaves no membership, even if its activation had an unknown outcome;
-    /// an error leaves that unknown.
+    /// never a row another join wrote. Only [`TakenBack::Ended`] says that
+    /// the join, even one whose activation had an unknown outcome, leaves
+    /// no membership; [`TakenBack::Gone`] and an error leave that unknown.
     pub(super) async fn take_back_join(
         &self,
         group_id: &str,
         actor: &Actor,
         join_id: &str,
-    ) -> Result<(), GroupError> {
+    ) -> Result<TakenBack, GroupError> {
         let taken = self.retire_join(group_id, actor, join_id).await;
         self.member_changed(group_id, actor);
         taken
@@ -85,33 +102,41 @@ impl Groups {
 
     /// Steps 1 to 3 for the row of join `join_id`. An activation whose
     /// reply was lost may land between the two guarded writes, so it looks
-    /// again until neither found the row and it is gone.
+    /// again until neither found the row and it is gone, pausing while
+    /// something else holds it.
     async fn retire_join(
         &self,
         group_id: &str,
         actor: &Actor,
         join_id: &str,
-    ) -> Result<(), GroupError> {
-        for _ in 0..TAKE_BACK_ATTEMPTS {
+    ) -> Result<TakenBack, GroupError> {
+        for attempt in 1..=TAKE_BACK_ATTEMPTS {
             let retired_at = self.now();
             if let Some(retired) = self
                 .store
                 .retire_join(group_id, actor, join_id, retired_at)
                 .await?
             {
-                return self
-                    .remove_retired(group_id, actor, &retired, retired_at)
-                    .await;
+                self.remove_retired(group_id, actor, &retired, retired_at)
+                    .await?;
+                return Ok(TakenBack::Ended);
             }
-            self.store
+            if self
+                .store
                 .delete_pending_join(group_id, actor, join_id)
-                .await?;
+                .await?
+            {
+                return Ok(TakenBack::Ended);
+            }
             if !self.store.join_remains(group_id, actor, join_id).await? {
                 // A transfer to them also ends with their row removed.
                 return match self.store.group(group_id).await? {
                     Some(g) if g.owner == *actor => Err(GroupError::Conflict(TRANSFERRED_FIRST)),
-                    _ => Ok(()),
+                    _ => Ok(TakenBack::Gone),
                 };
+            }
+            if attempt < TAKE_BACK_ATTEMPTS {
+                tokio::time::sleep(TAKE_BACK_BACKOFF * attempt).await;
             }
         }
         Err(GroupError::Conflict("the membership kept changing; retry"))

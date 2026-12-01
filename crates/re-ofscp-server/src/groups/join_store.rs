@@ -44,18 +44,23 @@ impl GroupStore {
     }
 
     /// Delete the membership join `join_id` wrote if it is still pending,
-    /// so never one that anyone was told of.
+    /// so never one that anyone was told of. Answers whether it did.
     pub(super) async fn delete_pending_join(
         &self,
         group_id: &str,
         actor: &Actor,
         join_id: &str,
-    ) -> Result<(), DbError> {
+    ) -> Result<bool, DbError> {
         let q = join_row(group_id, actor, join_id)
             .raw(" && .status == ")
             .str(status::PENDING)
             .raw(").delete()");
-        self.db.write_one_object(&q).await.map(|_| ())
+        Ok(!self
+            .db
+            .write_one_object(&q)
+            .await?
+            .into_objects()
+            .is_empty())
     }
 
     /// [`Self::retire_member`], only if join `join_id` wrote the row.

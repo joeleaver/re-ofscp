@@ -211,16 +211,48 @@ impl Groups {
             return self.redeemed(&invite, m.role, false).await;
         }
         self.still_grants(&invite, &group).await?;
+        let joined = self.use_invite(&invite, actor).await?;
+        // Re-read the group: an ownership change meanwhile.
+        let now = self.settled_group(&group.id).await?;
+        let member = self
+            .member_of(&now, actor)
+            .await?
+            .ok_or(GroupError::Conflict(
+                "the membership changed meanwhile; retry",
+            ))?;
+        self.redeemed(&invite, member.role, joined).await
+    }
+
+    /// [`Self::spend_use`] in a task of its own: a request dropped meanwhile
+    /// (the client went away) cannot leave a slot taken by a use that
+    /// admitted no one, nor a use uncounted. A shutdown waits for it
+    /// ([`Groups::flush`]).
+    async fn use_invite(&self, invite: &StoredInvite, actor: &Actor) -> Result<bool, GroupError> {
+        let (this, invite, actor) = (self.clone(), invite.clone(), actor.clone());
+        let task = self
+            .tasks
+            .spawn(async move { this.spend_use(&invite, &actor).await });
+        task.await.unwrap_or_else(|e| {
+            Err(GroupError::Db(DbError::Query(format!(
+                "redeeming an invite failed: {e}"
+            ))))
+        })
+    }
+
+    /// Take a use of `invite` (a slot, if it is limited) and join by it:
+    /// whether `actor` joined. The use is given back if it is known to have
+    /// admitted no one, and counted if it did.
+    async fn spend_use(&self, invite: &StoredInvite, actor: &Actor) -> Result<bool, GroupError> {
         let slot = match invite.max_uses {
             None => None,
             Some(_) => Some(
                 self.store
-                    .take_slot(&invite, actor, self.now())
+                    .take_slot(invite, actor, self.now())
                     .await?
                     .ok_or(GroupError::Conflict(EXHAUSTED))?,
             ),
         };
-        let joined = self.join_by_invite(&invite, actor).await;
+        let joined = self.join_by_invite(invite, actor).await;
         // Given back only when this use is known to have admitted no one:
         // a slot kept in doubt, as one whose giving back fails, only ever
         // admits fewer.
@@ -246,15 +278,7 @@ impl Groups {
                 }
             }
         }
-        // Re-read the group: an ownership change meanwhile.
-        let now = self.settled_group(&group.id).await?;
-        let member = self
-            .member_of(&now, actor)
-            .await?
-            .ok_or(GroupError::Conflict(
-                "the membership changed meanwhile; retry",
-            ))?;
-        self.redeemed(&invite, member.role, joined).await
+        Ok(joined)
     }
 
     /// Join `invite`'s group with its role, once its slot (if any) is
