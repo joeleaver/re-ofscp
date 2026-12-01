@@ -290,3 +290,23 @@ async fn a_removal_waits_for_another_that_may_put_the_member_back() {
     );
     assert_eq!(status_of(&env, &g, &bob).await, Some(false));
 }
+
+/// What a removal answers when there is no membership to end: it is done,
+/// also where an ended row is left, but the owner is not out.
+#[tokio::test]
+async fn a_removal_with_nothing_to_remove() {
+    let env = env_with_remotes(&[]).await;
+    let (olive, bob) = (local(&env, "olive").await, local(&env, "bob").await);
+    let g = group(&env, &olive, "group", "open").await;
+    let groups = &env.state.groups;
+    groups.remove_member(&g, &bob.id()).await.unwrap();
+    join(&env, &g, &bob, "member").await;
+    set_status(&env, &g, &bob, "ended").await;
+    groups.remove_member(&g, &bob.id()).await.unwrap();
+    assert_eq!(status_of(&env, &g, &bob).await, Some(false));
+    let removed = groups.remove_member(&g, &olive.id()).await;
+    assert!(
+        matches!(removed, Err(GroupError::Conflict(_))),
+        "{removed:?}"
+    );
+}

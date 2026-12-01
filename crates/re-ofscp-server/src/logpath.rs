@@ -132,6 +132,15 @@ mod tests {
             "/api/invites%2Fsecret%2Fredeem",
             "/invites/secret/redeem",
             "/api/invite/gi_secret",
+            // Not the group routes, however like them.
+            "/api/x/secret/invites",
+            "/api/x/secret/invites/inv_1",
+            "/x/groups/secret/invites",
+            "/x/groups/secret/invites/inv_1",
+            "/api/groups/invites/secret",
+            "/api/groups/grp_1/invites/inv_1/secret",
+            "/api/groups/grp_1/x/invites/secret",
+            "/groups/grp_1/invites/secret",
             "/api/invite/%67i_secret",
             "/api/groups/grp_1/gi_secret",
             // The token run into what precedes it, whatever that is.
