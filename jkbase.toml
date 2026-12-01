@@ -29,6 +29,9 @@ health_check = { path = "/api/health", interval = "10s", timeout = "5s" }
 engine = "rhypedb"
 schema = "schema.rhype"
 size = "4GiB"
+# The database runs beside the app, so a deploy or restart stops both together.
+# This is the default; pinned so that a changed default cannot move it.
+tier = "colocated"
 
 [sites.admin]
 source = "admin-web"
