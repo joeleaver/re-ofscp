@@ -276,7 +276,8 @@ impl Groups {
             }
             return Err(e);
         }
-        // From here on no transfer can end with this row deleted.
+        // From here on only what transfers keep consistent (module docs) is
+        // relied on.
         if !self
             .store
             .still_retired(group_id, actor, retired_at, mark)

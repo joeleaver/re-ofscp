@@ -195,7 +195,7 @@ while it was being taken back), or the outcome of its last
 step is unknown (`Unjoined::Unknown`). One whose row was taken back is
 counted as having left none. Like any removal's success, that assumes that
 ownership transfers keep marks and rows consistent, which they do not yet
-enforce (0020, *What removal assumes of transfers*).
+fully enforce (0020, *What removal assumes of transfers*).
 
 All of this, from taking the slot to counting the use, runs in a task that
 outlives a dropped request and that a graceful shutdown waits for (0020).

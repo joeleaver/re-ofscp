@@ -250,7 +250,8 @@ transfer id (`xfr_…`; `groups/transfer.rs`):
 4. **Check B's row** is still active. This comes after the read in
    step 2, which is what lets a removal fence the transfer (below).
 5. **Commit**: one compare-and-set of the group under the next revision's
-   claim, guarded on the revision and the owner as read in step 2. It sets `owner = B`, B's nickname and `joinedAt` as the
+   claim, guarded on the revision and the owner as read in step 2. It sets
+   `owner = B`, B's nickname and `joinedAt` as the
    owner's, and `transfer_from = A`, `transfer_id`. Both A and B are
    announced (`AccessChange::Member`) even if the write errored.
 6. **Finish**: if B's row (found by key *and* transfer id) holds a
@@ -270,7 +271,8 @@ Recovery and races:
   (That covers finishing only; see *What removal assumes of transfers*.)
 - **Nicknames.** Every rename of the owner bumps the revision under its
   claim, so the commit's guard is the revision alone. A
-  nickname A sets after step 2 fails the commit, and the retry (on the new revision) carries it to A's row. A rename that finds the
+  nickname A sets after step 2 fails the commit, and the retry (on the new
+  revision) carries it to A's row. A rename that finds the
   transfer holding the next revision's claim waits for it; if the transfer
   then commits, the rename lands on A's new row. An earlier design guarded
   the commit on the nickname instead, without bumping the revision. A
@@ -282,7 +284,8 @@ Recovery and races:
     no backfill. A guard on the revision covers them like any other
     group, so they no longer need a path of their own.
   - A nickname B sets on their old row after step 4 is carried over as
-    step 6 describes. B's own write, seeing that B now owns the group, finishes the transfer first and then
+    step 6 describes. B's own write, seeing that B now owns the group, finishes
+    the transfer first and then
     writes the group, so no finisher still running overwrites it.
 - **A claim whose write wrote nothing is released** (claims.rs,
   `GroupStore::release`), for every claimed edit: group and channel
@@ -325,7 +328,8 @@ Recovery and races:
   that fails. If the transfer committed first and B owns the group, the
   row is made active again for the finisher, and the removal answers
   `409`. A row without a mark can be the one step 3 wrote
-  for an owner B, so the owner is read (*Ending a membership*). The sweeper deletes `leaving` rows a crashed remover left (older than
+  for an owner B, so the owner is read (*Ending a membership*). The sweeper
+  deletes `leaving` rows a crashed remover left (older than
   `PENDING_TTL`). Until then such a row blocks a rejoin with `409`.
 - **What removal assumes of transfers.** By itself a removal ends only the
   row it retired, and one that fenced stops every transfer that had passed
