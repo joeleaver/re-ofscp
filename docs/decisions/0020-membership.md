@@ -318,14 +318,17 @@ Recovery and races:
   sweeper already deleted, so never deletes a row a rejoin wrote since.
   If the fence fails, the row is put back (guarded the same way). A
   failure to put it back is logged, and the fence's error is the answer;
-  the sweeper deletes the `leaving` row. With no active row to retire,
-  only a pending one (a join still being recorded) is deleted.
+  the sweeper deletes the `leaving` row. With no active row to retire, a
+  pending one (a join still being recorded) is retired the same way, but
+  deleted rather than put back if that fails.
   If the transfer committed first, B owns the group: the row is made
   active again for the finisher, and the removal answers `409`. A row
   without a mark can't be the target of a transfer that still commits,
-  because any transfer that passed step 4 marked it first. The sweeper
-  deletes `leaving` rows a crashed remover left (older than
-  `PENDING_TTL`). Until then such a row blocks a rejoin with `409`.
+  because any transfer that passed step 4 marked it first, but it can be
+  the one step 3 wrote for an owner B, so the owner is read (*Ending a
+  membership*). The sweeper deletes `leaving` rows a crashed remover left
+  (older than `PENDING_TTL`). Until then such a row blocks a rejoin with
+  `409`.
 - A stray owner row left by an attempt that lost or crashed is ignored
   while its actor owns the group, and the next transfer from them resets
   it.
@@ -400,9 +403,17 @@ them deletes it, and handing the group on writes them another. So:
 
 - A row is taken by an update that says whether it found it, whether active
   or pending.
-- A row a transfer had marked is fenced, then confirmed still there by
-  another such update. If it is not, a kick or leave answers `409`, and a
-  join does not know that it left no membership.
+- A row a transfer had marked is fenced. For any other, the owner is read:
+  an owner handing the group on has a row before the commit, and taking it
+  ends nothing (`409`; a row that was active is put back). Either is then
+  confirmed still there by another such update. If it is not, a kick or
+  leave answers `409`, and a join does not know that it left no membership.
+- No row is an answer only between two reads of the group at one revision
+  with another owner. A change of owner always moves the revision, so the
+  actor did not own the group when their row was looked for either, and
+  was not a member at that instant. If the revision moved, it looks again,
+  as for a held row. What happens after that instant is not covered: a
+  kick or leave may be answered just after a join by the same actor.
 - A row a concurrent removal holds is waited for (300 ms in all, then
   `409`), because that removal may put it back.
 - A join taken back that finds its row gone does not know either, so a

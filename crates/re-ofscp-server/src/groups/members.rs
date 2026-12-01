@@ -278,15 +278,16 @@ impl GroupStore {
     }
 
     /// Make the membership [`Self::retire_row`] began removing at
-    /// `retired_at` active again (a no-op if it is gone, or is another
-    /// removal's).
+    /// `retired_at`, marked `transfer_id` or not at all, active again (a
+    /// no-op if it is gone, or is another removal's).
     pub(super) async fn restore_member(
         &self,
         group_id: &str,
         actor: &Actor,
         retired_at: i64,
+        transfer_id: Option<&str>,
     ) -> Result<(), DbError> {
-        let q = Self::retired_row(group_id, actor, retired_at)
+        let q = Self::retired_row(group_id, actor, retired_at, transfer_id)
             .raw(").update({ status: ")
             .str(status::ACTIVE)
             .raw(" })");
@@ -294,7 +295,7 @@ impl GroupStore {
     }
 
     /// Finish removing the membership [`Self::retire_row`] began
-    /// removing at `retired_at`. Never deletes a row written since: a
+    /// removing at `retired_at`, marked `transfer_id` or not at all. Never deletes a row written since: a
     /// removal stalled past `PENDING_TTL` has had its row swept, and the
     /// actor may have joined again.
     pub(super) async fn delete_retired_member(
@@ -302,24 +303,23 @@ impl GroupStore {
         group_id: &str,
         actor: &Actor,
         retired_at: i64,
+        transfer_id: Option<&str>,
     ) -> Result<(), DbError> {
-        let q = Self::retired_row(group_id, actor, retired_at).raw(").delete()");
+        let q = Self::retired_row(group_id, actor, retired_at, transfer_id).raw(").delete()");
         self.db.write_one_object(&q).await.map(|_| ())
     }
 
-    /// Whether the row transfer `transfer_id` had marked is still the one
-    /// [`Self::retire_row`] left at `retired_at`: an update, so that the
+    /// Whether the row is still the one [`Self::retire_row`] left at
+    /// `retired_at`, marked `transfer_id` or not at all: an update, so that the
     /// answer holds at an instant of its own, and changing nothing.
     pub(super) async fn still_retired(
         &self,
         group_id: &str,
         actor: &Actor,
         retired_at: i64,
-        transfer_id: &str,
+        transfer_id: Option<&str>,
     ) -> Result<bool, DbError> {
-        let q = Self::retired_row(group_id, actor, retired_at)
-            .raw(" && .transfer_id == ")
-            .str(transfer_id)
+        let q = Self::retired_row(group_id, actor, retired_at, transfer_id)
             .raw(").update({ status: ")
             .str(status::LEAVING)
             .raw(" })");
@@ -332,14 +332,27 @@ impl GroupStore {
     }
 
     /// The open filter (no closing parenthesis) for `actor`'s row of
-    /// `group_id` as [`Self::retire_row`] left it at `retired_at`.
-    fn retired_row(group_id: &str, actor: &Actor, retired_at: i64) -> Ql {
-        Ql::new("Membership.filter(.key == ")
+    /// `group_id` as [`Self::retire_row`] left it at `retired_at`, given a
+    /// `transfer_id` only if it carries that mark. A marked row can go while
+    /// `leaving` (its transfer's finisher deletes it), and the mark tells it
+    /// from one written and retired anew in the same second. An unmarked one
+    /// stays, until the sweeper deletes it, so its stamp is enough.
+    fn retired_row(
+        group_id: &str,
+        actor: &Actor,
+        retired_at: i64,
+        transfer_id: Option<&str>,
+    ) -> Ql {
+        let q = Ql::new("Membership.filter(.key == ")
             .str(&member_key(group_id, actor))
             .raw(" && .status == ")
             .str(status::LEAVING)
             .raw(" && .updated_at == ")
-            .unix_seconds(retired_at)
+            .unix_seconds(retired_at);
+        match transfer_id {
+            Some(id) => q.raw(" && .transfer_id == ").str(id),
+            None => q,
+        }
     }
 
     /// Mark `actor`'s active membership of `group_id` as the target of

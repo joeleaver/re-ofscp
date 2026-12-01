@@ -33,7 +33,17 @@
 //! way, but touches only the row it wrote ([`Groups::take_back_join`]).
 //!
 //! A row without a mark at step 1 cannot be the target of a transfer that
-//! still commits: any transfer that checked it had marked it first.
+//! still commits: any transfer that checked it had marked it first. But it
+//! can be the one an owner handing the group on is given before that
+//! commits, which is no membership to end. So instead of the fence the
+//! owner is read, `409` if it is B; then too the row is confirmed.
+//!
+//! No row ends nothing by itself: B may own the group, or have owned it
+//! when the row was looked for and been given another since. Every change
+//! of owner moves the group's revision, so the group is read before the
+//! look and after it. At one revision with another owner both times, B
+//! owned nothing at the look and had no row: not a member at that instant.
+//! Otherwise it looks again.
 
 use std::time::Duration;
 
@@ -51,9 +61,9 @@ const REPLACED: &str = "the membership was replaced meanwhile; retry";
 
 /// How many times ending a membership looks for its row.
 const RETIRE_ATTEMPTS: u32 = 6;
-/// The pause after the first look that found the row but could not take it
-/// (a concurrent removal holds it `leaving`); each later pause is longer by
-/// as much, 300 ms in all.
+/// The pause after the first look that settled nothing (a concurrent
+/// removal holds the row `leaving`, or there was none but the group changed
+/// meanwhile); each later pause is longer by as much, 300 ms in all.
 const RETIRE_BACKOFF: Duration = Duration::from_millis(20);
 
 /// What ending a membership found.
@@ -61,9 +71,10 @@ const RETIRE_BACKOFF: Duration = Duration::from_millis(20);
 pub(super) enum TakenBack {
     /// The row, which it ended: that row leaves no membership.
     Ended,
-    /// No such row. Something else ended it, and the actor may be a member
-    /// by what followed: an ownership transfer to them deletes their row,
-    /// and handing the group on writes them another.
+    /// No such row, and the actor did not own the group when it was looked
+    /// for. Looked for whatever join wrote it, that proves they were not a
+    /// member. Looked for as one join's, it does not: something else ended
+    /// that row, and they may be a member by another that followed.
     Absent,
     /// The row, but it was gone by the time no transfer could take it:
     /// what followed may be as for [`Self::Absent`].
@@ -114,8 +125,8 @@ impl Groups {
 
     /// Steps 1 to 3 for `actor`'s row, given a `join` only the one it wrote.
     /// An activation may land between the two guarded writes, so it looks
-    /// again until neither found the row and it is gone, pausing while
-    /// something else holds it.
+    /// again until neither found the row and it is gone (the module docs
+    /// say how that is known), pausing in between.
     async fn retire(
         &self,
         group_id: &str,
@@ -124,34 +135,32 @@ impl Groups {
     ) -> Result<TakenBack, GroupError> {
         for attempt in 1..=RETIRE_ATTEMPTS {
             let retired_at = self.now();
-            if let Some(retired) = self
-                .store
-                .retire_row(status::ACTIVE, group_id, actor, join, retired_at)
-                .await?
-            {
-                return self
-                    .remove_retired(group_id, actor, &retired, retired_at)
-                    .await;
+            for from in [status::ACTIVE, status::PENDING] {
+                if let Some(retired) = self
+                    .store
+                    .retire_row(from, group_id, actor, join, retired_at)
+                    .await?
+                {
+                    return self
+                        .remove_retired(group_id, actor, from, &retired, retired_at)
+                        .await;
+                }
             }
-            // Still pending, it was never a membership nor a transfer's
-            // target.
-            if self
-                .store
-                .retire_row(status::PENDING, group_id, actor, join, retired_at)
-                .await?
-                .is_some()
-            {
-                self.store
-                    .delete_retired_member(group_id, actor, retired_at)
-                    .await?;
-                return Ok(TakenBack::Ended);
-            }
+            let before = self.store.group(group_id).await?;
             if !self.store.row_remains(group_id, actor, join).await? {
-                // A transfer to them also ends with their row removed.
-                return match self.store.group(group_id).await? {
-                    Some(g) if g.owner == *actor => Err(GroupError::Conflict(TRANSFERRED_FIRST)),
-                    _ => Ok(TakenBack::Absent),
-                };
+                match (before, self.store.group(group_id).await?) {
+                    // Gone, and every membership with it.
+                    (_, None) => return Ok(TakenBack::Absent),
+                    // A transfer to them also ends with their row removed.
+                    (_, Some(g)) if g.owner == *actor => {
+                        return Err(GroupError::Conflict(TRANSFERRED_FIRST));
+                    }
+                    (Some(b), Some(g)) if b.revision == g.revision => {
+                        return Ok(TakenBack::Absent);
+                    }
+                    // It changed hands, for all this knows, around the look.
+                    _ => {}
+                }
             }
             if attempt < RETIRE_ATTEMPTS {
                 tokio::time::sleep(RETIRE_BACKOFF * attempt).await;
@@ -160,38 +169,63 @@ impl Groups {
         Err(GroupError::Conflict("the membership kept changing; retry"))
     }
 
-    /// Steps 2 and 3, for a row `retired` at `retired_at`.
+    /// Steps 2 and 3, for a row `retired` at `retired_at`, until then in
+    /// status `from`.
     async fn remove_retired(
         &self,
         group_id: &str,
         actor: &Actor,
+        from: &'static str,
         retired: &StoredMember,
         retired_at: i64,
     ) -> Result<TakenBack, GroupError> {
-        if let Some(transfer_id) = &retired.transfer_id {
-            if let Err(e) = self.fence_transfer(group_id, actor).await {
-                // The fence's error is the answer. A row left `leaving` is
-                // no membership, and the sweeper deletes it after
-                // `PENDING_TTL`.
-                if let Err(restore) = self.store.restore_member(group_id, actor, retired_at).await {
-                    tracing::warn!(group = %group_id, member = %actor, error = %restore,
-                        "putting back a membership after a failed removal failed");
+        let mark = retired.transfer_id.as_deref();
+        let other_owner = match mark {
+            Some(_) => self.fence_transfer(group_id, actor).await,
+            None => self.owned_by_another(group_id, actor).await,
+        };
+        if let Err(e) = other_owner {
+            // That error is the answer. A row left `leaving` is no
+            // membership, and the sweeper deletes it after `PENDING_TTL`.
+            let undone = match from {
+                status::ACTIVE => {
+                    self.store
+                        .restore_member(group_id, actor, retired_at, mark)
+                        .await
                 }
-                return Err(e);
+                // Never a membership, and not to become one this way.
+                _ => {
+                    self.store
+                        .delete_retired_member(group_id, actor, retired_at, mark)
+                        .await
+                }
+            };
+            if let Err(undo) = undone {
+                tracing::warn!(group = %group_id, member = %actor, error = %undo,
+                    "undoing a failed removal of a membership failed");
             }
-            // Fenced, so from here on no transfer's finisher deletes it.
-            if !self
-                .store
-                .still_retired(group_id, actor, retired_at, transfer_id)
-                .await?
-            {
-                return Ok(TakenBack::Lost);
-            }
+            return Err(e);
+        }
+        // From here on no transfer can end with it deleted.
+        if !self
+            .store
+            .still_retired(group_id, actor, retired_at, mark)
+            .await?
+        {
+            return Ok(TakenBack::Lost);
         }
         self.store
-            .delete_retired_member(group_id, actor, retired_at)
+            .delete_retired_member(group_id, actor, retired_at, mark)
             .await?;
         Ok(TakenBack::Ended)
+    }
+
+    /// `409` if `actor` owns `group_id`.
+    async fn owned_by_another(&self, group_id: &str, actor: &Actor) -> Result<(), GroupError> {
+        match self.store.group(group_id).await? {
+            Some(g) if g.owner == *actor => Err(GroupError::Conflict(TRANSFERRED_FIRST)),
+            _ => Ok(()),
+        }
     }
 
     /// Step 2: make sure no transfer of `group_id` to `actor` prepared

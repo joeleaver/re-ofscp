@@ -20,6 +20,26 @@ const ID_PREFIXES: [&str; 5] = ["grp", "chn", "msg", "inv", "jrq"];
 /// How long such an id is: its prefix and 22 characters of base64url
 /// (`db::doc`). A token's own part is 43 (`groups::invite_model`).
 const ID_LEN: usize = 26;
+/// The routes [`template`] knows, as the router spells them.
+const TEMPLATES: [&str; 17] = [
+    "/.well-known/ofscp/users/{handle}/keys",
+    "/api/users/{user_ref}/groups",
+    "/api/users/{user_ref}/presence",
+    "/api/users/{user_ref}/profile",
+    "/api/groups/{group_id}/members/{user_ref}",
+    "/api/groups/{group_id}/members/{user_ref}/display-name",
+    "/api/groups/{group_id}/channels/{channel_id}/messages/{message_id}/reactions/{key}",
+    "/api/me/follows/{channel_ref}",
+    "/api/me/groups/{group_ref}",
+    "/api/auth/device-keys/{key_id}",
+    "/api/admin/accounts/{handle}",
+    "/api/admin/accounts/{handle}/disable",
+    "/api/admin/admins/{username}",
+    "/api/admin/admins/{username}/totp/reset",
+    "/api/admin/federation/rules/{id}",
+    "/api/admin/invites/{id}",
+    "/problems/{code}",
+];
 /// How many layers of percent-encoding are looked through. A path with
 /// more is treated as if it held a token.
 const DECODINGS: usize = 3;
@@ -27,7 +47,9 @@ const DECODINGS: usize = 3;
 /// `path` with any secret segment replaced by a placeholder. A path that
 /// only resembles an invite route (a doubled slash, an encoded one, another
 /// spelling) reaches no invite, but its sender may have meant a live token
-/// by it, so none of it is kept.
+/// by it, so none of it is kept. A path of another of our routes that may
+/// hold a token (a handle such as `magi_bot` looks as if it did) is logged
+/// as that route's template, which keeps nothing the sender chose.
 pub fn loggable(path: &str) -> Cow<'_, str> {
     if let Some(rest) = path.strip_prefix(INVITE_TOKEN_ROUTES) {
         let (token, tail) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
@@ -37,20 +59,43 @@ pub fn loggable(path: &str) -> Cow<'_, str> {
         }
         return Cow::Borrowed(MALFORMED);
     }
+    if may_hold_token_encoded(path) {
+        return Cow::Borrowed(template(path).unwrap_or(MALFORMED));
+    }
+    Cow::Borrowed(path)
+}
+
+/// [`may_hold_token`], looked for through every layer of percent-encoding.
+fn may_hold_token_encoded(path: &str) -> bool {
     let mut decoded = path.to_owned();
     for _ in 0..DECODINGS {
         if may_hold_token(&decoded) {
-            return Cow::Borrowed(MALFORMED);
+            return true;
         }
         let next = percent_decode_str(&decoded)
             .decode_utf8_lossy()
             .into_owned();
         if next == decoded {
-            return Cow::Borrowed(path);
+            return false;
         }
         decoded = next;
     }
-    Cow::Borrowed(MALFORMED)
+    true
+}
+
+/// The route, of those whose parameters are named by people or hold random
+/// characters, that `path` is exactly one of.
+fn template(path: &str) -> Option<&'static str> {
+    TEMPLATES.into_iter().find(|route| {
+        let (mut route, mut path) = (route.split('/'), path.split('/'));
+        loop {
+            match (route.next(), path.next()) {
+                (None, None) => return true,
+                (Some(r), Some(p)) if r == p || (r.starts_with('{') && !p.is_empty()) => {}
+                _ => return false,
+            }
+        }
+    })
 }
 
 /// Whether `path` may hold a group invite's token: it names one's prefix
@@ -114,6 +159,76 @@ mod tests {
         ] {
             assert_eq!(loggable(path), path);
         }
+    }
+
+    /// A route whose parameters may hold anything is named, and nothing of
+    /// what they hold is kept, be it a name or a token.
+    #[test]
+    fn other_routes_are_kept_without_what_they_name() {
+        let token = format!("gi_{}", "aB3-_".repeat(9));
+        for route in TEMPLATES {
+            for value in [
+                "magi_bot",
+                "inviter",
+                "gi_joe",
+                "magi_bot%40b.example",
+                "inviter@b.example",
+                &token,
+                &format!("bob{token}"),
+                &token.to_uppercase(),
+                &token.replace('g', "%67"),
+                &token.replace('g', "%2567"),
+                &token.replace('g', "%25252567"),
+                &format!("x%2F{token}"),
+                &format!("%2F{token}%2Fredeem"),
+            ] {
+                let path: Vec<&str> = route
+                    .split('/')
+                    .map(|s| if s.starts_with('{') { value } else { s })
+                    .collect();
+                let path = path.join("/");
+                // Named by id, so kept as it is (an admin's invite id may
+                // hold any word but not a token).
+                if path.starts_with("/api/admin/invites/invite") {
+                    assert_eq!(loggable(&path), path);
+                    continue;
+                }
+                assert_eq!(loggable(&path), route, "{path}");
+            }
+        }
+        // What names nothing like a token is kept whole.
+        for path in [
+            "/api/users/alice/profile",
+            "/api/admin/accounts/bob/disable",
+        ] {
+            assert_eq!(loggable(path), path);
+        }
+        // Not exactly the route: nothing is kept.
+        for tail in [
+            "api/users/{}",
+            "api/users//{}/profile",
+            "api/users//profile/{}",
+            "api/users/{}/",
+            "api/users/{}/profile/",
+            "api/users/{}/Profile",
+            "api/Users/{}/profile",
+            "api/%75sers/{}/profile",
+            "api/users%2F{}/profile",
+            "/api/users/{}/profile",
+            "x/api/users/{}/profile",
+            "api/users/x/{}/profile",
+            "api/users/{}/x/profile",
+            "api/users/bob/{}",
+            "api/groups/{}/leave",
+            ".well-known/ofscp/users/{}",
+        ] {
+            for name in ["magi_bot", "inviter", &token] {
+                let path = format!("/{}", tail.replace("{}", name));
+                assert_eq!(loggable(&path), MALFORMED, "{path}");
+            }
+        }
+        assert_eq!(loggable("/api/users//inviter"), MALFORMED);
+        assert_eq!(loggable("/api/groups//members/gi_x"), MALFORMED);
     }
 
     #[test]

@@ -73,7 +73,10 @@ secret, so the provider:
   signed-request rejection log pass paths through `logpath::loggable`,
   which turns the token in `/api/invites/{token}/…` into a placeholder,
   and the whole of a path that only resembles that route (a doubled slash,
-  another spelling or encoding), whose sender may have meant a live token;
+  another spelling or encoding), whose sender may have meant a live token.
+  A path that is exactly another of our routes, but names something that
+  looks like a token (the handle `magi_bot`, say), is logged as the route's
+  template (`/api/users/{user_ref}/profile`), and so without the name;
 - returns it exactly once, in the create's response.
 
 A token of the wrong shape (another prefix, or longer than 128 characters)

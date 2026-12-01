@@ -12,7 +12,7 @@ use common::groups::{Env, Party, env_with_remotes, join, local};
 use common::harness::SIGNED_AT;
 use common::invites::{redeem, rows_of_group};
 use common::joins::{GROUP_READ, done, group, held_at_the_final_check, patch};
-use common::members::{activate_row, set_role, write_row};
+use common::members::{activate_row, delete_row, set_role, write_active_row, write_row};
 use re_ofscp_server::db::Ql;
 use re_ofscp_server::groups::ops::GroupError;
 
@@ -309,4 +309,185 @@ async fn a_removal_with_nothing_to_remove() {
         matches!(removed, Err(GroupError::Conflict(_))),
         "{removed:?}"
     );
+    // Nor anyone in a group that is gone.
+    groups.remove_member("grp_none", &bob.id()).await.unwrap();
+}
+
+/// The retiring of an active row, and the look for any row.
+const RETIRE: &str = "status: \"leaving\"";
+const LOOK: &str = ".status != \"ended\"";
+
+/// Hand `g` from `from` to `to`, finished.
+async fn hand_over(env: &Env, from: &Party, to: &Party, g: &str) {
+    let (s, b) = set_role(env, from, g, &to.id().to_string(), "owner").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+}
+
+/// Bob's removal, held before its first statement, in a group olive has
+/// handed him meanwhile: he has no row.
+async fn removal_of_a_new_owner(
+    env: &Env,
+    olive: &Party,
+    bob: &Party,
+) -> (String, Gated, Held, Kick) {
+    let g = group(env, olive, "private", "invite").await;
+    join(env, &g, bob, "member").await;
+    let mut gated = Gated::new(env, RETIRE).await;
+    let (groups, by, gid, who) = (gated.groups.clone(), olive.id(), g.clone(), bob.id());
+    let kick = tokio::spawn(async move { groups.kick(&by, &gid, &who).await });
+    let retire = gated.held().await;
+    hand_over(env, olive, bob, &g).await;
+    assert_eq!(status_of(env, &g, bob).await, None);
+    (g, gated, retire, kick)
+}
+
+/// Bob, without a row as he owned the group, hands it back between the look
+/// for his row and the read of the owner: he is a member by the row that
+/// wrote, and the kick ends that one.
+#[tokio::test]
+async fn a_kick_overtaken_by_a_hand_back_after_the_look_finds_the_new_row() {
+    let env = env_with_remotes(&[]).await;
+    let (olive, bob) = (local(&env, "olive").await, local(&env, "bob").await);
+    let (g, mut gated, retire, kick) = removal_of_a_new_owner(&env, &olive, &bob).await;
+    gated.hold(Some(LOOK));
+    drop(retire);
+    let look = gated.held().await;
+    gated.hold(Some(GROUP_READ));
+    drop(look);
+    let read = gated.held().await;
+    hand_over(&env, &bob, &olive, &g).await;
+    assert_eq!(status_of(&env, &g, &bob).await, Some(true));
+    gated.hold(None);
+    drop(read);
+    done(kick).await.unwrap();
+    assert_eq!(status_of(&env, &g, &bob).await, None);
+}
+
+/// And when olive owns the group at both reads and bob has no row between
+/// them, since it went to him and back in the meantime.
+#[tokio::test]
+async fn a_kick_is_not_fooled_by_the_same_owner_before_and_after_the_look() {
+    let env = env_with_remotes(&[]).await;
+    let (olive, bob) = (local(&env, "olive").await, local(&env, "bob").await);
+    let (g, mut gated, retire, kick) = removal_of_a_new_owner(&env, &olive, &bob).await;
+    gated.hold(Some(GROUP_READ));
+    drop(retire);
+    let before = gated.held().await;
+    hand_over(&env, &bob, &olive, &g).await;
+    gated.hold(Some(LOOK));
+    drop(before);
+    let look = gated.held().await;
+    hand_over(&env, &olive, &bob, &g).await;
+    gated.hold(Some(GROUP_READ));
+    drop(look);
+    let after = gated.held().await;
+    hand_over(&env, &bob, &olive, &g).await;
+    gated.hold(None);
+    drop(after);
+    done(kick).await.unwrap();
+    assert_eq!(status_of(&env, &g, &bob).await, None);
+}
+
+/// A group that changes hands around every look is a conflict in the end.
+#[tokio::test]
+async fn a_kick_overtaken_every_time_is_a_conflict() {
+    let env = env_with_remotes(&[]).await;
+    let (olive, bob) = (local(&env, "olive").await, local(&env, "bob").await);
+    let (g, mut gated, mut retire, kick) = removal_of_a_new_owner(&env, &olive, &bob).await;
+    for attempt in 1.. {
+        gated.hold(Some(LOOK));
+        drop(retire);
+        let look = gated.held().await;
+        gated.hold(Some(GROUP_READ));
+        drop(look);
+        let read = gated.held().await;
+        hand_over(&env, &bob, &olive, &g).await;
+        gated.hold(Some(RETIRE));
+        drop(read);
+        if attempt == 6 {
+            break;
+        }
+        retire = gated.held().await;
+        hand_over(&env, &olive, &bob, &g).await;
+    }
+    let err = done(kick).await.unwrap_err();
+    assert!(matches!(err, GroupError::Conflict(_)), "{err:?}");
+    assert_eq!(status_of(&env, &g, &bob).await, Some(true));
+}
+
+/// An owner handing the group on has a row before that commits. A kick that
+/// takes it ends nothing: it puts the row back, and says so.
+#[tokio::test]
+async fn a_kick_that_finds_the_row_of_an_owner_handing_on_is_a_conflict() {
+    let env = env_with_remotes(&[]).await;
+    let (olive, bob) = (local(&env, "olive").await, local(&env, "bob").await);
+    let (g, kicking, retire, kick) = removal_of_a_new_owner(&env, &olive, &bob).await;
+    let (gated, commit, transfer) = transfer_at_its_commit(&env, &bob, &olive, &g).await;
+    assert_eq!(status_of(&env, &g, &bob).await, Some(true));
+    kicking.hold(None);
+    drop(retire);
+    let err = done(kick).await.unwrap_err();
+    assert!(matches!(err, GroupError::Conflict(_)), "{err:?}");
+    gated.hold(None);
+    drop(commit);
+    done(transfer).await.unwrap();
+    assert_eq!(status_of(&env, &g, &bob).await, Some(true));
+}
+
+/// The same while that row is still pending. It is not made a membership.
+#[tokio::test]
+async fn a_kick_that_finds_the_pending_row_of_an_owner_is_a_conflict() {
+    let env = env_with_remotes(&[]).await;
+    let (olive, bob) = (local(&env, "olive").await, local(&env, "bob").await);
+    let (g, gated, retire, kick) = removal_of_a_new_owner(&env, &olive, &bob).await;
+    let now = SIGNED_AT.unix_timestamp();
+    assert!(write_row(&env, &g, &bob.id(), "admin", now).await);
+    gated.hold(None);
+    drop(retire);
+    let err = done(kick).await.unwrap_err();
+    assert!(matches!(err, GroupError::Conflict(_)), "{err:?}");
+    assert_eq!(status_of(&env, &g, &bob).await, None);
+}
+
+/// A row retired without a mark and gone (swept) before its owner's read,
+/// with another written since: what the kick ended is not known.
+#[tokio::test]
+async fn a_kick_whose_unmarked_row_was_replaced_is_a_conflict() {
+    let env = env_with_remotes(&[]).await;
+    let (olive, bob) = (local(&env, "olive").await, local(&env, "bob").await);
+    let g = group(&env, &olive, "private", "invite").await;
+    join(&env, &g, &bob, "member").await;
+    let mut gated = Gated::new(&env, GROUP_READ).await;
+    let (groups, gid, who) = (gated.groups.clone(), g.clone(), bob.id());
+    let kick = tokio::spawn(async move { groups.remove_member(&gid, &who).await });
+    let read = held_at_the_fence(&env, &g, &bob, &mut gated).await;
+    delete_row(&env, &g, &bob.id()).await;
+    let now = SIGNED_AT.unix_timestamp();
+    write_active_row(&env, &g, &bob.id(), "member", now).await;
+    gated.hold(None);
+    drop(read);
+    let err = done(kick).await.unwrap_err();
+    assert!(matches!(err, GroupError::Conflict(_)), "{err:?}");
+    assert_eq!(status_of(&env, &g, &bob).await, Some(true));
+}
+
+/// A kick that cannot fence puts back only the row it took, told by its
+/// mark from one another removal took in the same second.
+#[tokio::test]
+async fn a_failed_kick_never_puts_back_another_removals_row() {
+    let env = env_with_remotes(&[]).await;
+    let (olive, bob) = (local(&env, "olive").await, local(&env, "bob").await);
+    let (g, gated, fence, kick, (tr, commit, transfer)) =
+        kick_at_the_fence(&env, &olive, &bob).await;
+    tr.hold(None);
+    drop(commit);
+    done(transfer).await.unwrap();
+    let now = SIGNED_AT.unix_timestamp();
+    write_active_row(&env, &g, &bob.id(), "admin", now).await;
+    set_status(&env, &g, &bob, "leaving").await;
+    gated.hold(None);
+    drop(fence);
+    let err = done(kick).await.unwrap_err();
+    assert!(matches!(err, GroupError::Conflict(_)), "{err:?}");
+    assert_eq!(status_of(&env, &g, &bob).await, Some(false));
 }
