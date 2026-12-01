@@ -221,6 +221,28 @@ async fn nicknames_are_trimmed_bounded_and_need_permission_for_others() {
     assert_eq!(owner["displayNameOverride"], "Boss");
 }
 
+/// The role must exist even when the member already holds it (§5.7 *Order
+/// of checks*): a dropped role is not granted again by asking for it.
+#[tokio::test]
+async fn a_member_holding_a_dropped_role_is_not_given_it_again() {
+    let env = env_with_remotes(&[]).await;
+    let alice = local(&env, "alice").await;
+    let pat = local(&env, "pat").await;
+    let g = editor_group(&env, &alice).await;
+    join(&env, &g, &pat, "editor").await;
+    let path = format!("/api/groups/{g}");
+    let none = json!({"roles": [], "permissions": {}});
+    let (s, b) = call(&env, Some(&alice), "PATCH", &path, Some(none)).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let roster = common::members::roster(&env, &alice, &g).await;
+    let pat_holds = roster.iter().find(|(user, _)| user.starts_with("pat@"));
+    assert_eq!(pat_holds.map(|(_, role)| role.as_str()), Some("editor"));
+    let (s, b) = common::members::set_role(&env, &alice, &g, "pat", "editor").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    let (s, b) = common::members::set_role(&env, &alice, &g, "pat", "member").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+}
+
 #[tokio::test]
 async fn a_caller_without_permission_is_refused_whatever_the_body() {
     let env = env_with_remotes(&[]).await;

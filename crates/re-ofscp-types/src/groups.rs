@@ -112,24 +112,36 @@ impl ChannelType {
 }
 
 /// A role a group declares (§5.2 `roles`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RoleDefinition {
     /// The role's name.
     pub name: String,
     /// Display name; defaults to `name`.
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     /// UI hint, e.g. a hex colour.
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for RoleDefinition {
+    /// From an object only: derived, it would also read an array, field by
+    /// field.
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Fields {
+            name: String,
+            #[serde(default, deserialize_with = "present")]
+            label: Option<String>,
+            #[serde(default, deserialize_with = "present")]
+            color: Option<String>,
+        }
+
+        let object = Map::<String, Value>::deserialize(d)?;
+        let Fields { name, label, color } =
+            Fields::deserialize(Value::Object(object)).map_err(serde::de::Error::custom)?;
+        Ok(Self { name, label, color })
+    }
 }
 
 /// The canonical `Group` object (§5.2).

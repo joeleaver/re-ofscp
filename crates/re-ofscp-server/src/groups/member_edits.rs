@@ -11,6 +11,7 @@ use super::claims;
 use super::member_ops::{NO_MEMBER, Updated, owner_member, row_member};
 use super::model::StoredGroup;
 use super::ops::{GroupError, NOT_MANAGER, UPDATE_ATTEMPTS, lost_claim};
+use super::removal::KEPT_CHANGING;
 use super::validate::Invalid;
 use super::{Caller, Groups};
 
@@ -67,31 +68,40 @@ impl Groups {
     }
 
     /// `DELETE /api/groups/{groupId}/members/{userRef}`: needs `moderate`
-    /// and the subset rule against the target's role. The owner is never
-    /// removed.
+    /// and the subset rule against the target's role. Only a row that still
+    /// has that role is ended (the write's filter says so). If it has
+    /// another by then, everything is read and judged again; `409` if it
+    /// kept changing. The caller's own standing and the group's policy are
+    /// as read by the last judgement. The owner is never removed.
     pub async fn kick(
         &self,
         actor: &Actor,
         group_id: &str,
         target: &Actor,
     ) -> Result<(), GroupError> {
-        let (group, standing) = self.acting(actor, group_id).await?;
-        let policy = group.policy();
-        if !access::may(&standing, &policy, actions::MODERATE) {
-            return Err(GroupError::Forbidden(NOT_MODERATOR));
+        for _ in 0..UPDATE_ATTEMPTS {
+            let (group, standing) = self.acting(actor, group_id).await?;
+            let policy = group.policy();
+            if !access::may(&standing, &policy, actions::MODERATE) {
+                return Err(GroupError::Forbidden(NOT_MODERATOR));
+            }
+            if group.owner == *target {
+                return Err(GroupError::Forbidden(OWNER_STAYS));
+            }
+            let member = self
+                .store
+                .member(group_id, target)
+                .await?
+                .ok_or(GroupError::NotFound(NO_MEMBER))?;
+            if !access::may_act_on(&standing, &member.role, &policy) {
+                return Err(GroupError::Forbidden(OUTRANKED));
+            }
+            if self.remove_judged(group_id, target, &member.role).await? {
+                return Ok(());
+            }
+            // Their role changed since it was read: judge all of it again.
         }
-        if group.owner == *target {
-            return Err(GroupError::Forbidden(OWNER_STAYS));
-        }
-        let member = self
-            .store
-            .member(group_id, target)
-            .await?
-            .ok_or(GroupError::NotFound(NO_MEMBER))?;
-        if !access::may_act_on(&standing, &member.role, &policy) {
-            return Err(GroupError::Forbidden(OUTRANKED));
-        }
-        self.remove_member(group_id, target).await
+        Err(GroupError::Conflict(KEPT_CHANGING))
     }
 
     /// `PATCH /api/groups/{groupId}/members/{userRef}`: needs `manage`, and
@@ -216,9 +226,8 @@ impl Groups {
             .await?
             .ok_or(GroupError::NotFound(NO_MEMBER))?;
         // An ownership transfer to the target may have committed meanwhile:
-        // the nickname then belongs on the group. Finish the transfer first
-        // (it carries this row's nickname over), so that no finisher still
-        // running can overwrite the write below.
+        // the nickname then belongs on the group. Finish the transfer first,
+        // so that no finisher still running can overwrite the write below.
         if self
             .store
             .group(group_id)
@@ -259,7 +268,7 @@ impl Groups {
         for attempt in 1..=UPDATE_ATTEMPTS {
             if read.owner != *owner {
                 // Handed on (and, read through `settled_group`, finished):
-                // the former owner's row is final.
+                // the nickname is the former owner's row's.
                 let row = self
                     .store
                     .set_member_display_name(&read.id, owner, name.as_deref())

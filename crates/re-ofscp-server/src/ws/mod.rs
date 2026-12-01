@@ -113,7 +113,7 @@ impl Default for WsConfig {
             max_preauth_bytes: 8 * 1024,
             command_burst: 40,
             commands_per_sec: 20,
-            shutdown_grace: Duration::from_secs(5),
+            shutdown_grace: Duration::from_secs(2),
             limits: Limits {
                 max_connections: 10_000,
                 per_client: 32,

@@ -52,8 +52,8 @@ impl GroupStore {
     /// Hand `group` (as read, owned by `group.owner`) to `to` as its next
     /// revision, recording transfer `transfer_id` as unfinished. The caller
     /// holds that revision's claim (claims.rs). The filter is
-    /// compare-and-set on the old revision and the owner. Every write of
-    /// the owner's nickname moves the revision too
+    /// compare-and-set on the old revision and the owner. Every rename of
+    /// the owner moves the revision too
     /// ([`Self::set_owner_display_name`]), so a nickname set since `group`
     /// was read fails this write, and the retry carries it to the former
     /// owner's row. `owner_since` becomes `now`: the new owner's group-list

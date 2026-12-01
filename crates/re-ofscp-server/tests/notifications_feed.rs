@@ -12,6 +12,7 @@ use common::messages::{call, post, raw, text};
 use common::notifications::{
     Cast, FEED, SETTINGS, all_entries, counts, entries, feed, mark, prefs, set,
 };
+use re_ofscp_server::notifications::routes::MARK_BODY_LIMIT;
 use re_ofscp_server::notifications::settings::SettingStore;
 use re_ofscp_server::notifications::store::{FEED_CAP, FeedStore, NewEntry, kind};
 use re_ofscp_server::timefmt;
@@ -364,4 +365,54 @@ async fn a_feed_keeps_only_its_newest_entries() {
         page["items"][0]["sourceMessageId"],
         names[names.len() - 1].as_str()
     );
+}
+
+/// §10.1: at most 500 ids, counted as sent. More are refused and mark
+/// nothing, the real unread ones among them included; exactly 500 are
+/// marked, and fit the body limit even at the longest a local id may be.
+#[tokio::test]
+async fn at_most_500_ids_are_marked_at_once() {
+    let cast = Cast::new().await;
+    let env = &cast.env;
+    let store = FeedStore::new(env.state.db.clone());
+    for i in 0..FEED_CAP {
+        let message_id = format!("msg_{i}");
+        let new = NewEntry {
+            owner: &cast.bob.actor,
+            kind: kind::MENTION,
+            message_id: &message_id,
+            channel_id: &cast.chan.c,
+            group_id: &cast.chan.g,
+            author: &cast.alice.actor,
+            now: SIGNED_AT.unix_timestamp(),
+        };
+        assert!(store.insert(&new).await.unwrap().is_some());
+    }
+    let entries = store.entries(&cast.bob.actor).await.unwrap();
+    let all: Vec<String> = entries.into_iter().map(|e| e.id).collect();
+    assert_eq!(all.len(), 500);
+    let longest: Vec<String> = (0..500).map(|i| format!("{i:0>128}")).collect();
+    let fits = json!({ "ids": longest }).to_string().len();
+    assert!(fits <= MARK_BODY_LIMIT, "{fits}");
+    for which in ["seen", "read"] {
+        let path = format!("{FEED}/{which}");
+        let one_more: Vec<_> = all.iter().cloned().chain(["ntf_x".to_owned()]).collect();
+        let first_more: Vec<_> = ["ntf_x".to_owned()]
+            .into_iter()
+            .chain(all.clone())
+            .collect();
+        let mut long = longest.clone();
+        long.push(all[0].clone());
+        let repeated = vec![all[0].clone(); 501];
+        for ids in [one_more, first_more, long, repeated] {
+            let body = Some(json!({ "ids": ids }));
+            let (s, b) = call(env, Some(&cast.bob), "POST", &path, body).await;
+            assert_problem(s, &b, StatusCode::BAD_REQUEST, "bad_request");
+        }
+        let out = mark(env, &cast.bob, which, Some(json!({ "ids": longest }))).await;
+        assert_eq!(out["affected"], 0, "{which}");
+        // All 500 were still to be marked.
+        let out = mark(env, &cast.bob, which, Some(json!({ "ids": all }))).await;
+        assert_eq!(out["affected"], 500, "{which}");
+    }
 }

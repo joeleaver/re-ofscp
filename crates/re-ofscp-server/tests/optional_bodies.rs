@@ -172,12 +172,19 @@ async fn a_group_pointer_body_is_absent_only_when_zero_length() {
         let role = Some(json!({"role": "member"}));
         let (s, p) = call(&env, Some(&alice), "PUT", &path, role).await;
         assert_eq!((s, &p["role"]), (StatusCode::OK, &json!("member")), "{p}");
-        // White space leaves the hint; an absent body clears it.
         assert_refused(&env, &alice, "PUT", &path).await;
-        assert_eq!(list(&env, &alice).await[0]["role"], "member");
+        assert_eq!(list(&env, &alice).await, vec![p.clone()], "unchanged");
+        // Absent, or without a `role`: the hint is kept (lost-conn/ofscp#56).
+        let kept = send_as(&env, &alice, "PUT", &path, sent).await;
+        assert_eq!(kept, (StatusCode::OK, p), "{sent:?}");
+
+        // A new pointer is recorded without one.
+        let (s, _) = call(&env, Some(&alice), "DELETE", &path, None).await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
         let (s, p) = send_as(&env, &alice, "PUT", &path, sent).await;
         assert_eq!(s, StatusCode::OK, "{sent:?}: {p}");
         assert!(p.get("role").is_none(), "{sent:?}: {p}");
+        assert_eq!(list(&env, &alice).await, vec![p]);
     }
 }
 

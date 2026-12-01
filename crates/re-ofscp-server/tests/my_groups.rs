@@ -120,13 +120,25 @@ async fn a_put_that_changes_nothing_keeps_updated_at() {
     assert_eq!(changed["role"], "admin");
     assert_eq!(changed["updatedAt"], "2026-01-01T12:01:00Z");
 
-    // No body records the pointer without a hint (PUT replaces it).
+    // Without a role the hint is kept, and nothing changes
+    // (lost-conn/ofscp#56).
     env.clock.set(SIGNED_AT + time::Duration::seconds(120));
-    let (s, bare) = put(&env, &alice, REMOTE, None).await;
-    assert_eq!(s, StatusCode::OK);
+    for body in [None, Some(json!({})), Some(json!({"x": 1}))] {
+        let (s, kept) = put(&env, &alice, REMOTE, body).await;
+        assert_eq!((s, &kept), (StatusCode::OK, &changed));
+        assert_eq!(list(&env, &alice).await, vec![changed.clone()]);
+    }
+
+    // A pointer first recorded without one has none until one is given.
+    let other = "https://c.example/api/groups/g";
+    let (_, bare) = put(&env, &alice, other, None).await;
     assert!(bare.get("role").is_none(), "{bare}");
-    assert_eq!(bare["updatedAt"], "2026-01-01T12:02:00Z");
-    assert_eq!(list(&env, &alice).await, vec![bare]);
+    env.clock.set(SIGNED_AT + time::Duration::seconds(180));
+    let (s, again) = put(&env, &alice, other, None).await;
+    assert_eq!((s, &again), (StatusCode::OK, &bare));
+    let (s, hinted) = put(&env, &alice, other, Some(json!({"role": "member"}))).await;
+    assert_eq!((s, &hinted["role"]), (StatusCode::OK, &json!("member")));
+    assert_eq!(hinted["updatedAt"], "2026-01-01T12:03:00Z");
 }
 
 #[tokio::test]
@@ -186,7 +198,11 @@ async fn malformed_refs_and_bodies_are_400_and_record_nothing() {
         json!({"role": {}}),
         json!({"role": ""}),
         json!([]),
+        json!([{"role": "member"}]),
         json!("member"),
+        json!(1),
+        json!(true),
+        json!(null),
     ] {
         let (s, b) = put(&env, &alice, REMOTE, Some(body)).await;
         assert_problem(s, &b, StatusCode::BAD_REQUEST, "bad_request");

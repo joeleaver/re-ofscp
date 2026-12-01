@@ -1,19 +1,22 @@
 //! Ownership transfer (§5.7: `PATCH .../members/{userRef}` with role
-//! `owner`), crash- and race-safe without multi-object transactions
-//! (docs/decisions/0020, "Ownership transfer").
+//! `owner`), without multi-object transactions (docs/decisions/0020,
+//! "Ownership transfer"). One that crashed after committing is finished
+//! later. Not every race with other membership changes is closed yet (0020,
+//! "What removal assumes of transfers").
 //!
 //! The owner is `Group.owner`, never a membership row, so handing group `g`
 //! from owner A to member B touches three objects: B's old membership, A's
 //! new one, and the group. Each attempt, under one transfer id:
 //!
 //! 1. **Marks B's row** with the transfer id (`404` if B has no active
-//!    membership). Removing B meanwhile sees the mark and fences the group
+//!    membership). Removing B while the row carries a mark fences the group
 //!    (`removal.rs`).
 //! 2. **Reads the group** afresh, and checks the limits B and A would
 //!    exceed (`403`).
 //! 3. **Writes A's row**: an active `admin` membership carrying A's
 //!    nickname and `joinedAt`, with no mark. While A owns `g` it is ignored
-//!    by every read and count, so a crash here leaves nothing wrong.
+//!    by every read and count, so a crash here leaves nothing anyone sees
+//!    while A still owns it.
 //! 4. **Checks B's row** is still active, after the read in step 2.
 //! 5. **Commits**: one compare-and-set of the group under the next
 //!    revision's claim, guarded on the revision and the owner read in
@@ -23,13 +26,14 @@
 //! 6. **Finishes** ([`Groups::finish_transfer`]): carries a nickname B set
 //!    on their old row meanwhile to the group, deletes the row carrying
 //!    this transfer's id, and clears the marker. Until then B's row is
-//!    ignored, because B is the owner. Every membership change finishes a
-//!    marked transfer first ([`Groups::settled_group`]), and so does the
-//!    sweeper.
+//!    ignored, because B is the owner. Every membership endpoint finishes
+//!    a transfer the group records first ([`Groups::settled_group`]), and
+//!    so does the sweeper.
 //!
 //! Finishing deletes only a row carrying its transfer's id, never one
 //! written since (a later transfer away from B resets B's row with no
-//! mark), and never writes A's row, so it cannot undo a later change to A.
+//! mark), and never writes A's row, so finishing cannot undo a later change
+//! to A.
 
 use re_ofscp_types::Actor;
 

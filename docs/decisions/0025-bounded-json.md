@@ -36,6 +36,14 @@ text; `serde_json` alone is not.
 The **join body** is exempt. Decision 0020 ignores a JSON body a join does not
 use, whatever it holds, and of one it does use only a string is read.
 
+### Objects and arrays
+
+A derived struct also reads a JSON array, field by field. `Object<T>`
+refuses that for a whole text. The nested objects that requests and key
+documents carry refuse it in their own types (`object_struct!` in
+`ofscp-core`, `RoleDefinition` in `re-ofscp-types`, `Object<RawKey>`); a
+struct with a flattened map, such as `MetadataObject`, reads only an object.
+
 ### Numbers
 
 `float_roundtrip` is on, so a stored number reads back as the one that was

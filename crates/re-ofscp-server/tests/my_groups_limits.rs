@@ -8,16 +8,18 @@ mod common;
 
 use axum::http::StatusCode;
 use common::accounts::{EnvOptions, env_with};
+use common::gated::Gated;
 use common::groups::{Env, call, create_group, env_with_remotes, group_body, id, local};
 use common::harness::SIGNED_AT;
-use common::my_groups::{hosted, put};
+use common::my_groups::{hosted, put, uris};
+use common::ws::denying;
 use futures_util::stream::{self, StreamExt};
-use re_ofscp_server::db::Ql;
+use re_ofscp_server::db::{DbError, Ql};
 use re_ofscp_server::groups::model::new_group;
 use re_ofscp_server::groups::{MAX_GROUPS_PER_OWNER, MAX_MEMBERSHIPS_PER_ACTOR};
 use re_ofscp_server::my_groups::MAX_POINTERS_PER_ACTOR;
 use re_ofscp_server::my_groups::store::PointerStore;
-use re_ofscp_types::Actor;
+use re_ofscp_types::{Actor, Authority};
 use serde_json::{Value, json};
 
 fn assert_problem(status: StatusCode, body: &Value, want: StatusCode, code: &str) {
@@ -158,24 +160,115 @@ async fn a_list_over_the_owned_group_limit_is_500_not_partial() {
     assert_problem(s, &b, StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
 }
 
-#[tokio::test]
-async fn a_list_over_the_pointer_limit_is_500_not_partial() {
-    let env = env_with_remotes(&[]).await;
-    let alice = local(&env, "alice").await;
+/// Record `n` pointers for `who`, named by [`pointer`], past any limit.
+async fn pointers(env: &Env, who: &Actor, n: usize) {
     let store = PointerStore::new(env.state.db.clone());
     let now = SIGNED_AT.unix_timestamp();
-    let owner = alice.id();
-    stream::iter(0..=MAX_POINTERS_PER_ACTOR)
+    stream::iter(0..n)
         .for_each_concurrent(16, |i| {
-            let (store, owner) = (&store, &owner);
+            let store = &store;
             async move {
-                let uri = format!("https://b.example/api/groups/g{i}");
-                store.create(owner, &uri, None, now).await.unwrap();
+                let uri = pointer(i);
+                store.create(who, &uri, Some("old"), now).await.unwrap();
             }
         })
         .await;
-    let (s, b) = list_status(&env, &alice).await;
-    assert_problem(s, &b, StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+}
+
+fn pointer(i: usize) -> String {
+    format!("https://b.example/api/groups/g{i}")
+}
+
+/// A user over the limit, as if it had been lowered (lost-conn/ofscp#56):
+/// every pointer is listed, one that exists can be changed, and only a new
+/// one is refused, after every other check.
+#[tokio::test]
+async fn over_the_pointer_limit_only_new_pointers_are_refused() {
+    let env = env_with_remotes(&[]).await;
+    let alice = local(&env, "alice").await;
+    let gid = id(&create_group(&env, &alice, group_body("Home", "public")).await);
+    let n = MAX_POINTERS_PER_ACTOR + 5;
+    pointers(&env, &alice.id(), n).await;
+    let role = |r: &str| Some(json!({ "role": r }));
+
+    let (s, b) = put(&env, &alice, &pointer(3), role("new")).await;
+    assert_eq!((s, &b["role"]), (StatusCode::OK, &json!("new")), "{b}");
+    let (s, b) = put(&env, &alice, &pointer(4), None).await;
+    assert_eq!((s, &b["role"]), (StatusCode::OK, &json!("old")), "{b}");
+    let (s, b) = put(&env, &alice, &hosted(&gid), role("x")).await;
+    assert_eq!((s, &b["role"]), (StatusCode::OK, &json!("owner")), "{b}");
+
+    let new = "https://c.example/api/groups/new";
+    let (s, b) = put(&env, &alice, new, None).await;
+    assert_problem(s, &b, StatusCode::CONFLICT, "conflict");
+    for (bad, body) in [
+        ("grp_1", None),
+        (new, Some(json!([]))),
+        (new, Some(json!({"role": 1}))),
+    ] {
+        let (s, b) = put(&env, &alice, bad, body).await;
+        assert_problem(s, &b, StatusCode::BAD_REQUEST, "bad_request");
+    }
+    let denied = denying(&Authority::parse_canonical("c.example").unwrap());
+    env.state.federation.policy().install(denied);
+    let (s, b) = put(&env, &alice, new, None).await;
+    assert_problem(s, &b, StatusCode::FORBIDDEN, "forbidden");
+
+    let (s, body) = list_status(&env, &alice).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let mut want: Vec<String> = (0..n).map(pointer).collect();
+    want.push(hosted(&gid));
+    want.sort();
+    let mut got = uris(body["groups"].as_array().unwrap());
+    got.sort();
+    assert_eq!(got, want);
+}
+
+/// A pointer deleted while the list is being read moves the later ones to
+/// earlier places: none of them is left out.
+#[tokio::test]
+async fn a_pointer_deleted_while_the_list_is_read_hides_no_other() {
+    let env = env_with_remotes(&[]).await;
+    let alice = local(&env, "alice").await;
+    let n = 1_005;
+    pointers(&env, &alice.id(), n).await;
+    let mut gated = Gated::new(&env, ".offset(499)").await;
+    let (store, who) = (PointerStore::new(gated.db.clone()), alice.id());
+    let reading = tokio::spawn(async move { store.all(&who).await });
+    let second = gated.held().await;
+    let real = PointerStore::new(env.state.db.clone());
+    let first = real.list(&alice.id(), 1).await.unwrap();
+    real.delete(&alice.id(), &first[0].group).await.unwrap();
+    gated.hold(None);
+    drop(second);
+    let read = reading.await.unwrap().unwrap();
+    let mut got: Vec<String> = read.into_iter().map(|p| p.group).collect();
+    got.sort();
+    let mut want: Vec<String> = (0..n).map(pointer).collect();
+    want.retain(|uri| *uri != first[0].group);
+    want.sort();
+    assert!(got == want, "{} of {}", got.len(), want.len());
+}
+
+/// One whose pages never hold still is an error, not a partial list.
+#[tokio::test]
+async fn a_list_that_never_holds_still_is_an_error() {
+    let env = env_with_remotes(&[]).await;
+    let alice = local(&env, "alice").await;
+    pointers(&env, &alice.id(), 520).await;
+    let mut gated = Gated::new(&env, ".offset(499)").await;
+    let (store, who) = (PointerStore::new(gated.db.clone()), alice.id());
+    let reading = tokio::spawn(async move { store.all(&who).await });
+    let real = PointerStore::new(env.state.db.clone());
+    for _ in 0..5 {
+        let second = gated.held().await;
+        let first = real.list(&alice.id(), 1).await.unwrap();
+        real.delete(&alice.id(), &first[0].group).await.unwrap();
+        drop(second);
+    }
+    let read = reading.await.unwrap();
+    assert!(matches!(read, Err(DbError::Contended(_))), "{read:?}");
+    assert!(gated.none_held(), "no sixth read");
 }
 
 #[tokio::test]

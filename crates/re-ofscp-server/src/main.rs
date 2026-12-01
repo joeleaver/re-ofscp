@@ -1,15 +1,10 @@
 use anyhow::Context;
-use re_ofscp_server::{AppState, Config, router};
+use re_ofscp_server::{AppState, Config, router, shutdown};
 use tracing_subscriber::EnvFilter;
 
 /// How long startup waits for the replay ledger and the federation policy
 /// before serving (both keep retrying in the background after that).
 const STARTUP_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
-/// How long shutdown waits for the notification queue to drain.
-const NOTIFICATION_DRAIN: std::time::Duration = std::time::Duration::from_secs(10);
-/// How long shutdown then waits for the push queue to drain.
-const PUSH_DRAIN: std::time::Duration = std::time::Duration::from_secs(10);
-
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -118,26 +113,35 @@ async fn main() -> anyhow::Result<()> {
     let number_messages = tokio::spawn(state.messages.clone().number_forever());
     let ws_recheck = tokio::spawn(state.ws.clone().recheck_forever());
     let hub = state.ws.clone();
+    let groups = state.groups.clone();
     let notifications = state.notifications.clone();
     let push = state.push.clone();
     let app = router(state);
-    axum::serve(
+    let (began_tx, began_rx) = tokio::sync::oneshot::channel();
+    let server = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .with_graceful_shutdown(async move {
         shutdown_signal().await;
+        let _ = began_tx.send(tokio::time::Instant::now());
         // Upgraded sockets are not drained by axum: close them first.
         hub.shutdown().await;
-    })
-    .await?;
+    });
+    let (ended, began) = shutdown::serve(server.into_future(), began_rx).await;
+    ended?;
+    // Joins and redemptions whose requests are gone (docs/decisions/0020):
+    // each is announced or taken back.
+    if !shutdown::wait(began, shutdown::JOINS, groups.flush()).await {
+        tracing::warn!(
+            joins = groups.unfinished(),
+            "shutting down with joins not settled"
+        );
+    }
     // Messages the drained requests queued for their `message` feed
     // entries (docs/decisions/0023), given a bounded time; what is still
     // queued after it is lost, and counted here.
-    if tokio::time::timeout(NOTIFICATION_DRAIN, notifications.flush())
-        .await
-        .is_err()
-    {
+    if !shutdown::wait(began, shutdown::NOTIFICATIONS, notifications.flush()).await {
         tracing::warn!(
             messages = notifications.background().unfinished(),
             "shutting down with messages whose `message` notification entries were not made"
@@ -146,9 +150,7 @@ async fn main() -> anyhow::Result<()> {
     // The pushes those entries and earlier ones are still owed
     // (docs/decisions/0024), likewise.
     if let Some(push) = push
-        && tokio::time::timeout(PUSH_DRAIN, push.flush())
-            .await
-            .is_err()
+        && !shutdown::wait(began, shutdown::PUSHES, push.flush()).await
     {
         tracing::warn!(
             pushes = push.unfinished(),

@@ -6,49 +6,50 @@
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
-use super::Timestamp;
+use super::{Timestamp, object_struct};
 use crate::LocalId;
 
-/// A file uploaded to `/api/media` and attached to a message (§5.8).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Attachment {
-    /// The attachment's local id.
-    pub id: LocalId,
-    /// Its IANA media type.
-    pub mime: String,
-    /// Where to fetch it (HTTPS); a capability URL.
-    pub url: String,
-    /// Its size in bytes.
-    pub size: u64,
-    /// The original file name.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub filename: Option<String>,
-    /// A content hash, `<algo>:<base64>` such as `sha-256:…`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hash: Option<String>,
-    /// Width in pixels, for pictures and video.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub width: Option<u32>,
-    /// Height in pixels, for pictures and video.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub height: Option<u32>,
-    /// Length in milliseconds, for audio and video.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub duration_ms: Option<u64>,
-    /// A preview picture, such as a video's poster frame, set at upload.
-    /// A thumbnail that itself carries a thumbnail is refused (§5.8).
-    #[serde(
-        default,
-        deserialize_with = "thumbnail",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub thumbnail: Option<Thumbnail>,
-    /// When a short-lived `url` stops working (§5.8, *Revocation*); absent
-    /// means it does not expire. Only the provider that mints the URL sets
-    /// it, in messages it holds.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<Timestamp>,
+object_struct! {
+    /// A file uploaded to `/api/media` and attached to a message (§5.8).
+    #[serde(rename_all = "camelCase")]
+    pub struct Attachment {
+        /// The attachment's local id.
+        pub id: LocalId,
+        /// Its IANA media type.
+        pub mime: String,
+        /// Where to fetch it (HTTPS); a capability URL.
+        pub url: String,
+        /// Its size in bytes.
+        pub size: u64,
+        /// The original file name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub filename: Option<String>,
+        /// A content hash, `<algo>:<base64>` such as `sha-256:…`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub hash: Option<String>,
+        /// Width in pixels, for pictures and video.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub width: Option<u32>,
+        /// Height in pixels, for pictures and video.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub height: Option<u32>,
+        /// Length in milliseconds, for audio and video.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub duration_ms: Option<u64>,
+        /// A preview picture, such as a video's poster frame, set at upload.
+        /// A thumbnail that itself carries a thumbnail is refused (§5.8).
+        #[serde(
+            default,
+            deserialize_with = "thumbnail",
+            skip_serializing_if = "Option::is_none"
+        )]
+        pub thumbnail: Option<Thumbnail>,
+        /// When a short-lived `url` stops working (§5.8, *Revocation*); absent
+        /// means it does not expire. Only the provider that mints the URL sets
+        /// it, in messages it holds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub expires_at: Option<Timestamp>,
+    }
 }
 
 /// An attachment's preview picture (§5.8, *Thumbnail*): an `Attachment`

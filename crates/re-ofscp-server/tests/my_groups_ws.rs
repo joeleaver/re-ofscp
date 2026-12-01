@@ -72,6 +72,11 @@ async fn pointer_writes_reach_every_connection_of_the_user() {
     assert_eq!(updated(&mut laptop).await["groups"], json!([changed]));
     assert_eq!(updated(&mut phone).await["groups"], json!([changed]));
 
+    // Nor does one without a role, which keeps the hint.
+    let (s, kept) = put(&env, &alice, REMOTE, None).await;
+    assert_eq!((s, kept), (StatusCode::OK, changed));
+    assert!(phone.silent_for(QUIET).await);
+
     let (s, _) = delete(&env, &alice, REMOTE).await;
     assert_eq!(s, StatusCode::NO_CONTENT);
     for c in [&mut phone, &mut laptop] {

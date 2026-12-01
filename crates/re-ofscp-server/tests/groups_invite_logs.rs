@@ -92,6 +92,23 @@ async fn invite_tokens_never_reach_the_logs() {
     let (s, _, _, _) = send(&env.app, request(None, "POST", &guest, Some(&json!({})))).await;
     assert_eq!(s, StatusCode::FORBIDDEN);
 
+    // Paths that only resemble the route.
+    for path in [
+        format!("/api/invites//{t}/redeem"),
+        format!("/api/invites/x/{t}"),
+        format!("/api//invites/{t}/redeem"),
+        format!("/api/invites{t}/redeem"),
+        format!("/api/invite-{t}"),
+        format!("/api/%69nvites/{t}/redeem"),
+    ] {
+        let (s, _, _, _) = send(
+            &env.app,
+            request(Some(&bob), "POST", &path, Some(&json!({}))),
+        )
+        .await;
+        assert!(s.is_client_error(), "{path}: {s}");
+    }
+
     let text = logs.text();
     // The requests were logged, by route, with the token replaced.
     assert!(

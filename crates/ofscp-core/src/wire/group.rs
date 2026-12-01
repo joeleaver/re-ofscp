@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
-use super::{Membership, MessageType, MetadataObject, Tier, Timestamp, open_enum};
+use super::{Membership, MessageType, MetadataObject, Tier, Timestamp, object_struct, open_enum};
 use crate::{Actor, LocalId};
 
 /// A role's name within a group, such as `owner`, `admin`, `member`,
@@ -36,17 +36,18 @@ open_enum! {
     }
 }
 
-/// A role the group defines, with how to show it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RoleDefinition {
-    /// The role's name.
-    pub name: Role,
-    /// A label to show instead of the name.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub label: Option<String>,
-    /// A colour to show it in, such as `#9837be`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub color: Option<String>,
+object_struct! {
+    /// A role the group defines, with how to show it.
+    pub struct RoleDefinition {
+        /// The role's name.
+        pub name: Role,
+        /// A label to show instead of the name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub label: Option<String>,
+        /// A colour to show it in, such as `#9837be`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub color: Option<String>,
+    }
 }
 
 /// The extra entries of a permission map: each kept if it is a list of role

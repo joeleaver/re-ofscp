@@ -71,7 +71,12 @@ secret, so the provider:
   recommends: a presented token is digested and looked up;
 - never logs it. `Invite`'s `Debug` redacts it. The request span and the
   signed-request rejection log pass paths through `logpath::loggable`,
-  which turns `/api/invites/{token}/…` into a placeholder;
+  which turns the token in `/api/invites/{token}/…` into a placeholder,
+  and the whole of a path that only resembles that route (a doubled slash,
+  another spelling or encoding), whose sender may have meant a live token.
+  A path that is exactly another of our routes, but names something that
+  looks like a token (the handle `magi_bot`, say), is logged as the route's
+  template (`/api/users/{user_ref}/profile`), and so without the name;
 - returns it exactly once, in the create's response.
 
 A token of the wrong shape (another prefix, or longer than 128 characters)
@@ -185,12 +190,20 @@ deleting it. That covers:
 - finding the invite revoked, expired or no longer granting its role.
 
 A join that may have left a membership keeps its slot: its take-back
-failed, or the outcome of its last step is unknown (`Unjoined::Unknown`).
+failed or found the join's row already gone (also when a transfer took it
+while it was being taken back), or the outcome of its last
+step is unknown (`Unjoined::Unknown`). One whose row was taken back is
+counted as having left none. Like any removal's success, that assumes that
+ownership transfers keep marks and rows consistent, which they do not yet
+fully enforce (0020, *What removal assumes of transfers*).
+
+All of this, from taking the slot to counting the use, runs in a task that
+outlives a dropped request and that a graceful shutdown waits for (0020).
 
 If the process dies, or the database fails, between taking a slot and
 giving it back, the use stays consumed. That error is in the safe
-direction: an invite can only ever admit fewer people than it allows,
-never more. Each slot records its actor and time, so a consumed use can
+direction: it makes an invite admit fewer people than it allows, never
+more. Each slot records its actor and time, so a consumed use can
 always be accounted for.
 
 Leaving a group does not return the use. `maxUses` counts redemptions,

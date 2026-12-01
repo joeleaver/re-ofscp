@@ -7,7 +7,7 @@
 mod common;
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
 use common::gated::Gated;
@@ -16,11 +16,14 @@ use common::groups::{id, join, local};
 use common::harness::SIGNED_AT;
 use common::members::{delete_row, nickname, set_role};
 use common::ws::{Client, serve};
+use re_ofscp_server::groups::model::{ChannelFields, GroupFields};
+use re_ofscp_types::groups::Tier;
 use re_ofscp_types::wire::Member;
 use serde_json::json;
 
 const QUIET: Duration = Duration::from_millis(300);
 const GROUP_READ: &str = "Group.filter(";
+const CHANNEL_READ: &str = "Channel.filter(";
 const ROLES_READ: &str = "Membership.filter(";
 
 /// The two kinds of channel event, which share the check.
@@ -110,6 +113,37 @@ impl World {
         })
     }
 
+    /// Close the channel to all but the owner, through the store alone so
+    /// that no follower holds the subscriptions.
+    async fn close_channel_in_store(&self) {
+        let store = &self.env.state.groups.store;
+        let before = store.channel(&self.g, &self.c).await.unwrap().unwrap();
+        let mut fields = ChannelFields {
+            tier: before.tier,
+            doc: before.doc.clone(),
+        };
+        let view = [("view".to_owned(), vec!["owner".to_owned()])];
+        fields.doc.permissions = Some(view.into());
+        let now = SIGNED_AT.unix_timestamp();
+        let written = store.update_channel(&before, &fields, now).await.unwrap();
+        assert!(written.is_some());
+    }
+
+    /// Make the group private, likewise.
+    async fn close_group_in_store(&self) {
+        let store = &self.env.state.groups.store;
+        let before = store.group(&self.g).await.unwrap().unwrap();
+        let fields = GroupFields {
+            name: before.name.clone(),
+            tier: Tier::Private,
+            join_policy: before.join_policy,
+            doc: before.doc.clone(),
+        };
+        let now = SIGNED_AT.unix_timestamp();
+        let written = store.update_group(&before, &fields, now).await.unwrap();
+        assert!(written.is_some());
+    }
+
     async fn give_mia(&self, by: &Party, role: &str) {
         let (s, m) = set_role(&self.env, by, &self.g, "mia", role).await;
         assert_eq!(s, StatusCode::OK, "{m}");
@@ -148,7 +182,7 @@ async fn a_removal_before_the_roles_are_read_is_seen() {
         let group = gated.held().await;
         delete_row(&w.env, &w.g, &w.mia.id()).await;
         drop(group);
-        // Mia has no role, so the group is read again, and is unchanged.
+        // After the roles, which lack mia's, the group is read again: unchanged.
         drop(gated.held().await);
         publishing.await.unwrap();
         assert!(w.receives(&mut alice, event).await, "{event:?}");
@@ -171,7 +205,7 @@ async fn a_member_removed_after_a_transfer_is_not_told_on_the_retry() {
         let roles = gated.held().await;
         delete_row(&w.env, &w.g, &w.max.id()).await;
         drop(roles);
-        // Max has no role now: the group is read again, and is unchanged.
+        // The roles read now lack max's; the group and channels are unchanged.
         publishing.await.unwrap();
         assert!(w.receives(&mut mia, event).await, "{event:?}");
         let Event::Message = event else {
@@ -187,27 +221,116 @@ async fn a_member_removed_after_a_transfer_is_not_told_on_the_retry() {
     }
 }
 
+/// The channel is closed to members after it was read, through the store
+/// alone: the roles, read next, would still admit mia.
 #[tokio::test]
-async fn a_group_that_keeps_changing_is_checked_three_times_then_delivered() {
+async fn a_channel_closed_before_the_roles_are_read_is_seen() {
+    for event in EVENTS {
+        let w = World::new("group").await;
+        let mut mia = w.watching(&w.mia).await;
+        let mut alice = w.watching(&w.alice).await;
+        let mut gated = Gated::new(&w.env, ROLES_READ).await;
+        let publishing = w.publish(&gated, event);
+        let roles = gated.held().await;
+        w.close_channel_in_store().await;
+        gated.hold(None);
+        drop(roles);
+        publishing.await.unwrap();
+        assert!(w.receives(&mut alice, event).await, "{event:?}");
+        assert!(!w.receives(&mut mia, event).await, "{event:?}");
+    }
+}
+
+/// The same for a group made private after it was read: an outsider of its
+/// open channel is told of no message.
+#[tokio::test]
+async fn a_group_closed_after_it_was_read_is_seen() {
     let w = World::new("public").await;
     let otto = local(&w.env, "otto").await;
     let mut outsider = w.watching(&otto).await;
-    let mut mia = w.watching(&w.mia).await;
-    let mut gated = Gated::new(&w.env, ROLES_READ).await;
-    let publishing = w.publish(&gated, Event::Member);
-    for name in ["A", "B", "C"] {
-        let roles = gated.held().await;
-        // The owner's nickname moves the group's revision.
-        let body = json!({ "displayNameOverride": name });
-        let (s, m) = nickname(&w.env, &w.alice, &w.g, "alice", body).await;
-        assert_eq!(s, StatusCode::OK, "{m}");
-        drop(roles);
-    }
+    let mut alice = w.watching(&w.alice).await;
+    let mut gated = Gated::new(&w.env, CHANNEL_READ).await;
+    let publishing = w.publish(&gated, Event::Message);
+    let channel = gated.held().await;
+    w.close_group_in_store().await;
+    gated.hold(None);
+    drop(channel);
     publishing.await.unwrap();
-    assert!(gated.none_held(), "no fourth check");
-    assert!(w.receives(&mut mia, Event::Member).await);
-    assert_eq!(
-        outsider.events_for(QUIET).await,
-        [] as [serde_json::Value; 0]
-    );
+    assert!(w.receives(&mut alice, Event::Message).await);
+    assert!(!w.receives(&mut outsider, Event::Message).await);
+}
+
+/// A group that settles before the last check loses no event.
+#[tokio::test]
+async fn a_group_edited_four_times_in_a_row_loses_no_event() {
+    for event in EVENTS {
+        let w = World::new("group").await;
+        let mut mia = w.watching(&w.mia).await;
+        let mut gated = Gated::new(&w.env, ROLES_READ).await;
+        let publishing = w.publish(&gated, event);
+        for name in ["A", "B", "C", "D"] {
+            let roles = gated.held().await;
+            let body = json!({ "displayNameOverride": name });
+            let (s, m) = nickname(&w.env, &w.alice, &w.g, "alice", body).await;
+            assert_eq!(s, StatusCode::OK, "{m}");
+            drop(roles);
+        }
+        drop(gated.held().await);
+        publishing.await.unwrap();
+        assert!(w.receives(&mut mia, event).await, "{event:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_group_that_keeps_changing_is_checked_five_times_then_told_to_no_one() {
+    for event in EVENTS {
+        let w = World::new("group").await;
+        let mut mia = w.watching(&w.mia).await;
+        let mut max = w.watching(&w.max).await;
+        let mut gated = Gated::new(&w.env, ROLES_READ).await;
+        let publishing = w.publish(&gated, event);
+        let mut released = Instant::now();
+        for (name, pause) in [("A", 0), ("B", 5), ("C", 10), ("D", 20), ("E", 40)] {
+            let roles = gated.held().await;
+            let paused = released.elapsed();
+            assert!(paused >= Duration::from_millis(pause), "{name}: {paused:?}");
+            // The owner's nickname moves the group's revision.
+            let body = json!({ "displayNameOverride": name });
+            let (s, m) = nickname(&w.env, &w.alice, &w.g, "alice", body).await;
+            assert_eq!(s, StatusCode::OK, "{m}");
+            released = Instant::now();
+            drop(roles);
+        }
+        publishing.await.unwrap();
+        assert!(gated.none_held(), "no sixth check");
+        assert!(!w.receives(&mut mia, event).await, "{event:?}");
+        // The member concerned is told directly, whatever the check says.
+        let told = w.receives(&mut max, event).await;
+        assert_eq!(told, matches!(event, Event::Member), "{event:?}");
+    }
+}
+
+/// An event's id is unique within a connection (§7.1), also for a member
+/// who is told of themselves and watches several channels.
+#[tokio::test]
+async fn every_member_event_a_connection_gets_has_its_own_id() {
+    let w = World::new("group").await;
+    let mut max = w.watching(&w.max).await;
+    let channel = json!({"type": "text", "tier": "group"});
+    let second = id(&create_channel(&w.env, &w.alice, &w.g, channel).await);
+    max.command("subscribe", json!({ "channels": [second] }))
+        .await;
+    assert_eq!(max.event().await["type"], "subscribed");
+    let body = json!({ "displayNameOverride": "M" });
+    let (s, m) = nickname(&w.env, &w.alice, &w.g, "max", body).await;
+    assert_eq!(s, StatusCode::OK, "{m}");
+    let told = max.events_for(QUIET).await;
+    let ids: Vec<&serde_json::Value> = told
+        .iter()
+        .filter(|e| e["type"] == "member.updated")
+        .map(|e| &e["id"])
+        .collect();
+    assert_eq!(ids.len(), 3, "{told:?}");
+    let distinct: std::collections::HashSet<String> = ids.iter().map(|i| i.to_string()).collect();
+    assert_eq!(distinct.len(), ids.len(), "{told:?}");
 }

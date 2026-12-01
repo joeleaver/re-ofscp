@@ -270,3 +270,39 @@ async fn an_edit_that_is_no_object_is_refused_before_visibility() {
         assert_problem(s, StatusCode::UNAUTHORIZED, &p);
     }
 }
+
+/// Nor is an array an object further in.
+#[tokio::test]
+async fn a_nested_array_is_not_an_object() {
+    use common::groups::{create_channel, create_group, env_with_remotes, group_body, id, local};
+
+    let env = env_with_remotes(&[]).await;
+    let alice = local(&env, "alice").await;
+    let g = id(&create_group(&env, &alice, group_body("G", "group")).await);
+    let c = id(&create_channel(&env, &alice, &g, json!({"type": "text"})).await);
+    let messages = format!("/api/groups/{g}/channels/{c}/messages");
+    let group = format!("/api/groups/{g}");
+    let content = json!({"text": "x", "mime": "text/plain"});
+    for (method, path, body) in [
+        ("POST", &messages, json!({"content": ["x", "text/plain"]})),
+        (
+            "POST",
+            &messages,
+            json!({"content": content, "reference": ["reply", "msg_1", "a.com"]}),
+        ),
+        (
+            "POST",
+            &messages,
+            json!({"content": content, "metadata": [["https://a.com/s", "1", 1]]}),
+        ),
+        (
+            "PATCH",
+            &group,
+            json!({"roles": [["editor", "Ed", "#fff"]]}),
+        ),
+    ] {
+        let (s, p) =
+            common::groups::call(&env, Some(&alice), method, path, Some(body.clone())).await;
+        assert_eq!(s, axum::http::StatusCode::BAD_REQUEST, "{body}: {p}");
+    }
+}

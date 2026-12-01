@@ -59,7 +59,8 @@ use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use re_ofscp_types::{Actor, Authority};
-use tokio::sync::broadcast;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast};
+use tokio_util::task::TaskTracker;
 
 use crate::db::{Db, DbError};
 use crate::signing::Clock;
@@ -71,6 +72,9 @@ use store::GroupStore;
 pub const MAX_GROUPS_PER_OWNER: usize = 100;
 /// Most channels in one group; bounds the channel list response.
 pub const MAX_CHANNELS_PER_GROUP: usize = 200;
+/// Most joins and redemptions run at a time, over all callers; one more is
+/// answered `503` with `Retry-After` (docs/decisions/0020).
+pub const MAX_JOINS_AT_ONCE: usize = 256;
 /// Most members of one group, the owner aside (provider policy). Bounds
 /// the member list, which is read whole to be ordered (docs/decisions/0020).
 pub const MAX_MEMBERS_PER_GROUP: usize = 10_000;
@@ -158,6 +162,11 @@ pub struct Groups {
     clock: Arc<dyn Clock>,
     changes: broadcast::Sender<AccessChange>,
     listeners: Arc<RwLock<Vec<Arc<dyn MembershipListener>>>>,
+    /// Joins and redemptions being finished, which a shutdown waits for.
+    tasks: TaskTracker,
+    /// One permit for each join or redemption that may run at a time
+    /// ([`MAX_JOINS_AT_ONCE`]).
+    joins: Arc<Semaphore>,
 }
 
 impl std::fmt::Debug for Groups {
@@ -176,6 +185,8 @@ impl Groups {
             clock,
             changes: broadcast::channel(CHANGE_BUFFER).0,
             listeners: Arc::new(RwLock::new(Vec::new())),
+            tasks: TaskTracker::new(),
+            joins: Arc::new(Semaphore::new(MAX_JOINS_AT_ONCE)),
         }
     }
 
@@ -217,6 +228,35 @@ impl Groups {
     fn changed(&self, change: AccessChange) {
         // No receivers is normal (nothing live yet).
         let _ = self.changes.send(change);
+    }
+
+    /// Wait until no join or redemption is still being finished in a task of
+    /// its own. For shutdown, once no request can start another.
+    pub async fn flush(&self) {
+        self.tasks.close();
+        self.tasks.wait().await;
+    }
+
+    /// Leave to run one more join or redemption, held until it ends, or
+    /// [`ops::GroupError::Busy`]. They outlive a request whose client went
+    /// away, so without a limit of their own a client that connects and
+    /// drops could pile them up: no limit on its connections counts them.
+    fn begin_join(&self) -> Result<OwnedSemaphorePermit, ops::GroupError> {
+        self.joins
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| ops::GroupError::Busy)
+    }
+
+    /// How many more joins and redemptions may run now, of
+    /// [`MAX_JOINS_AT_ONCE`].
+    pub fn joins_free(&self) -> usize {
+        self.joins.available_permits()
+    }
+
+    /// How many joins and redemptions are still being finished.
+    pub fn unfinished(&self) -> usize {
+        self.tasks.len()
     }
 
     /// Where `caller` stands with `group` right now.

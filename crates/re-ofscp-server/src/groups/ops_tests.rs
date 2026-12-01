@@ -10,6 +10,7 @@ use super::*;
 use crate::db::{Db, DbConfig};
 use crate::groups::MembershipListener;
 use crate::groups::admission::Admission;
+use crate::groups::invite_store::StoredInvite;
 use crate::groups::member_ops::{PendingJoin, Unjoined};
 use crate::signing::SystemClock;
 
@@ -151,7 +152,7 @@ async fn a_dropped_join_still_settles_and_announces() {
     groups.on_membership(recorder.clone());
     let mut changes = groups.subscribe_changes();
     let bob = actor("bob@providera.com");
-    drop(groups.finish_join("grp_1", &bob, join(), Admission::Unconditional));
+    drop(groups.finish_join("grp_1", &bob, join(), Admission::Unconditional, None));
     let settled = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         while recorder.0.lock().unwrap().len() < 2 {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -175,7 +176,7 @@ async fn an_awaited_join_answers_its_settled_result() {
     let groups = unreachable();
     let bob = actor("bob@providera.com");
     let err = groups
-        .finish_join("grp_1", &bob, join(), Admission::Unconditional)
+        .finish_join("grp_1", &bob, join(), Admission::Unconditional, None)
         .await
         .unwrap_err();
     assert!(
@@ -205,11 +206,55 @@ async fn a_join_too_slow_to_activate_is_never_activated() {
     };
     let bob = actor("bob@providera.com");
     let err = groups
-        .finish_join("grp_1", &bob, join, Admission::Unconditional)
+        .finish_join("grp_1", &bob, join, Admission::Unconditional, None)
         .await
         .unwrap_err();
     // Its take-back failed here, but an activation that was never tried
     // admitted no one and has nothing to announce.
     assert!(matches!(err, Unjoined::Out(GroupError::Db(_))), "{err:?}");
     assert_eq!(changes.try_recv(), Err(TryRecvError::Empty));
+}
+
+/// At the limit a join and a redemption are refused before they touch the
+/// database (here any query fails), with `503` and when to retry; under it
+/// they run.
+#[tokio::test]
+async fn only_so_many_joins_run_at_once() {
+    let groups = unreachable();
+    let bob = actor("bob@remote.example");
+    let invite = StoredInvite {
+        id: "inv_1".into(),
+        group_id: "grp_1".into(),
+        channel_id: None,
+        role: "member".into(),
+        max_uses: Some(1),
+        counter: 0,
+        expires_at: None,
+        created_by: actor("alice@providera.com"),
+        created_at: 0,
+    };
+    let mut held = Vec::new();
+    for _ in 0..crate::groups::MAX_JOINS_AT_ONCE {
+        held.push(groups.begin_join().unwrap());
+    }
+    let joined = groups.add_member("grp_1", &bob, "member", 0).await;
+    assert!(matches!(joined, Err(GroupError::Busy)), "{joined:?}");
+    let redeemed = groups.use_invite(&invite, &bob).await;
+    assert!(matches!(redeemed, Err(GroupError::Busy)), "{redeemed:?}");
+    // One ends: the next may run, one at a time.
+    held.pop();
+    for _ in 0..2 {
+        let joined = groups.add_member("grp_1", &bob, "member", 0).await;
+        assert!(matches!(joined, Err(GroupError::Db(_))), "{joined:?}");
+        let redeemed = groups.use_invite(&invite, &bob).await;
+        assert!(matches!(redeemed, Err(GroupError::Db(_))), "{redeemed:?}");
+    }
+    let refusal = axum::response::IntoResponse::into_response(crate::problem::Problem::from(
+        GroupError::Busy,
+    ));
+    assert_eq!(
+        refusal.status(),
+        axum::http::StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(refusal.headers()["retry-after"], "1");
 }

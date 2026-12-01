@@ -35,8 +35,10 @@ use ofscp_core::ObjectUri;
 use request::{GroupRef, group_uri};
 use store::{Created, PointerStore, StoredPointer};
 
-/// Most pointers one user may record (provider policy). A `PUT` of a new
-/// pointer beyond it is refused with `409`.
+/// Most pointers one user may record by `PUT` (provider policy): one of a
+/// new pointer beyond it is refused with `409`. A user may hold more (the
+/// limit was lowered): all are listed, and all can be changed
+/// (lost-conn/ofscp#56).
 pub const MAX_POINTERS_PER_ACTOR: usize = 1_000;
 /// How often a `PUT` re-reads and retries when another process changed the
 /// pointer under it, before answering `409`.
@@ -68,11 +70,6 @@ pub enum MyGroupsError {
     /// The hosted list could not be read in full (`500`).
     #[error(transparent)]
     Listing(#[from] ListingError),
-    /// The caller holds more pointers than [`MAX_POINTERS_PER_ACTOR`]
-    /// (`500`): `PUT` refuses the write that would do it, so the list is
-    /// refused rather than shown with some left out.
-    #[error("{0} holds more group pointers than this provider allows")]
-    TooManyPointers(Actor),
     /// The database failed (`500`).
     #[error(transparent)]
     Db(#[from] DbError),
@@ -149,16 +146,13 @@ impl MyGroups {
     }
 
     /// `GET /api/me/groups`: every hosted group `actor` belongs to, then
-    /// every pointer, each sorted by URI.
+    /// every pointer, however many, each sorted by URI.
     pub async fn list(&self, actor: &Actor) -> Result<Vec<GroupPointer>, MyGroupsError> {
         let mut out = Vec::new();
         for e in self.groups.hosted_entries(actor).await? {
             out.push(hosted_pointer(self.home(), &e)?);
         }
-        let mut stored = self.store.list(actor, MAX_POINTERS_PER_ACTOR + 1).await?;
-        if stored.len() > MAX_POINTERS_PER_ACTOR {
-            return Err(MyGroupsError::TooManyPointers(actor.clone()));
-        }
+        let mut stored = self.store.all(actor).await?;
         stored.sort_by(|a, b| a.group.cmp(&b.group));
         for p in &stored {
             out.push(stored_pointer(p)?);
@@ -191,7 +185,11 @@ impl MyGroups {
         let _held = self.lock(actor).await;
         for _ in 0..PUT_ATTEMPTS {
             match self.store.get(actor, &uri).await? {
-                Some(p) if p.role.as_deref() == role => return Ok(stored_pointer(&p)?),
+                // No role given says nothing about it: the hint is kept
+                // (lost-conn/ofscp#56).
+                Some(p) if role.is_none() || p.role.as_deref() == role => {
+                    return Ok(stored_pointer(&p)?);
+                }
                 Some(p) => {
                     let updated = self
                         .store

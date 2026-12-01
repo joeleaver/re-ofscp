@@ -355,9 +355,10 @@ impl GroupStore {
         self.db.write_one_object(&q).await.map(|_| ())
     }
 
-    /// Count one more use of unlimited invite `invite_id`. `false` if the
+    /// Count one more use of invite `invite_id`, limited or not. `false` if the
     /// count kept moving (or the invite is gone); the count is for display
-    /// only, so that is not an error.
+    /// only (a limited invite's slots enforce `maxUses`), so that is not an
+    /// error.
     pub async fn bump_uses(&self, invite_id: &str) -> Result<bool, DbError> {
         for _ in 0..BUMP_ATTEMPTS {
             let Some(current) = self.invite_counter(invite_id).await? else {

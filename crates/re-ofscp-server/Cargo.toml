@@ -52,6 +52,8 @@ rustls = { workspace = true }
 webpki-roots = { workspace = true }
 url = { workspace = true }
 ammonia = { workspace = true }
+tokio-util = { version = "0.7", default-features = false, features = ["rt"] }
+percent-encoding = "2"
 
 [dev-dependencies]
 rhypedb-schema = { workspace = true }
@@ -62,6 +64,8 @@ jsonschema = { version = "0.60", default-features = false }
 tempfile = "3"
 # A local https "remote provider" for the outbound and remote-key tests.
 rcgen = "0.14"
+# Paused time, for the shutdown's bounds.
+tokio = { workspace = true, features = ["test-util"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }

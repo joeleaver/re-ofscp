@@ -567,3 +567,62 @@ fn a_mistyped_invite_create_body_is_refused() {
         assert!(serde_json::from_value::<InviteCreateRequest>(good).is_ok());
     }
 }
+
+/// An array is not an object, though a derived struct would read one.
+#[test]
+fn nested_objects_are_not_read_from_arrays() {
+    use ofscp_core::wire::{Attachment, Content, MessageCreate, RoleDefinition};
+    use serde_json::json;
+
+    let read = |field: &str, value: serde_json::Value| {
+        let mut body = json!({"content": {"text": "x", "mime": "text/plain"}});
+        body[field] = value;
+        serde_json::from_value::<MessageCreate>(body)
+    };
+    for (field, object, array) in [
+        (
+            "content",
+            json!({"text": "x", "mime": "text/plain"}),
+            json!(["x", "text/plain"]),
+        ),
+        (
+            "reference",
+            json!({"type": "reply", "id": "msg_1"}),
+            json!(["reply", "msg_1", "a.com"]),
+        ),
+        (
+            "metadata",
+            json!([{"schema": "https://a.com/s", "version": "1", "data": 1}]),
+            json!([["https://a.com/s", "1", 1]]),
+        ),
+        (
+            "attachments",
+            json!([{"id": "att_1", "mime": "a/b", "url": "https://a.com/1", "size": 1}]),
+            json!([["att_1", "a/b", "https://a.com/1", 1]]),
+        ),
+    ] {
+        assert!(read(field, object).is_ok(), "{field}");
+        assert!(read(field, array.clone()).is_err(), "{array}");
+    }
+    let thumbnail = ["att_2", "a/b", "https://a.com/2"];
+    let full = json!([
+        "att_1",
+        "a/b",
+        "https://a.com/1",
+        1,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+    ]);
+    assert!(serde_json::from_value::<Attachment>(full).is_err());
+    let nested = json!({"id": "att_1", "mime": "a/b", "url": "https://a.com/1", "size": 1,
+                        "thumbnail": thumbnail});
+    assert!(serde_json::from_value::<Attachment>(nested).is_err());
+    assert!(serde_json::from_str::<Content>(r#"["x", "text/plain"]"#).is_err());
+    let role = json!(["editor", "Editor", "#fff"]);
+    assert!(serde_json::from_value::<RoleDefinition>(role).is_err());
+}

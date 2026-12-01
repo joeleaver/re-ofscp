@@ -23,7 +23,7 @@ of changes through `groups.updated`.
 
 | Route | Answers |
 | --- | --- |
-| `GET /api/me/groups` | `200` `{groups, metadata: []}`: hosted entries, then pointers, each sorted by URI; `500` (logged) over a bound |
+| `GET /api/me/groups` | `200` `{groups, metadata: []}`: hosted entries, then pointers, each sorted by URI; `500` (logged) over a bound on hosted groups |
 | `PUT /api/me/groups/{groupRef}` | `200` entry; `400`; `403` denied provider; `404` hosted group, not a member; `409` pointer limit; `503` policy not loaded (remote groups only) |
 | `DELETE /api/me/groups/{groupRef}` | `204` (also when there is none); `400`; `409` hosted group the caller belongs to |
 
@@ -46,8 +46,8 @@ of changes through `groups.updated`.
   (empty), or no group could define (longer than 64 characters, or holding
   whitespace or controls, the rule for role names in `groups::validate`),
   is `400` too. Unknown fields are ignored (§2.3).
-- **`PUT` replaces.** A `PUT` with no `role` records the pointer with no
-  hint, clearing an earlier one. A `PUT` that changes nothing writes
+- **`PUT` without a `role` keeps the hint** (lost-conn/ofscp#56). It records
+  a new pointer with no hint, and leaves an existing one as it is. A `PUT` that changes nothing writes
   nothing, keeps `updatedAt` and emits nothing.
 - **No contact with the group's provider** (§5.7, requirement 3). Nothing
   here makes an outbound request.
@@ -73,12 +73,18 @@ An entry's `role` is `owner` for the group's owner (`Group.owner`, not a
 
 ### Bounds
 
-- **Pointers:** at most 1,000 per user (`MAX_POINTERS_PER_ACTOR`). A `PUT`
+- **Pointers:** a user may record 1,000 (`MAX_POINTERS_PER_ACTOR`). A `PUT`
   of a new pointer beyond it is `409 conflict` (the state is the problem,
   and deleting a pointer fixes it). The count is checked before the create
   and again after it, and a create that finds the user over the limit
   takes its row back, as for groups (decision 0014). Changing or removing
-  an existing pointer always works.
+  an existing pointer always works, and one of a hosted group records
+  nothing, so neither is ever `409` for the limit. The limit is judged
+  last, after the `400`s and the federation `403`. A user may hold more
+  than it allows (it was lowered): `GET` lists them all, read in pages of
+  500 by offset. Each page begins with the last row of the one before, so
+  a pointer deleted meanwhile, which could move another past the read, is
+  noticed and the read starts over (lost-conn/ofscp#56).
 - **Hosted memberships:** at most `MAX_MEMBERSHIPS_PER_ACTOR` (1,000, in
   `groups/mod.rs`) per actor, owned groups aside, enforced in
   `Groups::add_member`, the seam every join goes through. An existing
@@ -95,7 +101,7 @@ An entry's `role` is `owner` for the group's owner (`Group.owner`, not a
   disconnecting) cannot cut them short. Owned
   groups are bounded by `MAX_GROUPS_PER_OWNER`.
 - **No partial lists.** `GET` must list every group, so it reads one row
-  more than each bound (owned groups, memberships, pointers). A list that
+  more than each bound on hosted groups (owned, memberships). A list that
   finds the extra row is `500` (logged), never a list with some left out.
   The writes above make that unreachable; the check keeps a bug or a
   manual database edit from turning into a silently short list.

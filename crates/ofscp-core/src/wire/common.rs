@@ -10,7 +10,7 @@ use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
-use super::open_enum;
+use super::{object_struct, open_enum};
 
 /// A metadata object (§5.4): `{ schema, version, data }`, plus any further
 /// fields the sender included, kept as they came. Consumers ignore schemas
@@ -36,13 +36,14 @@ fn present_value<'de, D: Deserializer<'de>>(d: D) -> Result<Value, D::Error> {
     Value::deserialize(d)
 }
 
-/// A body of text and its media type (`text/plain`, `text/markdown`, HTML).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Content {
-    /// The text.
-    pub text: String,
-    /// Its IANA media type.
-    pub mime: String,
+object_struct! {
+    /// A body of text and its media type (`text/plain`, `text/markdown`, HTML).
+    pub struct Content {
+        /// The text.
+        pub text: String,
+        /// Its IANA media type.
+        pub mime: String,
+    }
 }
 
 /// The cursors of one page of a list (`PagedResponse.page`). Cursors are

@@ -65,6 +65,9 @@ pub enum GroupError {
     /// `409`: the object kept changing underneath the update.
     #[error("{0}")]
     Conflict(&'static str),
+    /// `503`: as many joins as this provider runs at once are running.
+    #[error("too many joins are in progress; retry shortly")]
+    Busy,
     /// The database failed.
     #[error(transparent)]
     Db(#[from] DbError),

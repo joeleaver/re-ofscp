@@ -4,7 +4,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Actor, Authority, LocalId};
 
-use super::{Attachment, Content, MetadataObject, Paged, Patch, Timestamp, open_enum, some};
+use super::{
+    Attachment, Content, MetadataObject, Paged, Patch, Timestamp, object_struct, open_enum, some,
+};
 
 open_enum! {
     /// What a message is (§5.3). An unknown type is shown as a plain
@@ -31,27 +33,28 @@ open_enum! {
     }
 }
 
-/// A pointer from one message or reaction to another message.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MessageReference {
-    /// What kind of pointer.
-    #[serde(rename = "type")]
-    pub kind: ReferenceKind,
-    /// The message's local id, issued by the provider that holds it (§2.2).
-    pub id: LocalId,
-    /// The provider holding the message, as a canonical authority (§2.2,
-    /// §5.3; lost-conn/ofscp#34). The message is identified by
-    /// `(provider, id)`. Absent, or equal to the authority of the provider
-    /// holding the message that carries this reference, means that same
-    /// provider: the two must be treated exactly alike. Only a DM reply can
-    /// name another provider (§7.4); a present value must hold an
-    /// authority, so `null` is refused.
-    #[serde(
-        default,
-        deserialize_with = "some",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub provider: Option<Authority>,
+object_struct! {
+    /// A pointer from one message or reaction to another message.
+    pub struct MessageReference {
+        /// What kind of pointer.
+        #[serde(rename = "type")]
+        pub kind: ReferenceKind,
+        /// The message's local id, issued by the provider that holds it (§2.2).
+        pub id: LocalId,
+        /// The provider holding the message, as a canonical authority (§2.2,
+        /// §5.3; lost-conn/ofscp#34). The message is identified by
+        /// `(provider, id)`. Absent, or equal to the authority of the provider
+        /// holding the message that carries this reference, means that same
+        /// provider: the two must be treated exactly alike. Only a DM reply can
+        /// name another provider (§7.4); a present value must hold an
+        /// authority, so `null` is refused.
+        #[serde(
+            default,
+            deserialize_with = "some",
+            skip_serializing_if = "Option::is_none"
+        )]
+        pub provider: Option<Authority>,
+    }
 }
 
 /// What the reader may do with a message.

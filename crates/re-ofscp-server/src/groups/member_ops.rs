@@ -1,7 +1,7 @@
 //! Membership seams and reads (§5.7): adding, re-roling and removing a
 //! member, the members as `Member` objects, the caller's own
-//! `Group.membership` (§5.5), and settling an unfinished ownership
-//! transfer before any membership change. The endpoints' operations build
+//! `Group.membership` (§5.5), and settling a committed but unfinished
+//! ownership transfer, which the endpoints' operations do first. They build
 //! on these (`member_edits.rs`, `joining.rs`, `transfer.rs`, `roster.rs`).
 //!
 //! The owner is `Group.owner`, never a membership row (decision 0014). A
@@ -14,12 +14,14 @@ use std::time::Instant;
 
 use re_ofscp_types::Actor;
 use re_ofscp_types::wire::{Member, Membership};
+use tokio::sync::OwnedSemaphorePermit;
 
 use super::access::{Standing, roles};
 use super::admission::Admission;
 use super::members::StoredMember;
 use super::model::StoredGroup;
 use super::ops::{ACTIVATE_WITHIN, GroupError, NO_GROUP, SLOW_WRITE, announce_unless, member_role};
+use super::removal::TakenBack;
 use super::{Groups, MAX_MEMBERS_PER_GROUP, MAX_MEMBERSHIPS_PER_ACTOR};
 use crate::db::DbError;
 use crate::db::doc::new_id;
@@ -103,10 +105,11 @@ impl PendingJoin {
 /// Why a join failed, and what that leaves.
 #[derive(Debug)]
 pub(super) enum Unjoined {
-    /// The join left no membership.
+    /// The join left no membership. After a take-back this is as far as
+    /// `removal.rs` can tell (its "What this assumes").
     Out(GroupError),
-    /// It may have left one: a take-back failed, or the last step of a join
-    /// that held did.
+    /// It may have left one: a take-back failed or found the join's row
+    /// already gone, or the last step of a join that held failed.
     Unknown(GroupError),
 }
 
@@ -119,9 +122,10 @@ impl From<Unjoined> for GroupError {
 }
 
 impl Groups {
-    /// Active group `group_id` (`404` otherwise), with any unfinished
-    /// ownership transfer finished first, so a membership change never
-    /// races the transfer's own row writes (docs/decisions/0020).
+    /// Active group `group_id` (`404` otherwise), with any committed but
+    /// unfinished ownership transfer finished first, so a membership change
+    /// starts from a group whose last transfer is finished. One not
+    /// yet committed is not waited for (0020).
     pub(super) async fn settled_group(&self, group_id: &str) -> Result<StoredGroup, GroupError> {
         for _ in 0..SETTLE_ATTEMPTS {
             let group = self
@@ -206,13 +210,32 @@ impl Groups {
         now: i64,
         admission: Admission,
     ) -> Result<bool, Unjoined> {
+        let permit = self.begin_join().map_err(Unjoined::Out)?;
+        self.join_permitted(group_id, actor, role, now, admission, Some(permit))
+            .await
+    }
+
+    /// [`Self::join_member`] once it may run. It keeps `permit` until it
+    /// has ended; with none, its caller holds one.
+    pub(super) async fn join_permitted(
+        &self,
+        group_id: &str,
+        actor: &Actor,
+        role: &str,
+        now: i64,
+        admission: Admission,
+        permit: Option<OwnedSemaphorePermit>,
+    ) -> Result<bool, Unjoined> {
         // Nothing this leaves is active, whatever it answers.
         let prepared = self
             .prepare_join(group_id, actor, role, now, &admission)
             .await
             .map_err(Unjoined::Out)?;
         match prepared {
-            Some(join) => self.finish_join(group_id, actor, join, admission).await,
+            Some(join) => {
+                self.finish_join(group_id, actor, join, admission, permit)
+                    .await
+            }
             None => Ok(false),
         }
     }
@@ -269,18 +292,21 @@ impl Groups {
     /// join ([`Self::settle_join`]), in a task of its own, spawned before
     /// this returns: a request dropped meanwhile (the client went away)
     /// cannot stop a membership that may be active from being announced,
-    /// counted and, if need be, taken back. The returned future answers
-    /// the task's result.
+    /// counted and, if need be, taken back. A shutdown waits for it
+    /// ([`Groups::flush`]). The returned future answers the task's result.
     pub(super) fn finish_join(
         &self,
         group_id: &str,
         actor: &Actor,
         join: PendingJoin,
         admission: Admission,
+        permit: Option<OwnedSemaphorePermit>,
     ) -> impl Future<Output = Result<bool, Unjoined>> + Send + 'static {
         let this = self.clone();
         let (group_id, actor) = (group_id.to_owned(), actor.clone());
-        let task = tokio::spawn(async move {
+        let task = self.tasks.spawn(async move {
+            // Held until the task ends, whoever still waits for it.
+            let _permit = permit;
             this.in_time(&group_id, &actor, &join)
                 .await
                 .map_err(Unjoined::Out)?;
@@ -340,10 +366,14 @@ impl Groups {
         if let Err(e) = confirmed {
             // A take-back that fails leaves the join's state unknown: its
             // error is the answer then.
-            self.take_back_join(group_id, actor, join_id)
+            let taken = self
+                .take_back_join(group_id, actor, join_id)
                 .await
                 .map_err(Unjoined::Unknown)?;
-            return Err(Unjoined::Out(e));
+            return Err(match taken {
+                TakenBack::Ended => Unjoined::Out(e),
+                TakenBack::Absent | TakenBack::Lost | TakenBack::Regraded => Unjoined::Unknown(e),
+            });
         }
         // A member has nothing left to ask for. They are one even if this
         // fails.
