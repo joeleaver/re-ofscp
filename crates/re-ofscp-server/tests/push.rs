@@ -123,7 +123,7 @@ async fn subscribing_needs_a_local_signature() {
 }
 
 #[tokio::test]
-async fn an_endpoint_is_one_subscription_bound_to_whoever_subscribed_it_last() {
+async fn an_endpoint_is_one_subscription_bound_to_whoever_last_had_its_secret() {
     let p = PushCast::new().await;
     let (env, alice, bob) = (&p.cast.env, &p.cast.alice, &p.cast.bob);
     let mut browser = Browser::at(&p.peer, "/sub/a");
@@ -136,7 +136,7 @@ async fn an_endpoint_is_one_subscription_bound_to_whoever_subscribed_it_last() {
         .replace("https://localhost", "https://LOCALHOST");
     assert_eq!(browser.subscribe(env, alice).await, id);
     assert_eq!(rows(env).await, [(id.clone(), alice.actor.clone())]);
-    // Rebinding: it is bob's now, and no longer alice's.
+    // Rebinding, with the same secret: it is bob's now, and no longer alice's.
     let rebound = browser.subscribe(env, bob).await;
     assert_eq!(rows(env).await, [(rebound.clone(), bob.actor.clone())]);
     // So alice's unsubscribe removes nothing, and says nothing.

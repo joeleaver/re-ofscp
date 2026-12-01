@@ -2,9 +2,8 @@
 
 - **Status:** accepted
 - **Date:** 2026-11-30
-- **Spec:** §10.3 *Web Push* (lost-conn/ofscp#13; lost-conn/ofscp#49,
-  open), §10.1 *When entries are
-  created*, §2.2 (canonical authorities), §8 *Outbound requests* and
+- **Spec:** §10.3 *Web Push* (lost-conn/ofscp#13; lost-conn/ofscp#49),
+  §10.1 *When entries are created*, §2.2 (canonical authorities), §8 *Outbound requests* and
   *Authorization*; schemas `push-public-key-response.json`,
   `push-subscribe-request.json`, `push-payload.json`; RFC 8030, 8188, 8291
   and 8292
@@ -47,7 +46,7 @@ DMs are not built, so nothing pushes them. A push's contents come from a
 | Route | Auth | Answers |
 | --- | --- | --- |
 | `GET /api/push/public-key` | optional | `200` `{publicKey}` |
-| `POST /api/push/subscribe` | signed, local | `201` `{id}`, `400`, `403`, `429`, `503` |
+| `POST /api/push/subscribe` | signed, local | `201` `{id}`, `400`, `403`, `409`, `429`, `503` |
 | `POST /api/push/unsubscribe` | signed, local | `204`, `400` |
 
 - A body is at most 8 KiB, an endpoint at most 2048 bytes, as sent and in
@@ -65,8 +64,22 @@ DMs are not built, so nothing pushes them. A push's contents come from a
 - **Keys:** `p256dh` must be an uncompressed point on the curve, `auth` 16
   bytes; base64url, padded or not.
 - **Rebinding:** the row's key is the endpoint's SHA-256 (`@unique`). A
-  subscribe updates that row, moving it to the caller and replacing its keys,
-  or creates it. The id stays the row's.
+  subscribe creates that row, or updates it, replacing its keys; the id stays
+  the row's. A user's own row is always updated. **Another user's moves to
+  the caller only if `keys.auth` is the stored one** (lost-conn/ofscp#49
+  §10.3): the decoded bytes, compared in constant time. Otherwise it is `409`
+  `conflict` and nothing changes: not the row, not the caller's other
+  subscriptions, not what is remembered of them. So knowing an endpoint is
+  not enough to stop its owner's pushes; whoever shares the browser has the
+  secret too. The update is made only if the row still has the `rev` the
+  decision was made on (a per-object compare-and-set, 0012), and is decided
+  again otherwise, so no move rests on a secret replaced meanwhile. A
+  `409` counts against the rate below, which is checked before it (after the
+  `403`).
+- A row counts as its owner's for as long as it exists, whatever became of
+  their account or device key. A revoked key's row is deleted (below), and
+  until then it is `409` to anyone without its secret: §10.3 makes no
+  exception for it.
 - **A subscription belongs to the device key that signed its latest
   subscribe**, so a lost or logged-out device gets no previews. Revoking the
   key (or disabling the account) deletes its subscriptions in the background;
@@ -174,24 +187,20 @@ DMs are not built, so nothing pushes them. A push's contents come from a
 ### Where the spec is open
 
 Questions Q21 to Q25 and Q28, raised while building this, are answered by
-lost-conn/ofscp#49, which is open: its wording can still change. This
-implements it as of its commit d98141c: the policy covers push hosts (Q21; we
-do not have the separate allowlist it permits); bounded best effort and eviction of the
-least recently subscribed (Q22); re-checking at the send, the mode and the
-live connection included (Q23); a preview of at most 120 code points (ours is
-120 UTF-16 code units, which is within that) and HTML without its markup
-(Q24); `404` when push is off, and a remote author's full actor in the title
-(Q25); a subscription ends with its device key (Q28). Its rule for guests who
-claim or merge an account has nothing to apply to: re-ofscp has no guest
-claim or merge yet, and whoever adds them must re-key `PushSubscription.owner`.
+lost-conn/ofscp#49, which is merged (f8024c7). This implements it: the policy
+covers push hosts (Q21; we do not have the separate allowlist it permits);
+bounded best effort and eviction of the least recently subscribed (Q22);
+re-checking at the send, the mode and the live connection included (Q23); a
+preview of at most 120 code points (ours is 120 UTF-16 code units, which is
+within that) and HTML without its markup (Q24); `404` when push is off, and a
+remote author's full actor in the title (Q25); a subscription ends with its
+device key (Q28). Its rule for guests who claim or merge an account has
+nothing to apply to: re-ofscp has no guest claim or merge yet, and whoever
+adds them must re-key `PushSubscription.owner`.
 
-Two later rules of that PR (f481f98) are not implemented, pending its merge:
-
-- A subscribe for an endpoint bound to another user moves it only if
-  `keys.auth` equals the stored one, and otherwise gets `409`. Here it always
-  moves, as merged §10.3 says.
-- With push off, every request gets `404` unverified. Here a signed request
-  is verified first, so a bad signature or a denied signer gets that error.
+Not implemented yet: with push off, every request gets `404` unverified. Here
+a signed request is verified first, so a bad signature or a denied signer gets
+that error.
 
 ### Secrecy
 

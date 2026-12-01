@@ -635,7 +635,8 @@ type NotificationSetting {
 
 // A Web Push subscription (§10.3, docs/decisions/0024), one per push
 // endpoint: `key` is the SHA-256 of the endpoint, hex, so subscribing the
-// same endpoint again updates this row and moves it to the new owner.
+// same endpoint again updates this row. It moves to another owner only if
+// they have its `auth` (lost-conn/ofscp#49).
 // `endpoint` and `auth` are secrets and are never logged. `vapid` is the
 // public key the browser subscribed with; a row made with another key is
 // not sent to. `key_id` is the device key that signed the latest subscribe:
