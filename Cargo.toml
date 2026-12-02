@@ -58,7 +58,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1"
-url = "2"
+# 2.5.9 at least: it percent-encodes `^` in a path, as the current URL
+# Standard does (§4.4.2 *Targets* compares against the standard's parse).
+url = "2.5.9"
 # Allow-list HTML sanitizer for text/html message bodies (spec §5.3).
 ammonia = "4.2"
 

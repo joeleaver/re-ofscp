@@ -28,6 +28,7 @@ pub mod problem;
 pub mod profiles;
 pub mod provider_key;
 pub mod push;
+pub mod query;
 pub mod ratelimit;
 pub mod read_markers;
 pub mod registrable;

@@ -2,8 +2,6 @@
 //! each with the order of checks §7.1 gives: visibility (`404`), then
 //! permissions (`403`), then the body (`400`).
 
-use std::collections::HashMap;
-
 use ofscp_core::Actor;
 use ofscp_core::wire::{MessageCreate, MessageUpdate, MessagesPage, ReferenceKind, TimelineItem};
 use ofscp_core::ws::{ChannelMessage, MessageDeleted};
@@ -23,6 +21,7 @@ use crate::groups::Caller;
 use crate::groups::access::{self, ReplyRule, actions};
 use crate::groups::model::StoredChannel;
 use crate::groups::ops::ReadableGroup;
+use crate::query::QueryParams;
 use crate::timefmt;
 
 const NO_CHANNEL: &str = "no such channel";
@@ -522,10 +521,11 @@ impl Messages {
         caller: &Caller,
         group_id: &str,
         channel_id: &str,
-        query: &HashMap<String, String>,
+        query: &QueryParams,
     ) -> Result<MessagesPage, MessageError> {
-        let req = PageRequest::from_query(CursorKind::Timeline, query)?;
         self.readable(caller, group_id, channel_id).await?;
+        // The parameters are checked after any `404` (§2.5).
+        let req = PageRequest::from_query(CursorKind::Timeline, query)?;
         let last = log::read(self.store.db(), channel_id).await?.last();
         let store = &self.store;
         let walked = pager::walk(CursorKind::Timeline, req, last, |positions| async move {
@@ -543,11 +543,12 @@ impl Messages {
         group_id: &str,
         channel_id: &str,
         message_id: &str,
-        query: &HashMap<String, String>,
+        query: &QueryParams,
     ) -> Result<MessagesPage, MessageError> {
-        let req = PageRequest::from_query(CursorKind::Replies, query)?;
         self.readable(caller, group_id, channel_id).await?;
         let parent = self.existing(channel_id, message_id).await?;
+        // The parameters are checked after any `404` (§2.5).
+        let req = PageRequest::from_query(CursorKind::Replies, query)?;
         let store = &self.store;
         let id = &parent.id;
         let walked = pager::walk(

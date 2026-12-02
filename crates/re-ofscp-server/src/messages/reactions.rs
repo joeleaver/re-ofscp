@@ -2,8 +2,6 @@
 //! listing them. A user holds at most one reaction per `key` per message,
 //! and adding it again is idempotent.
 
-use std::collections::HashMap;
-
 use ofscp_core::Actor;
 use ofscp_core::wire::{Paged, Reaction, ReactionPut};
 use ofscp_core::ws::{ReactionAdded, ReactionRemoved};
@@ -19,6 +17,7 @@ use super::validate::Invalid;
 use crate::db::DbError;
 use crate::groups::Caller;
 use crate::groups::access;
+use crate::query::QueryParams;
 
 /// Longest reaction `key`, in bytes.
 pub const MAX_KEY_BYTES: usize = 64;
@@ -202,11 +201,12 @@ impl Messages {
         group_id: &str,
         channel_id: &str,
         message_id: &str,
-        query: &HashMap<String, String>,
+        query: &QueryParams,
     ) -> Result<Paged<Reaction>, MessageError> {
-        let req = PageRequest::from_query(CursorKind::Reactions, query)?;
         self.readable(caller, group_id, channel_id).await?;
         let message = self.existing(channel_id, message_id).await?;
+        // The parameters are checked after any `404` (§2.5).
+        let req = PageRequest::from_query(CursorKind::Reactions, query)?;
         let store = &self.store;
         let id = &message.id;
         let walked = pager::walk(

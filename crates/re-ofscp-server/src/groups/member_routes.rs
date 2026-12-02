@@ -28,10 +28,8 @@
 //! be JSON if it has one, whatever the join policy answers (§5.7,
 //! lost-conn/ofscp#44; `join_body.rs`).
 
-use std::collections::HashMap;
-
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{patch, post};
@@ -42,13 +40,13 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
 
 use super::joining::Joined;
-use super::paging::PageQuery;
 use super::routes::{group_id, local_id};
 use super::validate::Invalid;
 use crate::AppState;
 use crate::object_body::Object;
 use crate::problem::Problem;
 use crate::profiles::user_ref::resolve_actor;
+use crate::query::QueryParams;
 use crate::signing::Authenticated;
 
 /// Largest request body these routes accept: a role, a nickname or a join
@@ -161,11 +159,10 @@ async fn list_members(
     State(state): State<AppState>,
     auth: Authenticated,
     Path(g): Path<String>,
-    Query(params): Query<HashMap<String, String>>,
+    query: QueryParams,
 ) -> Result<Json<Paged<Member>>, Problem> {
     let actor = auth.actor();
     group_id(&g)?;
-    let query = PageQuery::from_params(&params);
     Ok(Json(state.groups.list_members(actor, &g, &query).await?))
 }
 
@@ -245,11 +242,10 @@ async fn list_requests(
     State(state): State<AppState>,
     auth: Authenticated,
     Path(g): Path<String>,
-    Query(params): Query<HashMap<String, String>>,
+    query: QueryParams,
 ) -> Result<Json<Paged<JoinRequest>>, Problem> {
     let actor = auth.actor();
     group_id(&g)?;
-    let query = PageQuery::from_params(&params);
     Ok(Json(state.groups.list_requests(actor, &g, &query).await?))
 }
 

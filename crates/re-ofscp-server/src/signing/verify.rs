@@ -19,9 +19,11 @@
 //! answered `401`, without a discovery fetch, a signature check or a
 //! recorded nonce. Only actors are ever verified.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use axum::http::{HeaderMap, Method, Uri, header};
+use ofscp_core::signing::target;
 use re_ofscp_types::{Actor, Authority};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -86,6 +88,10 @@ pub enum VerifyError {
     /// identity is ambiguous or not canonical.
     #[error("{0}")]
     Headers(&'static str),
+    /// Step 2: the request-target is not conforming (§4.4.2 *Targets*):
+    /// parsing it as a URL would change it. `400` `bad_request`.
+    #[error("the request target is not conforming: send it as URL parsing serializes it (§4.4.2)")]
+    Target,
     /// Step 2: the request was not addressed to this provider.
     #[error("request authority does not match this provider")]
     Authority,
@@ -158,7 +164,7 @@ pub enum VerifyError {
 impl From<VerifyError> for Problem {
     fn from(e: VerifyError) -> Self {
         let p = match e {
-            VerifyError::Digest => Problem::bad_request(),
+            VerifyError::Digest | VerifyError::Target => Problem::bad_request(),
             VerifyError::StoreFull { retry_after }
             | VerifyError::WarmingUp { retry_after }
             | VerifyError::KeysUnavailable { retry_after } => {
@@ -328,6 +334,18 @@ impl Verifier {
     pub fn precheck(&self, req: RequestParts<'_>) -> Result<Precheck, VerifyError> {
         // Step 1: header presence (and well-formedness of the signer identity).
         let h = parse_headers(req.headers)?;
+
+        // Step 2 begins with the target (§4.4.2 *Targets*, §4.5 step 2): a
+        // non-conforming one is refused `400`. So the path and query
+        // verified below are exactly those sent, and the router and
+        // handlers, which read the same `Uri`, act on what was verified.
+        // The `http` crate drops a fragment while parsing the
+        // request-target, so a `#` never reaches here; for a target whose
+        // remainder conforms, what is verified is then its parsed form,
+        // which §4.4.2 also allows (docs/decisions/0027).
+        if !target::is_conforming(&self.authority, &request_target(req.uri)) {
+            return Err(VerifyError::Target);
+        }
 
         // Step 2: the request was addressed to us. The canonical string uses
         // our configured authority, so a request for another host could not
@@ -572,6 +590,21 @@ pub(super) fn replay_error(e: ReplayError) -> VerifyError {
         ReplayError::Full { retry_after } => VerifyError::StoreFull { retry_after },
         ReplayError::WarmingUp { retry_after } => VerifyError::WarmingUp { retry_after },
         ReplayError::RateLimited { retry_after } => VerifyError::RateLimited { retry_after },
+    }
+}
+
+/// The request-target from the path on (§4.4.2 *Targets*): the path and
+/// query as received, an empty path counting as `/` (as `uri.path()`, which
+/// the canonical string uses, already does). An absolute-form
+/// request-target contributes only these; an authority-form or
+/// asterisk-form one has none and is `""`, which is never conforming.
+fn request_target(uri: &Uri) -> Cow<'_, str> {
+    match uri.path_and_query().map(|pq| pq.as_str()) {
+        Some(t) if t.starts_with('?') => Cow::Owned(format!("/{t}")),
+        Some("") if uri.authority().is_some() => Cow::Borrowed("/"),
+        Some(t) => Cow::Borrowed(t),
+        None if uri.authority().is_some() && uri.scheme().is_some() => Cow::Borrowed("/"),
+        None => Cow::Borrowed(""),
     }
 }
 

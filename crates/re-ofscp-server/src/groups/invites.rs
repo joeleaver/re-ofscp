@@ -22,6 +22,7 @@ use super::paging::{self, PageQuery, SortKey};
 use super::placing::Placed;
 use super::validate::Invalid;
 use crate::db::DbError;
+use crate::query::QueryParams;
 use ofscp_core::LocalId;
 
 /// Most invites one group may hold, expired ones awaiting the sweeper
@@ -136,9 +137,11 @@ impl Groups {
         &self,
         actor: &Actor,
         group_id: &str,
-        query: &PageQuery,
+        query: &QueryParams,
     ) -> Result<Paged<Invite>, GroupError> {
         let (group, _) = self.managing(actor, group_id).await?;
+        // The parameters are checked after the `404` (§2.5).
+        let query = PageQuery::from_query(query)?;
         let now = self.now();
         let invites = self.store.invites(&group.id).await?;
         let items = invites
@@ -157,7 +160,7 @@ impl Groups {
         Ok(paging::page(
             &format!("invites {}", group.id),
             items,
-            query,
+            &query,
         )?)
     }
 
