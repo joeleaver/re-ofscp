@@ -63,11 +63,9 @@ anything else. This server records pointers but never checks or drops one
 - A missing group, and the leave of a non-member, are `404` `not_found`
   (`Problem::not_found`).
 - A `403` `forbidden` to a signed `GET /api/groups/{groupId}` means only
-  that the caller may not read the group. Federation-policy refusals get
-  their own code, `federation_denied` (Q84), in the separate PR that adds
-  it (third batch, PR A); until it lands they are `forbidden`, which a
-  client does not yet read as a removal, since the provider is not yet
-  known to send `federation_denied`.
+  that the caller may not read the group: every federation-policy refusal
+  is `403` `federation_denied` (Q84, joeleaver/re-ofscp#63), so a client
+  may read `forbidden` from this provider as a removal.
 
 The pointer `PUT` already follows Q78–Q80 (0018): the `400`s first, then
 the federation `403`, a hosted group answered from its membership, the cap
