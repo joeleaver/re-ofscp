@@ -132,7 +132,9 @@ impl Run {
     pub async fn judged(&self) -> Snapshot {
         let judged = judge(&self.world, &self.scene, &self.log).await;
         let s = judged.unwrap_or_else(|why| panic!("{}: {why}", self.log.line()));
-        let unstuck = unstuck(&self.world, &self.scene).await;
+        // The run's world is its own: only I8's sweep needs the turn.
+        let turn = self.world.turn([]).await;
+        let unstuck = unstuck(&self.world, &self.scene, turn).await;
         unstuck.unwrap_or_else(|why| panic!("{}: {why}", self.log.line()));
         s
     }

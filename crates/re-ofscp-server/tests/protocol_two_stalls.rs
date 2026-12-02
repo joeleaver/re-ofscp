@@ -104,6 +104,8 @@ impl Table {
 
 async fn run(world: &World, gates: &Gates, l: Layout, tally: &Tally, y_past: &AtomicUsize) {
     let head = l.to_string();
+    let ops = [l.x.op, l.y.op].into_iter().chain(l.whole.map(|w| w.1));
+    let turn = world.turn(ops).await;
     let Some((scene, x)) = to_gate(world, gates, l.x, &head, tally).await else {
         return;
     };
@@ -168,7 +170,7 @@ async fn run(world: &World, gates: &Gates, l: Layout, tally: &Tally, y_past: &At
     groups.flush().await;
     tally.runs.fetch_add(1, Ordering::Relaxed);
     let judged = match judge(world, &scene, &log).await {
-        Ok(_) => unstuck(world, &Arc::clone(&scene)).await,
+        Ok(_) => unstuck(world, &Arc::clone(&scene), turn).await,
         Err(why) => Err(why),
     };
     if let Err(why) = judged {

@@ -88,6 +88,7 @@ pub async fn gates_of(world: &World, gates: &Gates, starts: &[Start], ops: &[Op]
         .collect();
     let counted: HashMap<(Start, Op), usize> = futures_util::stream::iter(pairs.clone())
         .map(|(start, op)| async move {
+            let _turn = world.turn([op]).await;
             let scene = Scene::new(world, start).await;
             let (n, a) = count(&world.env, gates, &scene, op).await;
             assert!(
@@ -208,6 +209,7 @@ pub async fn run_gap(
 pub async fn one_stall(world: &World, gates: &Gates, held: Gate, gap: &[Elem], tally: &Tally) {
     let gap_line = gap.iter().map(ToString::to_string).collect::<Vec<_>>();
     let head = format!("{held}; gap [{}]", gap_line.join(", "));
+    let turn = world.turn(gap.iter().map(|e| e.op).chain([held.op])).await;
     let Some((scene, stalled)) = to_gate(world, gates, held, &head, tally).await else {
         return;
     };
@@ -221,7 +223,7 @@ pub async fn one_stall(world: &World, gates: &Gates, held: Gate, gap: &[Elem], t
     groups.flush().await;
     tally.runs.fetch_add(1, Ordering::Relaxed);
     let judged = match judge(world, &scene, &log).await {
-        Ok(_) => unstuck(world, &scene).await,
+        Ok(_) => unstuck(world, &scene, turn).await,
         Err(why) => Err(why),
     };
     if let Err(why) = judged {
@@ -229,11 +231,12 @@ pub async fn one_stall(world: &World, gates: &Gates, held: Gate, gap: &[Elem], t
     }
 }
 
-/// A fresh scene of `held`'s start, and `held` stopped at its gate there.
-/// The gate was counted on a run alone; another run's write can make a
-/// statement here stay contended past its repeats and end the operation
-/// sooner (`409`), so a gate not reached is tried twice more on fresh
-/// scenes, then reported as a failure.
+/// A fresh scene of `held`'s start, and `held` stopped at its gate there,
+/// in the caller's turn ([`super::protocol::Turn`]). The gate was counted
+/// on a run alone; another run's write can make a statement here stay
+/// contended past its repeats and end the operation sooner (`409`), so a
+/// gate not reached is tried twice more on fresh scenes, then reported as
+/// a failure.
 pub async fn to_gate(
     world: &World,
     gates: &Gates,

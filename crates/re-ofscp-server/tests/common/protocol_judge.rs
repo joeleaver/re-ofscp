@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 use re_ofscp_server::groups::store::GroupStore;
 
-use super::protocol::{Answer, Log, Op, Record, Scene, Who, World, perform};
+use super::protocol::{Answer, Log, Op, Record, Scene, Turn, Who, World, perform};
 
 /// One actor's row as stored.
 #[derive(Debug, Clone)]
@@ -207,11 +207,18 @@ fn judge_snapshot(scene: &Scene, log: &Log, s: &Snapshot) -> Result<(), String> 
 /// the former owner each succeed. A group left with no member first has
 /// the sweeper run and C (or another who does not own it) join.
 ///
-/// Other runs go on over the same database meanwhile, and their sweeps
-/// and writes may legitimately make a step answer `409` ("retry"): each
-/// step is retried on `409` alone, [`RETRIES`] times, and anything else
-/// fails at once.
-pub async fn unstuck(world: &World, scene: &std::sync::Arc<Scene>) -> Result<(), String> {
+/// `turn` is the run's ([`Turn`]), and these steps are its last: the
+/// sweeper's step takes the database to itself, and the rest share it.
+/// Other runs' writes go on meanwhile (never their sweeps), and on a
+/// database this busy a write can stay contended past its repeats and
+/// answer `409` ("retry", design section 5a.4): each step is retried on
+/// `409` alone, [`RETRIES`] times, and anything else fails at once.
+pub async fn unstuck(
+    world: &World,
+    scene: &std::sync::Arc<Scene>,
+    turn: Turn<'_>,
+) -> Result<(), String> {
+    let mut turn = turn;
     let groups = world.groups();
     let store = &world.env.state.groups.store;
     let s = Snapshot::read(store, scene).await?;
@@ -226,7 +233,18 @@ pub async fn unstuck(world: &World, scene: &std::sync::Arc<Scene>) -> Result<(),
     let member = match members(&s) {
         Some(m) => m,
         None => {
+            // A turn is let go before the next is taken: a run holds one
+            // at a time.
+            turn = match turn {
+                Turn::Shared(shared) => {
+                    drop(shared);
+                    world.turn([Op::Sweep]).await
+                }
+                alone => alone,
+            };
             let sweep = retried(&groups, scene, Op::Sweep).await;
+            drop(turn);
+            turn = world.turn([]).await;
             let joiner = [Who::C, Who::B, Who::A]
                 .into_iter()
                 .find(|&w| w != owner)
@@ -250,6 +268,7 @@ pub async fn unstuck(world: &World, scene: &std::sync::Arc<Scene>) -> Result<(),
             "I8: alone, T({owner:?},{member:?})={t}, K({member:?},{owner:?})={k} [{s}] -> [{after}]"
         ));
     }
+    drop(turn);
     Ok(())
 }
 

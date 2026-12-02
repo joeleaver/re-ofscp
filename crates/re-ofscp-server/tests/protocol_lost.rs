@@ -75,6 +75,7 @@ struct Alone {
 }
 
 async fn alone(world: &World, proxies: &Proxies, start: Start, op: Op) -> Alone {
+    let _turn = world.turn([op]).await;
     let scene = Scene::new(world, start).await;
     let (proxy, db) = proxies.take(world).await;
     let groups = groups_over(world, &db);
@@ -127,11 +128,10 @@ impl std::fmt::Display for Case {
 /// Why a try did not count: the operation went another way than alone,
 /// or answered other than section 6 says. Other runs go on over the same
 /// database: their writes may stay contended past this run's repeats
-/// (`409`), and their sweeps expire this run's pending and leaving rows
-/// at any moment (a legitimate strike: the sweeper may run at any time).
-/// So such a case is tried twice among the others, then (if it diverged
-/// both times) three more times with nothing else running, where nothing
-/// strikes it; diverging there fails it. The tries made again, and the
+/// (`409`). Their sweeps never strike it: a run with one has the database
+/// to itself (`Turn`). So such a case is tried twice among the others,
+/// then (if it diverged both times) three more times with nothing else
+/// running, where nothing strikes it; diverging there fails it. The tries made again, and the
 /// cases left to the quiet round, are printed.
 const DIVERGED: &str = "diverged";
 
@@ -168,6 +168,7 @@ async fn run(
 }
 
 async fn attempt(world: &World, proxies: &Proxies, c: Case, alone: &Alone) -> Result<(), String> {
+    let turn = world.turn([c.op].into_iter().chain(c.gap)).await;
     let scene = Scene::new(world, c.start).await;
     let (proxy, db) = proxies.take(world).await;
     let groups = groups_over(world, &db);
@@ -218,18 +219,9 @@ async fn attempt(world: &World, proxies: &Proxies, c: Case, alone: &Alone) -> Re
         ));
     }
     let need = match answer {
-        // What the operation alone announced of whom it concerns: the
-        // rest (a settle on the way, say) another run's sweep may have
-        // done first.
-        Answer::Ok => Heard {
-            members: c
-                .op
-                .concerned()
-                .into_iter()
-                .filter(|w| alone.heard.members.contains(w))
-                .collect(),
-            group: alone.heard.group,
-        },
+        // All the operation alone announced: no other run's sweep can
+        // have settled anything first (`Turn`).
+        Answer::Ok => alone.heard.clone(),
         Answer::Unknown if announces(c.kind) => must_hear(c.op, c.kind),
         _ => Heard::default(),
     };
@@ -239,7 +231,7 @@ async fn attempt(world: &World, proxies: &Proxies, c: Case, alone: &Alone) -> Re
     judge(world, &scene, &log)
         .await
         .map_err(|why| format!("{} => {why}", log.line()))?;
-    unstuck(world, &scene).await
+    unstuck(world, &scene, turn).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]

@@ -122,7 +122,8 @@ async fn a_removal_never_ends_a_role_it_was_not_judged_against() {
     );
     // C's `editor` role is the test's own setup, which the judge, knowing
     // only the suites' roles, would take for one nothing gave: I8 alone.
-    common::protocol_judge::unstuck(&run.world, &run.scene)
+    let turn = run.world.turn([]).await;
+    common::protocol_judge::unstuck(&run.world, &run.scene, turn)
         .await
         .unwrap();
 }

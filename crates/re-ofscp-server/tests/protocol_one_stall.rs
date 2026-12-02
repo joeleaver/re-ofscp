@@ -19,14 +19,17 @@
 //! table of one; [`one_stall_two_in_the_gap_wide_sample`] and
 //! [`one_stall_three_in_the_gap_sample`], [`TWO_WIDE_SAMPLE`] and
 //! [`THREE_SAMPLE`] runs of the tables of two and of three.
+//!
+//! [`a_sweep_waits_for_the_runs_in_flight`] checks the harness itself: a
+//! run's sweep never strikes another run's operation in flight.
 
 mod common;
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use common::protocol::{CATALOGUE, Start, World, holdable};
+use common::protocol::{Answer, CATALOGUE, Op, Scene, Start, Who, World, holdable, perform};
 use common::protocol_table::{CUT_GATES, Tally, gates_of, one_stall_runs, sample, sequences};
-use common::stall::Gates;
+use common::stall::{Gates, Reached, count, stall};
 
 /// The seed of every sample of this suite.
 const SEED: u64 = 0x0f5c_0001;
@@ -89,4 +92,60 @@ async fn one_stall_two_in_the_gap_wide_sample() {
 #[ignore = "long: run by name"]
 async fn one_stall_three_in_the_gap_sample() {
     table("one stall, three in the gap", 3, Some(THREE_SAMPLE)).await;
+}
+
+/// The runs share one database, and the sweeper's statements are
+/// database-wide, a day on: beside another run it would expire that run's
+/// pending rows mid-operation, and a join struck so answers `409`, legal
+/// but less than the run claims to show. So a run's sweep waits for every
+/// run in flight ([`common::protocol::Turn`]). Here C's join of a fresh
+/// group is held with its pending row written; another run's sweep must
+/// not end until the join has, which must then succeed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sweep_waits_for_the_runs_in_flight() {
+    let world = World::new().await;
+    let gates = Gates::default();
+    let store = &world.env.state.groups.store;
+    let join = Op::J(Who::C);
+    let queries = {
+        let _turn = world.turn([join]).await;
+        let scene = Scene::new(&world, Start::Fresh).await;
+        count(&world.env, &gates, &scene, join).await.0
+    };
+    for gate in 1..=queries {
+        let turn = world.turn([join]).await;
+        let scene = Scene::new(&world, Start::Fresh).await;
+        let Reached::At(held) = stall(&world.env, &gates, &scene, join, gate).await else {
+            panic!("J(C) ended before its query {gate} of {queries}");
+        };
+        let row = store.member_row(&scene.gid, scene.actor(Who::C)).await;
+        if !row.unwrap().is_some_and(|r| r.status == "pending") {
+            assert_eq!(held.release(&gates).await, Answer::Ok);
+            continue;
+        }
+        // Another run's: the sweeper reads no scene.
+        let sweep = async {
+            let _turn = world.turn([Op::Sweep]).await;
+            perform(world.groups(), scene.clone(), Op::Sweep).await
+        };
+        let mut sweep = std::pin::pin!(sweep);
+        let early = tokio::time::timeout(Duration::from_secs(1), &mut sweep).await;
+        let joined = held.release(&gates).await;
+        drop(turn);
+        let ran_early = early.is_ok();
+        let swept = match early {
+            Ok(a) => a,
+            Err(_) => sweep.await,
+        };
+        let row = store.member_row(&scene.gid, scene.actor(Who::C)).await;
+        let row = row.unwrap();
+        assert!(
+            !ran_early,
+            "a sweep ran while J(C) was held at query {gate}; J(C)={joined}, row {row:?}"
+        );
+        assert_eq!((joined, swept), (Answer::Ok, Answer::Ok));
+        assert!(row.is_some_and(|r| r.active), "C joined and is out");
+        return;
+    }
+    panic!("J(C) wrote no pending row before any of its {queries} queries");
 }

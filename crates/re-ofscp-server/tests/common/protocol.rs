@@ -5,7 +5,9 @@
 //! stops one of them between two of its statements.
 //!
 //! Every run has a group and three actors of its own, so many runs share
-//! one database and run at once.
+//! one database and run at once. The sweeper is the exception: its
+//! statements read and write every group of the database, so a run with
+//! one has the database to itself ([`Turn`]).
 
 use std::fmt;
 use std::future::Future;
@@ -19,6 +21,7 @@ use re_ofscp_server::groups::ops::GroupError;
 use re_ofscp_types::Actor;
 use re_ofscp_types::groups::GroupCreateRequest;
 use serde_json::json;
+use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use super::groups::{Env, env_with_remotes};
 use super::harness::SIGNED_AT;
@@ -207,6 +210,26 @@ pub struct World {
     pub env: Env,
     /// A larger pool than the provider's, for the operations run whole.
     pub db: Arc<Db>,
+    /// Whose turn it is ([`Turn`]).
+    turns: RwLock<()>,
+}
+
+/// A run's turn at the database, held from its scene's setup until its
+/// last operation has ended (I8's included, [`super::protocol_judge::unstuck`]).
+///
+/// The sweeper's statements are database-wide, and it runs a day on
+/// ([`sweep_at`]): run beside other runs, it would expire their pending
+/// and leaving rows mid-operation, settle their old release's transfers
+/// and purge their deleting groups. Each of those is a legal strike, so
+/// nothing would fail, but a join struck so answers `409` and the run
+/// shows less than it claims. So a run with a sweep has the database to
+/// itself, and every other run shares it with the rest but the sweeping
+/// ones. Rows that ended runs left are the sweeper's to take.
+pub enum Turn<'w> {
+    /// Beside other runs, none of them sweeping.
+    Shared(RwLockReadGuard<'w, ()>),
+    /// Alone.
+    Alone(RwLockWriteGuard<'w, ()>),
 }
 
 impl World {
@@ -215,7 +238,22 @@ impl World {
         let mut config = DbConfig::new(env.state.config.rhypedb_addr.clone());
         config.pool_size = 32;
         let db = Arc::new(Db::new(config));
-        Self { env, db }
+        Self {
+            env,
+            db,
+            turns: RwLock::new(()),
+        }
+    }
+
+    /// The turn a run of `ops` needs, once it is free: the database to
+    /// itself if one of them is the sweeper, else a share of it. A run
+    /// holds one turn at a time.
+    pub async fn turn(&self, ops: impl IntoIterator<Item = Op>) -> Turn<'_> {
+        if ops.into_iter().any(|o| o == Op::Sweep) {
+            Turn::Alone(self.turns.write().await)
+        } else {
+            Turn::Shared(self.turns.read().await)
+        }
     }
 
     /// A provider's groups of its own over the shared pool: its tasks are
@@ -329,8 +367,8 @@ async fn settled<T, F: Future<Output = Result<T, GroupError>>>(step: impl Fn() -
 }
 
 /// An active row as the release before versions wrote it: no version, no
-/// join id. Written active at once, so no sweeper of another run can take
-/// it as an expired pending row.
+/// join id. Written active at once: never a pending row for the sweeper
+/// to expire.
 async fn old_row(env: &Env, gid: &str, actor: &Actor, role: &str, now: i64) {
     let q = Ql::new("Membership.create({ key: ")
         .str(&format!("{gid} {actor}"))
