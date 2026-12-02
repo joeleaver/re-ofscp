@@ -18,8 +18,8 @@ use common::legacy;
 use common::members::join_http;
 use re_ofscp_server::groups::joining::Joined;
 use re_ofscp_server::groups::ops::GroupError;
-use re_ofscp_server::groups::paging::{Direction, PageQuery};
 use re_ofscp_server::groups::{Caller, Groups};
+use re_ofscp_server::query::QueryParams;
 use re_ofscp_types::Actor;
 use serde_json::json;
 
@@ -226,12 +226,8 @@ impl Scene {
 }
 
 /// The first page, and all of it.
-fn whole() -> PageQuery {
-    PageQuery {
-        cursor: None,
-        direction: Direction::Forward,
-        limit: 50,
-    }
+fn whole() -> QueryParams {
+    QueryParams::parse(Some("direction=forward&limit=50"))
 }
 
 /// Let `held` and everything after it through.

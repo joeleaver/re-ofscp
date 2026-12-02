@@ -119,7 +119,7 @@ fn query_parameters_follow_section_7_2() {
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
             .collect()
     };
-    let parse = |pairs: &[(&str, &str)]| PageRequest::from_query(CursorKind::Timeline, &q(pairs));
+    let parse = |pairs: &[(&str, &str)]| PageRequest::from_params(CursorKind::Timeline, &q(pairs));
     let d = parse(&[]).unwrap();
     assert_eq!(d, req(Direction::Backward, None, DEFAULT_LIMIT));
     for (raw, want) in [
@@ -146,4 +146,24 @@ fn query_parameters_follow_section_7_2() {
     for bad in ["", "t", "42", "r42", "t-1", "t4x", "t99999999999999999999"] {
         assert_eq!(parse(&[("cursor", bad)]), Err(BadCursor), "{bad}");
     }
+}
+
+#[test]
+fn a_repeated_paging_parameter_is_refused() {
+    use crate::query::QueryParams;
+    let parse =
+        |raw: &str| PageRequest::from_query(CursorKind::Timeline, &QueryParams::parse(Some(raw)));
+    for raw in [
+        "limit=1&limit=2",
+        "limit=1&%6Cimit=2",
+        "cursor&cursor",
+        "direction=a&direction=b",
+    ] {
+        assert!(matches!(parse(raw), Err(MessageError::Invalid(_))), "{raw}");
+    }
+    assert_eq!(parse("%6Cimit=7&foo=1&foo=2").unwrap().limit, 7);
+    assert!(matches!(
+        parse("cursor=nope"),
+        Err(MessageError::BadCursor(_))
+    ));
 }

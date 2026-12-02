@@ -57,6 +57,12 @@ fn decode_cursor(cursor: &str) -> Option<i64> {
     digits.parse().ok()
 }
 
+/// The parameters §10.1 defines for `GET /api/me/notifications`.
+pub const LIST_PARAMS: &[&str] = &["type", "limit", "cursor"];
+
+/// The parameters §10.1 defines for `DELETE /api/me/notification-settings`.
+pub const CLEAR_PARAMS: &[&str] = &["scopeType", "scopeId"];
+
 /// Read the list query. Only a cursor this endpoint could not have issued
 /// is refused.
 pub fn list_query(q: &HashMap<String, String>) -> Result<ListQuery, Invalid> {

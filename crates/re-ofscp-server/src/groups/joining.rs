@@ -15,6 +15,7 @@ use super::paging::{self, PageQuery, SortKey};
 use super::placing::Placed;
 use super::requests::StoredRequest;
 use super::{Groups, MAX_PENDING_REQUESTS_PER_GROUP};
+use crate::query::QueryParams;
 
 const NOT_REVIEWER: &str = "you may not review this group's join requests";
 const NO_REQUEST: &str = "no such join request";
@@ -162,9 +163,11 @@ impl Groups {
         &self,
         actor: &Actor,
         group_id: &str,
-        query: &PageQuery,
+        query: &QueryParams,
     ) -> Result<Paged<JoinRequest>, GroupError> {
         let group = self.reviewing(actor, group_id).await?;
+        // The parameters are checked after the `404` (§2.5).
+        let query = PageQuery::from_query(query)?;
         let rows = self.store.requests(&group.id).await?;
         let items = rows
             .iter()
@@ -173,7 +176,7 @@ impl Groups {
         Ok(paging::page(
             &format!("requests {}", group.id),
             items,
-            query,
+            &query,
         )?)
     }
 

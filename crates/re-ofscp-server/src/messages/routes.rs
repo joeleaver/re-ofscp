@@ -22,7 +22,7 @@
 use std::collections::HashMap;
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, put};
@@ -41,6 +41,7 @@ use crate::json_text::Bounded;
 use crate::object_body::Object;
 use crate::optional_body;
 use crate::problem::Problem;
+use crate::query::QueryParams;
 use crate::signing::Authenticated;
 
 /// Largest request body: an article at its limit with room for its
@@ -154,7 +155,7 @@ async fn history(
     State(state): State<AppState>,
     caller: Caller,
     Path((g, c)): Path<(String, String)>,
-    Query(q): Query<HashMap<String, String>>,
+    q: QueryParams,
 ) -> Result<Json<MessagesPage>, Problem> {
     channel_ids(&g, &c)?;
     Ok(Json(state.messages.history(&caller, &g, &c, &q).await?))
@@ -202,7 +203,7 @@ async fn replies(
     State(state): State<AppState>,
     caller: Caller,
     Path((g, c, m)): Path<(String, String, String)>,
-    Query(q): Query<HashMap<String, String>>,
+    q: QueryParams,
 ) -> Result<Json<MessagesPage>, Problem> {
     channel_ids(&g, &c)?;
     Ok(Json(state.messages.replies(&caller, &g, &c, &m, &q).await?))
@@ -213,7 +214,7 @@ async fn reactions(
     State(state): State<AppState>,
     caller: Caller,
     Path((g, c, m)): Path<(String, String, String)>,
-    Query(q): Query<HashMap<String, String>>,
+    q: QueryParams,
 ) -> Result<Json<Paged<Reaction>>, Problem> {
     channel_ids(&g, &c)?;
     Ok(Json(

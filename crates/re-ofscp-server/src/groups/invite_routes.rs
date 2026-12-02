@@ -13,10 +13,8 @@
 //! segment here, and every logged path passes through
 //! `crate::logpath::loggable`, which replaces it with a placeholder.
 
-use std::collections::HashMap;
-
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -26,6 +24,7 @@ use re_ofscp_types::wire::{Invite, InviteRedeemResponse, Paged};
 use super::routes::{group_id, local_id};
 use crate::AppState;
 use crate::problem::Problem;
+use crate::query::QueryParams;
 use crate::signing::Authenticated;
 
 /// Largest request body these routes accept: an invite's terms.
@@ -70,11 +69,10 @@ async fn list_invites(
     State(state): State<AppState>,
     auth: Authenticated,
     Path(g): Path<String>,
-    Query(params): Query<HashMap<String, String>>,
+    query: QueryParams,
 ) -> Result<Json<Paged<Invite>>, Problem> {
     let actor = auth.actor();
     group_id(&g)?;
-    let query = super::paging::PageQuery::from_params(&params);
     Ok(Json(state.groups.list_invites(actor, &g, &query).await?))
 }
 

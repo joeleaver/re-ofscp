@@ -18,6 +18,10 @@ use std::future::Future;
 
 use ofscp_core::wire::Page;
 
+use super::error::MessageError;
+use super::validate::Invalid;
+use crate::query::{self, QueryParams};
+
 /// `limit` when absent or unusable (§7.2).
 pub const DEFAULT_LIMIT: usize = 50;
 /// The largest `limit`; larger values are clamped (§7.2).
@@ -89,11 +93,21 @@ pub struct PageRequest {
 pub struct BadCursor;
 
 impl PageRequest {
-    /// The paging parameters of a query string (§7.2): an unknown
+    /// The paging parameters of a request (§7.2): `400` if one is given
+    /// more than once (§2.5), or for a cursor this endpoint could not have
+    /// issued; otherwise as [`Self::from_params`] reads them.
+    pub fn from_query(kind: CursorKind, query: &QueryParams) -> Result<Self, MessageError> {
+        let params = query
+            .defined(query::PAGING)
+            .map_err(|e| Invalid(e.to_string()))?;
+        Ok(Self::from_params(kind, &params)?)
+    }
+
+    /// The paging parameters, each given once (§7.2): an unknown
     /// `direction` is `backward`, and an absent, non-numeric or
     /// non-positive `limit` is the default; neither is an error. Only a
     /// cursor this endpoint could not have issued is refused.
-    pub fn from_query(kind: CursorKind, q: &HashMap<String, String>) -> Result<Self, BadCursor> {
+    pub fn from_params(kind: CursorKind, q: &HashMap<String, String>) -> Result<Self, BadCursor> {
         let direction = match q.get("direction").map(String::as_str) {
             Some("forward") => Direction::Forward,
             _ => Direction::Backward,

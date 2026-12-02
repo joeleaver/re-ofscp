@@ -12,6 +12,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
 use re_ofscp_types::wire::{Page, Paged};
 
 use super::validate::Invalid;
+use crate::query::QueryParams;
 
 /// Page size when the request names none, or a bad one (§7.2).
 pub const DEFAULT_LIMIT: usize = 50;
@@ -51,7 +52,17 @@ pub struct PageQuery {
 }
 
 impl PageQuery {
-    /// From the query string (§7.2): any `direction` but `forward` is
+    /// From a request's query (§7.2): `400` if a paging parameter is given
+    /// more than once (§2.5); otherwise as [`Self::from_params`] reads it.
+    /// Called after any `404` the endpoint answers.
+    pub fn from_query(query: &QueryParams) -> Result<Self, Invalid> {
+        let params = query
+            .defined(crate::query::PAGING)
+            .map_err(|e| Invalid(e.to_string()))?;
+        Ok(Self::from_params(&params))
+    }
+
+    /// From the paging parameters, each given once (§7.2): any `direction` but `forward` is
     /// `backward`; a missing, non-numeric or non-positive `limit` is the
     /// default, a fractional one rounds down, a larger one is clamped.
     /// None of these are errors. An empty `cursor` is no cursor.

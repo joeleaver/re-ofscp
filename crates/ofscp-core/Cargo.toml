@@ -23,6 +23,9 @@ rand_core = { workspace = true }
 # features: no `std`, so nothing here can read the system clock.
 jiff = { workspace = true }
 zeroize = { workspace = true }
+# The URL Standard's parser, for the parsed form of a request target
+# (§4.4.2 *Targets*). Pure and wasm-safe.
+url = { workspace = true }
 
 # `Value` for the open parts of the wire types (metadata, settings).
 serde_json = { workspace = true }

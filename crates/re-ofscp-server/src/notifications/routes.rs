@@ -13,11 +13,9 @@
 //! Remote signers are refused with `403` before anything else (security
 //! requirement 1).
 
-use std::collections::HashMap;
-
 use axum::Json;
 use axum::body::Bytes;
-use axum::extract::{Query, State};
+use axum::extract::State;
 use ofscp_core::wire::{
     NotificationSetting, NotificationSettingsResponse, NotificationsMarkResponse,
     NotificationsResponse,
@@ -30,6 +28,7 @@ use super::store::Mark;
 use crate::AppState;
 use crate::db::DbError;
 use crate::problem::Problem;
+use crate::query::QueryParams;
 use crate::signing::Authenticated;
 
 /// Largest `seen`/`read` body: room for [`request::MAX_IDS`] local ids
@@ -61,9 +60,10 @@ fn bad(e: Invalid) -> Problem {
 pub async fn list(
     State(state): State<AppState>,
     auth: Authenticated,
-    Query(q): Query<HashMap<String, String>>,
+    q: QueryParams,
 ) -> Result<Json<NotificationsResponse>, Problem> {
     let actor = auth.local_actor(&state.config.domain)?;
+    let q = q.defined(request::LIST_PARAMS)?;
     let query = request::list_query(&q).map_err(bad)?;
     Ok(Json(state.notifications.list(actor, &query).await?))
 }
@@ -140,9 +140,10 @@ pub struct Cleared {
 pub async fn clear_setting(
     State(state): State<AppState>,
     auth: Authenticated,
-    Query(q): Query<HashMap<String, String>>,
+    q: QueryParams,
 ) -> Result<Json<Cleared>, Problem> {
     let actor = auth.local_actor(&state.config.domain)?;
+    let q = q.defined(request::CLEAR_PARAMS)?;
     let scope = request::clear_query(&q).map_err(bad)?;
     let cleared = state
         .notifications

@@ -81,6 +81,13 @@ pub struct Signer<'a> {
 }
 
 /// One HTTP request to be signed, as it will be sent.
+///
+/// The path and query must form a conforming target (§4.4.2 *Targets*):
+/// one that parsing as a URL leaves unchanged, with no fragment. Build them
+/// from [`target::parsed_form`](super::target::parsed_form), or check them
+/// with [`Request::target_conforms`]; a verifier may refuse any other with
+/// `400`, and one that does not may verify a different string than was
+/// signed.
 #[derive(Debug, Clone, Copy)]
 pub struct Request<'a> {
     /// The provider the request goes to.
@@ -93,6 +100,18 @@ pub struct Request<'a> {
     pub query: Option<&'a str>,
     /// The raw body bytes (empty for none).
     pub body: &'a [u8],
+}
+
+impl Request<'_> {
+    /// Whether the path and query form a conforming target for the
+    /// authority (§4.4.2 *Targets*), as a signer must send.
+    pub fn target_conforms(&self) -> bool {
+        let target = match self.query {
+            Some(query) => format!("{}?{query}", self.path),
+            None => self.path.to_owned(),
+        };
+        super::target::is_conforming(self.authority, &target)
+    }
 }
 
 /// The six headers of one user-signed request (§4.4.1).

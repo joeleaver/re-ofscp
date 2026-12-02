@@ -22,6 +22,7 @@ use sha2::{Digest, Sha256};
 pub use ed25519_dalek::{SigningKey, VerifyingKey};
 
 mod client;
+pub mod target;
 
 pub use client::{DeviceKey, Request, SignedHeaders, Signer, generate_nonce, signing_timestamp};
 

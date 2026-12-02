@@ -20,6 +20,7 @@ use super::ops::GroupError;
 use super::paging::{self, PageQuery, SortKey};
 use super::placing::{GROUP_KEPT_CHANGING, LOOKS, look_again};
 use super::{Groups, MAX_MEMBERS_PER_GROUP};
+use crate::query::QueryParams;
 
 const MEMBERS_ONLY: &str = "only members may list this group's members";
 
@@ -62,7 +63,7 @@ impl Groups {
         &self,
         actor: &Actor,
         group_id: &str,
-        query: &PageQuery,
+        query: &QueryParams,
     ) -> Result<Paged<Member>, GroupError> {
         for attempt in 1..=LOOKS {
             if let Some(page) = self.look_for_members(actor, group_id, query).await? {
@@ -80,9 +81,11 @@ impl Groups {
         &self,
         actor: &Actor,
         group_id: &str,
-        query: &PageQuery,
+        query: &QueryParams,
     ) -> Result<Option<Paged<Member>>, GroupError> {
         let group = self.live_group(group_id).await?;
+        // The parameters are checked after the `404` (§2.5).
+        let query = PageQuery::from_query(query)?;
         let standing = if group.owner == *actor {
             Standing::Owner
         } else {
@@ -110,6 +113,6 @@ impl Groups {
             items.push((row_key(m)?, row_member(m)?));
         }
         let scope = format!("members {}", group.id);
-        Ok(Some(paging::page(&scope, items, query)?))
+        Ok(Some(paging::page(&scope, items, &query)?))
     }
 }

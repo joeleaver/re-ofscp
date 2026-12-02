@@ -129,3 +129,22 @@ fn a_signed_request_verifies_and_binds_every_part() {
     let again = signer.sign_request(&request, ts, "nonce2").unwrap();
     assert_ne!(again.signature, headers.signature, "nonce is bound");
 }
+
+#[test]
+fn requests_say_whether_their_target_conforms() {
+    let authority = Authority::parse_canonical("a.example").unwrap();
+    let request = |path, query| Request {
+        authority: &authority,
+        method: "GET",
+        path,
+        query,
+        body: b"",
+    };
+    assert!(request("/api/x", None).target_conforms());
+    assert!(request("/api/x", Some("a=%27b%27&c=1")).target_conforms());
+    assert!(request("/api/x", Some("")).target_conforms());
+    assert!(!request("/api/x", Some("a='b'")).target_conforms());
+    assert!(!request("/api/x/../y", None).target_conforms());
+    assert!(!request("/api/x#f", None).target_conforms());
+    assert!(!request("", None).target_conforms());
+}
