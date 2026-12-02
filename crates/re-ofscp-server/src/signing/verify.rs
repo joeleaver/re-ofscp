@@ -342,7 +342,7 @@ impl Verifier {
         // The `http` crate drops a fragment while parsing the
         // request-target, so a `#` never reaches here; for a target whose
         // remainder conforms, what is verified is then its parsed form,
-        // which §4.4.2 also allows (docs/decisions/0026).
+        // which §4.4.2 also allows (docs/decisions/0027).
         if !target::is_conforming(&self.authority, &request_target(req.uri)) {
             return Err(VerifyError::Target);
         }

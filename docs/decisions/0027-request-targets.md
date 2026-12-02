@@ -1,4 +1,4 @@
-# 0026: Request targets, repeated query parameters, `GET` bodies
+# 0027: Request targets, repeated query parameters, `GET` bodies
 
 - **Status:** accepted
 - **Date:** 2026-12-02

@@ -176,12 +176,12 @@ async fn conforming_targets_verify_and_unsigned_ones_are_not_judged() {
 
 /// The `http` crate drops a fragment while parsing the request-target, so
 /// the provider verifies, and acts on, the target's parsed form (§4.4.2
-/// *Verifiers*; docs/decisions/0026).
+/// *Verifiers*; docs/decisions/0027).
 #[test]
 fn the_http_layer_drops_a_fragment() {
     // What the verifier and the router see of a target with a fragment. If
     // this ever keeps the fragment, the verifier would refuse such targets
-    // instead (as non-conforming), and docs/decisions/0026 must be revisited.
+    // instead (as non-conforming), and docs/decisions/0027 must be revisited.
     for (sent, seen) in [("/x?a=1#f", "/x?a=1"), ("/x#f?a=1", "/x"), ("/x#", "/x")] {
         let uri: axum::http::Uri = sent.parse().unwrap();
         assert_eq!(uri.path_and_query().unwrap().as_str(), seen, "{sent}");
