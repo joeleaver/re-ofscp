@@ -30,7 +30,7 @@ impl From<FollowError> for Problem {
     fn from(e: FollowError) -> Self {
         let detail = e.to_string();
         let p = match e {
-            FollowError::Denied(_) => Problem::forbidden(),
+            FollowError::Denied(_) => Problem::federation_denied(),
             FollowError::PolicyUnknown => Problem::service_unavailable(POLICY_RETRY_SECS),
             FollowError::NotFound => Problem::not_found(),
             FollowError::Limit | FollowError::Contended => Problem::conflict(),

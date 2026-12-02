@@ -98,7 +98,7 @@ pub type ReconfirmFuture<'a> = Pin<Box<dyn Future<Output = Reconfirmed> + Send +
 pub enum KeyError {
     /// The federation policy denies the signer's provider: no fetch, and no
     /// cached key either (§4.6 "No fetch is allowed", §8 *Authorization*).
-    /// §4.5 step 6: `403` `forbidden`.
+    /// §4.5 step 6: `403` `federation_denied`.
     #[error("federation with {0} is denied by policy")]
     Denied(String),
     /// No key for this signer can ever be checked: our outbound-request

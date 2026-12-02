@@ -235,9 +235,16 @@ impl WsError {
         Self::new("unauthorized", 401, message)
     }
 
-    /// `forbidden` (403).
+    /// `forbidden` (403). Never for a refusal by federation policy: that
+    /// is [`WsError::federation_denied`].
     pub fn forbidden(message: impl Into<String>) -> Self {
         Self::new("forbidden", 403, message)
+    }
+
+    /// `federation_denied` (403): the federation policy refuses the
+    /// `authenticate` actor's provider (§7.1, §8 *Authorization*).
+    pub fn federation_denied(message: impl Into<String>) -> Self {
+        Self::new("federation_denied", 403, message)
     }
 
     /// `not_found` (404).

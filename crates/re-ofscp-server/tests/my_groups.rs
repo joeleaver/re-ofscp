@@ -218,7 +218,7 @@ async fn a_denied_provider_is_403_after_the_400_checks() {
     policy.install(denying(&Authority::parse_canonical("b.example").unwrap()));
 
     let (s, b) = put(&env, &alice, "https://B.EXAMPLE/api/groups/grp_9", None).await;
-    assert_problem(s, &b, StatusCode::FORBIDDEN, "forbidden");
+    assert_problem(s, &b, StatusCode::FORBIDDEN, "federation_denied");
     // A malformed request is still 400, whatever the policy.
     let (s, b) = put(&env, &alice, REMOTE, Some(json!({"role": 1}))).await;
     assert_problem(s, &b, StatusCode::BAD_REQUEST, "bad_request");

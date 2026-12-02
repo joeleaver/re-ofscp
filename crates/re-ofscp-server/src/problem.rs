@@ -59,7 +59,14 @@ pub const FORBIDDEN: ErrorCode = ErrorCode {
     code: "forbidden",
     status: 403,
     title: "Forbidden",
-    description: "The signer is authenticated but not allowed to do this.",
+    description: "The caller is authenticated (or an anonymous viewer) but not allowed to do this. Never a refusal by federation policy, which is federation_denied.",
+};
+/// `federation_denied` (§8 *Authorization*).
+pub const FEDERATION_DENIED: ErrorCode = ErrorCode {
+    code: "federation_denied",
+    status: 403,
+    title: "Federation Denied",
+    description: "This provider's federation policy refuses the caller's provider, or the provider or push host the request names. It says nothing about a membership or permission.",
 };
 /// `not_found`.
 pub const NOT_FOUND: ErrorCode = ErrorCode {
@@ -198,6 +205,7 @@ pub const REGISTRY: &[ErrorCode] = &[
     BAD_REQUEST,
     UNAUTHORIZED,
     FORBIDDEN,
+    FEDERATION_DENIED,
     REGISTRATION_CLOSED,
     INVITE_REQUIRED,
     NOT_FOUND,
@@ -239,9 +247,15 @@ impl Problem {
     pub fn unauthorized() -> Self {
         Self::new(&UNAUTHORIZED)
     }
-    /// 403 `forbidden`.
+    /// 403 `forbidden`. Never for a refusal by federation policy: that is
+    /// [`Problem::federation_denied`].
     pub fn forbidden() -> Self {
         Self::new(&FORBIDDEN)
+    }
+    /// 403 `federation_denied`: every refusal by the federation allow/deny
+    /// policy, and nothing else (§8 *Authorization*).
+    pub fn federation_denied() -> Self {
+        Self::new(&FEDERATION_DENIED)
     }
     /// 404 `not_found`.
     pub fn not_found() -> Self {
@@ -483,6 +497,7 @@ mod tests {
             Problem::bad_request(),
             Problem::unauthorized(),
             Problem::forbidden(),
+            Problem::federation_denied(),
             Problem::not_found(),
             Problem::registration_closed(),
             Problem::invite_required(),
