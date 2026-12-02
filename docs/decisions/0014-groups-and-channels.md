@@ -112,8 +112,12 @@ it sends.
   with `@indexed`, not rhypedb links. At rhypedb c73cc88 a link could not
   be set inside `create`, and `.link` failed, so `@inverse`/`@on_delete`
   cannot be relied on yet. The bump to 7b78190 did not touch links (its
-  changes are guarded writes, write rules and limited scans), so this
-  stands until it is re-probed. Cascades are done by the server (below).
+  changes are guarded writes, write rules and limited scans). The bump to
+  b33eed5 did: `.link`/`.unlink` may name the relation field (rhypedb
+  #68), and linking through an `@inverse` field is now refused rather
+  than writing an orphan edge. Neither was re-probed against the c73cc88
+  failures, so this stands until it is. Cascades are done by the server
+  (below).
 - `Membership.key` is `"{group_id} {actor}"`, `@unique`, so an actor has at
   most one membership per group without a transaction.
 - The owner is `Group.owner`, not a `Membership` row. §5.7 keeps that
@@ -137,8 +141,8 @@ it sends.
 This section was written against rhypedb c73cc88, where filtered writes
 were not compare-and-set: `X.filter(p).update(...)` evaluated `p` on a
 snapshot, then wrote each matching object in its own transaction, which
-did not re-check `p`. Since rhypedb 7b78190 (#59), pinned here and run by
-production's managed server, a guarded write re-checks `p` on each object
+did not re-check `p`. Since rhypedb 7b78190 (#59; kept by b33eed5, the
+current pin), a guarded write re-checks `p` on each object
 inside that object's write transaction and skips objects that no longer
 match (decision 0012, "Update"). The claims below stay correct under
 that, and are kept until they are simplified in their own change; where
