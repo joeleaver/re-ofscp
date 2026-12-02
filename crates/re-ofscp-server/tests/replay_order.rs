@@ -399,7 +399,7 @@ async fn the_websocket_handshake_follows_the_same_order() {
         s.deny_bob();
         let err = s.handshake(BOB, NOW).await.unwrap_err();
         assert!(
-            matches!(err, VerifyError::Forbidden),
+            matches!(err, VerifyError::FederationDenied),
             "{}: {err:?}",
             room.name
         );

@@ -117,6 +117,8 @@ async fn subscribing_needs_a_local_signature() {
         for body in [browser.body(), json!("nonsense")] {
             let (s, b) = post(&env, &outsider, path, body).await;
             assert_problem(s, StatusCode::FORBIDDEN, &b);
+            // Not a policy refusal, so never `federation_denied` (§8).
+            assert_eq!(b["errorCode"], "forbidden", "{b}");
         }
     }
     assert!(rows(&env).await.is_empty());
@@ -263,6 +265,7 @@ async fn the_federation_policy_covers_endpoints() {
         browser.endpoint = format!("https://{host}:{}/sub/a", p.peer.port);
         let (s, b) = post(env, alice, SUBSCRIBE, browser.body()).await;
         assert_problem(s, StatusCode::FORBIDDEN, &b);
+        assert_eq!(b["errorCode"], "federation_denied", "{b}");
     }
     // So is an address we would never connect to, though it is not allowed.
     policy.install(allowing_nobody());

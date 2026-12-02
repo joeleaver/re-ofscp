@@ -205,6 +205,7 @@ async fn the_other_errors_come_first() {
     policy.install(denying(&p.peer.authority()));
     let (s, b) = send(env, carol, theirs.body()).await;
     assert_problem(s, StatusCode::FORBIDDEN, &b);
+    assert_eq!(b["errorCode"], "federation_denied", "{b}");
     let mut bad = theirs.body();
     bad["keys"]["auth"] = "AAAA".into();
     let (s, b) = send(env, carol, bad.clone()).await;

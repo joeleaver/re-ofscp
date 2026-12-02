@@ -212,7 +212,7 @@ async fn over_the_pointer_limit_only_new_pointers_are_refused() {
     let denied = denying(&Authority::parse_canonical("c.example").unwrap());
     env.state.federation.policy().install(denied);
     let (s, b) = put(&env, &alice, new, None).await;
-    assert_problem(s, &b, StatusCode::FORBIDDEN, "forbidden");
+    assert_problem(s, &b, StatusCode::FORBIDDEN, "federation_denied");
 
     let (s, body) = list_status(&env, &alice).await;
     assert_eq!(s, StatusCode::OK, "{body}");

@@ -5,7 +5,7 @@
 //! [`FederationPolicy`] holds the policy in force, in memory, for the hot
 //! paths that consult it:
 //!
-//! * the verifier, which answers `403` `forbidden` to a signer whose
+//! * the verifier, which answers `403` `federation_denied` to a signer whose
 //!   provider is denied, at the start of §4.5 step 6 (after the replay
 //!   *check* and the digest, before any key is resolved, so a denied
 //!   request never records a nonce and never uses a cached key);

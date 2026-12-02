@@ -42,7 +42,7 @@ since the signature middleware covers them all):
    be verified, so a provider signer gets its `401` or `403` during the
    warm-up too.
 3. **The §8 deny check**, at the point §8.1 step 2 would begin: a denied
-   provider gets `403 forbidden`.
+   provider gets `403 federation_denied` (spec Q84; decision 0008).
 4. **Otherwise `401 unauthorized`**, detail "this route does not accept
    provider signatures" (`VerifyError::ProviderSignature`). No discovery
    fetch, no signature check, no nonce recorded.
@@ -63,7 +63,7 @@ whose signature will be verified meets the `503`.
 
 The WebSocket `authenticate` handshake needs no reordering: §4.5
 *Restarts* exempts it from the warm-up altogether, so its §8 deny check
-(`ws_complete`, before any key fetch) answers `forbidden` during the
+(`ws_complete`, before any key fetch) answers `federation_denied` during the
 warm-up as at any other time.
 
 ### The WebSocket upgrade is a route like any other

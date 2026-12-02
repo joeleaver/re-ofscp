@@ -146,7 +146,7 @@ async fn federation_policy_refuses_before_fetching_and_closes_live_connections()
     r.answer(&mut c).await;
     let (code, events) = c.closed().await;
     assert_eq!(code, 4001);
-    assert_eq!(events[0]["data"]["code"], "forbidden");
+    assert_eq!(events[0]["data"]["code"], "federation_denied");
     assert_eq!(
         r.peer.hits(&keys_path("bob")),
         1,
@@ -155,10 +155,10 @@ async fn federation_policy_refuses_before_fetching_and_closes_live_connections()
 }
 
 #[tokio::test]
-async fn during_the_warm_up_a_denied_actor_is_refused_as_forbidden() {
+async fn during_the_warm_up_a_denied_actor_is_refused_as_federation_denied() {
     // The handshake is exempt from the restart warm-up (§4.5 *Restarts*),
     // so a denied actor's provider is judged by the §8 policy at once:
-    // `forbidden`, with no key fetched, as when warm.
+    // `federation_denied`, with no key fetched, as when warm.
     let peer = RemotePeer::start().await;
     let client = peer.allowed_client();
     let provider =
@@ -179,7 +179,7 @@ async fn during_the_warm_up_a_denied_actor_is_refused_as_forbidden() {
     r.answer(&mut c).await;
     let (code, events) = c.closed().await;
     assert_eq!(code, 4001);
-    assert_eq!(events[0]["data"]["code"], "forbidden");
+    assert_eq!(events[0]["data"]["code"], "federation_denied");
     assert_eq!(r.peer.total_hits(), 0, "no fetch for a denied provider");
 }
 

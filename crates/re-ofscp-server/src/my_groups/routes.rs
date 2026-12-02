@@ -30,7 +30,7 @@ impl From<MyGroupsError> for Problem {
     fn from(e: MyGroupsError) -> Self {
         let detail = e.to_string();
         let p = match e {
-            MyGroupsError::Denied(_) => Problem::forbidden(),
+            MyGroupsError::Denied(_) => Problem::federation_denied(),
             MyGroupsError::PolicyUnknown => Problem::service_unavailable(POLICY_RETRY_SECS),
             MyGroupsError::NotMember => Problem::not_found(),
             MyGroupsError::Hosted(_) | MyGroupsError::Limit | MyGroupsError::Contended => {
