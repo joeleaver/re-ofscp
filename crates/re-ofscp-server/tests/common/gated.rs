@@ -55,7 +55,13 @@ impl Held {
 
 impl Gated {
     pub async fn new(env: &Env, needle: &'static str) -> Self {
-        let upstream = env.state.config.rhypedb_addr.clone();
+        Self::through(env, &env.state.config.rhypedb_addr, needle).await
+    }
+
+    /// As [`Self::new`], to the database at `upstream`: another proxy of
+    /// it, so that what this one lets through can then be lost there.
+    pub async fn through(env: &Env, upstream: &str, needle: &'static str) -> Self {
+        let upstream = upstream.to_owned();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let needles = Arc::new(Mutex::new(vec![needle]));

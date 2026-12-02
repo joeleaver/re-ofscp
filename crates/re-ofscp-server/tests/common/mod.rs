@@ -11,6 +11,8 @@ pub mod invites;
 pub mod joins;
 pub mod json_text;
 pub mod key_setup;
+pub mod known;
+pub mod known_run;
 pub mod legacy;
 pub mod lost;
 pub mod members;

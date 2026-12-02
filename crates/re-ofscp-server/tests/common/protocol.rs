@@ -190,7 +190,8 @@ impl Answer {
     }
 }
 
-fn answer<T>(r: Result<T, GroupError>) -> Answer {
+/// What `r`, an operation's result, answered.
+pub fn answer<T>(r: Result<T, GroupError>) -> Answer {
     match r {
         Ok(_) => Answer::Ok,
         Err(GroupError::NotFound(_)) => Answer::Refused(404),
