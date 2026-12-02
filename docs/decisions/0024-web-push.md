@@ -59,7 +59,7 @@ DMs are not built, so nothing pushes them. A push's contents come from a
 - **Policy:** the federation policy (§8 *Authorization*) covers the
   endpoint's host, as §2.2 implies by listing push endpoints among the
   authorities canonicalized before an allow/deny check. After the `400`
-  checks a denied host is `403`, and `503` while the policy is not loaded. An
+  checks a denied host is `403` `federation_denied`, and `503` while the policy is not loaded. An
   allowlist-mode provider must list the push services it permits.
 - **Keys:** `p256dh` must be an uncompressed point on the curve, `auth` 16
   bytes; base64url, padded or not.

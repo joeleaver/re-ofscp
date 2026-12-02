@@ -130,9 +130,9 @@ pub enum VerifyError {
     Digest,
     /// Step 6 (§8.1 step 2 for provider signers): the federation policy
     /// denies the signer's provider (§4.6, §8 *Authorization*,
-    /// lost-conn/ofscp#25): `403` `forbidden`.
+    /// lost-conn/ofscp#25): `403` `federation_denied`.
     #[error("federation with the signer's provider is not permitted")]
-    Forbidden,
+    FederationDenied,
     /// Step 6: the federation policy has not loaded yet, so no remote
     /// signer can be judged: `503`.
     #[error("federation policy is loading; retry shortly")]
@@ -172,7 +172,7 @@ impl From<VerifyError> for Problem {
             }
             VerifyError::LedgerUnavailable => Problem::service_unavailable(LEDGER_RETRY_SECS),
             VerifyError::RateLimited { retry_after } => Problem::too_many_requests(retry_after),
-            VerifyError::Forbidden => Problem::forbidden(),
+            VerifyError::FederationDenied => Problem::federation_denied(),
             VerifyError::PolicyUnknown => Problem::service_unavailable(UNKNOWN_RETRY_SECS),
             _ => Problem::unauthorized(),
         };
@@ -283,7 +283,7 @@ impl Verifier {
     /// Step 6 begins with the federation policy, decided from the claimed
     /// provider (the actor's domain, or `X-OFSCP-Provider`) before any key
     /// is resolved (§4.5 step 6, §4.6 "No fetch is allowed", §7.3
-    /// `forbidden`, §8 *Authorization*): a cached key that would verify
+    /// `federation_denied`, §8 *Authorization*): a cached key that would verify
     /// must not rescue a denied signer. Signed HTTP and the WebSocket
     /// handshake both start step 6 here. This provider's own authority is
     /// never subject to its policy.
@@ -293,7 +293,7 @@ impl Verifier {
         }
         match self.policy.decide(provider) {
             Decision::Permitted => Ok(()),
-            Decision::Denied => Err(VerifyError::Forbidden),
+            Decision::Denied => Err(VerifyError::FederationDenied),
             Decision::Unknown => Err(VerifyError::PolicyUnknown),
         }
     }
@@ -526,7 +526,9 @@ impl Verifier {
         let resolved = match self.keys.resolve(actor, key_id, fresh, requester).await {
             Ok(resolved) => resolved,
             // The policy changed while the key was being resolved.
-            Err(KeyError::Denied(_)) => return Err(KeyFailure::terminal(VerifyError::Forbidden)),
+            Err(KeyError::Denied(_)) => {
+                return Err(KeyFailure::terminal(VerifyError::FederationDenied));
+            }
             Err(KeyError::Unresolvable(e)) => {
                 tracing::info!(error = %e, key_id, "signer's keys are unresolvable");
                 return Err(KeyFailure::terminal(VerifyError::UnknownKey));
