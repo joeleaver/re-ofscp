@@ -181,21 +181,26 @@ are kept from both joining. Following 0012, a limited invite's uses are
   the retries is a server error, never a `409`.
 - Slots are only created and deleted, never updated.
 
-A redemption that took a slot but did not join gives the slot back by
-deleting it. That covers:
+A redemption that took a slot gives it back, by deleting it, **only with
+proof that its join's row is not, and can never become, a membership**
+(0020, *Joins finished in tasks of their own*, J1 to J5; `groups/join_flow.rs`,
+`Unjoined`):
 
-- the join failing without leaving a membership (for example, the group is
-  full, or the join was taken back);
-- finding the caller already a member (a concurrent redemption or join);
-- finding the invite revoked, expired or no longer granting its role.
+1. the join was refused or failed before its row was written (J2 never
+   sent, or known to have had no effect), including finding the caller
+   already a member and finding the invite revoked, expired or no longer
+   granting its role, and a lost delete of a dead row at J1, since J2 was
+   then never sent;
+2. the join's own delete of its `pending` row, before the activation was
+   ever sent, was acknowledged;
+3. the activation was acknowledged as writing no row;
+4. the take-back's own write is known (answered, or proven by the version
+   it wrote) to have ended the row bearing the join's id.
 
-A join that may have left a membership keeps its slot: its take-back
-failed or found the join's row already gone (also when a transfer took it
-while it was being taken back), or the outcome of its last
-step is unknown (`Unjoined::Unknown`). One whose row was taken back is
-counted as having left none. Like any removal's success, that assumes that
-ownership transfers keep marks and rows consistent, which they do not yet
-fully enforce (0020, *What removal assumes of transfers*).
+Anything else keeps the slot: no row found by a take-back, the group's
+owner found in its place, an unknown row write, an unknown J3 delete, or
+an unknown activation without 4. A member who joined and left used the
+slot.
 
 All of this, from taking the slot to counting the use, runs in a task that
 outlives a dropped request and that a graceful shutdown waits for (0020).

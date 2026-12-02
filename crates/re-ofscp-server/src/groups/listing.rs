@@ -180,8 +180,10 @@ impl Groups {
                 updated_at,
             }));
         }
-        // No row is no answer if they became the owner since the group was
-        // read: a transfer to them may already have removed it.
+        // No active row, yet they may own the group by now: read it afresh
+        // rather than answer something that was never so. This release keeps
+        // a new owner's row (dormant), but the old release's transfers
+        // deleted it (docs/decisions/0020, "Rows the old release left").
         Ok(self
             .store
             .active_owner_row(group_id)

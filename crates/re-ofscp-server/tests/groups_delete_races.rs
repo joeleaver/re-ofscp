@@ -252,7 +252,8 @@ async fn a_deletion_that_another_beat_is_404() {
 #[tokio::test]
 async fn a_deletion_stops_a_transfer_that_read_the_group_before_it() {
     let s = Scene::new().await;
-    let mut gated = Gated::new(&s.env, ".update({ owner: ").await;
+    // The commit (T5): the one group write that names a new owner.
+    let mut gated = Gated::new(&s.env, ", owner: \"").await;
     let (groups, by, to, gid) = (gated.groups.clone(), s.olive.id(), s.mia.id(), s.g.clone());
     let transfer = tokio::spawn(async move {
         let handed = groups.change_role(&by, &gid, &to, Ok("owner")).await;

@@ -368,40 +368,41 @@ async fn a_signed_member_sees_their_membership_on_the_group() {
 }
 
 /// A removal that crashed between making a row `leaving` and deleting it
-/// leaves the row behind (docs/decisions/0020, "Leaving during a
-/// transfer"): it blocks a rejoin (`409`) until the sweeper deletes it,
-/// `PENDING_TTL` after it was retired.
+/// leaves the row behind (docs/decisions/0020, "J1"): it is no membership,
+/// and nothing brings it back. It never blocks a rejoin, which deletes it
+/// first; one nobody rejoins over is the sweeper's, `PENDING_TTL` after it
+/// was left.
 #[tokio::test]
-async fn a_stuck_leaving_row_blocks_a_rejoin_until_swept() {
+async fn a_stuck_leaving_row_never_blocks_a_rejoin() {
     let env = env_with_remotes(&[]).await;
     let alice = local(&env, "alice").await;
-    let bob = local(&env, "bob").await;
+    let (bob, carol) = (local(&env, "bob").await, local(&env, "carol").await);
     let g = group(&env, &alice, "group", "open").await;
-    let (s, _) = join_http(&env, &bob, &g, None).await;
-    assert_eq!(s, StatusCode::CREATED);
-    let retired_at = SIGNED_AT.unix_timestamp();
+    for who in [&bob, &carol] {
+        let (s, _) = join_http(&env, who, &g, None).await;
+        assert_eq!(s, StatusCode::CREATED);
+    }
+    let left_at = SIGNED_AT.unix_timestamp();
     let q = Ql::new("Membership.filter(.group_id == ")
         .str(&g)
         .raw(" && .status == \"active\").update({ status: \"leaving\", updated_at: ")
-        .unix_seconds(retired_at)
+        .unix_seconds(left_at)
         .raw(" })");
     env.state.db.execute(&q).await.unwrap();
-    assert_eq!(
-        roster(&env, &alice, &g).await.len(),
-        1,
-        "no longer a member"
-    );
+    assert_eq!(roster(&env, &alice, &g).await.len(), 1, "no longer members");
 
-    let (s, p) = join_http(&env, &bob, &g, None).await;
-    assert_eq!(s, StatusCode::CONFLICT, "{p}");
-    // Not yet past the TTL: kept.
-    let ttl = PENDING_TTL.as_secs() as i64;
-    env.state.groups.sweep(retired_at + ttl - 1).await.unwrap();
-    let (s, p) = join_http(&env, &bob, &g, None).await;
-    assert_eq!(s, StatusCode::CONFLICT, "{p}");
-    // Past it: swept, and bob joins again.
-    env.state.groups.sweep(retired_at + ttl + 1).await.unwrap();
+    // Bob rejoins at once, over his dead row.
     let (s, p) = join_http(&env, &bob, &g, None).await;
     assert_eq!(s, StatusCode::CREATED, "{p}");
     assert_eq!(roster(&env, &alice, &g).await.len(), 2);
+
+    // Carol's is kept until past the TTL, then swept.
+    let store = &env.state.groups.store;
+    let ttl = PENDING_TTL.as_secs() as i64;
+    env.state.groups.sweep(left_at + ttl - 1).await.unwrap();
+    let kept = store.member_row(&g, &carol.id()).await.unwrap();
+    assert_eq!(kept.map(|r| r.status), Some("leaving".to_owned()));
+    env.state.groups.sweep(left_at + ttl + 1).await.unwrap();
+    assert_eq!(store.member_row(&g, &carol.id()).await.unwrap(), None);
+    assert_eq!(roster(&env, &alice, &g).await.len(), 2, "bob's row stays");
 }

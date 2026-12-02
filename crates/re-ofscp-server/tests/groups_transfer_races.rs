@@ -1,20 +1,18 @@
 //! An owner renaming themselves while an ownership transfer runs (spec
 //! §5.7) never locks the group (docs/decisions/0020, "Nicknames"): the
-//! rename is a revisioned edit under the next revision's claim, so it waits
-//! for a transfer holding that claim, and a transfer it beat retries on a
-//! fresh revision. Kicks and group edits right after still go through.
-//! Over a real rhypedb-server.
+//! rename and the transfer's commit are each one compare-and-set of the
+//! group's revision, taking no claim, so neither waits for the other and
+//! one that lost retries on a fresh read. Kicks and group edits right after
+//! still go through. Over a real rhypedb-server.
 
 mod common;
-
-use std::time::Duration;
 
 use axum::http::StatusCode;
 use common::groups::{Env, Party, call, create_group, env_with_remotes, id, join, local};
 use common::harness::SIGNED_AT;
-use common::members::{group_with_policy, kick, nickname, set_role, write_active_row};
-use re_ofscp_server::groups::model::{Handover, StoredGroup};
-use re_ofscp_server::timefmt;
+use common::legacy;
+use common::members::{group_with_policy, kick, nickname, set_role};
+use re_ofscp_server::groups::model::StoredGroup;
 use serde_json::json;
 
 fn now() -> i64 {
@@ -29,17 +27,14 @@ async fn stored(env: &Env, g: &str) -> StoredGroup {
     env.state.groups.store.group(g).await.unwrap().unwrap()
 }
 
-/// A transfer of `g` marks `who` and stalls; `by` kicks them, then renames
-/// the group. Neither may be refused for a claim nobody is using.
+/// A transfer of `g` by the old release marks `who` and stalls; `by` kicks
+/// them, then renames the group. Neither may be refused for a transfer
+/// nobody is running.
 async fn kick_marked_then_edit(env: &Env, g: &str, by: &Party, who: &Party, handle: &str) {
     let store = &env.state.groups.store;
-    store
-        .mark_transfer(g, &who.id(), "xfr_stalled")
-        .await
-        .unwrap()
-        .unwrap();
+    legacy::mark(env, g, &who.id(), "xfr_stalled").await;
     assert_eq!(kick(env, by, g, handle).await, StatusCode::NO_CONTENT);
-    assert!(store.member_row(g, &who.id()).await.unwrap().is_none());
+    assert!(store.member(g, &who.id()).await.unwrap().is_none());
     let path = format!("/api/groups/{g}");
     let (s, p) = call(
         env,
@@ -53,7 +48,7 @@ async fn kick_marked_then_edit(env: &Env, g: &str, by: &Party, who: &Party, hand
 }
 
 #[tokio::test]
-async fn an_owner_rename_waits_for_a_transfer_holding_the_claim() {
+async fn an_owner_rename_and_a_transfer_take_no_claim() {
     let env = env_with_remotes(&[]).await;
     let alice = local(&env, "alice").await;
     let bob = local(&env, "bob").await;
@@ -63,54 +58,34 @@ async fn an_owner_rename_waits_for_a_transfer_holding_the_claim() {
     join(&env, &g, &carol, "member").await;
     let store = &env.state.groups.store;
 
-    // A transfer to bob, by hand up to its commit: bob marked, the group
-    // read, alice's row prepared, and the next revision claimed.
-    let marked = store
-        .mark_transfer(&g, &bob.id(), "xfr_bob")
-        .await
-        .unwrap()
-        .unwrap();
+    // The group's next revision is claimed by an edit that stalled. The
+    // claim key's format is claims.rs's `group_key`.
     let read = stored(&env, &g).await;
-    write_active_row(&env, &g, &alice.id(), "admin", now()).await;
-    // The claim key's format is claims.rs's `group_key`.
     let key = format!("group:{g}:{}", read.revision + 1);
     assert!(store.claim(&key, now()).await.unwrap());
 
-    // Alice renames herself through the route meanwhile; the transfer
-    // commits a moment later.
-    let rename = nickname(
+    // Alice renames herself, then hands the group to bob: neither waits.
+    let (s, m) = nickname(
         &env,
         &alice,
         &g,
         "alice",
         json!({"displayNameOverride": "Ali"}),
-    );
-    let commit = async {
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        store
-            .transfer_owner(
-                &read,
-                &Handover {
-                    to: &bob.id(),
-                    display_name: None,
-                    joined_at: timefmt::unix(&marked.joined_at).unwrap(),
-                    transfer_id: "xfr_bob",
-                },
-                now(),
-            )
-            .await
-    };
-    let ((s, m), committed) = tokio::join!(rename, commit);
-    assert!(committed.unwrap().is_some(), "the transfer committed");
-    // The rename waited, then landed on the row alice now holds.
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "{m}");
+    assert_eq!(stored(&env, &g).await.revision, read.revision + 1);
+    let (s, m) = set_role(&env, &alice, &g, "bob", "owner").await;
+    assert_eq!(s, StatusCode::OK, "{m}");
+    let row = store.member(&g, &alice.id()).await.unwrap().unwrap();
     assert_eq!(
-        (&m["role"], &m["displayNameOverride"]),
-        (&json!("admin"), &json!("Ali"))
+        (row.role.as_str(), row.display_name.as_deref()),
+        ("admin", Some("Ali")),
+        "the former owner's row carries the name"
     );
     let after = stored(&env, &g).await;
     assert_eq!(after.owner, bob.id());
-    assert!(after.transfer.is_none(), "the rename finished the transfer");
+    assert!(after.transfer.is_none());
 
     kick_marked_then_edit(&env, &g, &bob, &carol, "carol").await;
 }

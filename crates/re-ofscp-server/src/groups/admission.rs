@@ -67,7 +67,7 @@ impl Groups {
         if matches!(admission, Admission::Unconditional) {
             return Ok(());
         }
-        let group = self.settled_group(group_id).await?;
+        let group = self.live_group(group_id).await?;
         self.admits(&group, admission).await
     }
 }

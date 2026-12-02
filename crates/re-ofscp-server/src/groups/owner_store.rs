@@ -1,12 +1,22 @@
-//! The owner's columns of a `Group` row: the owner's nickname, and the
-//! ownership transfer (`owner`, `transfer_from`, `transfer_id`;
-//! docs/decisions/0020). Every query goes through [`Ql`].
+//! The writes of a `Group` row that concern its owner (docs/decisions/0020):
+//! the commit of an ownership transfer, the fence, the owner's nickname, and
+//! settling a transfer the old release left unfinished. Nothing else changes
+//! `owner` (a test greps; creating a group sets it first, in `store.rs`).
+//!
+//! Each is one compare-and-set of the group, guarded on its status, its
+//! revision as read (and the owner, or the old transfer's id), and moves the
+//! revision: the owner, the owner's nickname and `joinedAt` never change
+//! without the revision moving. None takes a revision claim (`claims.rs`):
+//! a transfer stalled anywhere must not hold up a removal for a lease.
+//! `None` is a write known to have missed; an error, one whose outcome is
+//! unknown, which nothing here can prove either way.
 
 use re_ofscp_types::Actor;
 
-use super::model::{Handover, StoredGroup};
+use super::members::StoredMember;
+use super::model::StoredGroup;
 use super::store::{GroupRow, GroupStore, decode_updated, status};
-use crate::db::{DbError, Ql};
+use crate::db::{DbError, Ql, had_no_effect};
 
 /// Unfinished transfers the sweeper reads per pass.
 const TRANSFER_BATCH: u64 = 100;
@@ -19,139 +29,106 @@ fn str_or_null(q: Ql, value: Option<&str>) -> Ql {
     }
 }
 
+/// The open update of `group` as read: active, at its revision, owned by
+/// its owner as read; moving the revision first.
+fn guarded(group: &StoredGroup) -> Ql {
+    Ql::new("Group.filter(.group_id == ")
+        .str(&group.id)
+        .raw(" && .status == ")
+        .str(status::ACTIVE)
+        .raw(" && .revision == ")
+        .int(group.revision)
+        .raw(" && .owner == ")
+        .str(&group.owner.to_string())
+        .raw(").update({ revision: ")
+        .int(group.revision.saturating_add(1))
+}
+
 impl GroupStore {
-    /// Set (or, with `None`, clear) the nickname of `group`'s owner (as
-    /// read) as the group's next revision. The caller holds that
-    /// revision's claim (claims.rs). Not an edit of the group's own fields,
-    /// so `updatedAt` stays, but the revision moves: an ownership transfer
-    /// that read the group before this write then fails its compare-and-set
-    /// on the revision and retries with the new nickname, and the retry
-    /// claims a fresh revision rather than its own spent claim
-    /// (docs/decisions/0020, "Nicknames"). `None` when the revision or the
-    /// owner moved on, or the group is gone.
-    pub async fn set_owner_display_name(
-        &self,
-        group: &StoredGroup,
-        display_name: Option<&str>,
-    ) -> Result<Option<StoredGroup>, DbError> {
-        let q = Ql::new("Group.filter(.group_id == ")
-            .str(&group.id)
-            .raw(" && .status == ")
-            .str(status::ACTIVE)
-            .raw(" && .revision == ")
-            .int(group.revision)
-            .raw(" && .owner == ")
-            .str(&group.owner.to_string())
-            .raw(").update({ revision: ")
-            .int(group.revision.saturating_add(1))
-            .raw(", owner_display_name: ");
-        let q = str_or_null(q, display_name).raw(" })");
-        decode_updated(self.guarded_write(&q).await?, GroupRow::decode)
+    /// Run a one-object group write: the group as written, `None` if it is
+    /// known to have missed.
+    async fn write_group(&self, q: &Ql) -> Result<Option<StoredGroup>, DbError> {
+        match self.db.write_one_object(q).await {
+            Ok(result) => decode_updated(result, GroupRow::decode),
+            Err(e) if had_no_effect(&e) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
-    /// Hand `group` (as read, owned by `group.owner`) to `to` as its next
-    /// revision, recording transfer `transfer_id` as unfinished. The caller
-    /// holds that revision's claim (claims.rs). The filter is
-    /// compare-and-set on the old revision and the owner. Every rename of
-    /// the owner moves the revision too
-    /// ([`Self::set_owner_display_name`]), so a nickname set since `group`
-    /// was read fails this write, and the retry carries it to the former
-    /// owner's row. `owner_since` becomes `now`: the new owner's group-list
-    /// entry dates from the transfer (§5.7, decision 0018). `None` when the
-    /// group changed or is gone.
-    pub async fn transfer_owner(
+    /// **T5**, the commit: hand `group` (as read) to `to`, whose row `row`
+    /// was marked by this transfer, as its next revision. The owner's
+    /// nickname and `joinedAt` become the row's (lost-conn/ofscp#35), and
+    /// `owner_since` (their group-list date, decision 0018) is `now`.
+    pub(super) async fn commit_transfer(
         &self,
         group: &StoredGroup,
-        handover: &Handover<'_>,
+        to: &Actor,
+        row: &StoredMember,
+        joined_at: i64,
         now: i64,
     ) -> Result<Option<StoredGroup>, DbError> {
-        let Handover {
-            to,
-            display_name: to_display_name,
-            joined_at: to_joined_at,
-            transfer_id,
-        } = *handover;
-        let q = Ql::new("Group.filter(.group_id == ")
-            .str(&group.id)
-            .raw(" && .status == ")
-            .str(status::ACTIVE)
-            .raw(" && .revision == ")
-            .int(group.revision)
-            .raw(" && .owner == ")
-            .str(&group.owner.to_string())
-            .raw(").update({ owner: ")
+        let q = guarded(group)
+            .raw(", owner: ")
             .str(&to.to_string())
-            .raw(", transfer_from: ")
-            .str(&group.owner.to_string())
-            .raw(", transfer_id: ")
-            .str(transfer_id)
             .raw(", owner_joined_at: ")
-            .unix_seconds(to_joined_at)
-            .raw(", revision: ")
-            .int(group.revision.saturating_add(1))
+            .unix_seconds(joined_at)
             .raw(", owner_since: ")
             .unix_seconds(now)
             .raw(", updated_at: ")
             .unix_seconds(now)
             .raw(", owner_display_name: ");
-        let q = str_or_null(q, to_display_name).raw(" })");
-        decode_updated(self.guarded_write(&q).await?, GroupRow::decode)
+        let q = str_or_null(q, row.display_name.as_deref()).raw(" })");
+        self.write_group(&q).await
     }
 
-    /// Move `group` (as read) to its next revision, changing nothing else,
-    /// so that an edit prepared against the read revision cannot write. The
-    /// caller holds that revision's claim. `None` when the revision or the
-    /// owner moved on, or the group is gone.
+    /// **W3**, the fence: move `group` (as read) to its next revision,
+    /// changing nothing else, so that no transfer that read it before can
+    /// commit.
     pub(super) async fn fence(&self, group: &StoredGroup) -> Result<Option<StoredGroup>, DbError> {
+        self.write_group(&guarded(group).raw(" })")).await
+    }
+
+    /// **N**: set (or, with `None`, clear) the nickname of `group`'s owner
+    /// (as read), as its next revision. Not an edit of the group's own
+    /// fields, so `updatedAt` stays.
+    pub async fn set_owner_display_name(
+        &self,
+        group: &StoredGroup,
+        display_name: Option<&str>,
+    ) -> Result<Option<StoredGroup>, DbError> {
+        let q = str_or_null(guarded(group).raw(", owner_display_name: "), display_name).raw(" })");
+        self.write_group(&q).await
+    }
+
+    /// **Settle** the old release's unfinished transfer `transfer_id` of
+    /// `group` (as read): clear it and move the revision, and with
+    /// `Some(nickname)` make that the owner's (`legacy_transfer.rs`).
+    pub(super) async fn settle_transfer(
+        &self,
+        group: &StoredGroup,
+        transfer_id: &str,
+        nickname: Option<Option<&str>>,
+    ) -> Result<Option<StoredGroup>, DbError> {
         let q = Ql::new("Group.filter(.group_id == ")
             .str(&group.id)
             .raw(" && .status == ")
             .str(status::ACTIVE)
             .raw(" && .revision == ")
             .int(group.revision)
-            .raw(" && .owner == ")
-            .str(&group.owner.to_string())
+            .raw(" && .transfer_id == ")
+            .str(transfer_id)
             .raw(").update({ revision: ")
             .int(group.revision.saturating_add(1))
-            .raw(" })");
-        decode_updated(self.guarded_write(&q).await?, GroupRow::decode)
+            .raw(", transfer_from: null, transfer_id: null");
+        let q = match nickname {
+            Some(name) => str_or_null(q.raw(", owner_display_name: "), name),
+            None => q,
+        };
+        self.write_group(&q.raw(" })")).await
     }
 
-    /// While transfer `transfer_id` of `group_id` to `owner` is unfinished,
-    /// set the owner's nickname to `display_name`: the one their old row
-    /// holds, which they may have changed after the transfer read it. A
-    /// no-op once the transfer is finished, so it never overwrites a
-    /// nickname set since.
-    pub(super) async fn carry_owner_display_name(
-        &self,
-        group_id: &str,
-        owner: &Actor,
-        transfer_id: &str,
-        display_name: Option<&str>,
-    ) -> Result<(), DbError> {
-        let q = Ql::new("Group.filter(.group_id == ")
-            .str(group_id)
-            .raw(" && .owner == ")
-            .str(&owner.to_string())
-            .raw(" && .transfer_id == ")
-            .str(transfer_id)
-            .raw(").update({ owner_display_name: ");
-        let q = str_or_null(q, display_name).raw(" })");
-        self.db.write_one_object(&q).await.map(|_| ())
-    }
-
-    /// Mark transfer `transfer_id` of `group_id` finished. A no-op once it
-    /// is.
-    pub async fn clear_transfer(&self, group_id: &str, transfer_id: &str) -> Result<(), DbError> {
-        let q = Ql::new("Group.filter(.group_id == ")
-            .str(group_id)
-            .raw(" && .transfer_id == ")
-            .str(transfer_id)
-            .raw(").update({ transfer_from: null, transfer_id: null })");
-        self.db.write_one_object(&q).await.map(|_| ())
-    }
-
-    /// Active groups with an unfinished transfer, a batch at a time.
+    /// Active groups with an unfinished transfer of the old release, a
+    /// batch at a time.
     pub async fn unfinished_transfers(&self) -> Result<Vec<StoredGroup>, DbError> {
         let q = Ql::new("Group.filter(.transfer_id != null && .status == ")
             .str(status::ACTIVE)

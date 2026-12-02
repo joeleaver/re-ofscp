@@ -1,24 +1,24 @@
 //! Ownership transfer (spec §5.7, role `owner`) on a real rhypedb-server
 //! (docs/decisions/0020, "Ownership transfer"): nobody's `joinedAt` moves
-//! (lost-conn/ofscp#35), a transfer a crash interrupted is finished, a row
-//! it left is ignored, a late finisher never deletes a newer row, leaving
-//! or a nickname change racing a transfer stays consistent, concurrent
-//! transfers leave one owner, and the limits hold.
+//! (lost-conn/ofscp#35), the owner's own row is dormant, a transfer the
+//! old release left unfinished is settled, a row it left is ignored and
+//! reused, leaving or a nickname change racing a transfer stays
+//! consistent, concurrent transfers leave one owner, and the limits hold.
 
 mod common;
 
 use axum::http::StatusCode;
 use common::groups::{Env, Party, call, create_group, env_with_remotes, id, join, local, remote};
 use common::harness::SIGNED_AT;
+use common::legacy;
 use common::members::{
     group_with_policy, kick, leave, members, nickname, roster, set_role, write_active_row,
 };
 use common::{assert_valid, schema};
 use re_ofscp_server::db::Ql;
 use re_ofscp_server::groups::access::Standing;
-use re_ofscp_server::groups::model::{Handover, StoredGroup};
+use re_ofscp_server::groups::model::StoredGroup;
 use re_ofscp_server::groups::{Caller, MAX_GROUPS_PER_OWNER, MAX_MEMBERSHIPS_PER_ACTOR};
-use re_ofscp_server::timefmt;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -74,28 +74,22 @@ async fn stored(env: &Env, g: &str) -> StoredGroup {
     env.state.groups.store.group(g).await.unwrap().unwrap()
 }
 
-/// Steps 1 to 5 of a transfer of `g` from `from` to `to` run by hand under
-/// id [`T`], then a crash: the committed, unfinished group.
+/// A transfer of `g` from `from` to `to` as the old release committed it
+/// under id [`T`], left unfinished: the committed group.
 async fn commit_by_hand(env: &Env, g: &str, from: &Party, to: &Party) -> StoredGroup {
-    let store = &env.state.groups.store;
-    let marked = store.mark_transfer(g, &to.id(), T).await.unwrap().unwrap();
+    let joined = legacy::mark(env, g, &to.id(), T).await;
     write_active_row(env, g, &from.id(), "admin", now()).await;
     let before = stored(env, g).await;
-    let joined = timefmt::unix(&marked.joined_at).unwrap();
-    store
-        .transfer_owner(
-            &before,
-            &Handover {
-                to: &to.id(),
-                display_name: None,
-                joined_at: joined,
-                transfer_id: T,
-            },
-            now(),
-        )
+    legacy::commit(env, &before, &to.id(), joined, T, now())
         .await
-        .unwrap()
-        .unwrap()
+        .expect("nothing changed the group")
+}
+
+/// Whether `who`'s row of `g` is there and active: as an owner's, dormant.
+async fn has_active_row(env: &Env, g: &str, who: &Party) -> bool {
+    let store = &env.state.groups.store;
+    let row = store.member_row(g, &who.id()).await.unwrap();
+    row.is_some_and(|r| r.active)
 }
 
 #[tokio::test]
@@ -157,7 +151,7 @@ async fn the_owner_hands_the_group_on_and_nobodys_joined_at_moves() {
     assert_eq!(group["membership"]["role"], "admin");
     assert_eq!(group["membership"]["displayNameOverride"], "Al");
     let list = listed(&env, &alice, &g).await;
-    assert_eq!(list.len(), 3, "one owner, no leftover row: {list:?}");
+    assert_eq!(list.len(), 3, "one owner, listed once: {list:?}");
     assert_eq!(find(&list, &bob)["role"], "owner");
     assert_eq!(find(&list, &bob)["joinedAt"], bob_joined);
     assert_eq!(find(&list, &alice)["role"], "admin");
@@ -166,9 +160,11 @@ async fn the_owner_hands_the_group_on_and_nobodys_joined_at_moves() {
         created["createdAt"],
         "the former owner keeps theirs: the group's creation"
     );
-    assert_eq!(stored(&env, &g).await.transfer, None, "finished");
-    let store = &env.state.groups.store;
-    assert!(store.member_row(&g, &bob.id()).await.unwrap().is_none());
+    assert_eq!(stored(&env, &g).await.transfer, None, "nothing to finish");
+    assert!(
+        has_active_row(&env, &g, &bob).await,
+        "bob's membership row stays, dormant while he owns the group"
+    );
 
     // The new owner is bound as the old one was; the old one is free.
     assert_eq!(leave(&env, &bob, &g).await, StatusCode::CONFLICT);
@@ -178,7 +174,7 @@ async fn the_owner_hands_the_group_on_and_nobodys_joined_at_moves() {
 }
 
 #[tokio::test]
-async fn the_sweeper_finishes_a_transfer_a_crash_interrupted() {
+async fn the_sweeper_settles_a_transfer_the_old_release_left() {
     let env = env_with_remotes(&[]).await;
     let alice = local(&env, "alice").await;
     let bob = local(&env, "bob").await;
@@ -201,33 +197,38 @@ async fn the_sweeper_finishes_a_transfer_a_crash_interrupted() {
         Standing::Member("admin".into())
     );
 
-    // The sweeper, before any route settles it, finishes it.
+    // The sweeper, before any route settles it, settles it: the record
+    // goes, the revision moves, bob's row stays, dormant.
     env.state.groups.sweep(now() + 2).await.unwrap();
-    assert_eq!(stored(&env, &g).await.transfer, None);
-    assert!(store.member_row(&g, &bob.id()).await.unwrap().is_none());
+    let settled = stored(&env, &g).await;
+    assert_eq!(settled.transfer, None);
+    assert_eq!(settled.revision, group.revision + 1);
+    assert!(has_active_row(&env, &g, &bob).await);
+    assert_eq!(standing(&env, &settled, &bob).await, Standing::Owner);
     assert_eq!(
         store.role_of(&g, &alice.id()).await.unwrap().as_deref(),
         Some("admin")
     );
-    // Finishing again changes nothing.
+    // Settling again changes nothing.
     env.state.groups.sweep(now() + 3).await.unwrap();
     assert_eq!(roster(&env, &carol, &g).await.len(), 3);
 }
 
 #[tokio::test]
-async fn a_membership_change_finishes_an_interrupted_transfer_first() {
+async fn a_membership_change_settles_an_old_transfer_first() {
     let env = env_with_remotes(&[]).await;
     let alice = local(&env, "alice").await;
     let bob = local(&env, "bob").await;
     let g = open_group(&env, &alice).await;
     join(&env, &g, &bob, "member").await;
     commit_by_hand(&env, &g, &alice, &bob).await;
-    // The new owner demotes the old one: the transfer is finished first.
+    // The new owner demotes the old one: the transfer is settled first.
     let (s, m) = set_role(&env, &bob, &g, "alice", "member").await;
     assert_eq!((s, &m["role"]), (StatusCode::OK, &json!("member")), "{m}");
     assert_eq!(stored(&env, &g).await.transfer, None);
-    let store = &env.state.groups.store;
-    assert!(store.member_row(&g, &bob.id()).await.unwrap().is_none());
+    let list = listed(&env, &bob, &g).await;
+    assert_eq!(list.len(), 2, "{list:?}");
+    assert_eq!(find(&list, &bob)["role"], "owner");
 }
 
 #[tokio::test]
@@ -260,7 +261,7 @@ async fn a_row_left_for_the_owner_by_a_crash_before_the_commit_is_ignored() {
 }
 
 #[tokio::test]
-async fn a_late_finisher_never_deletes_a_row_written_since() {
+async fn a_row_an_old_transfer_left_is_rewritten_by_the_next() {
     let env = env_with_remotes(&[]).await;
     let alice = local(&env, "alice").await;
     let bob = local(&env, "bob").await;
@@ -272,23 +273,15 @@ async fn a_late_finisher_never_deletes_a_row_written_since() {
     commit_by_hand(&env, &g, &alice, &bob).await;
     env.state.groups.sweep(now() + 1).await.unwrap();
 
-    // Bob hands the group on within the same second: he gets a new row.
+    // Bob hands the group on within the same second: the row the old
+    // release left him is written whole, as the former owner's.
     let (s, m) = set_role(&env, &bob, &g, "carol", "owner").await;
     assert_eq!(s, StatusCode::OK, "{m}");
     let row = store.member_row(&g, &bob.id()).await.unwrap().unwrap();
-    assert_eq!((row.role.as_str(), row.transfer_id), ("admin", None));
-
-    // A finisher of the first transfer that stalled until now does its
-    // writes: neither touches the new state.
-    store
-        .remove_transferred_member(&g, &bob.id(), T)
-        .await
-        .unwrap();
-    store.clear_transfer(&g, T).await.unwrap();
-    assert_eq!(
-        store.role_of(&g, &bob.id()).await.unwrap().as_deref(),
-        Some("admin")
-    );
+    assert_eq!(row.role, "admin");
+    assert!(row.active);
+    let version = row.version.unwrap_or_default();
+    assert!(version.starts_with("m:"), "a version of its own: {version}");
     assert_eq!(stored(&env, &g).await.owner, carol.id());
     assert_eq!(roster(&env, &alice, &g).await.len(), 3);
 }
@@ -344,61 +337,30 @@ async fn leaving_or_a_kick_during_a_transfer_fences_it() {
     for p in [&bob, &carol, &dave] {
         join(&env, &g, p, "member").await;
     }
-    let store = &env.state.groups.store;
 
     // Without a transfer in flight, leaving does not touch the group.
     let before = stored(&env, &g).await;
     assert_eq!(leave(&env, &dave, &g).await, StatusCode::NO_CONTENT);
     assert_eq!(stored(&env, &g).await.revision, before.revision);
 
-    // A transfer to bob has marked him and read the group; bob leaves.
-    store
-        .mark_transfer(&g, &bob.id(), T)
-        .await
-        .unwrap()
-        .unwrap();
+    // The old release's transfer to bob has marked him and read the
+    // group; bob leaves, which moves the revision.
+    let bob_joined = legacy::mark(&env, &g, &bob.id(), T).await;
     let read = stored(&env, &g).await;
     assert_eq!(leave(&env, &bob, &g).await, StatusCode::NO_CONTENT);
-    let bob_joined = now();
-    let late = store
-        .transfer_owner(
-            &read,
-            &Handover {
-                to: &bob.id(),
-                display_name: None,
-                joined_at: bob_joined,
-                transfer_id: T,
-            },
-            now(),
-        )
-        .await;
-    assert_eq!(late.unwrap(), None, "the transfer can no longer commit");
+    let late = legacy::commit(&env, &read, &bob.id(), bob_joined, T, now()).await;
+    assert_eq!(late, None, "the transfer can no longer commit");
     assert_eq!(stored(&env, &g).await.owner, alice.id());
 
     // The same for a kick.
-    store
-        .mark_transfer(&g, &carol.id(), "xfr_other")
-        .await
-        .unwrap()
-        .unwrap();
+    let carol_joined = legacy::mark(&env, &g, &carol.id(), "xfr_other").await;
     let read = stored(&env, &g).await;
     assert_eq!(
         kick(&env, &alice, &g, "carol").await,
         StatusCode::NO_CONTENT
     );
-    let late = store
-        .transfer_owner(
-            &read,
-            &Handover {
-                to: &carol.id(),
-                display_name: None,
-                joined_at: now(),
-                transfer_id: "xfr_other",
-            },
-            now(),
-        )
-        .await;
-    assert_eq!(late.unwrap(), None);
+    let late = legacy::commit(&env, &read, &carol.id(), carol_joined, "xfr_other", now()).await;
+    assert_eq!(late, None);
     assert_eq!(roster(&env, &alice, &g).await.len(), 1);
 }
 
@@ -410,17 +372,15 @@ async fn a_transfer_that_committed_first_wins_over_a_removal() {
     let g = open_group(&env, &alice).await;
     join(&env, &g, &bob, "member").await;
     commit_by_hand(&env, &g, &alice, &bob).await;
-    // A removal of bob that read the group before the commit.
+    // A removal of bob now finds him the owner: refused, nothing changed.
     let removed = env.state.groups.remove_member(&g, &bob.id()).await;
     assert!(removed.is_err(), "{removed:?}");
-    let store = &env.state.groups.store;
-    assert!(
-        store.member(&g, &bob.id()).await.unwrap().is_some(),
-        "row put back"
-    );
     env.state.groups.sweep(now() + 1).await.unwrap();
-    assert!(store.member_row(&g, &bob.id()).await.unwrap().is_none());
+    assert!(has_active_row(&env, &g, &bob).await, "dormant, untouched");
     assert_eq!(stored(&env, &g).await.owner, bob.id());
+    let list = listed(&env, &bob, &g).await;
+    assert_eq!(list.len(), 2, "{list:?}");
+    assert_eq!(find(&list, &bob)["role"], "owner");
 }
 
 #[tokio::test]
@@ -434,22 +394,18 @@ async fn nicknames_set_during_a_transfer_are_kept() {
     join(&env, &g, &carol, "member").await;
     let store = &env.state.groups.store;
 
-    // Bob renames himself on his row after the transfer read it.
+    // Bob renamed himself on his row after the old release's commit read
+    // it: settling carries the name to the group.
     commit_by_hand(&env, &g, &alice, &bob).await;
-    store
-        .set_member_display_name(&g, &bob.id(), Some("Bobby"))
-        .await
-        .unwrap();
+    legacy::set_nickname(&env, &g, &bob.id(), Some("Bobby")).await;
     env.state.groups.sweep(now() + 1).await.unwrap();
     assert_eq!(
         stored(&env, &g).await.owner_display_name.as_deref(),
         Some("Bobby")
     );
 
-    // Bob, owning, renames himself while his own transfer to carol has
-    // written his row and read the group: the rename moves the revision,
-    // so the transfer's commit fails (it retries with the new name).
-    write_active_row(&env, &g, &bob.id(), "admin", now()).await;
+    // Bob, owning, renames himself: a new revision, so a transfer that
+    // read the group before can no longer commit.
     let read = stored(&env, &g).await;
     let (s, _) = nickname(&env, &bob, &g, "bob", json!({"displayNameOverride": "B"})).await;
     assert_eq!(s, StatusCode::OK);
@@ -460,24 +416,10 @@ async fn nicknames_set_during_a_transfer_are_kept() {
         read.revision + 1,
         "a rename is a revision"
     );
-    store
-        .mark_transfer(&g, &carol.id(), "xfr_c")
-        .await
-        .unwrap()
-        .unwrap();
-    let late = store
-        .transfer_owner(
-            &read,
-            &Handover {
-                to: &carol.id(),
-                display_name: None,
-                joined_at: now(),
-                transfer_id: "xfr_c",
-            },
-            now(),
-        )
-        .await;
-    assert_eq!(late.unwrap(), None);
+    let carol_joined = legacy::mark(&env, &g, &carol.id(), "xfr_c").await;
+    let late = legacy::commit(&env, &read, &carol.id(), carol_joined, "xfr_c", now()).await;
+    assert_eq!(late, None);
+    // A transfer now hands the group on with the name as it is.
     let (s, _) = set_role(&env, &bob, &g, "carol", "owner").await;
     assert_eq!(s, StatusCode::OK);
     let row = store.member(&g, &bob.id()).await.unwrap().unwrap();
@@ -570,7 +512,7 @@ async fn a_group_older_than_the_nickname_field_still_hands_on() {
     assert_eq!(m["displayNameOverride"], "Bobby");
     let after = stored(&env, g).await;
     assert_eq!(after.owner, bob.id());
-    assert!(after.transfer.is_none(), "the transfer finished");
+    assert!(after.transfer.is_none(), "nothing left to finish");
     let list = listed(&env, &alice, g).await;
     assert_eq!(list.len(), 2, "{list:?}");
     assert_eq!(find(&list, &alice)["role"], "admin");

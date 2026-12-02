@@ -206,16 +206,19 @@ async fn only_so_many_changes_run_at_once() {
 }
 
 #[tokio::test]
-async fn a_change_whose_caller_went_away_still_runs_and_announces() {
+async fn a_change_whose_caller_went_away_still_runs_to_its_end() {
+    // Dropped after its first poll: the change runs on in its own task,
+    // holding its permit until it ends. (That it announces a write it may
+    // have made is tests/groups_outcomes.rs's, over a real database: here
+    // every read fails first, so there is nothing to announce.)
     let groups = unreachable();
     let mut changes = groups.subscribe_changes();
     let bob = actor("bob@providera.com");
     let mut change = Box::pin(groups.set_role("grp_1", &bob, "member"));
     poll_once(&mut change).await;
     drop(change);
-    // Its write failed, so may have committed: announced by its own task.
-    let told = tokio::time::timeout(Duration::from_secs(10), changes.recv()).await;
-    assert_eq!(told.expect("never announced"), Ok(member_change(&bob)));
-    groups.flush().await;
+    let flushed = tokio::time::timeout(Duration::from_secs(10), groups.flush()).await;
+    assert!(flushed.is_ok(), "the change never ended");
     assert_eq!(groups.edits_free(), MAX_EDITS_AT_ONCE);
+    assert!(changes.try_recv().is_err(), "nothing was written");
 }

@@ -12,11 +12,12 @@ use common::gated::{Gated, Held};
 use common::groups::{Env, Party, call, create_channel, env_with_remotes, id, join, local};
 use common::harness::SIGNED_AT;
 use common::joins::{done, group};
+use common::legacy;
 use common::members::{delete_row, join_http, mark_deleting, members, write_active_row, write_row};
 use futures_util::stream::{self, StreamExt};
 use re_ofscp_server::db::Ql;
 use re_ofscp_server::groups::listing::{HostedEntry, ListingError};
-use re_ofscp_server::groups::model::{Handover, new_group};
+use re_ofscp_server::groups::model::new_group;
 use re_ofscp_server::groups::{Groups, MAX_GROUPS_PER_OWNER, MAX_MEMBERSHIPS_PER_ACTOR};
 use re_ofscp_server::privacy::Viewer;
 use re_ofscp_server::timefmt;
@@ -106,22 +107,16 @@ impl Scene {
         handed.await.unwrap();
     }
 
-    /// Olive's transfer to mia as far as its commit: mia owns the group and
-    /// still has her membership row.
+    /// Olive's transfer to mia as the old release committed it, left
+    /// unfinished: mia owns the group and still has her membership row.
     async fn commit(&self) {
         let store = &self.groups().store;
-        let marked = store.mark_transfer(&self.g, &self.mia.id(), "xfr_t").await;
-        let joined = marked.unwrap().unwrap().joined_at;
+        let joined = legacy::mark(&self.env, &self.g, &self.mia.id(), "xfr_t").await;
         write_active_row(&self.env, &self.g, &self.olive.id(), "admin", now()).await;
         let before = store.group(&self.g).await.unwrap().unwrap();
-        let handover = Handover {
-            to: &self.mia.id(),
-            display_name: None,
-            joined_at: timefmt::unix(&joined).unwrap(),
-            transfer_id: "xfr_t",
-        };
-        let handed = store.transfer_owner(&before, &handover, now()).await;
-        handed.unwrap().unwrap();
+        let mia = self.mia.id();
+        let handed = legacy::commit(&self.env, &before, &mia, joined, "xfr_t", now()).await;
+        assert!(handed.is_some());
     }
 
     /// `reader`'s answer, with `meanwhile` run while it is held at `needle`.
@@ -256,12 +251,18 @@ async fn a_deleted_group_is_not_found_late_either() {
     }
 }
 
+/// Mia's entry read across her becoming the owner: the group was read while
+/// she was a member, and her row, which the transfer leaves her dormant, is
+/// read after it. The answer is the one true when the group was read; read
+/// afresh, she is the owner.
 #[tokio::test]
-async fn one_entry_is_the_owners_though_their_row_went_meanwhile() {
+async fn one_entry_read_across_becoming_the_owner_is_one_that_was_so() {
     let s = Scene::new().await;
     let over = s.hand_over(&s.olive, &s.mia);
     let entry = s.entry_across(ONE_ROW, over).await;
-    assert_eq!(entry.unwrap().role, "owner");
+    assert_eq!(entry.unwrap().role, "member");
+    let fresh = s.groups().hosted_entry(&s.mia.id(), &s.g).await.unwrap();
+    assert_eq!(fresh.unwrap().role, "owner");
 }
 
 #[tokio::test]
@@ -302,15 +303,21 @@ async fn a_members_entry_dates_from_their_last_role_change() {
     assert_eq!(entry.as_ref(), list.first());
 }
 
+/// The same when the group she was handed is also being deleted by the time
+/// her row is read: what was read was so when the group was read, and read
+/// afresh there is no entry.
 #[tokio::test]
-async fn one_entry_is_gone_when_the_group_became_theirs_and_is_being_deleted() {
+async fn one_entry_read_across_becoming_the_owner_and_a_deletion_was_so() {
     let s = Scene::new().await;
     let gone = async {
         s.hand_over(&s.olive, &s.mia).await;
-        // Its row is still there, only hidden.
+        // Her row is still there, dormant, and hidden with the group.
         mark_deleting(&s.env, &s.g).await;
     };
-    assert_eq!(s.entry_across(ONE_ROW, gone).await, None);
+    let entry = s.entry_across(ONE_ROW, gone).await;
+    assert_eq!(entry.unwrap().role, "member");
+    let fresh = s.groups().hosted_entry(&s.mia.id(), &s.g).await.unwrap();
+    assert_eq!(fresh, None);
 }
 
 #[tokio::test]
@@ -338,18 +345,18 @@ async fn an_owners_row_written_meanwhile_is_no_membership_to_the_list_limit() {
 
 #[tokio::test]
 async fn a_group_handed_over_meanwhile_counts_to_the_list_limit_on_owned_groups() {
-    let s = Scene::new().await;
-    for i in 0..MAX_GROUPS_PER_OWNER {
-        let body = json!({"name": format!("G{i}"), "tier": "public"});
-        let fields = new_group(serde_json::from_value(body).unwrap()).unwrap();
-        let store = &s.groups().store;
-        let made = store.create_group(&s.mia.id(), &fields, now()).await;
-        made.unwrap();
-    }
-    // Exactly as many as she may own are listed, with the one she is in.
-    let list = s.groups().hosted_entries(&s.mia.id()).await.unwrap();
-    assert_eq!(list.len(), MAX_GROUPS_PER_OWNER + 1);
     for needle in [ROWS, THEIR_GROUPS] {
+        let s = Scene::new().await;
+        for i in 0..MAX_GROUPS_PER_OWNER {
+            let body = json!({"name": format!("G{i}"), "tier": "public"});
+            let fields = new_group(serde_json::from_value(body).unwrap()).unwrap();
+            let store = &s.groups().store;
+            let made = store.create_group(&s.mia.id(), &fields, now()).await;
+            made.unwrap();
+        }
+        // Exactly as many as she may own are listed, with the one she is in.
+        let list = s.groups().hosted_entries(&s.mia.id()).await.unwrap();
+        assert_eq!(list.len(), MAX_GROUPS_PER_OWNER + 1);
         let mut gated = Gated::new(&s.env, needle).await;
         let (groups, who) = (gated.groups.clone(), s.mia.id());
         let reading = tokio::spawn(async move { groups.hosted_entries(&who).await });
@@ -361,7 +368,6 @@ async fn a_group_handed_over_meanwhile_counts_to_the_list_limit_on_owned_groups(
             matches!(refused, Err(ListingError::TooManyOwned(_))),
             "{needle} {refused:?}"
         );
-        s.hand_over(&s.mia, &s.olive).await;
     }
 }
 
@@ -550,8 +556,7 @@ async fn an_owners_own_row_changes_nothing_that_anyone_reads() {
         let (g, owner) = (&s.g, s.olive.id());
         write_active_row(&s.env, g, &owner, role, now() - 50).await;
         if let Some(mark) = mark {
-            let store = &s.groups().store;
-            store.mark_transfer(g, &owner, mark).await.unwrap().unwrap();
+            legacy::mark(&s.env, g, &owner, mark).await;
         }
         assert_eq!(everything(&s, &channel).await, without, "{role} {mark:?}");
         delete_row(&s.env, g, &owner).await;

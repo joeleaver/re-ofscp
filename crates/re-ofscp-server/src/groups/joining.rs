@@ -45,7 +45,7 @@ impl Groups {
         group_id: &str,
         body: &[u8],
     ) -> Result<Joined, GroupError> {
-        let group = self.settled_group(group_id).await?;
+        let group = self.live_group(group_id).await?;
         let body = JoinBody::read(body)?;
         let placed = self.place_to_act(actor, group).await?;
         if let Some(m) = placed.member()? {
@@ -68,7 +68,7 @@ impl Groups {
             .join_member(&group.id, actor, roles::MEMBER, self.now(), Admission::Open)
             .await?;
         // Re-read the group: the owner's nickname, or an ownership change.
-        let now = self.settled_group(&group.id).await?;
+        let now = self.live_group(&group.id).await?;
         let member = self
             .member_of(&now, actor)
             .await?
@@ -142,7 +142,7 @@ impl Groups {
     /// The group, if `actor` may review its join requests (`manage` or
     /// `moderate`).
     async fn reviewing(&self, actor: &Actor, group_id: &str) -> Result<StoredGroup, GroupError> {
-        let group = self.settled_group(group_id).await?;
+        let group = self.live_group(group_id).await?;
         let Placed {
             group, standing, ..
         } = self.place_to_act(actor, group).await?;
@@ -209,7 +209,7 @@ impl Groups {
                 Admission::Approval,
             )
             .await?;
-        let now = self.settled_group(&group.id).await?;
+        let now = self.live_group(&group.id).await?;
         // Nothing was written for someone already a member, so nothing
         // judged the gate since it was read above.
         if !added {

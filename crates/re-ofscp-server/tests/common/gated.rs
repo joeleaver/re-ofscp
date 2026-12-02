@@ -26,7 +26,7 @@ pub struct Gated {
 }
 
 /// A held query: dropping this lets it through.
-pub struct Held(oneshot::Sender<Fault>);
+pub struct Held(oneshot::Sender<Fault>, String);
 
 /// What becomes of a held query that is not simply let through.
 enum Fault {
@@ -35,6 +35,11 @@ enum Fault {
 }
 
 impl Held {
+    /// What the client sent, as text (the query is legible in it).
+    pub fn text(&self) -> &str {
+        &self.1
+    }
+
     /// Close the query's connection instead: the query fails, never having
     /// reached the database.
     pub fn cut(self) {
@@ -50,7 +55,13 @@ impl Held {
 
 impl Gated {
     pub async fn new(env: &Env, needle: &'static str) -> Self {
-        let upstream = env.state.config.rhypedb_addr.clone();
+        Self::through(env, &env.state.config.rhypedb_addr, needle).await
+    }
+
+    /// As [`Self::new`], to the database at `upstream`: another proxy of
+    /// it, so that what this one lets through can then be lost there.
+    pub async fn through(env: &Env, upstream: &str, needle: &'static str) -> Self {
+        let upstream = upstream.to_owned();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let needles = Arc::new(Mutex::new(vec![needle]));
@@ -99,6 +110,14 @@ impl Gated {
         self.held.is_empty()
     }
 
+    /// The next held query within `wait`, if one comes.
+    pub async fn try_held(&mut self, wait: Duration) -> Option<Held> {
+        tokio::time::timeout(wait, self.held.recv())
+            .await
+            .ok()
+            .flatten()
+    }
+
     /// The next held query: drop the result to release it.
     pub async fn held(&mut self) -> Held {
         tokio::time::timeout(Duration::from_secs(10), self.held.recv())
@@ -134,7 +153,7 @@ async fn forward(
         let hit = needles.lock().unwrap().iter().any(|n| text.contains(n));
         if hit {
             let (release, released) = oneshot::channel();
-            if held.send(Held(release)).is_ok() {
+            if held.send(Held(release, text.clone())).is_ok() {
                 match released.await {
                     // Let through.
                     Err(_) => {}

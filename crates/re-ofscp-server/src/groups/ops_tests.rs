@@ -1,5 +1,7 @@
-//! Unit tests for the announcements group writes make: a write that fails
-//! may have committed, so it is announced as if it had.
+//! Unit tests for the announcements group writes make: a write whose
+//! outcome is unknown may have committed, so it is announced as if it had;
+//! a change that fails before it writes anything announces nothing. Lost
+//! answers of real writes are in tests/groups_outcomes.rs.
 
 use std::sync::Arc;
 
@@ -11,7 +13,7 @@ use crate::db::{Db, DbConfig};
 use crate::groups::MembershipListener;
 use crate::groups::admission::Admission;
 use crate::groups::invite_store::StoredInvite;
-use crate::groups::member_ops::{PendingJoin, Unjoined};
+use crate::groups::join_flow::{PendingJoin, Unjoined};
 use crate::signing::SystemClock;
 
 fn actor(s: &str) -> Actor {
@@ -30,36 +32,23 @@ fn unreachable() -> Groups {
 }
 
 #[tokio::test]
-async fn a_failed_membership_removal_is_announced() {
+async fn a_removal_that_cannot_read_writes_and_announces_nothing() {
     let groups = unreachable();
     let mut changes = groups.subscribe_changes();
     let bob = actor("bob@remote.example");
     let err = groups.remove_member("grp_1", &bob).await.unwrap_err();
     assert!(matches!(err, GroupError::Unknown(_)), "{err:?}");
-    assert_eq!(
-        changes.try_recv(),
-        Ok(AccessChange::Member {
-            group_id: "grp_1".into(),
-            actor: bob,
-        })
-    );
     assert_eq!(changes.try_recv(), Err(TryRecvError::Empty));
 }
 
 #[tokio::test]
-async fn a_failed_role_change_is_announced() {
+async fn a_role_change_that_cannot_read_writes_and_announces_nothing() {
     let groups = unreachable();
     let mut changes = groups.subscribe_changes();
     let bob = actor("bob@providera.com");
     let err = groups.set_role("grp_1", &bob, "member").await.unwrap_err();
     assert!(matches!(err, GroupError::Unknown(_)), "{err:?}");
-    assert_eq!(
-        changes.try_recv(),
-        Ok(AccessChange::Member {
-            group_id: "grp_1".into(),
-            actor: bob,
-        })
-    );
+    assert_eq!(changes.try_recv(), Err(TryRecvError::Empty));
 }
 
 /// A membership listener that records every change it is told of.
@@ -79,26 +68,14 @@ fn join() -> PendingJoin {
     PendingJoin::begin().unwrap()
 }
 
-/// Settle a join whose activation answered `activated`, over a database
-/// that fails every query (so the recount and the take-back fail too):
-/// the failure, then how many member changes the broadcast carried and the
-/// listener was told of.
-async fn settle(activated: Result<(), GroupError>) -> (Unjoined, usize, usize) {
-    let groups = unreachable();
-    let recorder = Arc::new(Recorder::default());
-    groups.on_membership(recorder.clone());
-    let mut changes = groups.subscribe_changes();
-    let bob = actor("bob@providera.com");
-    let err = groups
-        .settle_join(
-            "grp_1",
-            &bob,
-            "join_1",
-            &Admission::Unconditional,
-            activated,
-        )
-        .await
-        .unwrap_err();
+/// Count what reached `changes` and `recorder`, all of it changes of
+/// bob's membership of `grp_1`: how many the broadcast carried, and how
+/// many the listener was told of.
+fn announced(
+    changes: &mut tokio::sync::broadcast::Receiver<AccessChange>,
+    recorder: &Recorder,
+    bob: &Actor,
+) -> (usize, usize) {
     let want = AccessChange::Member {
         group_id: "grp_1".into(),
         actor: bob.clone(),
@@ -110,59 +87,21 @@ async fn settle(activated: Result<(), GroupError>) -> (Unjoined, usize, usize) {
     }
     let told = recorder.0.lock().unwrap().clone();
     assert!(
-        told.iter().all(|(g, a)| g == "grp_1" && *a == bob),
+        told.iter().all(|(g, a)| g == "grp_1" && a == bob),
         "{told:?}"
     );
-    (err, broadcast, told.len())
+    (broadcast, told.len())
 }
 
 #[tokio::test]
-async fn a_failed_activation_is_announced_and_taken_back() {
-    // The activation's answer was lost: it may have committed. Its own
-    // guard announced it (`finish_join`); settling it takes it back, whose
-    // write failed too and is announced once more.
-    let lost = GroupError::Unknown(DbError::Unavailable("reply lost".into()));
-    let (err, broadcast, told) = settle(Err(lost)).await;
-    assert!(
-        matches!(err, Unjoined::Unknown(GroupError::Unknown(_))),
-        "{err:?}"
-    );
-    assert_eq!((broadcast, told), (1, 1));
-}
-
-#[tokio::test]
-async fn a_dropped_join_still_settles_and_announces() {
-    // The client goes away once the join's activation is under way: the
-    // request's future is dropped unpolled. The activation (which may
-    // have committed, as its failure here may have) is still settled,
-    // announced and taken back, by its own task.
+async fn a_failed_activation_is_announced() {
+    // The activation's answer was lost: it may have committed, so its
+    // guard announces it. Its take-back cannot even read the group here,
+    // so it writes (and announces) nothing, and the join is `503`.
     let groups = unreachable();
     let recorder = Arc::new(Recorder::default());
     groups.on_membership(recorder.clone());
     let mut changes = groups.subscribe_changes();
-    let bob = actor("bob@providera.com");
-    drop(groups.finish_join("grp_1", &bob, join(), Admission::Unconditional, None));
-    let settled = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while recorder.0.lock().unwrap().len() < 2 {
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-    })
-    .await;
-    assert!(settled.is_ok(), "the dropped join was never settled");
-    let want = AccessChange::Member {
-        group_id: "grp_1".into(),
-        actor: bob.clone(),
-    };
-    // Once for the join, once for the take-back.
-    assert_eq!(changes.try_recv(), Ok(want.clone()));
-    assert_eq!(changes.try_recv(), Ok(want));
-    let told = recorder.0.lock().unwrap().clone();
-    assert_eq!(told, vec![("grp_1".to_owned(), bob.clone()); 2]);
-}
-
-#[tokio::test]
-async fn an_awaited_join_answers_its_settled_result() {
-    let groups = unreachable();
     let bob = actor("bob@providera.com");
     let err = groups
         .finish_join("grp_1", &bob, join(), Admission::Unconditional, None)
@@ -172,18 +111,46 @@ async fn an_awaited_join_answers_its_settled_result() {
         matches!(err, Unjoined::Unknown(GroupError::Unknown(_))),
         "{err:?}"
     );
+    assert_eq!(announced(&mut changes, &recorder, &bob), (1, 1));
 }
 
 #[tokio::test]
-async fn a_failed_recount_after_activation_is_taken_back_and_announced() {
-    // The activation was announced by its guard (`finish_join`); the
-    // take-back, whose write failed, is announced once.
-    let (err, broadcast, told) = settle(Ok(())).await;
+async fn a_failed_recount_after_activation_is_unknown() {
+    // Settling a join known active, whose recount fails: it is taken
+    // back, and as that take-back fails before it writes, the join's
+    // outcome is unknown, with nothing more to announce (the activation
+    // was announced by `finish_join`).
+    let groups = unreachable();
+    let recorder = Arc::new(Recorder::default());
+    groups.on_membership(recorder.clone());
+    let mut changes = groups.subscribe_changes();
+    let bob = actor("bob@providera.com");
+    let err = groups
+        .settle_join("grp_1", &bob, "join_1", &Admission::Unconditional)
+        .await
+        .unwrap_err();
     assert!(
         matches!(err, Unjoined::Unknown(GroupError::Unknown(_))),
         "{err:?}"
     );
-    assert_eq!((broadcast, told), (1, 1));
+    assert_eq!(announced(&mut changes, &recorder, &bob), (0, 0));
+}
+
+#[tokio::test]
+async fn a_dropped_join_still_settles_and_announces() {
+    // The client goes away once the join's activation is under way: the
+    // request's future is dropped unpolled. The activation (which may
+    // have committed, as its failure here may have) is still run,
+    // announced and settled by its own task, which a flush waits for.
+    let groups = unreachable();
+    let recorder = Arc::new(Recorder::default());
+    groups.on_membership(recorder.clone());
+    let mut changes = groups.subscribe_changes();
+    let bob = actor("bob@providera.com");
+    drop(groups.finish_join("grp_1", &bob, join(), Admission::Unconditional, None));
+    let flushed = tokio::time::timeout(std::time::Duration::from_secs(10), groups.flush()).await;
+    assert!(flushed.is_ok(), "the dropped join was never settled");
+    assert_eq!(announced(&mut changes, &recorder, &bob), (1, 1));
 }
 
 #[tokio::test]
@@ -200,10 +167,11 @@ async fn a_join_too_slow_to_activate_is_never_activated() {
         .finish_join("grp_1", &bob, join, Admission::Unconditional, None)
         .await
         .unwrap_err();
-    // Its take-back failed here, but an activation that was never tried
-    // admitted no one and has nothing to announce.
+    // The activation is never sent, so nothing is announced. Deleting
+    // its pending row failed here: not known to have ended it, so the
+    // join's slot is kept (`503`, decision 0020, "Invite slots").
     assert!(
-        matches!(err, Unjoined::Out(GroupError::Unknown(_))),
+        matches!(err, Unjoined::Unknown(GroupError::Unknown(_))),
         "{err:?}"
     );
     assert_eq!(changes.try_recv(), Err(TryRecvError::Empty));

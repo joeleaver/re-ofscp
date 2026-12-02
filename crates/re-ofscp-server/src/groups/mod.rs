@@ -42,8 +42,9 @@ pub mod invite_routes;
 mod invite_store;
 pub mod invites;
 pub mod join_body;
-mod join_store;
+mod join_flow;
 pub mod joining;
+mod legacy_transfer;
 pub mod listing;
 pub mod member_edits;
 mod member_ops;
@@ -60,6 +61,7 @@ mod removal;
 pub mod requests;
 mod roster;
 pub mod routes;
+mod row_write;
 pub mod store;
 mod transfer;
 pub mod validate;
@@ -298,8 +300,9 @@ impl Groups {
     /// deletions a crash or a database fault interrupted (announcing their
     /// memberships' end first, `finish_deletion` in `ending.rs`), expire the
     /// pending channels and memberships whose writers never confirmed them
-    /// (older than [`PENDING_TTL`]), finish interrupted ownership transfers
-    /// (`transfer.rs`), and delete expired revision claims and invites. A
+    /// and the leaving rows removals left (older than [`PENDING_TTL`]),
+    /// settle the old release's unfinished ownership transfers
+    /// (`legacy_transfer.rs`), and delete expired revision claims and invites. A
     /// step or a group's purge that fails is logged and left for the next
     /// pass; the rest of the pass goes on.
     pub async fn sweep(&self, now: i64) -> Result<usize, DbError> {
@@ -308,8 +311,8 @@ impl Groups {
         if let Err(e) = self.store.expire_pending(cutoff).await {
             tracing::warn!(error = %e, "expiring pending group rows failed");
         }
-        if let Err(e) = self.finish_transfers().await {
-            tracing::warn!(error = %e, "finishing interrupted ownership transfers failed");
+        if let Err(e) = self.settle_transfers().await {
+            tracing::warn!(error = %e, "settling the old release's ownership transfers failed");
         }
         if let Err(e) = self.store.purge_claims(now).await {
             tracing::warn!(error = %e, "purging expired revision claims failed");

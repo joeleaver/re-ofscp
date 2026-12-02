@@ -68,9 +68,9 @@ impl Placed {
 
 /// What one look found.
 enum Look {
-    Placed(Placed),
+    Placed(Box<Placed>),
     /// The group changed meanwhile: as it is now, if it is still there.
-    Changed(Option<StoredGroup>),
+    Changed(Option<Box<StoredGroup>>),
 }
 
 impl Groups {
@@ -83,22 +83,28 @@ impl Groups {
     /// Look once, from `group` as read.
     async fn look(&self, caller: &Caller, group: StoredGroup) -> Result<Look, DbError> {
         let Caller::Actor(actor) = caller else {
-            return Ok(Look::Placed(Placed::without_row(group, Standing::Outsider)));
+            return Ok(Look::Placed(Box::new(Placed::without_row(
+                group,
+                Standing::Outsider,
+            ))));
         };
         if *actor == group.owner {
-            return Ok(Look::Placed(Placed::without_row(group, Standing::Owner)));
+            return Ok(Look::Placed(Box::new(Placed::without_row(
+                group,
+                Standing::Owner,
+            ))));
         }
         let row = self.store.member(&group.id, actor).await?;
         Ok(match self.store.group(&group.id).await? {
-            Some(now) if now.revision == group.revision => Look::Placed(Placed {
+            Some(now) if now.revision == group.revision => Look::Placed(Box::new(Placed {
                 standing: match &row {
                     Some(m) => Standing::Member(m.role.clone()),
                     None => Standing::Outsider,
                 },
                 group,
                 row,
-            }),
-            now => Look::Changed(now),
+            })),
+            now => Look::Changed(now.map(Box::new)),
         })
     }
 
@@ -113,9 +119,9 @@ impl Groups {
     ) -> Result<Option<Placed>, DbError> {
         for attempt in 1..=LOOKS {
             match self.look(caller, group).await? {
-                Look::Placed(placed) => return Ok(Some(placed)),
+                Look::Placed(placed) => return Ok(Some(*placed)),
                 Look::Changed(None) => return Ok(None),
-                Look::Changed(Some(now)) => group = now,
+                Look::Changed(Some(now)) => group = *now,
             }
             look_again(attempt).await;
         }
@@ -127,8 +133,7 @@ impl Groups {
     }
 
     /// [`Self::place`] for acting on the group. It answers `group` itself or
-    /// a settled read of it ([`Self::settled_group`]), so a settled one if
-    /// that was: `404` if it is gone, and `409` if it changes at every look.
+    /// a fresh read of it ([`Self::live_group`]): `404` if it is gone, and `409` if it changes at every look.
     pub(super) async fn place_to_act(
         &self,
         actor: &Actor,
@@ -141,10 +146,10 @@ impl Groups {
             let group = match read.take() {
                 Some(group) => group,
                 // Not the last look's own: that one need not be settled.
-                None => self.settled_group(&group_id).await?,
+                None => self.live_group(&group_id).await?,
             };
             if let Look::Placed(placed) = self.look(&caller, group).await? {
-                return Ok(placed);
+                return Ok(*placed);
             }
             look_again(attempt).await;
         }

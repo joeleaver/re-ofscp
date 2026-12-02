@@ -15,7 +15,7 @@ use super::access::{self, Standing, actions, roles};
 use super::admission::Admission;
 use super::invite_model;
 use super::invite_store::StoredInvite;
-use super::member_ops::Unjoined;
+use super::join_flow::Unjoined;
 use super::model::StoredGroup;
 use super::ops::{GroupError, NO_GROUP, NOT_MANAGER};
 use super::paging::{self, PageQuery, SortKey};
@@ -55,7 +55,7 @@ impl Groups {
         actor: &Actor,
         group_id: &str,
     ) -> Result<(StoredGroup, Standing), GroupError> {
-        let group = self.settled_group(group_id).await?;
+        let group = self.live_group(group_id).await?;
         let Placed {
             group, standing, ..
         } = self.place_to_act(actor, group).await?;
@@ -201,7 +201,7 @@ impl Groups {
             .await?
             .filter(|i| !i.expired(self.now()))
             .ok_or(GroupError::NotFound(NO_INVITE))?;
-        let group = match self.settled_group(&invite.group_id).await {
+        let group = match self.live_group(&invite.group_id).await {
             Err(GroupError::NotFound(_)) => return Err(GroupError::NotFound(NO_INVITE)),
             other => other?,
         };
@@ -218,7 +218,7 @@ impl Groups {
         self.still_grants(&invite, &group).await?;
         let joined = self.use_invite(&invite, actor).await?;
         // Re-read the group: an ownership change meanwhile.
-        let now = self.settled_group(&group.id).await?;
+        let now = self.live_group(&group.id).await?;
         let member = self
             .member_of(&now, actor)
             .await?

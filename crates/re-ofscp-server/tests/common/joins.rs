@@ -15,8 +15,9 @@ use super::members::group_with_policy;
 
 /// Writes a join's pending row.
 pub const CREATE: &str = "Membership.create(";
-/// Makes it active. (Nothing else a join sends writes a status first.)
-pub const ACTIVATE: &str = ".update({ status: ";
+/// Makes it active: the only write guarded on a row being `pending`
+/// (`row_write.rs`, J4).
+pub const ACTIVATE: &str = "\"pending\").update({ transfer_id: ";
 /// Reads a group.
 pub const GROUP_READ: &str = "Group.filter(";
 

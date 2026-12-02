@@ -102,29 +102,13 @@ pub struct StoredGroup {
     /// RFC 3339 time the owner was handed the group, if they were: their
     /// group-list entry dates from it (§5.7, decision 0018).
     pub owner_since: Option<String>,
-    /// The ownership transfer to the owner not yet finished, if any
-    /// (`transfer.rs`).
+    /// The old release's ownership transfer to the owner not yet
+    /// settled, if any (`legacy_transfer.rs`).
     pub transfer: Option<PendingTransfer>,
 }
 
-/// What an ownership transfer's commit writes about the new owner
-/// (`GroupStore::transfer_owner`).
-#[derive(Debug, Clone, Copy)]
-pub struct Handover<'a> {
-    /// The new owner.
-    pub to: &'a Actor,
-    /// Their nickname, which becomes the owner's.
-    pub display_name: Option<&'a str>,
-    /// Their membership's `joinedAt` (unix seconds), kept as the owner's
-    /// (lost-conn/ofscp#35).
-    pub joined_at: i64,
-    /// The transfer's id (`xfr_…`).
-    pub transfer_id: &'a str,
-}
-
-/// An ownership transfer that has committed (the group names its new
-/// owner) but is not finished: the new owner's old membership row, if it
-/// carries the same id, may still have to be removed (`transfer.rs`).
+/// An ownership transfer the old release committed (the group names its
+/// new owner) but did not finish: it is settled (`legacy_transfer.rs`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingTransfer {
     /// The former owner.
