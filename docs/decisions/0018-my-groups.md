@@ -24,7 +24,7 @@ of changes through `groups.updated`.
 | Route | Answers |
 | --- | --- |
 | `GET /api/me/groups` | `200` `{groups, metadata: []}`: hosted entries, then pointers, each sorted by URI; `500` (logged) over a bound on hosted groups |
-| `PUT /api/me/groups/{groupRef}` | `200` entry; `400`; `403` denied provider; `404` hosted group, not a member; `409` pointer limit; `503` policy not loaded (remote groups only) |
+| `PUT /api/me/groups/{groupRef}` | `200` entry; `400`; `403` `federation_denied` denied provider; `404` hosted group, not a member; `409` pointer limit; `503` policy not loaded (remote groups only) |
 | `DELETE /api/me/groups/{groupRef}` | `204` (also when there is none); `400`; `409` hosted group the caller belongs to |
 
 - **Order of checks.** A remote signer gets `403` first (a local-account
@@ -32,7 +32,7 @@ of changes through `groups.updated`.
   recording nothing). A group hosted here is then answered at once: it
   involves no other provider, so no federation policy, and it works even
   before the policy has loaded. For any other group the federation policy
-  is applied to its provider (`403`, or `503` while the policy is not
+  is applied to its provider (`403` `federation_denied`, or `503` while the policy is not
   loaded: fail closed, as everywhere else, decision 0008).
 - **`{groupRef}`.** The router decodes the segment exactly once. It must be
   `https://{authority}/api/groups/{id}` with nothing after the id (no

@@ -144,10 +144,9 @@ async fn local_signers_are_never_judged_by_the_policy() {
     let app = app(policy);
     let (status, _, text, _) = send(&app, Req::vector().build()).await;
     assert_eq!(status, StatusCode::OK, "{text}");
-    assert_eq!(
-        send(&app, from_bob().build()).await.0,
-        StatusCode::FORBIDDEN
-    );
+    let (status, json, _, _) = send(&app, from_bob().build()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{json}");
+    assert_eq!(json["errorCode"], "federation_denied");
 }
 
 #[tokio::test]
@@ -237,7 +236,9 @@ async fn a_cached_key_does_not_rescue_a_denied_actor_and_nothing_is_fetched() {
         "",
         TIMESTAMP,
     );
-    assert_eq!(send(&app, other).await.0, StatusCode::FORBIDDEN);
+    let (status, json, _, _) = send(&app, other).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{json}");
+    assert_eq!(json["errorCode"], "federation_denied");
     assert_eq!(peer.total_hits(), 1);
 
     // An allowlist naming it lets it back in, from the cache.
