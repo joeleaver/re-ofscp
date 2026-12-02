@@ -18,9 +18,7 @@ use common::joins::{ACTIVATE, CREATE, GROUP_READ, done, group, held_at_the_final
 use common::members::{join_http, set_role, write_active_row, write_row};
 use re_ofscp_server::groups::AccessChange;
 use re_ofscp_server::groups::MAX_JOINS_AT_ONCE;
-use re_ofscp_server::groups::model::Handover;
 use re_ofscp_server::groups::ops::GroupError;
-use re_ofscp_server::timefmt;
 use serde_json::{Value, json};
 use tokio::sync::broadcast::Receiver;
 
@@ -479,10 +477,11 @@ async fn a_join_taken_back_late_leaves_another_joins_membership() {
     assert_eq!(member.map(|m| m.role).as_deref(), Some("editor"));
 }
 
-/// The row a join wrote can outlive its actor's ownership of the group (a
-/// second transfer attempt marks it after the first committed, so the first
-/// leaves it), and becomes their membership when they hand the group on:
-/// the join, refused only then, no longer takes it back.
+/// The row a join wrote outlives its actor's ownership of the group,
+/// dormant, and becomes their membership when they hand the group on, as a
+/// row written whole by that transfer. The join, refused only then, finds
+/// the row no longer its own: it takes nothing back, and as it cannot know
+/// what became of its membership, answers `503`.
 #[tokio::test]
 async fn a_join_taken_back_late_leaves_a_former_owners_membership() {
     let env = env_with_remotes(&[]).await;
@@ -499,33 +498,18 @@ async fn a_join_taken_back_late_leaves_a_former_owners_membership() {
     drop(activation);
     let read = gated.held().await;
 
-    // Olive hands the group to bob, by hand: marked, committed, and marked
-    // again by another attempt of hers before the first is finished.
-    let store = &env.state.groups.store;
-    let now = SIGNED_AT.unix_timestamp();
-    let marked = store.mark_transfer(&g, &bob.id(), "xfr_first").await;
-    let marked = marked.unwrap().expect("bob's join is active");
-    let before = store.group(&g).await.unwrap().unwrap();
-    write_active_row(&env, &g, &olive.id(), "admin", now).await;
-    let handover = Handover {
-        to: &bob.id(),
-        display_name: None,
-        joined_at: timefmt::unix(&marked.joined_at).unwrap(),
-        transfer_id: "xfr_first",
-    };
-    let handed = store.transfer_owner(&before, &handover, now).await;
-    assert!(handed.unwrap().is_some());
-    let again = store.mark_transfer(&g, &bob.id(), "xfr_second").await;
-    assert!(again.unwrap().is_some());
-
-    // Bob hands it on to carol, who closes it to open joins.
+    // Olive hands the group to bob, who hands it on to carol, who closes
+    // it to open joins.
+    let (s, b) = set_role(&env, &olive, &g, "bob", "owner").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
     let (s, b) = set_role(&env, &bob, &g, "carol", "owner").await;
     assert_eq!(s, StatusCode::OK, "{b}");
     patch(&env, &carol, &g, json!({"joinPolicy": "invite"})).await;
     gated.hold(None);
     drop(read);
     let err = done(joining).await.unwrap_err();
-    assert!(matches!(err, GroupError::Forbidden(_)), "{err:?}");
+    assert!(matches!(err, GroupError::Unknown(_)), "{err:?}");
+    let store = &env.state.groups.store;
     let member = store.member(&g, &bob.id()).await.unwrap();
     assert_eq!(member.map(|m| m.role).as_deref(), Some("admin"));
 }

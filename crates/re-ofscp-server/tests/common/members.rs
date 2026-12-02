@@ -168,7 +168,19 @@ pub async fn delete_row(env: &Env, group: &str, actor: &Actor) {
     env.state.db.write_one_object(&q).await.unwrap();
 }
 
-/// A membership row's key, as `groups/members.rs` writes it.
+/// Set `actor`'s role in `group` straight in the database, behind the
+/// server's back: nothing is announced, and the row keeps its version, as
+/// a write no request made.
+pub async fn set_row_role(env: &Env, group: &str, actor: &Actor, role: &str) {
+    let q = Ql::new("Membership.filter(.key == ")
+        .str(&row_key(group, actor))
+        .raw(").update({ role: ")
+        .str(role)
+        .raw(" })");
+    env.state.db.write_one_object(&q).await.unwrap();
+}
+
+/// A membership row's key, as `groups/row_write.rs` writes it.
 fn row_key(group: &str, actor: &Actor) -> String {
     format!("{group} {actor}")
 }

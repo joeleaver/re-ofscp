@@ -16,7 +16,9 @@ use common::groups::{
     Env, Party, call, create_channel, create_group, env_with_remotes, id, join, local, remote,
 };
 use common::harness::SIGNED_AT;
-use common::members::{delete_row, group_with_policy, kick, leave, members, nickname, set_role};
+use common::members::{
+    delete_row, group_with_policy, kick, leave, members, nickname, set_role, set_row_role,
+};
 use common::ws::{Client, serve};
 use common::{assert_valid, schema};
 use re_ofscp_types::wire::Member;
@@ -266,14 +268,7 @@ async fn an_event_published_before_the_follower_applies_a_demotion_is_not_leaked
     // Demoted out of the channel's `view` through the store alone, so the
     // follower never holds the subscription. Mia is still a member, whom
     // the members are listed to: only the read check leaves her out.
-    let now = SIGNED_AT.unix_timestamp();
-    env.state
-        .groups
-        .store
-        .set_role(&g, &mia.id(), "member", now)
-        .await
-        .unwrap()
-        .expect("mia stays a member");
+    set_row_role(&env, &g, &mia.id(), "member").await;
     let (s, _) = members(&env, Some(&mia), &g, "").await;
     assert_eq!(s, StatusCode::OK, "she may still list the members");
     env.state

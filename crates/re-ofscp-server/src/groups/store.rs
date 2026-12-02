@@ -488,7 +488,7 @@ impl GroupStore {
             .raw(").delete()");
         // Try both, so one failing does not leave the other's rows.
         let channels = self.db.execute(&channels).await;
-        let members = self.expire_pending_members(cutoff).await;
+        let members = self.expire_rows(cutoff).await;
         channels.and(members)
     }
 

@@ -11,6 +11,7 @@ pub mod invites;
 pub mod joins;
 pub mod json_text;
 pub mod key_setup;
+pub mod legacy;
 pub mod members;
 pub mod messages;
 pub mod my_groups;

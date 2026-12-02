@@ -1,11 +1,12 @@
-//! Memberships in rhypedb (`Membership` in `schema.rhype`): every member
-//! of a group but its owner, who is the group's `owner` field.
+//! Memberships in rhypedb (`Membership` in `schema.rhype`), read: every
+//! member of a group but its owner, who is the group's `owner` field.
 //!
-//! A membership is written `pending` and made `active` once its writer has
-//! confirmed that the group is still active (see `store.rs`), so a
-//! membership never outlives its group. Removing one first makes it
-//! `leaving` (`member_ops.rs`); a deleting group's memberships are
-//! `ended` before its purge (`ending.rs`). Every read sees active rows only.
+//! Every write of a row is in `row_write.rs` (docs/decisions/0020), but
+//! `ended` (`ending.rs`) and the purge (`store.rs`). Every read here sees
+//! active rows only, but [`GroupStore::member_row`], which a write reads to
+//! judge and to guard on. An active row of the group's owner is no
+//! membership: it is *dormant*, kept for when they hand the group on, and
+//! every reader takes the owner from the group and ignores it.
 
 use re_ofscp_types::Actor;
 use serde::Deserialize;
@@ -25,6 +26,8 @@ pub(super) struct MemberRow {
     display_name_override: Option<String>,
     #[serde(default)]
     transfer_id: Option<String>,
+    #[serde(default)]
+    join_id: Option<String>,
 }
 
 impl MemberRow {
@@ -36,9 +39,11 @@ impl MemberRow {
             actor,
             role: self.role,
             active: self.status == status::ACTIVE,
+            status: self.status,
             joined_at: self.joined_at,
             display_name: self.display_name_override,
-            transfer_id: self.transfer_id,
+            version: self.transfer_id,
+            join_id: self.join_id,
         })
     }
 }
@@ -70,15 +75,21 @@ pub struct StoredMember {
     pub actor: Actor,
     /// Their role (never `owner`).
     pub role: String,
-    /// Active (`true`) or still pending confirmation.
+    /// Active (`true`): a membership, unless the actor owns the group.
     pub active: bool,
+    /// `pending`, `active`, `leaving` or `ended` (`store.rs`'s `status`).
+    pub status: String,
     /// RFC 3339 time the row was written.
     pub joined_at: String,
     /// Their group-scoped nickname (§5.7).
     pub display_name: Option<String>,
-    /// The ownership transfer to them that marked this row, if any
-    /// (`transfer.rs`).
-    pub transfer_id: Option<String>,
+    /// The row's version, which every write of it is guarded on and
+    /// replaces: the stored `transfer_id` (`row_write.rs`). `None` for a
+    /// row no write of this release has touched yet.
+    pub version: Option<String>,
+    /// The join that wrote the row, if any: that join activates and takes
+    /// back no other.
+    pub join_id: Option<String>,
 }
 
 /// The membership key: one row per (group, actor).
@@ -200,280 +211,5 @@ impl GroupStore {
             .raw(")");
         let rows = self.db.fetch::<Membership>(&q).await?;
         Ok(rows.into_iter().map(|r| r.data).collect())
-    }
-
-    /// Write a `pending` membership of `actor` in `group_id` with `role`
-    /// and nickname `display_name`, as the row of join `join_id`
-    /// ([`Self::activate_join`] makes it count). `false` if a membership
-    /// (pending or active) already exists.
-    pub(super) async fn write_pending(
-        &self,
-        group_id: &str,
-        actor: &Actor,
-        role: &str,
-        display_name: Option<&str>,
-        now: i64,
-        join_id: &str,
-    ) -> Result<bool, DbError> {
-        let mut q = Ql::new("Membership.create({ key: ")
-            .str(&member_key(group_id, actor))
-            .raw(", group_id: ")
-            .str(group_id)
-            .raw(", actor: ")
-            .str(&actor.to_string())
-            .raw(", role: ")
-            .str(role)
-            .raw(", status: ")
-            .str(status::PENDING)
-            .raw(", joined_at: ")
-            .unix_seconds(now)
-            .raw(", updated_at: ")
-            .unix_seconds(now)
-            .raw(", join_id: ")
-            .str(join_id);
-        if let Some(name) = display_name {
-            q = q.raw(", display_name_override: ").str(name);
-        }
-        match self.db.execute(&q.raw(" })")).await {
-            Ok(()) => Ok(true),
-            // Taken, or another create of this key won at commit.
-            Err(DbError::Conflict(_) | DbError::Contended(_)) => Ok(false),
-            Err(e) => Err(e),
-        }
-    }
-
-    /// Change an active member's role at `now`: the row as written, or
-    /// `None` if not a member. Writing the role it already has changes
-    /// nothing but `updated_at`; callers skip that case.
-    pub async fn set_role(
-        &self,
-        group_id: &str,
-        actor: &Actor,
-        role: &str,
-        now: i64,
-    ) -> Result<Option<StoredMember>, DbError> {
-        let q = Ql::new("Membership.filter(.key == ")
-            .str(&member_key(group_id, actor))
-            .raw(" && .status == ")
-            .str(status::ACTIVE)
-            .raw(").update({ role: ")
-            .str(role)
-            .raw(", updated_at: ")
-            .unix_seconds(now)
-            .raw(" })");
-        written(self.db.write_one_object_as::<MemberRow>(&q).await?)
-    }
-
-    /// Set (or, with `None`, clear) an active member's nickname: the row
-    /// as written, or `None` if not a member.
-    pub async fn set_member_display_name(
-        &self,
-        group_id: &str,
-        actor: &Actor,
-        display_name: Option<&str>,
-    ) -> Result<Option<StoredMember>, DbError> {
-        let q = Ql::new("Membership.filter(.key == ")
-            .str(&member_key(group_id, actor))
-            .raw(" && .status == ")
-            .str(status::ACTIVE)
-            .raw(").update({ display_name_override: ");
-        let q = match display_name {
-            Some(name) => q.str(name),
-            None => q.raw("null"),
-        };
-        written(
-            self.db
-                .write_one_object_as::<MemberRow>(&q.raw(" })"))
-                .await?,
-        )
-    }
-
-    /// Make the membership [`Self::retire_row`] began removing at
-    /// `retired_at`, marked `transfer_id` or not at all, active again (a
-    /// no-op if it is gone, or is another removal's).
-    pub(super) async fn restore_member(
-        &self,
-        group_id: &str,
-        actor: &Actor,
-        retired_at: i64,
-        transfer_id: Option<&str>,
-    ) -> Result<(), DbError> {
-        let q = Self::retired_row(group_id, actor, retired_at, transfer_id)
-            .raw(").update({ status: ")
-            .str(status::ACTIVE)
-            .raw(" })");
-        self.db.write_one_object(&q).await.map(|_| ())
-    }
-
-    /// Finish removing the membership [`Self::retire_row`] began
-    /// removing at `retired_at`, marked `transfer_id` or not at all. Never
-    /// deletes a row written since: a removal stalled past `PENDING_TTL`
-    /// has had its row swept, and the actor may have joined again.
-    pub(super) async fn delete_retired_member(
-        &self,
-        group_id: &str,
-        actor: &Actor,
-        retired_at: i64,
-        transfer_id: Option<&str>,
-    ) -> Result<(), DbError> {
-        let q = Self::retired_row(group_id, actor, retired_at, transfer_id).raw(").delete()");
-        self.db.write_one_object(&q).await.map(|_| ())
-    }
-
-    /// Whether the row is still the one [`Self::retire_row`] left at
-    /// `retired_at`, marked `transfer_id` or not at all: an update, so that the
-    /// answer holds at an instant of its own, and changing nothing.
-    pub(super) async fn still_retired(
-        &self,
-        group_id: &str,
-        actor: &Actor,
-        retired_at: i64,
-        transfer_id: Option<&str>,
-    ) -> Result<bool, DbError> {
-        let q = Self::retired_row(group_id, actor, retired_at, transfer_id)
-            .raw(").update({ status: ")
-            .str(status::LEAVING)
-            .raw(" })");
-        Ok(!self
-            .db
-            .write_one_object(&q)
-            .await?
-            .into_objects()
-            .is_empty())
-    }
-
-    /// The open filter (no closing parenthesis) for `actor`'s row of
-    /// `group_id` as [`Self::retire_row`] left it at `retired_at`, given a
-    /// `transfer_id` only if it carries that mark. A marked row can go while
-    /// `leaving` (its transfer's finisher deletes it), and the mark tells it
-    /// from one written and retired anew in the same second. An unmarked one
-    /// stays, until the sweeper deletes it, so its stamp is enough.
-    fn retired_row(
-        group_id: &str,
-        actor: &Actor,
-        retired_at: i64,
-        transfer_id: Option<&str>,
-    ) -> Ql {
-        let q = Ql::new("Membership.filter(.key == ")
-            .str(&member_key(group_id, actor))
-            .raw(" && .status == ")
-            .str(status::LEAVING)
-            .raw(" && .updated_at == ")
-            .unix_seconds(retired_at);
-        match transfer_id {
-            Some(id) => q.raw(" && .transfer_id == ").str(id),
-            None => q,
-        }
-    }
-
-    /// Mark `actor`'s active membership of `group_id` as the target of
-    /// transfer `transfer_id`: the row as written, or `None` if there is no
-    /// active membership. A mark an earlier attempt left is replaced.
-    pub async fn mark_transfer(
-        &self,
-        group_id: &str,
-        actor: &Actor,
-        transfer_id: &str,
-    ) -> Result<Option<StoredMember>, DbError> {
-        let q = Ql::new("Membership.filter(.key == ")
-            .str(&member_key(group_id, actor))
-            .raw(" && .status == ")
-            .str(status::ACTIVE)
-            .raw(").update({ transfer_id: ")
-            .str(transfer_id)
-            .raw(" })");
-        written(self.db.write_one_object_as::<MemberRow>(&q).await?)
-    }
-
-    /// `actor`'s membership row of `group_id` if transfer `transfer_id`
-    /// marked it, whatever its status.
-    pub async fn transferred_member(
-        &self,
-        group_id: &str,
-        actor: &Actor,
-        transfer_id: &str,
-    ) -> Result<Option<StoredMember>, DbError> {
-        let q = Ql::new("Membership.filter(.key == ")
-            .str(&member_key(group_id, actor))
-            .raw(" && .transfer_id == ")
-            .str(transfer_id)
-            .raw(")");
-        Ok(decode_all(self.db.fetch::<MemberRow>(&q).await?)?
-            .into_iter()
-            .next())
-    }
-
-    /// Remove `actor`'s membership row of `group_id` only if transfer
-    /// `transfer_id` marked it: never a row written since, which carries no
-    /// mark or another one (docs/decisions/0020).
-    pub async fn remove_transferred_member(
-        &self,
-        group_id: &str,
-        actor: &Actor,
-        transfer_id: &str,
-    ) -> Result<(), DbError> {
-        let q = Ql::new("Membership.filter(.key == ")
-            .str(&member_key(group_id, actor))
-            .raw(" && .transfer_id == ")
-            .str(transfer_id)
-            .raw(").delete()");
-        self.db.write_one_object(&q).await.map(|_| ())
-    }
-
-    /// Make `actor`'s active row of `group_id` the one they will hold once
-    /// they hand the group on: role `role`, nickname `display_name`, the
-    /// `joined_at` they hold as owner (unix seconds, kept through the
-    /// transfer: lost-conn/ofscp#35), and no transfer mark (one a past
-    /// transfer to them left must not let its late finisher delete this
-    /// row), nor the join that wrote it (which must not take it back). The
-    /// row as written, or `None` if there is no active row.
-    pub(super) async fn reset_former_owner_row(
-        &self,
-        group_id: &str,
-        actor: &Actor,
-        role: &str,
-        display_name: Option<&str>,
-        joined_at: i64,
-        now: i64,
-    ) -> Result<Option<StoredMember>, DbError> {
-        let q = Ql::new("Membership.filter(.key == ")
-            .str(&member_key(group_id, actor))
-            .raw(" && .status == ")
-            .str(status::ACTIVE)
-            .raw(").update({ role: ")
-            .str(role)
-            .raw(", joined_at: ")
-            .unix_seconds(joined_at)
-            .raw(", updated_at: ")
-            .unix_seconds(now)
-            .raw(", transfer_id: null, join_id: null, display_name_override: ");
-        let q = match display_name {
-            Some(name) => q.str(name),
-            None => q.raw("null"),
-        };
-        written(
-            self.db
-                .write_one_object_as::<MemberRow>(&q.raw(" })"))
-                .await?,
-        )
-    }
-
-    /// Remove the pending memberships written before `cutoff` (unix
-    /// seconds), and the leaving ones a remover left since before then.
-    pub(super) async fn expire_pending_members(&self, cutoff: i64) -> Result<(), DbError> {
-        let pending = Ql::new("Membership.filter(.status == ")
-            .str(status::PENDING)
-            .raw(" && .joined_at < ")
-            .unix_seconds(cutoff)
-            .raw(").delete()");
-        let leaving = Ql::new("Membership.filter(.status == ")
-            .str(status::LEAVING)
-            .raw(" && .updated_at < ")
-            .unix_seconds(cutoff)
-            .raw(").delete()");
-        // Try both, so one failing does not leave the other's rows.
-        let pending = self.db.execute(&pending).await;
-        let leaving = self.db.execute(&leaving).await;
-        pending.and(leaving)
     }
 }

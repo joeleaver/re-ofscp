@@ -12,11 +12,12 @@ use common::gated::{Gated, Held};
 use common::groups::{Env, Party, call, create_channel, env_with_remotes, id, join, local};
 use common::harness::SIGNED_AT;
 use common::joins::{done, group};
+use common::legacy;
 use common::members::{delete_row, join_http, mark_deleting, members, write_active_row, write_row};
 use futures_util::stream::{self, StreamExt};
 use re_ofscp_server::db::Ql;
 use re_ofscp_server::groups::listing::{HostedEntry, ListingError};
-use re_ofscp_server::groups::model::{Handover, new_group};
+use re_ofscp_server::groups::model::new_group;
 use re_ofscp_server::groups::{Groups, MAX_GROUPS_PER_OWNER, MAX_MEMBERSHIPS_PER_ACTOR};
 use re_ofscp_server::privacy::Viewer;
 use re_ofscp_server::timefmt;
@@ -106,22 +107,16 @@ impl Scene {
         handed.await.unwrap();
     }
 
-    /// Olive's transfer to mia as far as its commit: mia owns the group and
-    /// still has her membership row.
+    /// Olive's transfer to mia as the old release committed it, left
+    /// unfinished: mia owns the group and still has her membership row.
     async fn commit(&self) {
         let store = &self.groups().store;
-        let marked = store.mark_transfer(&self.g, &self.mia.id(), "xfr_t").await;
-        let joined = marked.unwrap().unwrap().joined_at;
+        let joined = legacy::mark(&self.env, &self.g, &self.mia.id(), "xfr_t").await;
         write_active_row(&self.env, &self.g, &self.olive.id(), "admin", now()).await;
         let before = store.group(&self.g).await.unwrap().unwrap();
-        let handover = Handover {
-            to: &self.mia.id(),
-            display_name: None,
-            joined_at: timefmt::unix(&joined).unwrap(),
-            transfer_id: "xfr_t",
-        };
-        let handed = store.transfer_owner(&before, &handover, now()).await;
-        handed.unwrap().unwrap();
+        let mia = self.mia.id();
+        let handed = legacy::commit(&self.env, &before, &mia, joined, "xfr_t", now()).await;
+        assert!(handed.is_some());
     }
 
     /// `reader`'s answer, with `meanwhile` run while it is held at `needle`.
@@ -550,8 +545,7 @@ async fn an_owners_own_row_changes_nothing_that_anyone_reads() {
         let (g, owner) = (&s.g, s.olive.id());
         write_active_row(&s.env, g, &owner, role, now() - 50).await;
         if let Some(mark) = mark {
-            let store = &s.groups().store;
-            store.mark_transfer(g, &owner, mark).await.unwrap().unwrap();
+            legacy::mark(&s.env, g, &owner, mark).await;
         }
         assert_eq!(everything(&s, &channel).await, without, "{role} {mark:?}");
         delete_row(&s.env, g, &owner).await;

@@ -82,7 +82,7 @@ impl Groups {
         group_id: &str,
         query: &PageQuery,
     ) -> Result<Option<Paged<Member>>, GroupError> {
-        let group = self.settled_group(group_id).await?;
+        let group = self.live_group(group_id).await?;
         let standing = if group.owner == *actor {
             Standing::Owner
         } else {
