@@ -20,6 +20,8 @@ use re_ofscp_types::auth::RegistrationMode;
 use re_ofscp_types::{Authority, is_valid_handle};
 use tokio::sync::Mutex;
 
+use crate::person_name::{self, NameError};
+
 pub use bootstrap::{BOOTSTRAP_TTL_SECS, BootstrapTokens, IssueError};
 pub use invites::{InviteStore, InviteSummary, IssuedInvite, Revoked};
 pub use keys::ProviderKeys;
@@ -74,6 +76,9 @@ pub enum CreateError {
     /// The display name is empty or too long.
     #[error("display name must be 1 to {MAX_DISPLAY_NAME_CHARS} characters")]
     InvalidDisplayName,
+    /// The display name holds a C0, DEL or C1 control character (§5.1.1).
+    #[error("display name must not contain control characters")]
+    DisplayNameControlChar,
     /// The password is too short or too long.
     #[error(transparent)]
     Password(#[from] PasswordError),
@@ -159,11 +164,11 @@ impl Accounts {
         now: i64,
     ) -> Result<User, CreateError> {
         check_new_handle(handle)?;
-        let display_name = display_name.trim();
-        let len = display_name.chars().count();
-        if len == 0 || len > MAX_DISPLAY_NAME_CHARS {
-            return Err(CreateError::InvalidDisplayName);
-        }
+        let display_name = person_name::display_name(display_name, MAX_DISPLAY_NAME_CHARS)
+            .map_err(|e| match e {
+                NameError::Length => CreateError::InvalidDisplayName,
+                NameError::ControlChar => CreateError::DisplayNameControlChar,
+            })?;
         let hash = self.passwords.hash(password).await?;
         Ok(self
             .store

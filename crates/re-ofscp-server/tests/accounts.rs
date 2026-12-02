@@ -369,6 +369,11 @@ async fn account_creation_validates_handles_and_rejects_duplicates() {
             .await,
         Err(CreateError::InvalidDisplayName)
     );
+    assert_eq!(
+        a.create_account("frank", "Fr\u{85}ank", "correct horse battery", t)
+            .await,
+        Err(CreateError::DisplayNameControlChar)
+    );
     assert!(matches!(
         a.create_account("frank", "F", "short", t).await,
         Err(CreateError::Password(_))
