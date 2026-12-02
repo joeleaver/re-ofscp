@@ -121,7 +121,8 @@ So a viewer cannot tell refusal from absence.
   nicknames, also those set for or by remote members. Bidirectional
   controls are allowed; names already stored, and remote users' names,
   are served unchanged. (Registration takes no display name, and guests
-  and claims are not built yet: when they are, they use the same check.) `bio` is at most 2000 characters, line breaks and tabs only;
+  and claims are not built yet: when they are, they use the same check.)
+  `bio` is at most 2000 characters, line breaks and tabs only;
   `""` removes it. `metadata` replaces the list. `updatedAt` is the time of
   the last change (a PATCH that changes nothing writes nothing),
   falling back to the account's creation.
