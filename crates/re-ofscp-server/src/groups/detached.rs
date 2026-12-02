@@ -24,10 +24,11 @@ use std::sync::{Arc, PoisonError};
 use futures_util::future::BoxFuture;
 use re_ofscp_types::Actor;
 use re_ofscp_types::wire::Member;
-use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use super::member_ops::Updated;
 use super::ops::GroupError;
+use super::shares::{Share, Shares};
 use super::{AccessChange, Groups};
 use crate::db::{DbError, had_no_effect};
 
@@ -46,8 +47,30 @@ pub trait MemberEvents: Send + Sync {
 /// Leave to run one group change, held until its task ends.
 #[derive(Debug)]
 pub(super) struct Permit {
+    /// The caller's share, given back when the permit drops (`shares.rs`).
+    _share: Option<Share>,
     /// Returned to the pool when the permit drops.
     _held: OwnedSemaphorePermit,
+}
+
+impl Permit {
+    /// A permit of `pool`, within `caller`'s share of it when there is a
+    /// caller (the provider's own changes have none): the share is taken
+    /// first, so a caller over it takes nothing from the pool.
+    pub(super) fn take(
+        pool: &Arc<Semaphore>,
+        caller: Option<(&Shares, &Actor)>,
+    ) -> Result<Self, GroupError> {
+        let share = caller.map(|(s, actor)| s.take(actor)).transpose()?;
+        let held = pool
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| GroupError::Busy)?;
+        Ok(Self {
+            _share: share,
+            _held: held,
+        })
+    }
 }
 
 /// What a [`Guard`] announces.
@@ -131,13 +154,11 @@ impl Groups {
             .push(events);
     }
 
-    /// Leave to run one more group change, or [`GroupError::Busy`].
-    pub(super) fn begin_edit(&self) -> Result<Permit, GroupError> {
-        self.edits
-            .clone()
-            .try_acquire_owned()
-            .map(|held| Permit { _held: held })
-            .map_err(|_| GroupError::Busy)
+    /// Leave to run one more group change for `caller` (`None`: the
+    /// provider's own), or [`GroupError::OverShare`] when the caller has
+    /// its share running, or [`GroupError::Busy`] when every permit is.
+    pub(super) fn begin_edit(&self, caller: Option<&Actor>) -> Result<Permit, GroupError> {
+        Permit::take(&self.edits, caller.map(|a| (&*self.edit_shares, a)))
     }
 
     /// How many more group changes (joins aside) may run now, of
@@ -175,10 +196,12 @@ impl Groups {
         }
     }
 
-    /// Take a permit and run `work` (given this service) detached: the
-    /// one way a group change other than a join starts.
+    /// Take a permit for `caller` (`None`: the provider's own change) and
+    /// run `work` (given this service) detached: the one way a group change
+    /// other than a join starts.
     pub(super) fn edit<T, F, Fut>(
         &self,
+        caller: Option<&Actor>,
         work: F,
     ) -> impl Future<Output = Result<T, GroupError>> + Send + 'static
     where
@@ -187,7 +210,7 @@ impl Groups {
         Fut: Future<Output = Result<T, GroupError>> + Send + 'static,
     {
         let task = self
-            .begin_edit()
+            .begin_edit(caller)
             .map(|permit| self.detached(permit, work(self.clone())));
         async move { task?.await }
     }

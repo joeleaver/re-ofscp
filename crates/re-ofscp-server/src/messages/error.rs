@@ -79,9 +79,10 @@ impl From<GroupError> for MessageError {
             GroupError::Forbidden(d) => Self::Forbidden(d),
             GroupError::Invalid(i) => Self::Invalid(Invalid(i.0)),
             GroupError::Conflict(d) => Self::Conflict(d),
-            // No message operation changes a group, so none should meet
-            // it; if one did, it is too many changes at once: `503`.
-            GroupError::Busy => Self::Db(DbError::Contended(e.to_string())),
+            // No message operation changes a group or takes a group permit
+            // (they only read groups), so none can meet these; were one to,
+            // it would be too many changes at once: `503`.
+            GroupError::Busy | GroupError::OverShare => Self::Db(DbError::Contended(e.to_string())),
             GroupError::Unknown(e) => Self::Unknown(e),
         }
     }
