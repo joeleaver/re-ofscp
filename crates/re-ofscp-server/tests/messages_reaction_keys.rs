@@ -113,8 +113,10 @@ async fn a_rest_add_of_a_dot_key_is_400_even_when_held_and_stored_ones_are_serve
         let (s, r) = raw(&env, Some(&alice), "PUT", &chan.reaction(&m, key), "").await;
         assert_eq!(s, StatusCode::CREATED, "{key}: {r}");
     }
-    // Earlier steps answer first (§7.1 *Order of checks*): unsigned 401,
-    // a missing message 404.
+    // Unsigned, authentication answers first: 401. Signed, a dot-segment
+    // key makes the target non-conforming (§4.4.2), and that `400` comes at
+    // §4.5 step 2, before any of §7.1's checks: even a missing message is
+    // not looked up (docs/decisions/0027).
     let (s, p) = raw(&env, None, "PUT", &chan.reaction(&m, "%2E"), "").await;
     assert_problem(s, StatusCode::UNAUTHORIZED, &p);
     let (s, p) = raw(
@@ -125,7 +127,11 @@ async fn a_rest_add_of_a_dot_key_is_400_even_when_held_and_stored_ones_are_serve
         "",
     )
     .await;
-    assert_problem(s, StatusCode::NOT_FOUND, &p);
+    assert_problem(s, StatusCode::BAD_REQUEST, &p);
+    assert!(
+        p["detail"].as_str().is_some_and(|d| d.contains("§4.4.2")),
+        "{p}"
+    );
 
     // The stored ones are served unchanged (the listing is newest first).
     assert_eq!(
