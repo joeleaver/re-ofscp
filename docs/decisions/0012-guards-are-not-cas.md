@@ -9,9 +9,9 @@
 
 ## Update: rhypedb 7b78190
 
-The context below describes rhypedb c73cc88. rhypedb 7b78190, pinned
-here from then on and run by production's managed rhypedb at the time,
-changes it. The current pin, b33eed5, keeps these changes:
+The context below describes rhypedb c73cc88. rhypedb 7b78190 changed
+it; it was pinned here and rolled out to production on 2026-11-26. The
+current pin, b33eed5, keeps these changes:
 
 - **#59: guarded writes are compare-and-set, per object.** A write after
   a filter re-evaluates the filter on each object inside that object's
