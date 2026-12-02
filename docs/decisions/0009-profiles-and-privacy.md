@@ -113,8 +113,15 @@ So a viewer cannot tell refusal from absence.
 ### Profiles
 
 - **`PATCH /api/me/profile`**: absent fields are unchanged. `displayName`
-  is trimmed, 1–100 characters, no control characters, and cannot be
-  removed. `bio` is at most 2000 characters, line breaks and tabs only;
+  is trimmed (Unicode `White_Space`), 1–100 characters, and cannot be
+  removed. A C0, DEL or C1 control character left after trimming is
+  `400` `bad_request` (§5.1.1, *Control characters in names*); the same
+  check (`person_name.rs`) guards every other place a local user's name
+  or a member's `displayNameOverride` is set: admin account creation and
+  nicknames, also those set for or by remote members. Bidirectional
+  controls are allowed; names already stored, and remote users' names,
+  are served unchanged. (Registration takes no display name, and guests
+  and claims are not built yet: when they are, they use the same check.) `bio` is at most 2000 characters, line breaks and tabs only;
   `""` removes it. `metadata` replaces the list. `updatedAt` is the time of
   the last change (a PATCH that changes nothing writes nothing),
   falling back to the account's creation.

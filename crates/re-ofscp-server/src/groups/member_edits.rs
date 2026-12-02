@@ -16,6 +16,7 @@ use super::ops::{GroupError, NOT_MANAGER};
 use super::removal::{Edit, Edited, Mode, Rounds, Seen, Verdict};
 use super::row_write::Change;
 use super::validate::Invalid;
+use crate::person_name;
 
 /// Longest nickname, in characters, after trimming (§5.7).
 pub const MAX_DISPLAY_NAME: usize = 64;
@@ -29,16 +30,24 @@ const OWNER_LEAVES: &str = "the owner must transfer ownership before leaving";
 const OWNER_DEMOTED: &str = "the owner's role changes only by transferring ownership";
 const NO_NICKNAMES: &str = "you may not set other members' nicknames";
 
-/// A nickname as stored (§5.7): trimmed, and `None` when nothing is left.
-/// Longer than [`MAX_DISPLAY_NAME`] characters is `400`.
+/// A nickname as stored (§5.7): trimmed of Unicode `White_Space`, and
+/// `None` when nothing is left. Longer than [`MAX_DISPLAY_NAME`]
+/// characters, or holding a C0, DEL or C1 control character after
+/// trimming (§5.1.1), is `400`. Whoever sets it, a remote member included:
+/// this provider stores it.
 pub fn display_name(raw: Option<&str>) -> Result<Option<String>, Invalid> {
-    let Some(trimmed) = raw.map(str::trim).filter(|t| !t.is_empty()) else {
+    let Some(trimmed) = raw.map(person_name::trim).filter(|t| !t.is_empty()) else {
         return Ok(None);
     };
     if trimmed.chars().count() > MAX_DISPLAY_NAME {
         return Err(Invalid(format!(
             "`displayNameOverride` is longer than {MAX_DISPLAY_NAME} characters"
         )));
+    }
+    if person_name::has_control_char(trimmed) {
+        return Err(Invalid(
+            "`displayNameOverride` must not contain control characters".to_owned(),
+        ));
     }
     Ok(Some(trimmed.to_owned()))
 }
@@ -299,6 +308,29 @@ mod tests {
         assert_eq!(
             display_name(Some("  Ada (mod) ")),
             Ok(Some("Ada (mod)".to_owned()))
+        );
+    }
+
+    #[test]
+    fn nicknames_with_a_control_character_are_refused_after_trimming() {
+        for bad in [
+            "A\u{0}da",
+            "A\u{1B}[31m",
+            "Ada\u{7F}",
+            "A\u{85}da",
+            "Ada\u{9F}",
+        ] {
+            assert!(display_name(Some(bad)).is_err(), "{bad:?}");
+        }
+        // White_Space (NEL, line feed, NBSP) around the name is trimmed
+        // first; bidirectional controls stay.
+        assert_eq!(
+            display_name(Some("\u{85}\n\u{A0}Ada\u{85}")),
+            Ok(Some("Ada".to_owned()))
+        );
+        assert_eq!(
+            display_name(Some("\u{2067}Ada\u{2069}")),
+            Ok(Some("\u{2067}Ada\u{2069}".to_owned()))
         );
     }
 

@@ -8,6 +8,7 @@ mod common;
 use axum::http::StatusCode;
 use common::groups::{Env, Party, call, create_group, env_with_remotes, id, join, local, remote};
 use common::members::{group_with_policy, kick, nickname, roster, set_role};
+use common::messages::assert_problem;
 use common::{assert_valid, schema};
 use serde_json::json;
 
@@ -219,6 +220,75 @@ async fn nicknames_are_trimmed_bounded_and_need_permission_for_others() {
         .cloned()
         .unwrap();
     assert_eq!(owner["displayNameOverride"], "Boss");
+}
+
+/// §5.1.1 *Control characters in names*: a nickname holding a C0, DEL or
+/// C1 control character after trimming is `400` `bad_request`, whoever sets
+/// it and for whomever, a remote member included, since this provider
+/// stores it. White_Space around it is trimmed first; bidirectional
+/// controls stay.
+#[tokio::test]
+async fn nicknames_with_control_characters_are_refused_for_local_and_remote_members() {
+    let rob = remote("rob", "providerb.example");
+    let env = env_with_remotes(&[&rob]).await;
+    let alice = local(&env, "alice").await;
+    let carol = local(&env, "carol").await;
+    let g = editor_group(&env, &alice).await;
+    join(&env, &g, &carol, "member").await;
+    join(&env, &g, &rob, "member").await;
+    let refused = [
+        "Ca\u{0}rol",
+        "\u{1B}[31mCarol",
+        "Carol\u{7F}",
+        "Ca\u{85}rol",
+        "Carol\u{9F}",
+    ];
+    let cases: [(&Party, &str); 4] = [
+        (&carol, "carol"),
+        (&alice, "carol"),
+        (&alice, "rob@providerb.example"),
+        (&rob, "rob@providerb.example"),
+    ];
+    for (by, whose) in cases {
+        for bad in refused {
+            let (s, p) = nickname(&env, by, &g, whose, json!({"displayNameOverride": bad})).await;
+            assert_problem(s, StatusCode::BAD_REQUEST, &p);
+            assert_eq!(p["errorCode"], "bad_request", "{bad:?} for {whose}: {p}");
+        }
+        // White_Space (NEL, NBSP, line feed) around it is trimmed first.
+        let (s, m) = nickname(
+            &env,
+            by,
+            &g,
+            whose,
+            json!({"displayNameOverride": "\u{85}\u{A0}\nCee\u{85}"}),
+        )
+        .await;
+        assert_eq!(
+            (s, &m["displayNameOverride"]),
+            (StatusCode::OK, &json!("Cee")),
+            "{m}"
+        );
+        // Bidirectional controls are not refused.
+        let bidi = "\u{2067}Cee\u{2069}\u{200F}";
+        let (s, m) = nickname(&env, by, &g, whose, json!({"displayNameOverride": bidi})).await;
+        assert_eq!(
+            (s, &m["displayNameOverride"]),
+            (StatusCode::OK, &json!(bidi)),
+            "{m}"
+        );
+    }
+    // A refused value changed nothing: the last accepted one stands.
+    let (_, page) = common::members::members(&env, Some(&carol), &g, "").await;
+    let names: Vec<_> = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] != "owner")
+        .map(|m| m["displayNameOverride"].clone())
+        .collect();
+    let bidi = json!("\u{2067}Cee\u{2069}\u{200F}");
+    assert_eq!(names, [bidi.clone(), bidi]);
 }
 
 /// The role must exist even when the member already holds it (§5.7 *Order

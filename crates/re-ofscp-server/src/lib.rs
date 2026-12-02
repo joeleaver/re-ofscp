@@ -21,6 +21,7 @@ pub mod notifications;
 pub mod object_body;
 pub mod optional_body;
 pub mod outbound;
+pub mod person_name;
 pub mod privacy;
 pub mod problem;
 pub mod profiles;
