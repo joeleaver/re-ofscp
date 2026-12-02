@@ -6,22 +6,17 @@
 
 mod common;
 
-use std::sync::Arc;
-
 use common::gated::Gated;
 use common::invites::{redeem, rows_of_group};
 use common::joins::{GROUP_READ, done, held_at_the_final_check, patch};
-use common::known::{
-    activation, begin_through, commit, fence, group_read, removal_of, row_read, stamp_of,
-};
-use common::known_run::{Held, Run};
+use common::known::{activation, commit, fence, group_read, removal_of, row_read, stamp_of};
+use common::known_run::Run;
 use common::legacy;
 use common::members::set_role;
 use common::protocol::{Answer, How, Op, Start, Who, answer, sweep_at};
 use common::protocol_judge::Snapshot;
-use common::proxy::{Loss, Proxy};
-use re_ofscp_server::db::{Db, DbConfig, Ql};
-use re_ofscp_server::groups::Groups;
+use common::proxy::Loss;
+use re_ofscp_server::db::Ql;
 use re_ofscp_server::groups::ops::GroupError;
 use serde_json::json;
 
@@ -29,39 +24,10 @@ use Answer::{Ok as Done, Refused, Unknown};
 use Op::{E, J, K, Sweep, T};
 use Who::{A, B, C};
 
-async fn snapshot(run: &Run) -> Snapshot {
-    let store = &run.world.env.state.groups.store;
-    Snapshot::read(store, &run.scene).await.unwrap()
-}
-
-/// A provider of the run's database whose link is `proxy`.
-fn over(run: &Run, proxy: &Proxy) -> Arc<Groups> {
-    Arc::new(Groups::new(
-        run.world.env.state.config.domain.clone(),
-        Arc::new(Db::new(DbConfig::new(proxy.addr()))),
-        run.world.env.clock.clone(),
-    ))
-}
-
-/// A proxy of the run's database.
-async fn proxy(run: &Run) -> Proxy {
-    Proxy::new(&run.world.env.state.config.rhypedb_addr).await
-}
-
 /// The text of the fence of the run's group as it now stands.
 async fn fence_text(run: &Run) -> String {
     let g = run.group().await.expect("the group");
     format!(".update({{ revision: {} }})", g.revision + 1)
-}
-
-/// `op` run whole over `groups`, logged.
-async fn whole_over(run: &mut Run, groups: &Arc<Groups>, op: Op) -> Answer {
-    let began = run.log.tick();
-    let scene = run.scene.clone();
-    let answer = common::protocol::perform(groups.clone(), scene, op).await;
-    groups.flush().await;
-    run.log.ended(op, How::Whole, began, answer.clone());
-    answer
 }
 
 fn assert_owner_with_row(s: &Snapshot, w: Who) {
@@ -110,7 +76,7 @@ async fn a_former_owner_takes_the_admin_role_whatever_their_row_said() {
         (T(A, C), Done),
         (T(C, A), Done),
     ]);
-    let s = snapshot(&run).await;
+    let s = run.snapshot().await;
     assert_eq!(s.group.map(|g| g.0), Some(A), "[{s}]");
     let row = s.row(C).expect("C, the former owner, has a row");
     assert!(row.active && row.role == "admin", "[{s}]");
@@ -167,7 +133,7 @@ async fn a_fence_overtaken_by_the_commit_removes_no_owner() {
     run.release(transfer).await;
     run.release(kick).await;
     run.answered(&[(T(A, B), Done), (K(A, B), Refused(403))]);
-    assert_owner_with_row(&snapshot(&run).await, B);
+    assert_owner_with_row(&run.snapshot().await, B);
     run.judged().await;
 }
 
@@ -207,21 +173,12 @@ async fn a_fence_never_moves_the_revision_back() {
 #[tokio::test]
 async fn a_lost_fence_is_not_proven_by_a_commit_to_the_target() {
     let mut run = Run::new(Start::Fresh).await;
-    let lossy = proxy(&run).await;
+    let lossy = run.proxy().await;
     let transfer = run.hold(T(A, B), "its commit", commit()).await;
     let lost = fence_text(&run).await;
-    let scene = run.scene.clone();
-    let env = &run.world.env;
-    let k = begin_through(env, lossy.addr(), "K(A,B)", move |g| {
-        common::protocol::perform(g, scene, K(A, B))
-    })
-    .await;
-    let mut kick = Held {
-        op: K(A, B),
-        began: run.log.tick(),
-        stepped: k,
-    };
-    kick.stepped.to("its fence", fence()).await;
+    let mut kick = run
+        .hold_through(&lossy, K(A, B), "its fence", fence())
+        .await;
     lossy.lose(&lost, Loss::Late);
     let gid = run.scene.gid.clone();
     kick.stepped.to("its proof", group_read(gid)).await;
@@ -229,7 +186,7 @@ async fn a_lost_fence_is_not_proven_by_a_commit_to_the_target() {
     lossy.deliver_late().await;
     run.release(kick).await;
     run.answered(&[(T(A, B), Done), (K(A, B), Refused(403))]);
-    assert_owner_with_row(&snapshot(&run).await, B);
+    assert_owner_with_row(&run.snapshot().await, B);
     run.judged().await;
 }
 
@@ -241,15 +198,15 @@ async fn a_lost_fence_is_not_proven_by_a_commit_to_the_target() {
 async fn a_lost_fence_proves_nothing_by_itself() {
     for loss in [Loss::Request, Loss::Late] {
         let mut run = Run::new(Start::Fresh).await;
-        let lossy = proxy(&run).await;
+        let lossy = run.proxy().await;
         let transfer = run.hold(T(A, B), "its commit", commit()).await;
         lossy.lose(&fence_text(&run).await, loss);
-        let groups = over(&run, &lossy);
-        whole_over(&mut run, &groups, K(A, B)).await;
+        let groups = run.over(&lossy);
+        run.whole_over(&groups, K(A, B)).await;
         run.release(transfer).await;
         lossy.deliver_late().await;
         run.answered(&[(K(A, B), Unknown), (T(A, B), Done)]);
-        assert_owner_with_row(&snapshot(&run).await, B);
+        assert_owner_with_row(&run.snapshot().await, B);
         run.judged().await;
     }
 }
@@ -266,7 +223,7 @@ async fn a_join_activates_only_its_own_row() {
     run.release(first).await;
     run.release(second).await;
     run.answered(&[(Sweep, Done), (J(C), Refused(409)), (J(C), Done)]);
-    let s = snapshot(&run).await;
+    let s = run.snapshot().await;
     assert!(s.belongs(C), "[{s}]");
     run.judged().await;
 }
@@ -290,7 +247,7 @@ async fn a_lost_stamp_is_never_sent_again() {
     run.release(first).await;
     run.release(second).await;
     run.answered(&[(T(A, B), Done), (K(A, B), Unknown), (K(A, B), Refused(403))]);
-    assert_owner_with_row(&snapshot(&run).await, B);
+    assert_owner_with_row(&run.snapshot().await, B);
     run.judged().await;
 }
 
@@ -319,15 +276,15 @@ async fn settling_an_old_transfer_moves_the_revision() {
 #[tokio::test]
 async fn a_lost_removal_is_never_sent_again() {
     let mut run = Run::new(Start::Fresh).await;
-    let lossy = proxy(&run).await;
+    let lossy = run.proxy().await;
     let leaving = ", status: \"leaving\"";
     lossy.lose(leaving, Loss::Request);
-    let before = snapshot(&run).await;
-    let groups = over(&run, &lossy);
-    whole_over(&mut run, &groups, K(A, B)).await;
+    let before = run.snapshot().await;
+    let groups = run.over(&lossy);
+    run.whole_over(&groups, K(A, B)).await;
     run.answered(&[(K(A, B), Unknown)]);
     assert_eq!(lossy.copies(leaving), 0, "the write was sent again");
-    let s = snapshot(&run).await;
+    let s = run.snapshot().await;
     let (was, is) = (before.row(B).unwrap(), s.row(B).expect("B's row"));
     assert!(is.active && is.version == was.version, "[{s}]");
     run.judged().await;
@@ -354,7 +311,7 @@ async fn an_old_release_mark_makes_a_removal_fence_the_group() {
         "the old release's commit made {b} the owner"
     );
     run.answered(&[(K(A, B), Done)]);
-    let s = snapshot(&run).await;
+    let s = run.snapshot().await;
     assert_eq!(s.group.map(|g| g.0), Some(A), "[{s}]");
     assert!(!s.belongs(B), "[{s}]");
     run.judged().await;

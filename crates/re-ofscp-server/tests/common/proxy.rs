@@ -1,10 +1,14 @@
 //! A provider whose database link loses what a test says: the answer to a
 //! query (after it took effect), the query itself, or the query until
-//! later (it takes effect after its caller gave up on it). Every query it
-//! lets through is counted, so a test can say that a write was sent once.
+//! later (it takes effect after its caller gave up on it); or it answers
+//! for the database that a write conflicted, as rhypedb does when a write
+//! lost a race (`DbError::Contended`: known to have had no effect). Every
+//! query it lets through is counted, so a test can say that a write was
+//! sent once.
 //! Used to check what a change answers, and announces, when its outcome is
 //! unknown (docs/decisions/0014, "Outcomes").
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -48,6 +52,39 @@ struct Shared {
     nth: Mutex<Option<Nth>>,
     /// The text of the query the positional loss took.
     taken: Mutex<Option<String>>,
+    /// An armed contention.
+    contention: Mutex<Option<Contention>>,
+    /// How many copies contention refused.
+    refused: AtomicUsize,
+}
+
+/// The next query containing `needle` refused as a write conflict, and
+/// every copy of it sent again back to back (`copy`, once it came).
+struct Contention {
+    needle: String,
+    copy: Option<Vec<u8>>,
+}
+
+/// rhypedb's message for a write that lost a race (`src/db/mod.rs`
+/// classifies it; tests/db.rs pins it against a real server).
+const WRITE_CONFLICT: &str = "engine error: write conflict";
+/// A frame's length, request id and kind, before its payload.
+const FRAME_HEAD: usize = 9;
+/// rhypedb's `Error` response kind.
+const RESP_ERROR: u8 = 0x83;
+
+/// The database's answer to the request framed in `request`: that it
+/// conflicted.
+fn conflict_frame(request: &[u8]) -> Vec<u8> {
+    let msg = WRITE_CONFLICT.as_bytes();
+    // Request id, kind, the message's length, the message.
+    let len = u32::try_from(4 + 1 + 4 + msg.len()).unwrap();
+    let mut frame = len.to_be_bytes().to_vec();
+    frame.extend_from_slice(&request[4..8]);
+    frame.push(RESP_ERROR);
+    frame.extend_from_slice(&u32::try_from(msg.len()).unwrap().to_be_bytes());
+    frame.extend_from_slice(msg);
+    frame
 }
 
 /// A loss of the `left`-th query still to come of those `counts` says
@@ -129,6 +166,23 @@ impl Proxy {
         *self.shared.taken.lock().unwrap() = None;
     }
 
+    /// Answer the next query containing `needle` for the database: a write
+    /// conflict, the query never reaching it. Each copy its sender sends
+    /// again back to back (as `write_one_object` does on a conflict) is
+    /// answered so too, until the sender sends anything else: the write is
+    /// then known to have had no effect, every time.
+    pub fn contend(&self, needle: &str) {
+        *self.shared.contention.lock().unwrap() = Some(Contention {
+            needle: needle.to_owned(),
+            copy: None,
+        });
+    }
+
+    /// How many copies [`Self::contend`] has refused.
+    pub fn refused(&self) -> usize {
+        self.shared.refused.load(Ordering::SeqCst)
+    }
+
     /// The text of the query [`Self::lose_nth`] lost, once it came.
     pub fn taken(&self) -> Option<String> {
         self.shared.taken.lock().unwrap().clone()
@@ -197,6 +251,28 @@ impl Shared {
         Some(loss)
     }
 
+    /// The conflict to answer for `bytes` instead of passing it on, if
+    /// contention is armed for it; anything else disarms contention that
+    /// has refused a copy.
+    fn contend(&self, bytes: &[u8]) -> Option<Vec<u8>> {
+        let mut armed = self.contention.lock().unwrap();
+        let contention = armed.as_mut()?;
+        let body = bytes.get(FRAME_HEAD..)?;
+        match &contention.copy {
+            None if String::from_utf8_lossy(body).contains(contention.needle.as_str()) => {
+                contention.copy = Some(body.to_vec());
+            }
+            None => return None,
+            Some(copy) if copy.as_slice() == body => {}
+            Some(_) => {
+                *armed = None;
+                return None;
+            }
+        }
+        self.refused.fetch_add(1, Ordering::SeqCst);
+        Some(conflict_frame(bytes))
+    }
+
     /// The loss armed for `bytes`, disarmed now it is taken.
     fn take_loss(&self, bytes: &[u8]) -> Option<Loss> {
         let text = String::from_utf8_lossy(bytes);
@@ -232,6 +308,14 @@ async fn forward(client: TcpStream, server: TcpStream, shared: Arc<Shared>) {
     let mut buf = vec![0; 64 * 1024];
     while let Ok(n @ 1..) = client_read.read(&mut buf).await {
         let bytes = &buf[..n];
+        if let Some(refusal) = shared.contend(bytes) {
+            let mut client = link.client.lock().await;
+            let Some(w) = client.as_mut() else { return };
+            if w.write_all(&refusal).await.is_err() {
+                return;
+            }
+            continue;
+        }
         let nth = shared.take_nth(bytes);
         match shared.take_loss(bytes).or(nth) {
             None => {}
