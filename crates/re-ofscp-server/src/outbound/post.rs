@@ -7,7 +7,8 @@ use std::time::Duration;
 use axum::http::{HeaderMap, StatusCode, header};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use super::{OutboundClient, OutboundError, PerTarget, Reservation, classify, host_of};
+use super::{OutboundClient, OutboundError, Reservation, classify, host_of};
+use crate::inflight::PerKey;
 use re_ofscp_types::Authority;
 
 /// A reserved target that also holds one of the client's slots, so that
@@ -52,7 +53,7 @@ impl OutboundClient {
                 .map(|a| host_of(a.as_str()).to_owned())
                 .collect(),
             slots: Arc::new(Semaphore::new(in_flight.max(1))),
-            per_target: Arc::new(PerTarget::new(per_target)),
+            per_target: Arc::new(PerKey::new(per_target)),
             policy: self.policy.clone(),
             timeout: self.timeout.min(timeout),
             max_body: self.max_body,

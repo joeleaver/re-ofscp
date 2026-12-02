@@ -201,7 +201,9 @@ pub fn answer<T>(r: Result<T, GroupError>) -> Answer {
         Err(GroupError::Forbidden(_)) => Answer::Refused(403),
         Err(GroupError::Conflict(_)) => Answer::Refused(409),
         Err(GroupError::Unknown(_)) => Answer::Unknown,
-        Err(e @ (GroupError::Busy | GroupError::Invalid(_))) => Answer::Bad(e.to_string()),
+        Err(e @ (GroupError::Busy | GroupError::OverShare | GroupError::Invalid(_))) => {
+            Answer::Bad(e.to_string())
+        }
     }
 }
 
