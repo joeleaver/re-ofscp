@@ -8,7 +8,7 @@ mod common;
 
 use axum::http::StatusCode;
 use common::groups::{Env, Party, create_group, env_with_remotes, group_body, id, local};
-use common::messages::{Chan, call, post, public_channel, text};
+use common::messages::{Chan, call, group_and_channel, post, public_channel, text};
 use serde_json::{Value, json};
 
 /// Queries that each give a paging parameter twice.
@@ -104,6 +104,28 @@ async fn a_missing_resource_is_404_first() {
     ] {
         let (s, b) = get(&env, Some(&alice), &path, "limit=1&limit=2").await;
         assert_eq!(s, StatusCode::NOT_FOUND, "{path}: {b}");
+    }
+}
+
+/// A channel answered as unknown (§11.3) is `404` before its query is read,
+/// as is anything under it, for a reader who may not see it.
+#[tokio::test]
+async fn a_hidden_channel_is_404_first() {
+    let env = env_with_remotes(&[]).await;
+    let alice = local(&env, "alice").await;
+    let bob = local(&env, "bob").await;
+    let hidden = json!({"type": "text", "tier": "private"});
+    let hidden = group_and_channel(&env, &alice, "private", json!({}), hidden).await;
+    let m = id(&post(&env, &alice, &hidden, text("hi")).await);
+    for path in [hidden.messages(), hidden.replies(&m), hidden.reactions(&m)] {
+        for by in [Some(&bob), None] {
+            let (s, b) = get(&env, by, &path, "limit=1&limit=2").await;
+            let what = format!("{path} signed={}", by.is_some());
+            assert_eq!(s, StatusCode::NOT_FOUND, "{what}: {b}");
+        }
+        // Its owner gets the 400.
+        let (s, b) = get(&env, Some(&alice), &path, "limit=1&limit=2").await;
+        assert_repeated(s, &b, &path);
     }
 }
 

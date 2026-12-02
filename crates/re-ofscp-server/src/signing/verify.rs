@@ -19,6 +19,7 @@
 //! answered `401`, without a discovery fetch, a signature check or a
 //! recorded nonce. Only actors are ever verified.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use axum::http::{HeaderMap, Method, Uri, header};
@@ -342,7 +343,7 @@ impl Verifier {
         // request-target, so a `#` never reaches here; for a target whose
         // remainder conforms, what is verified is then its parsed form,
         // which §4.4.2 also allows (docs/decisions/0026).
-        if !target::is_conforming(&self.authority, request_target(req.uri)) {
+        if !target::is_conforming(&self.authority, &request_target(req.uri)) {
             return Err(VerifyError::Target);
         }
 
@@ -591,11 +592,18 @@ pub(super) fn replay_error(e: ReplayError) -> VerifyError {
 }
 
 /// The request-target from the path on (§4.4.2 *Targets*): the path and
-/// query as received. An absolute-form request-target contributes only
-/// these; an authority-form or asterisk-form one has none and is `""`, which
-/// is never conforming.
-fn request_target(uri: &Uri) -> &str {
-    uri.path_and_query().map_or("", |pq| pq.as_str())
+/// query as received, an empty path counting as `/` (as `uri.path()`, which
+/// the canonical string uses, already does). An absolute-form
+/// request-target contributes only these; an authority-form or
+/// asterisk-form one has none and is `""`, which is never conforming.
+fn request_target(uri: &Uri) -> Cow<'_, str> {
+    match uri.path_and_query().map(|pq| pq.as_str()) {
+        Some(t) if t.starts_with('?') => Cow::Owned(format!("/{t}")),
+        Some("") if uri.authority().is_some() => Cow::Borrowed("/"),
+        Some(t) => Cow::Borrowed(t),
+        None if uri.authority().is_some() && uri.scheme().is_some() => Cow::Borrowed("/"),
+        None => Cow::Borrowed(""),
+    }
 }
 
 /// The host the client addressed: the `Host` header, or the URI authority

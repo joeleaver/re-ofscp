@@ -92,4 +92,6 @@ second branch, unchanged from before; it is now tested.
 names no endpoint: a `{…}` placeholder matches exactly one non-empty
 segment (§3.4). These match no route and are `404`; nothing is deleted.
 `…/reactions/..` and `%2e%2e` spellings are non-conforming targets, so a
-signed one is `400` and an unsigned one matches no route.
+signed one is `400`. An unsigned one is refused too: it matches the
+signed-only reaction delete with `key` `..` and is `401`, or matches no
+route and is `404`.

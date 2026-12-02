@@ -208,6 +208,28 @@ async fn a_fragment_is_verified_and_routed_as_the_parsed_form() {
     assert_eq!(s, StatusCode::UNAUTHORIZED, "{b}");
 }
 
+/// An absolute-form request-target contributes its path and query, an
+/// empty path counting as `/` (§4.4.2), as `uri.path()` does for the
+/// canonical string. So `https://providera.com?x=1` is the target `/?x=1`:
+/// conforming, and judged on its signature, not refused as non-conforming.
+#[tokio::test]
+async fn an_absolute_form_target_with_an_empty_path_is_slash() {
+    let (env, alice, _, _) = setup().await;
+    for (sent, signed) in [
+        ("https://providera.com?x=1", "/?x=1"),
+        ("https://providera.com", "/"),
+    ] {
+        let (s, b) = Signed {
+            signed,
+            ..Signed::as_sent("GET", sent)
+        }
+        .send(&env, &alice)
+        .await;
+        assert_ne!(s, StatusCode::BAD_REQUEST, "{sent}: {b}");
+        assert_ne!(s, StatusCode::UNAUTHORIZED, "{sent}: {b}");
+    }
+}
+
 /// The oracle's question: a trailing slash or a dot segment never reaches
 /// the delete of the message or of a reaction it does not name.
 #[tokio::test]
