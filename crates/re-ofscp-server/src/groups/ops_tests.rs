@@ -196,8 +196,10 @@ async fn only_so_many_joins_run_at_once() {
         created_at: 0,
     };
     let mut held = Vec::new();
-    for _ in 0..crate::groups::MAX_JOINS_AT_ONCE {
-        held.push(groups.begin_join().unwrap());
+    // Held by as many actors as it takes: each has only its share.
+    for i in 0..crate::groups::MAX_JOINS_AT_ONCE {
+        let joiner = actor(&format!("user{i}@providera.com"));
+        held.push(groups.begin_join(Some(&joiner)).unwrap());
     }
     let joined = groups.add_member("grp_1", &bob, "member", 0).await;
     assert!(matches!(joined, Err(GroupError::Busy)), "{joined:?}");
@@ -221,5 +223,74 @@ async fn only_so_many_joins_run_at_once() {
         refusal.status(),
         axum::http::StatusCode::SERVICE_UNAVAILABLE
     );
+    assert_eq!(refusal.headers()["retry-after"], "1");
+}
+
+/// An open join as `who`, charged to `who`.
+async fn open_join(groups: &Groups, who: &Actor) -> Result<bool, GroupError> {
+    Ok(groups
+        .join_member("grp_1", who, "member", 0, Admission::Open, Some(who))
+        .await?)
+}
+
+/// One actor, or one remote provider's actors together, cannot hold every
+/// join permit (docs/decisions/0026): past its share a join or redemption
+/// is `429` before it touches the database, while others still run. The
+/// provider's own change (the seam) is charged to no one.
+#[tokio::test]
+async fn a_joiner_holds_only_its_share_of_the_join_permits() {
+    use crate::groups::shares::{MAX_JOINS_PER_ACTOR, MAX_JOINS_PER_PROVIDER};
+    let groups = unreachable();
+    let bob = actor("bob@remote.example");
+    let invite = StoredInvite {
+        id: "inv_1".into(),
+        group_id: "grp_1".into(),
+        channel_id: None,
+        role: "member".into(),
+        max_uses: Some(1),
+        counter: 0,
+        expires_at: None,
+        created_by: actor("alice@providera.com"),
+        created_at: 0,
+    };
+    let mut held: Vec<_> = (0..MAX_JOINS_PER_ACTOR)
+        .map(|_| groups.begin_join(Some(&bob)).unwrap())
+        .collect();
+    let joined = open_join(&groups, &bob).await;
+    assert!(matches!(joined, Err(GroupError::OverShare)), "{joined:?}");
+    let seam = groups.add_member("grp_1", &bob, "member", 0).await;
+    assert!(matches!(seam, Err(GroupError::Unknown(_))), "{seam:?}");
+    let redeemed = groups.use_invite(&invite, &bob).await;
+    assert!(
+        matches!(redeemed, Err(GroupError::OverShare)),
+        "{redeemed:?}"
+    );
+    assert_eq!(
+        groups.joins_free(),
+        crate::groups::MAX_JOINS_AT_ONCE - MAX_JOINS_PER_ACTOR
+    );
+    // Someone else's join runs (and fails at the unreachable database).
+    let carol = actor("carol@providera.com");
+    let joined = open_join(&groups, &carol).await;
+    assert!(matches!(joined, Err(GroupError::Unknown(_))), "{joined:?}");
+    // bob's provider fills its share with other actors: then none of its
+    // actors may start one, though each is under its own.
+    for i in MAX_JOINS_PER_ACTOR..MAX_JOINS_PER_PROVIDER {
+        let minted = actor(&format!("mint{i}@remote.example"));
+        held.push(groups.begin_join(Some(&minted)).unwrap());
+    }
+    let dave = actor("dave@remote.example");
+    let joined = open_join(&groups, &dave).await;
+    assert!(matches!(joined, Err(GroupError::OverShare)), "{joined:?}");
+    let joined = open_join(&groups, &actor("erin@other.example")).await;
+    assert!(matches!(joined, Err(GroupError::Unknown(_))), "{joined:?}");
+    // One ends: the provider has room again.
+    held.pop();
+    let joined = open_join(&groups, &dave).await;
+    assert!(matches!(joined, Err(GroupError::Unknown(_))), "{joined:?}");
+    let refusal = axum::response::IntoResponse::into_response(crate::problem::Problem::from(
+        GroupError::OverShare,
+    ));
+    assert_eq!(refusal.status(), axum::http::StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(refusal.headers()["retry-after"], "1");
 }

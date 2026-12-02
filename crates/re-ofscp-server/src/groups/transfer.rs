@@ -52,7 +52,11 @@ const OWNER_IN_TOO_MANY: &str =
 
 /// The role `owner` takes on handing `group` on: always `admin` until
 /// guest accounts exist (a guest owner would become `guest`; section 11 of
-/// the design). T3d's only source of that role.
+/// the design). T3d's only source of that role. It is also the role §5.7
+/// gives an extra owner (lost-conn/ofscp#59, Q97: `guest` only for one
+/// this provider's records show to be or have been its own guest account,
+/// `admin` for everyone else); here no membership can hold `owner`, so
+/// there are none to demote (docs/decisions/0026).
 fn former_owner_role(_group: &StoredGroup, _owner: &Actor) -> &'static str {
     roles::ADMIN
 }

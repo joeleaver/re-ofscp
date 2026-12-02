@@ -23,10 +23,9 @@ use std::future::Future;
 use std::time::Instant;
 
 use re_ofscp_types::Actor;
-use tokio::sync::OwnedSemaphorePermit;
 
 use super::admission::Admission;
-use super::detached::News;
+use super::detached::{News, Permit};
 use super::ops::{ACTIVATE_WITHIN, GroupError, NO_GROUP, SLOW_WRITE, member_role};
 use super::removal::{Rounds, unconfirmed};
 use super::row_write::Wrote;
@@ -100,13 +99,16 @@ impl Groups {
         role: &str,
         now: i64,
     ) -> Result<bool, GroupError> {
+        // The provider's own change: no caller's share is charged.
         Ok(self
-            .join_member(group_id, actor, role, now, Admission::Unconditional)
+            .join_member(group_id, actor, role, now, Admission::Unconditional, None)
             .await?)
     }
 
     /// [`Self::add_member`] by `admission`, which must still hold once the
-    /// row is written and again once it is active.
+    /// row is written and again once it is active. `by` is the caller whose
+    /// share it counts against (`shares.rs`): the joiner for a join, the
+    /// approver for an approval, nobody for the provider's own change.
     pub(super) async fn join_member(
         &self,
         group_id: &str,
@@ -114,8 +116,9 @@ impl Groups {
         role: &str,
         now: i64,
         admission: Admission,
+        by: Option<&Actor>,
     ) -> Result<bool, Unjoined> {
-        let permit = self.begin_join().map_err(Unjoined::Out)?;
+        let permit = self.begin_join(by).map_err(Unjoined::Out)?;
         self.join_permitted(group_id, actor, role, now, admission, Some(permit))
             .await
     }
@@ -129,7 +132,7 @@ impl Groups {
         role: &str,
         now: i64,
         admission: Admission,
-        permit: Option<OwnedSemaphorePermit>,
+        permit: Option<Permit>,
     ) -> Result<bool, Unjoined> {
         match self
             .prepare_join(group_id, actor, role, now, &admission)
@@ -275,7 +278,7 @@ impl Groups {
         actor: &Actor,
         join: PendingJoin,
         admission: Admission,
-        permit: Option<OwnedSemaphorePermit>,
+        permit: Option<Permit>,
     ) -> impl Future<Output = Result<bool, Unjoined>> + Send + 'static {
         let this = self.clone();
         let (group_id, actor) = (group_id.to_owned(), actor.clone());

@@ -151,7 +151,7 @@ async fn a_guard_announces_when_its_task_panics() {
 #[tokio::test]
 async fn a_panicking_change_is_unknown_and_503() {
     let groups = unreachable();
-    let permit = groups.begin_edit().unwrap();
+    let permit = groups.begin_edit(None).unwrap();
     let answer: Result<(), GroupError> = groups
         .detached(permit, async { panic!("a change failing halfway") })
         .await;
@@ -186,7 +186,7 @@ async fn only_so_many_changes_run_at_once() {
     let bob = actor("bob@providera.com");
     let mut held = Vec::new();
     for _ in 0..MAX_EDITS_AT_ONCE {
-        held.push(groups.begin_edit().unwrap());
+        held.push(groups.begin_edit(None).unwrap());
     }
     assert_eq!(groups.edits_free(), 0);
     let refused = groups.set_role("grp_1", &bob, "member").await.unwrap_err();
@@ -203,6 +203,57 @@ async fn only_so_many_changes_run_at_once() {
     let ran = groups.set_role("grp_1", &bob, "member").await;
     assert!(matches!(ran, Err(GroupError::Unknown(_))), "{ran:?}");
     assert_eq!(groups.edits_free(), 1);
+}
+
+/// Every caller-started change counts against its caller's share
+/// (docs/decisions/0026): at it, each is `429` before it touches the
+/// database, while another caller's, and the provider's own, still run.
+#[tokio::test]
+async fn a_caller_holds_only_its_share_of_the_change_permits() {
+    use crate::groups::shares::MAX_EDITS_PER_ACTOR;
+    use re_ofscp_types::groups::{
+        ChannelCreateRequest, ChannelUpdateRequest, GroupCreateRequest, GroupUpdateRequest,
+    };
+    let groups = unreachable();
+    let bob = actor("bob@remote.example");
+    let carol = actor("carol@providera.com");
+    let _held: Vec<_> = (0..MAX_EDITS_PER_ACTOR)
+        .map(|_| groups.begin_edit(Some(&bob)).unwrap())
+        .collect();
+    fn over<T>(r: Result<T, GroupError>) -> bool {
+        matches!(r, Err(GroupError::OverShare))
+    }
+    use serde_json::json;
+    let create: GroupCreateRequest = serde_json::from_value(json!({"name": "G"})).unwrap();
+    let patch: GroupUpdateRequest = serde_json::from_value(json!({"name": "H"})).unwrap();
+    let channel: ChannelCreateRequest =
+        serde_json::from_value(json!({"name": "c", "type": "text"})).unwrap();
+    let cpatch: ChannelUpdateRequest = serde_json::from_value(json!({"name": "d"})).unwrap();
+    let g = "grp_1";
+    assert!(over(groups.create_group(&bob, create, 0).await));
+    assert!(over(groups.update_group(&bob, g, &patch, 0).await));
+    assert!(over(groups.delete_group(&bob, g).await));
+    assert!(over(groups.create_channel(&bob, g, channel, 0).await));
+    assert!(over(
+        groups.update_channel(&bob, g, "ch_1", &cpatch, 0).await
+    ));
+    assert!(over(groups.delete_channel(&bob, g, "ch_1").await));
+    assert!(over(groups.leave(&bob, g).await));
+    assert!(over(groups.kick(&bob, g, &carol).await));
+    assert!(over(groups.change_role(&bob, g, &carol, Ok("admin")).await));
+    assert!(over(groups.set_display_name(&bob, g, &bob, Ok(None)).await));
+    let refused = groups.leave(&bob, g).await.unwrap_err();
+    assert_eq!(
+        status_and_retry(refused),
+        (StatusCode::TOO_MANY_REQUESTS, Some("1".to_owned()))
+    );
+    // Others run (and fail at the unreachable database).
+    let ran = groups.leave(&carol, g).await;
+    assert!(matches!(ran, Err(GroupError::Unknown(_))), "{ran:?}");
+    let ran = groups.set_role(g, &bob, "member").await;
+    assert!(matches!(ran, Err(GroupError::Unknown(_))), "{ran:?}");
+    let ran = groups.remove_member(g, &bob).await;
+    assert!(matches!(ran, Err(GroupError::Unknown(_))), "{ran:?}");
 }
 
 #[tokio::test]

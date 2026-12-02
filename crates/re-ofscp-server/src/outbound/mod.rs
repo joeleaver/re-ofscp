@@ -9,7 +9,7 @@
 //!   ([`dns::VettingResolver`]) the client connects through.
 //! * No redirects (a `3xx` is a failure), no proxy, bounded time and body,
 //!   a process-wide cap on requests in flight, and a per-target one
-//!   ([`inflight`]) so that a few stalling hosts cannot take every slot.
+//!   ([`crate::inflight`]) so that a few stalling hosts cannot take every slot.
 //! * TLS through rustls with the bundled Mozilla roots.
 //!
 //! * Never to a provider the federation policy denies (§8 *Authorization*:
@@ -22,7 +22,6 @@
 
 pub mod addr;
 pub mod dns;
-pub mod inflight;
 pub mod post;
 
 use std::collections::HashSet;
@@ -35,8 +34,8 @@ use tokio::sync::Semaphore;
 use url::{Host, Url};
 
 use self::dns::{RefusedAddress, VettingResolver};
-use self::inflight::{PerTarget, TargetSlot};
 use crate::federation::{Decision, FederationPolicy};
+use crate::inflight::{KeySlot, PerKey};
 use crate::registrable::{host_of, registrable_group};
 
 /// Limits and trust settings for an [`OutboundClient`].
@@ -135,7 +134,7 @@ pub struct OutboundResponse {
 pub struct Reservation {
     authority: Authority,
     url: Url,
-    _slot: TargetSlot,
+    _slot: KeySlot,
 }
 
 /// Could not build the client (TLS setup).
@@ -153,7 +152,7 @@ pub struct OutboundClient {
     /// The host names of `allow_hosts`, ports dropped.
     allow_host_names: HashSet<String>,
     slots: Arc<Semaphore>,
-    per_target: Arc<PerTarget>,
+    per_target: Arc<PerKey>,
     policy: Arc<FederationPolicy>,
     timeout: Duration,
     max_body: usize,
@@ -194,7 +193,7 @@ impl OutboundClient {
                 .map(|a| host_of(a.as_str()).to_owned())
                 .collect(),
             slots: Arc::new(Semaphore::new(config.max_in_flight.max(1))),
-            per_target: Arc::new(PerTarget::new(config.max_in_flight_per_target)),
+            per_target: Arc::new(PerKey::new(config.max_in_flight_per_target)),
             policy: config.policy.clone(),
             timeout: config.timeout,
             max_body: config.max_body,

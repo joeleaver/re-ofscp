@@ -66,7 +66,14 @@ impl Groups {
 
     async fn join_open(&self, group: &StoredGroup, actor: &Actor) -> Result<Joined, GroupError> {
         let added = self
-            .join_member(&group.id, actor, roles::MEMBER, self.now(), Admission::Open)
+            .join_member(
+                &group.id,
+                actor,
+                roles::MEMBER,
+                self.now(),
+                Admission::Open,
+                Some(actor),
+            )
             .await?;
         // Re-read the group: the owner's nickname, or an ownership change.
         let now = self.live_group(&group.id).await?;
@@ -210,6 +217,7 @@ impl Groups {
                 roles::MEMBER,
                 self.now(),
                 Admission::Approval,
+                Some(actor),
             )
             .await?;
         let now = self.live_group(&group.id).await?;

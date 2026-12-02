@@ -240,7 +240,7 @@ impl Groups {
         invite: &StoredInvite,
         actor: &Actor,
     ) -> Result<bool, GroupError> {
-        let permit = self.begin_join()?;
+        let permit = self.begin_join(Some(actor))?;
         let (this, invite, actor) = (self.clone(), invite.clone(), actor.clone());
         let task = self.tasks.spawn(async move {
             let used = this.spend_use(&invite, &actor).await;
