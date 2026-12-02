@@ -1,9 +1,12 @@
 //! What a group change answers and announces when one of its writes has an
-//! unknown outcome (docs/decisions/0014, "Outcomes"): its answer lost after
-//! it took effect, the write lost on the way, or the write landing after
-//! its caller gave up. The answer is `503` with `Retry-After`, the write
-//! was sent once, and whoever might be concerned is told. A change whose
-//! client hangs up still finishes and announces.
+//! unknown outcome (docs/decisions/0014, "Outcomes"; 0020, "A write whose
+//! outcome is unknown"): its answer lost after it took effect, the write
+//! lost on the way, or the write landing after its caller gave up. A
+//! membership row's write is proven by reading the row's version again:
+//! success if it bears the write's own, else `503` with `Retry-After`. A
+//! group write (a handover's commit, the owner's nickname) is never proven:
+//! `503`. Each write is sent once, and whoever might be concerned is told.
+//! A change whose client hangs up still finishes and announces.
 
 mod common;
 
@@ -14,7 +17,6 @@ use axum::http::StatusCode;
 use common::gated::Gated;
 use common::groups::{Env, Party, create_channel, create_group, env_with_remotes, id, join, local};
 use common::harness::{SIGNED_AT, send};
-use common::joins::GROUP_READ;
 use common::members::group_with_policy;
 use common::proxy::{Loss, Proxy, provider_through};
 use common::ws::{Client, serve};
@@ -24,14 +26,16 @@ use re_ofscp_server::groups::{AccessChange, MAX_EDITS_AT_ONCE};
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
-/// Retiring an active membership row (a kick's first write).
-const RETIRE: &str = ".status == \"active\").update({ status: \"leaving\"";
-/// Writing a member's role.
-const ROLE: &str = ").update({ role: ";
+/// Ending a membership (a kick's or a leave's write, W4).
+const RETIRE: &str = ", status: \"leaving\"";
+/// Reading one membership row (as a lost write's proof does).
+const ONE_ROW: &str = "Membership.filter(.key == ";
+/// Writing a member's role (W4; no transfer runs in these tests).
+const ROLE: &str = "\", role: \"";
 /// Writing a member's nickname.
-const NICKNAME: &str = ").update({ display_name_override: ";
-/// Handing a group on.
-const OWNER: &str = ").update({ owner: ";
+const NICKNAME: &str = ", display_name_override: ";
+/// Handing a group on (T5, the commit).
+const OWNER: &str = ", owner: ";
 /// Editing a group.
 const GROUP_EDIT: &str = ").update({ name: ";
 /// Writing the owner's nickname, on the group.
@@ -140,11 +144,11 @@ fn announced(changes: &mut broadcast::Receiver<AccessChange>) -> Vec<AccessChang
 }
 
 #[tokio::test]
-async fn a_kick_whose_answer_is_lost_is_503_and_still_revokes_access() {
+async fn a_kick_whose_answer_is_lost_is_proven_by_its_version_and_revokes_access() {
     let s = Scene::new().await;
     let mut bobs = s.watching(&s.bob).await;
     s.proxy.lose(RETIRE, Loss::Answer);
-    assert_eq!(answered(&s.kick_bob().await), UNAVAILABLE);
+    assert_eq!(answered(&s.kick_bob().await), (StatusCode::NO_CONTENT, None));
     assert_eq!(s.proxy.copies(RETIRE), 1);
     assert!(!s.is_member(&s.bob).await);
     let e = bobs.next_of("unsubscribed").await;
@@ -178,7 +182,7 @@ async fn a_kick_whose_write_lands_after_its_answer_is_503_and_sent_once() {
 }
 
 #[tokio::test]
-async fn a_role_change_whose_answer_is_lost_tells_watchers_what_it_reads() {
+async fn a_role_change_whose_answer_is_lost_is_proven_and_told() {
     let s = Scene::new().await;
     let mut alices = s.watching(&s.alice).await;
     s.proxy.lose(ROLE, Loss::Answer);
@@ -186,7 +190,7 @@ async fn a_role_change_whose_answer_is_lost_tells_watchers_what_it_reads() {
     let got = s
         .call(&s.mia, "PATCH", &path, Some(json!({"role": "admin"})))
         .await;
-    assert_eq!(answered(&got), UNAVAILABLE);
+    assert_eq!(answered(&got), (StatusCode::OK, None));
     assert_eq!(s.proxy.copies(ROLE), 1);
     // It landed: what is read afterwards is what is sent.
     let e = alices.next_of("member.updated").await;
@@ -195,7 +199,7 @@ async fn a_role_change_whose_answer_is_lost_tells_watchers_what_it_reads() {
 }
 
 #[tokio::test]
-async fn a_nickname_whose_answer_is_lost_tells_the_member_what_it_reads() {
+async fn a_nickname_whose_answer_is_lost_is_proven_and_told() {
     let s = Scene::new().await;
     let mut mine = s.watching(&s.bob).await;
     let mut changes = s.state.groups.subscribe_changes();
@@ -203,7 +207,7 @@ async fn a_nickname_whose_answer_is_lost_tells_the_member_what_it_reads() {
     let path = format!("/api/groups/{}/members/bob/display-name", s.g);
     let body = json!({"displayNameOverride": "B"});
     let got = s.call(&s.bob, "PATCH", &path, Some(body)).await;
-    assert_eq!(answered(&got), UNAVAILABLE);
+    assert_eq!(answered(&got), (StatusCode::OK, None));
     assert_eq!(s.proxy.copies(NICKNAME), 1);
     assert!(announced(&mut changes).contains(&s.member_change(&s.bob)));
     let e = mine.next_of("member.updated").await;
@@ -227,14 +231,11 @@ async fn a_handover_whose_commit_answer_is_lost_is_503_and_tells_both() {
     let store = &s.env.state.groups.store;
     let group = store.group(&s.g).await.unwrap().unwrap();
     assert_eq!(group.owner, s.bob.id());
-    // The sweeper finishes the transfer, and tells both again: the commit
-    // it finishes may never have been announced.
-    let groups = &s.env.state.groups;
-    let mut changes = groups.subscribe_changes();
-    groups.sweep(SIGNED_AT.unix_timestamp()).await.unwrap();
-    let told = announced(&mut changes);
-    assert!(told.contains(&s.member_change(&s.alice)), "{told:?}");
-    assert!(told.contains(&s.member_change(&s.bob)), "{told:?}");
+    // The commit was the transfer's whole effect: nothing is left to
+    // finish, and alice already holds her row as an admin.
+    assert!(group.transfer.is_none());
+    let alice = store.member(&s.g, &s.alice.id()).await.unwrap().unwrap();
+    assert_eq!(alice.role, "admin");
 }
 
 #[tokio::test]
@@ -269,19 +270,18 @@ async fn a_channel_deletion_whose_answer_is_lost_is_503_and_rechecks_readers() {
     assert!(store.channel(&s.g, &s.ch).await.unwrap().is_none());
 }
 
-/// A kick that retired bob's row, then could not read the group to check
-/// that he had not been handed it meanwhile, puts the row back: he is a
-/// member again, and that is told as the retiring was.
+/// A kick whose write landed but whose answer was lost, and whose proof
+/// (a read of the row) fails too, cannot tell: `503`, announced once.
 #[tokio::test]
-async fn a_kick_that_puts_a_row_back_announces_it() {
+async fn a_kick_that_cannot_prove_its_lost_write_is_503_and_announced() {
     let s = Scene::new().await;
     let mut gated = Gated::new(&s.env, RETIRE).await;
     let mut changes = gated.groups.subscribe_changes();
     let (groups, by, gid, who) = (gated.groups.clone(), s.alice.id(), s.g.clone(), s.bob.id());
     let kick = tokio::spawn(async move { groups.kick(&by, &gid, &who).await });
     let retire = gated.held().await;
-    gated.hold(Some(GROUP_READ));
-    drop(retire);
+    gated.hold(Some(ONE_ROW));
+    retire.lose_answer();
     // A read is tried twice (`Db`); both fail.
     gated.held().await.cut();
     gated.held().await.cut();
@@ -292,10 +292,10 @@ async fn a_kick_that_puts_a_row_back_announces_it() {
         matches!(outcome, Err(GroupError::Unknown(_))),
         "{outcome:?}"
     );
-    assert!(s.is_member(&s.bob).await);
+    assert!(!s.is_member(&s.bob).await, "it landed");
     let bobs = s.member_change(&s.bob);
     let told = announced(&mut changes);
-    assert_eq!(told.iter().filter(|c| **c == bobs).count(), 2, "{told:?}");
+    assert_eq!(told.iter().filter(|c| **c == bobs).count(), 1, "{told:?}");
 }
 
 #[tokio::test]
@@ -339,14 +339,14 @@ async fn a_channel_edit_whose_answer_is_lost_is_503_and_rechecks_readers() {
 }
 
 #[tokio::test]
-async fn a_leave_whose_answer_is_lost_is_503_and_still_revokes_access() {
+async fn a_leave_whose_answer_is_lost_is_proven_and_revokes_access() {
     let s = Scene::new().await;
     let mut bobs = s.watching(&s.bob).await;
     let mut changes = s.state.groups.subscribe_changes();
     s.proxy.lose(RETIRE, Loss::Answer);
     let path = format!("/api/groups/{}/leave", s.g);
     let got = s.call(&s.bob, "POST", &path, None).await;
-    assert_eq!(answered(&got), UNAVAILABLE);
+    assert_eq!(answered(&got), (StatusCode::NO_CONTENT, None));
     assert_eq!(s.proxy.copies(RETIRE), 1);
     assert!(!s.is_member(&s.bob).await);
     assert!(announced(&mut changes).contains(&s.member_change(&s.bob)));

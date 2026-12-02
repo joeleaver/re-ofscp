@@ -1,5 +1,7 @@
-//! Unit tests for the announcements group writes make: a write that fails
-//! may have committed, so it is announced as if it had.
+//! Unit tests for the announcements group writes make: a write whose
+//! outcome is unknown may have committed, so it is announced as if it had;
+//! a change that fails before it writes anything announces nothing. Lost
+//! answers of real writes are in tests/groups_outcomes.rs.
 
 use std::sync::Arc;
 
@@ -30,36 +32,23 @@ fn unreachable() -> Groups {
 }
 
 #[tokio::test]
-async fn a_failed_membership_removal_is_announced() {
+async fn a_removal_that_cannot_read_writes_and_announces_nothing() {
     let groups = unreachable();
     let mut changes = groups.subscribe_changes();
     let bob = actor("bob@remote.example");
     let err = groups.remove_member("grp_1", &bob).await.unwrap_err();
     assert!(matches!(err, GroupError::Unknown(_)), "{err:?}");
-    assert_eq!(
-        changes.try_recv(),
-        Ok(AccessChange::Member {
-            group_id: "grp_1".into(),
-            actor: bob,
-        })
-    );
     assert_eq!(changes.try_recv(), Err(TryRecvError::Empty));
 }
 
 #[tokio::test]
-async fn a_failed_role_change_is_announced() {
+async fn a_role_change_that_cannot_read_writes_and_announces_nothing() {
     let groups = unreachable();
     let mut changes = groups.subscribe_changes();
     let bob = actor("bob@providera.com");
     let err = groups.set_role("grp_1", &bob, "member").await.unwrap_err();
     assert!(matches!(err, GroupError::Unknown(_)), "{err:?}");
-    assert_eq!(
-        changes.try_recv(),
-        Ok(AccessChange::Member {
-            group_id: "grp_1".into(),
-            actor: bob,
-        })
-    );
+    assert_eq!(changes.try_recv(), Err(TryRecvError::Empty));
 }
 
 /// A membership listener that records every change it is told of.
@@ -178,10 +167,11 @@ async fn a_join_too_slow_to_activate_is_never_activated() {
         .finish_join("grp_1", &bob, join, Admission::Unconditional, None)
         .await
         .unwrap_err();
-    // Its take-back failed here, but an activation that was never tried
-    // admitted no one and has nothing to announce.
+    // The activation is never sent, so nothing is announced. Deleting
+    // its pending row failed here: not known to have ended it, so the
+    // join's slot is kept (`503`, decision 0020, "Invite slots").
     assert!(
-        matches!(err, Unjoined::Out(GroupError::Unknown(_))),
+        matches!(err, Unjoined::Unknown(GroupError::Unknown(_))),
         "{err:?}"
     );
     assert_eq!(changes.try_recv(), Err(TryRecvError::Empty));

@@ -73,6 +73,7 @@ impl Groups {
         self.edit_member(edit, &mut Rounds::new(), |_, _, seen| match seen {
             Seen::Owner => Err(GroupError::Conflict(OWNER_LEAVES)),
             Seen::Row(_) => Ok(Verdict::Write(Change::Leave)),
+            Seen::Absent => Ok(Verdict::Keep),
         })
         .await
         .map(drop)
@@ -105,6 +106,7 @@ impl Groups {
                     Err(GroupError::Forbidden(OUTRANKED))
                 }
                 Seen::Row(_) => Ok(Verdict::Write(Change::Leave)),
+                Seen::Absent => Ok(Verdict::Keep),
             }
         })
         .await
@@ -165,6 +167,7 @@ impl Groups {
                         }));
                     }
                     Seen::Row(m) => m,
+                    Seen::Absent => return Ok(Verdict::Keep),
                 };
                 if !access::may_act_on(standing, &member.role, &policy) {
                     return Err(GroupError::Forbidden(OUTRANKED));
@@ -228,6 +231,7 @@ impl Groups {
                     let rank = match seen {
                         Seen::Owner => roles::OWNER,
                         Seen::Row(m) => m.role.as_str(),
+                        Seen::Absent => return Ok(Verdict::Keep),
                     };
                     if !own && !access::may_act_on(standing, rank, &policy) {
                         return Err(GroupError::Forbidden(OUTRANKED));
@@ -237,6 +241,7 @@ impl Groups {
                         Seen::Owner => Verdict::Owner,
                         Seen::Row(m) if m.display_name == *name => Verdict::Keep,
                         Seen::Row(_) => Verdict::Write(Change::Nickname(name.as_deref())),
+                        Seen::Absent => Verdict::Keep,
                     })
                 })
                 .await?;

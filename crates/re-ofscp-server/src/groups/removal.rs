@@ -81,6 +81,9 @@ pub(super) enum Seen<'a> {
     Owner,
     /// Their row, of the kind [`Mode`] asks for.
     Row(&'a StoredMember),
+    /// No such row. Judged only for the caller's own checks, which come
+    /// first: whatever the verdict, the answer is then `404`.
+    Absent,
 }
 
 /// What an operation makes of what it saw.
@@ -177,12 +180,11 @@ impl Groups {
             }
             loop {
                 // W2, again after a stamp.
-                let row = self
-                    .store
-                    .member_row(gid, target)
-                    .await?
-                    .filter(|r| fits(r, edit.mode))
-                    .ok_or(GroupError::NotFound(NO_MEMBER))?;
+                let row = self.store.member_row(gid, target).await?;
+                let Some(row) = row.filter(|r| fits(r, edit.mode)) else {
+                    judge(&group, &standing, Seen::Absent)?;
+                    return Err(GroupError::NotFound(NO_MEMBER));
+                };
                 let change = match judge(&group, &standing, Seen::Row(&row))? {
                     Verdict::Write(change) => change,
                     Verdict::Keep => return Ok(Edited::Kept(row)),
@@ -284,6 +286,7 @@ impl Groups {
             .edit_member(edit, &mut Rounds::new(), |_, _, seen| match seen {
                 Seen::Owner => Err(GroupError::Conflict("the owner cannot be removed")),
                 Seen::Row(_) => Ok(Verdict::Write(Change::Leave)),
+                Seen::Absent => Ok(Verdict::Keep),
             })
             .await;
         match removed {
@@ -315,6 +318,7 @@ impl Groups {
                 // membership to take back, nor one to vouch for.
                 Seen::Owner => Err(unconfirmed("the joiner owns the group")),
                 Seen::Row(_) => Ok(Verdict::Write(Change::Leave)),
+                Seen::Absent => Ok(Verdict::Keep),
             })
             .await?;
         match taken {

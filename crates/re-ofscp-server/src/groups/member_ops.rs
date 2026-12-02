@@ -160,6 +160,7 @@ impl Groups {
                 Seen::Owner => Ok(Verdict::Owner),
                 Seen::Row(m) if m.role == role => Ok(Verdict::Keep),
                 Seen::Row(_) => Ok(Verdict::Write(Change::Role(role))),
+                Seen::Absent => Ok(Verdict::Keep),
             })
             .await;
         match edited {
