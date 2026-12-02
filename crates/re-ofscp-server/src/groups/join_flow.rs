@@ -99,13 +99,16 @@ impl Groups {
         role: &str,
         now: i64,
     ) -> Result<bool, GroupError> {
+        // The provider's own change: no caller's share is charged.
         Ok(self
-            .join_member(group_id, actor, role, now, Admission::Unconditional)
+            .join_member(group_id, actor, role, now, Admission::Unconditional, None)
             .await?)
     }
 
     /// [`Self::add_member`] by `admission`, which must still hold once the
-    /// row is written and again once it is active.
+    /// row is written and again once it is active. `by` is the caller whose
+    /// share it counts against (`shares.rs`): the joiner for a join, the
+    /// approver for an approval, nobody for the provider's own change.
     pub(super) async fn join_member(
         &self,
         group_id: &str,
@@ -113,8 +116,9 @@ impl Groups {
         role: &str,
         now: i64,
         admission: Admission,
+        by: Option<&Actor>,
     ) -> Result<bool, Unjoined> {
-        let permit = self.begin_join(actor).map_err(Unjoined::Out)?;
+        let permit = self.begin_join(by).map_err(Unjoined::Out)?;
         self.join_permitted(group_id, actor, role, now, admission, Some(permit))
             .await
     }

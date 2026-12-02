@@ -93,8 +93,10 @@ with nickname changes. So each pool is now shared out (`groups/shares.rs`):
   at most a quarter of each pool (64). A provider can mint actors at
   will, so a per-actor cap alone would not stop it. Local actors are
   this provider's own accounts and have no provider cap, only their own.
-- **The provider's own changes** (the `set_role` and `remove_member`
-  seams) take no share.
+- **Who is charged.** The caller: the joiner for a join or redemption,
+  the approver for an approval (the requester is not calling), the actor
+  for every other change. The provider's own changes (the `add_member`,
+  `set_role` and `remove_member` seams) are charged to no one.
 - **Over a share** the work is refused before it takes a permit or reads
   anything: `429` `too_many_requests` with `Retry-After: 1`. The caller is
   over its own limit, so not `503`, which stays for a full pool (the
@@ -103,6 +105,16 @@ with nickname changes. So each pool is now shared out (`groups/shares.rs`):
 
 The per-key counter is the one outbound requests already used per target
 (0006), moved to `crate::inflight` and shared.
+
+**What the shares leave open.** They stop one actor and one provider, not
+a coalition: the actors of four remote providers (64 each), or sixteen
+local accounts (16 each) on a provider with open registration, can still
+fill a pool, and then everyone else's joins (or changes, moderation
+included) get `503` until theirs end. Each such task is short (it ends
+within the write deadlines of 0020), and the federation policy (0008)
+and registration settings (0004) are the operator's tools against a
+sustained flood. A finer fair-share scheme (reserving permits for
+callers holding none) would close it and is not built.
 
 ### A member's redemption spends no use
 

@@ -281,14 +281,14 @@ impl Groups {
         self.tasks.wait().await;
     }
 
-    /// Leave for `actor` to run one more join or redemption, held until it
-    /// ends: [`ops::GroupError::OverShare`] when `actor` (or its remote
-    /// provider) already has its share running, [`ops::GroupError::Busy`]
-    /// when every permit is. They outlive a request whose client went away,
+    /// Leave to run one more join or redemption for `caller` (`None`: the
+    /// provider's own), held until it ends: [`ops::GroupError::OverShare`]
+    /// when the caller (or its remote provider) already has its share
+    /// running, [`ops::GroupError::Busy`] when every permit is. They outlive a request whose client went away,
     /// so without a limit of their own a client that connects and drops
     /// could pile them up: no limit on its connections counts them.
-    fn begin_join(&self, actor: &Actor) -> Result<detached::Permit, ops::GroupError> {
-        detached::Permit::take(&self.joins, Some((&self.join_shares, actor)))
+    fn begin_join(&self, caller: Option<&Actor>) -> Result<detached::Permit, ops::GroupError> {
+        detached::Permit::take(&self.joins, caller.map(|a| (&*self.join_shares, a)))
     }
 
     /// How many more joins and redemptions may run now, of
