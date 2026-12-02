@@ -130,12 +130,12 @@ transactions and no `ORDER BY`.
   owner holds every action, and an unknown role holds none. The caller
   must hold a superset of the target's set.
 - **Nicknames** are trimmed, at most 64 characters, and blank clears
-  them. The owner has no row, so the owner's nickname is
-  `Group.owner_display_name`. Writing it is a revisioned edit of the
-  group: it claims the next revision and bumps it (compare-and-set on the
-  revision and the owner), though `updatedAt` stays, since no field of the
-  group itself changed. If the owner hands the group on before the write
-  lands, the nickname goes to the membership row the transfer gave them.
+  them. The owner's row, if any, is dormant, so the owner's nickname is
+  `Group.owner_display_name`. Writing it (N) moves the group's revision,
+  one compare-and-set on the revision and the owner, taking no claim,
+  though `updatedAt` stays, since no field of the group itself changed.
+  If the owner hands the group on before the write lands, it misses and
+  the nickname goes to the row the transfer writes for them.
 - **Join messages** are at most 500 characters (provider policy, which
   §5.7 allows; `400` over it) and are kept exactly as sent, blank ones
   included. A body over the 16 KiB request limit is `413` (§2.5).
@@ -151,8 +151,8 @@ transactions and no `ORDER BY`.
   toward the group's members nor toward the actor's memberships.
 - **A transfer** gives the new owner an owned group and the former owner
   a membership, so it checks `MAX_GROUPS_PER_OWNER` for the one and
-  `MAX_MEMBERSHIPS_PER_ACTOR` for the other just before its commit
-  (`403`). It cannot take itself back after committing; a group create or
+  `MAX_MEMBERSHIPS_PER_ACTOR` for the other at T2, before it writes
+  anything (`403`). It cannot take itself back after committing; a group create or
   a join by the same actor racing it recounts after its own write and
   backs out instead, so a create or join can overshoot only if its
   recount ran before the commit, by one; so can transfers checked at the
@@ -235,113 +235,172 @@ sorted in memory. The group limits above keep that bounded.
 
 ### Ownership transfer
 
-A transfer from owner A to member B touches three objects: B's old
-membership, A's new one, and the group. Each attempt runs, under one
-transfer id (`xfr_…`; `groups/transfer.rs`):
+The owner is `Group.owner`. Every other membership is a `Membership` row,
+and every write of a row is a compare-and-set on its status and its whole
+**version**, setting a fresh one. An owner's own row, if any, is
+*dormant*: kept, and ignored by every reader while they own the group.
 
-1. **Mark B's row** with the transfer id (`Membership.transfer_id`),
-   `404` if B has no active membership.
-2. **Read the group** afresh (finishing any earlier transfer), and check
-   the limits above.
-3. **Write A's row**: an active `admin` membership with A's nickname and
-   A's `joinedAt`, and no mark. While A owns the group every read and
-   count ignores it (standing checks the owner first), so a crash here
-   changes nothing anyone sees while A owns it.
-4. **Check B's row** is still active. This comes after the read in
-   step 2, which is what lets a removal fence the transfer (below).
-5. **Commit**: one compare-and-set of the group under the next revision's
-   claim, guarded on the revision and the owner as read in step 2. It sets
-   `owner = B`, B's nickname and `joinedAt` as the
-   owner's, and `transfer_from = A`, `transfer_id`. Both A and B are
-   announced (`AccessChange::Member`) unless the write is known to have
-   missed (decision 0014, "Outcomes"); an unknown outcome is `503`.
-6. **Finish**: if B's row (found by key *and* transfer id) holds a
-   nickname other than the group's, carry it to the group, guarded on the
-   group still carrying the transfer id; delete the row carrying the id;
-   clear `transfer_from`/`transfer_id`.
+**Row versions** (`groups/row_write.rs`, `groups/legacy_transfer.rs`).
+The version is `Membership.transfer_id`; `schema.rhype` is unchanged.
 
-Recovery and races:
+| value | written by | read as |
+|---|---|---|
+| null | the old release | unversioned: *stamped* (given a marked version) before any other write |
+| `xfr_…` | the old release | a version, marked |
+| `u:…` | this release | a version, unmarked |
+| `m:…` | this release | a version, marked: a transfer to or from this member may be prepared |
+| anything else | nobody | a version, marked (it costs at most a fence) |
 
-- Every membership endpoint first finishes a committed transfer the group
-  records (`Groups::settled_group`), and so does each sweeper pass. A
-  transfer that has not committed is not waited for.
-- **A late finisher never deletes a newer row.** It deletes only the row
-  carrying its transfer id. A later transfer away from B resets B's row
-  with no mark, and a rejoin writes a fresh row with none. Finishing
-  never writes A's row, so finishing cannot undo B demoting or kicking A.
-  (That covers finishing only; see *What removal assumes of transfers*.)
-- **Nicknames.** Every rename of the owner bumps the revision under its
-  claim, so the commit's guard is the revision alone. A
-  nickname A sets after step 2 fails the commit, and the retry (on the new
-  revision) carries it to A's row. A rename that finds the
-  transfer holding the next revision's claim waits for it; if the transfer
-  then commits, the rename lands on A's new row. An earlier design guarded
-  the commit on the nickname instead, without bumping the revision. A
-  rename between the read and the commit then failed the commit while the
-  revision stayed put, so the retry found its own claim still leased and
-  every group edit, transfer and fence answered `409` for `LEASE_SECS`.
-  - Groups created before `owner_display_name` was written at creation
-    have no such field. Production has such groups, so their path stays:
-    no backfill. A guard on the revision covers them like any other
-    group, so they no longer need a path of their own.
-  - A nickname B sets on their old row after step 4 is carried over as
-    step 6 describes. B's own write, seeing that B now owns the group, finishes
-    the transfer first and then
-    writes the group, so no finisher still running overwrites it.
-- **A claim whose write wrote nothing is released** (claims.rs,
-  `GroupStore::release`), for every claimed edit: group and channel
-  PATCH, transfer commit, fence and owner nickname. A write that misses
-  without the revision moving (it lost a conflict with an unclaimed write,
-  say) would otherwise leave the retry facing its own leased claim. The
-  release deletes only the claim with that key and stamp. It is safe
-  because the compare-and-set on the revision, not the claim, refuses a
-  stale edit.
-- **A join touches only its own row** (`groups/join_store.rs`). A
-  membership row can go while its join is still running (a pending one
-  expires, an active one is kicked or left, and a removal deletes a pending
-  row it finds), and the actor may then join again. So the row an earlier
-  join finds under the same key need not be the one it wrote. Each join
-  therefore writes its row with a `join_id` of its own,
-  and its activation and take-backs are guarded on it. Before the
-  activation a take-back deletes only a pending row; after it, it goes the
-  way of any removal (below), announced, and looks until the row is gone,
-  so an activation that lands late is taken back too. A former owner's row
-  made ready by a transfer drops its `join_id`.
-  A pending row with no `join_id` (written before the field existed) is no
-  join's: nothing activates it, it holds off a join of that actor (`409`)
-  as any pending row does, and the sweeper deletes it after `PENDING_TTL`
-  (`tests/schema_upgrade.rs`).
-- **Leaving during a transfer** (`groups/removal.rs`). Removing a member
-  (leave or kick) first makes the row `leaving` in one guarded write,
-  which answers the row as it was. While `leaving` it is no membership,
-  can't be marked, and fails step 4. If that row carried a mark, the
-  remover fences the group: it bumps the revision (claim plus
-  compare-and-set, guarded on the owner) so that a transfer that passed
-  step 4 before the row was retired, having read an older revision, can no
-  longer commit. Then it deletes the row, guarded on its status still
-  being `leaving` and its stamp the one the retire wrote. A removal that
-  stalled past `PENDING_TTL`, whose row the sweeper already deleted, so
-  never deletes a row a rejoin wrote since. If the fence fails, the row is
-  put back (guarded the same way). A failure to put it back is logged, and
-  the fence's error is the answer; the sweeper deletes the `leaving` row.
-  With no active row to retire, a pending one (a join still being
-  recorded) is retired the same way, but deleted rather than put back if
-  that fails. If the transfer committed first and B owns the group, the
-  row is made active again for the finisher, and the removal answers
-  `409`. A row without a mark can be the one step 3 wrote
-  for an owner B, so the owner is read (*Ending a membership*). The sweeper
-  deletes `leaving` rows a crashed remover left (older than
-  `PENDING_TTL`). Until then such a row blocks a rejoin with `409`.
-- **What removal assumes of transfers.** By itself a removal ends only the
-  row it retired, and one that fenced stops every transfer that had passed
-  step 4 by then. That its success also means the person neither stays nor
-  becomes the owner by a transfer already under way is *not* guaranteed at
-  present. It relies on transfers keeping their rows and marks
-  consistent, which they do not yet fully enforce. A reworked transfer is
-  to.
-- A stray owner row left by an attempt that lost or crashed is ignored
-  while its actor owns the group, and the next transfer from them resets
-  it.
+A fresh version is built at each send from the time, a process counter
+and 128 random bits, so it is never reused nor derived from a read. Only
+group deletion's `ended` keeps a version, and it is terminal.
+
+**One writer each.** Nothing outside `groups/row_write.rs` writes a
+`Membership` row, except group deletion ending its rows and the purge;
+nothing outside `groups/owner_store.rs` writes a group's `owner`, except
+creating the group. `tests/write_owners.rs` greps for both.
+
+**Handing group `g` from A to B** (`groups/transfer.rs`), each round:
+
+1. **T1** reads A's row, *before* the group, so a later write of that row
+   is conditional on a version read while A still owned `g`.
+2. **T2** reads the group: active (`404`), owned by A (`403`), and the
+   limits B and A would pass (`403`). An unfinished transfer the old
+   release left is settled first (below).
+3. **T3** gives A the row they will hold. None: create it `pending` (no
+   membership). A dead (`leaving`) one: delete it. An unversioned one:
+   stamp it. Each is followed by T1 again. One with a version is
+   **written whole**: active, the former owner's role (`admin`), the
+   group's nickname and `joinedAt` for A, marked, under the version T1
+   read. It is written even when it already reads right: the new version
+   stops an older stalled write of that row.
+4. **T4** reads B's row (`404` unless active; an unversioned one is
+   stamped first) and **marks** it under its version as read, keeping the
+   row as written.
+5. **T5 commits**: one compare-and-set of the group, guarded on its being
+   active, owned by A and at T2's revision: owner B, B's nickname and
+   `joinedAt` from T4's row, `owner_since`, revision + 1. B's row stays,
+   dormant. Nothing is left to do after it.
+
+Any write known to have missed starts the round over from T1. Every
+round, re-read and stamp costs one of `ROUNDS` (8); once spent, `409`.
+
+**Edits and removals of one member W** (kick, leave, role, nickname;
+`groups/removal.rs`, `groups/member_edits.rs`):
+
+1. **W1** reads the group: active, and W not its owner (a kick or a role
+   change of the owner is `403`, a leave by the owner `409`, the owner's
+   own nickname is N below).
+2. **W2** reads W's row and judges it: the caller's own checks first, then
+   the role rule and the limits. No active row is `404`, only once the
+   caller's own checks have passed (an outsider changing their own
+   nickname is `403`). An unversioned row is stamped and read again.
+3. **W3**, only for a *marked* row: read the group again and **fence** it,
+   moving its revision, guarded on its being active, not owned by W, at
+   the revision just read. A transfer that read the group before can then
+   no longer commit.
+4. **W4** is the one write: the new role, the nickname, or `leaving`,
+   unmarked, under the version W2 judged. A row whose version changed
+   meanwhile is not written: W1 again.
+5. **W5** (removals) deletes the dead row, guarded on `leaving`; if it
+   fails the sweeper deletes it.
+
+An unmarked row never touches the group, so an ordinary kick or edit costs
+what it did; an old release's row costs one stamp and one fence, once.
+
+**The owner's nickname (N)** is one compare-and-set of the group on its
+revision and owner, moving the revision (`owner_store.rs`). It takes no
+claim (`claims.rs`), and neither do the commit and the fence: a transfer
+stalled anywhere must not hold up a removal for a lease. `PATCH` of the
+group keeps its claim.
+
+**Why it holds.** A commit at revision r marked the target's row after
+reading r. A removal or edit of that row either read the mark, and fenced
+first (if before the commit, the commit misses; if after, the fence sees
+the new owner, or misses on the revision), or read an older version, and
+its write misses because T4 replaced it. Between T3 and T5 the former
+owner's row can change only by a write that cannot pass W1 or W3 while A
+owns the group, or by one guarded on a version T3 replaced. A statement
+that lands late lands once, under its original guard, so it is the same as
+its sender having stalled before sending it. Whoever became owner by
+transfer keeps an active row, so a row absent after a group read that did
+not name the actor owner is one of someone who was not a member at some
+instant meanwhile. Nothing waits for another operation: from any state, a
+fresh transfer and a fresh removal, alone, succeed.
+
+**Unknown outcomes** (decision 0014, "Outcomes"). A write whose answer is
+lost is never sent again (`write_one_object` resends only a copy the
+server reported had no effect, which is then a known miss), and the
+operation never starts over after it:
+
+| write | proven by | not proven |
+|---|---|---|
+| stamp, T3a, T3d, T4, W4, J2 | the row read once more bears the version this send built | `503` |
+| fence (W3) | the group read once: active, past the revision guarded on, not owned by W | not active `404`; owned by W, W1 again; else `503` |
+| commit (T5), N, settle, T3b | nothing: the same picture can come from another request's identical write | `503` |
+| W5 | not needed | success |
+
+A proven T4 mark on a row that is no longer active is `503`, never a
+commit (recorded below). Every write that could be visible (T5, W4, N, the
+activation of a join, settle, the delete's first write) is announced to
+the members concerned unless it is known to have missed (`detached.rs`).
+
+**Rows the old release left** (`legacy_transfer.rs`; deletable once that
+release is past rolling back to and every row is stamped). Unversioned
+rows are stamped by the next write. An old release's unfinished transfer
+(`transfer_from` and `transfer_id` set on the group) is *settled*: one
+compare-and-set of the group on its revision and that id, that takes the
+owner's nickname from the new owner's row if the row still bears that id,
+clears both fields and moves the revision. The row stays, dormant. A
+transfer, an edit or removal, the owner's nickname and the sweeper settle;
+readers and joins do not (below). Nothing sets those fields again.
+
+**Choices made where the design left room** (each the conservative
+reading):
+
+- *Readers and joins don't settle.* Settling is a write, and every write
+  runs in a detached task under the edits permit; a reader that wrote
+  would break that. A reader reads the committed owner as it stands; the
+  sweeper settles within a pass.
+- *A join's J2 that is known to have missed is J1 again* (one round), so a
+  join racing another of the same actor answers "already a member", not
+  `409`.
+- *An absent target is `404` only after the caller's own checks*, so a
+  caller who may not act learns nothing about who belongs.
+- *A proven T4 mark on a row no longer active is `503`*: proven written,
+  but no longer a row the group may be handed to; never committed on.
+- *A former owner's row found `ended` at T3 is `404`*: only a deleting
+  group's rows are ended, and T2 read it active.
+- *A take-back that finds the owner is `503`*, slot kept: its own W4 is
+  not known to have written.
+- *`unconfirmed()` answers as `DbError::Query`*, i.e. `503`, never a
+  refusal.
+- *`remove_member`* (the provider's own seam) ends an active or pending
+  row through the removal's rules; no row is success; the owner is `409`.
+- *The owner-write grep exempts `Group.create`*: creating a group sets an
+  owner but changes none.
+- *An unknown J3 delete keeps the slot* (`503`): nothing proves J4 could
+  not have activated it (decision 0019).
+- `schema.rhype`'s comments on `transfer_id`, `transfer_from` and the
+  membership row still describe the old protocol; the schema is unchanged
+  in this release, so they are corrected with the next schema change.
+
+**How it is tested** (over a real rhypedb-server). The design's tables
+are generated (`tests/common/protocol*.rs`, `stall.rs`): every query an
+operation sends is a gate. `protocol_one_stall` holds each operation at
+each gate with one or two others, whole or cut off, in the gap;
+`protocol_two_stalls` holds two; `protocol_lost` loses each write's
+answer, request, or delivers it late. Every run is judged on the
+invariants as the stored state and the answers show them, then a fresh
+transfer and removal must succeed. CI runs fixed samples of the tables
+of one and two (the table of one alone is 68,460 runs); the whole table
+of one and wider samples of two and three run by name. The history's
+failures and the design's mutants each have a named test
+(`protocol_known*.rs`), and every guard of the protocol's writes was
+mutated (58 mutants): each fails some test, except the two the design
+expects to be invisible (the delete's revision guard and bump) and ten
+equivalent ones, guards another guard already implies (for example, a
+check of a status that the version guard fixes).
 
 ### `member.updated` and the commit→hold window
 
@@ -372,8 +431,8 @@ leave or demotion committed before the roles are read is then always seen.
 The other order would pair an old role with a newer policy or owner, and
 so admit someone who could not read the channel at any time (kicked, then
 the channel's `view` widened). Two prices are paid for it. A transfer
-committing, and deleting the new owner's row, between the two reads leaves
-the new owner in neither. And a channel or group closed between its read
+committing between the two reads pairs the new owner with a dormant row,
+which the roles' read ignores, so they are in neither. And a channel or group closed between its read
 and the roles' is judged open still. So once the roles are read, the group
 and the channels are read again. If a revision moved, the whole check runs
 again, subscribers and channels included, at most five times, after 5, 10,
@@ -389,6 +448,26 @@ connection may subscribe to several of the group's channels.
 
 ### Joins finished in tasks of their own
 
+A join writes only its own row (`groups/join_flow.rs`):
+
+1. **J1** reads the group and the actor's row: the owner and an active
+   member already belong; a `pending` row is another join's (`409`); a
+   dead (`leaving`) row is deleted.
+2. **J2** creates the row `pending` (no membership) under an id of the
+   join's own and a fresh unmarked version. A known miss is J1 again.
+3. **J3** reads the group again and judges the admission and the limits.
+   Refused, the join deletes its own `pending` row: before the
+   activation is ever sent, only the activation could make it a
+   membership.
+4. **J4** activates the row, guarded on the join's id and `pending`, sent
+   once, announced.
+5. **J5** judges again (the actor's membership count, the admission); a
+   join that no longer holds is taken back (*Ending a membership*).
+
+An unknown activation is taken back, then answered `503` whatever that
+finds. What an invite's slot needs before it is given back is in
+decision 0019.
+
 A join's activation and settling, and all of a redemption from taking its
 slot on, run in tasks that outlive a dropped request. Graceful shutdown
 waits for them (`Groups::flush`), after the HTTP server has drained and
@@ -400,7 +479,7 @@ an error that had no effect (`Contended` after its retries) is such a
 miss, answered as an activation that found nothing (`409`, retry), not
 settled as if it might have landed. What the joiner sees: that join
 answers `409`, and its pending row stays, since nothing on that path
-deletes it (`member_ops.rs`, `finish_join`). Until the sweeper removes it,
+deletes it (`join_flow.rs`, J4). Until the sweeper removes it,
 a retried join finds that row (`write_pending` refuses a second row for
 the key, and the actor has no active one) and also answers `409` ("the
 membership is being recorded; retry"). The sweeper deletes pending rows
@@ -425,42 +504,31 @@ as after a crash. The 10 s is what other supervisors commonly allow.
 
 ### Ending a membership
 
-Whether a membership has ended is never inferred from a delete or from a
-row's absence (`removal.rs`). A delete does not say whether it found the
-row, and an absent row can have been an owner's for a while: a transfer to
-them deletes it, and handing the group on writes them another. So:
+A membership ends by W4 writing its row `leaving`, under the version the
+removal judged (*Ownership transfer*, W1 to W5). So:
 
-- A row is taken by an update that says whether it found it, whether active
-  or pending.
-- A row a transfer had marked is fenced. For any other, the owner is read:
-  an owner handing the group on has a row before the commit, and taking it
-  ends nothing (`409`; a row that was active is put back). Either is then
-  confirmed still there by another such update. If it is not, a kick or
-  leave answers `409`, and a join does not know that it left no membership.
-- No row is an answer only between two reads of the group at one revision
-  with another owner. A change of owner always moves the revision, so the
-  actor did not own the group when their row was looked for either, and
-  was not a member at that instant. If the revision moved, it looks again,
-  as for a held row. What happens after that instant is not covered: a
-  kick or leave may be answered just after a join by the same actor.
-- A kick ends only a row of the role it was judged against: the role is
-  part of the filter of the write that takes the row, so neither a role
-  change nor a row written meanwhile (a join's, or the one handing the
-  group back leaves) is ended on a judgement of another. If the target's
-  active row has another role, the kick judges everything again (group,
-  standing, owner, row, subset rule), at most `UPDATE_ATTEMPTS` (5) times,
-  then `409`. A pending row of another role is neither ended nor proof of
-  absence; like a held one it is waited for, and judged if it becomes
-  active. Not covered: the caller's own role and the group's policy are
-  checked before the write, so a kicker demoted, or a role redefined, after
-  the last judgement still completes that kick.
-- A row a concurrent removal holds is waited for (300 ms in all, then
-  `409`), because that removal may put it back.
-- A join taken back that finds its row gone does not know either, so a
-  redemption then keeps its slot.
-- All of this is about the row. That no transfer under way brings the
-  person back, or makes them the owner, is assumed (*What removal assumes
-  of transfers*), not ensured here.
+- A removal ends only the row it judged: a role changed, a rejoin's row,
+  or the row a former owner was handed back is written under another
+  version, and the removal's write misses and judges again. A kick
+  therefore never ends a role it was not judged against.
+- A `pending` row (a join still being recorded) is no membership: a kick
+  or leave finds no member (`404`) and leaves it to its join. A `leaving`
+  row is dead: nothing revives it, the next write of that member deletes
+  it, and so does the sweeper.
+- A removal of a row a transfer may have marked fences the group first,
+  so a removal that answered success has no later write that could bring
+  that membership back, nor make the person the owner.
+- No row is `404` only after a group read that did not name the actor as
+  owner, and whoever became owner by transfer keeps an active row: so the
+  actor was not a member at some instant during the request. A kick or
+  leave may still be answered just after a join by the same actor.
+- Not covered: the caller's own role and the group's policy are judged
+  before the write, so a kicker demoted, or a role redefined, after the
+  last judgement still completes that kick.
+- A join taken back (`B`) is a removal judged by the join's id instead of
+  the role, at every read of the row, and also ends a `pending` row. It
+  answers the refusal only if its own W4 is known to have written;
+  otherwise `503`, and a redemption keeps its slot (decision 0019).
 
 ### Who belongs to what
 
@@ -516,10 +584,12 @@ read again, at most 5 times, after 5, 10, 20 and 40 ms.
 
 ## Consequences
 
-- A stray owner row can exist. Every membership read and count ignores
-  it, and `GET /api/me/groups` skips rows where the actor owns the group.
-- A leave or kick of someone a transfer has marked bumps the group's
-  revision, and so does a change of the owner's nickname. The revision is
+- An owner's row is kept, dormant. Every membership read and count
+  ignores it, and `GET /api/me/groups` skips rows where the actor owns the
+  group.
+- A leave, kick or edit of someone a transfer may have marked moves the
+  group's revision (the fence), and so does a change of the owner's
+  nickname. The revision is
   internal, so the only cost is a retry for a group edit racing it.
 - Reading a whole list costs time proportional to the group's size. If a
   limit grows, rhypedb ordering or a materialized order will be needed.
