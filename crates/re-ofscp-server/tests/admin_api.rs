@@ -31,6 +31,25 @@ async fn operators_create_and_disable_accounts() {
     let bad = json!({"handle": "guest_x", "password": "alice password"});
     let res = call(&env, Method::POST, "/api/admin/accounts", Some(bad), &ops).await;
     assert_eq!(res.status, StatusCode::BAD_REQUEST);
+    // §5.1.1: a display name with a C0, DEL or C1 control character left
+    // after trimming is refused, and no account is made.
+    for name in ["Bo\u{0}b", "Bob\u{7F}", "B\u{85}ob", "Bob\u{9F}"] {
+        let bad = json!({"handle": "bob", "displayName": name, "password": "bob password!"});
+        let res = call(&env, Method::POST, "/api/admin/accounts", Some(bad), &ops).await;
+        assert_eq!(
+            res.status,
+            StatusCode::BAD_REQUEST,
+            "{name:?}: {}",
+            res.json
+        );
+        assert_eq!(res.json["errorCode"], "bad_request", "{}", res.json);
+    }
+    let res = call(&env, Method::GET, "/api/admin/accounts/bob", None, &ops).await;
+    assert_eq!(res.status, StatusCode::NOT_FOUND);
+    let ok = json!({"handle": "bob", "displayName": "\u{85} \u{202E}Bob\n", "password": "bob password!"});
+    let res = call(&env, Method::POST, "/api/admin/accounts", Some(ok), &ops).await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.json);
+    assert_eq!(res.json["displayName"], "\u{202E}Bob");
 
     let (s, _, _) = account_login(&env, "alice", "alice password", "203.0.113.1").await;
     assert_eq!(s, StatusCode::OK);

@@ -9,6 +9,7 @@ use re_ofscp_types::profile::{MetadataObject, Patch};
 
 use super::store::{PrivacyChanges, ProfileChanges, metadata_json};
 use crate::accounts::MAX_DISPLAY_NAME_CHARS;
+use crate::person_name::{self, NameError};
 
 /// Longest bio, in characters.
 pub const MAX_BIO_CHARS: usize = 2000;
@@ -31,19 +32,17 @@ fn invalid(msg: impl Into<String>) -> Invalid {
 }
 
 /// A display name: trimmed, 1 to [`MAX_DISPLAY_NAME_CHARS`] characters, no
-/// control characters. Returns the trimmed name.
+/// control characters (§5.1.1, [`person_name`]). Returns the trimmed name.
 pub fn display_name(name: &str) -> Result<String, Invalid> {
-    let name = name.trim();
-    let len = name.chars().count();
-    if len == 0 || len > MAX_DISPLAY_NAME_CHARS {
-        return Err(invalid(format!(
+    match person_name::display_name(name, MAX_DISPLAY_NAME_CHARS) {
+        Ok(name) => Ok(name.to_owned()),
+        Err(NameError::Length) => Err(invalid(format!(
             "displayName must be 1 to {MAX_DISPLAY_NAME_CHARS} characters"
-        )));
+        ))),
+        Err(NameError::ControlChar) => {
+            Err(invalid("displayName must not contain control characters"))
+        }
     }
-    if name.chars().any(char::is_control) {
-        return Err(invalid("displayName must not contain control characters"));
-    }
-    Ok(name.to_owned())
 }
 
 /// Free text of at most `max` characters, with no control characters but

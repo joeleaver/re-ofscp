@@ -93,6 +93,12 @@ async fn bad_updates_are_refused_and_change_nothing() {
         json!({"displayName": ""}),
         json!({"displayName": 5}),
         json!({"displayName": null}),
+        // §5.1.1: C0, DEL and C1 control characters, left after trimming.
+        json!({"displayName": "A\u{0}da"}),
+        json!({"displayName": "\u{1B}[31mAda"}),
+        json!({"displayName": "Ada\u{7F}"}),
+        json!({"displayName": "A\u{85}da"}),
+        json!({"displayName": "Ada\u{9F}"}),
         json!({"bio": "x".repeat(2001)}),
         json!({"avatar": "http://cdn.example/a.png"}),
         json!({"avatar": "https://cdn.example/a.png"}),
@@ -115,6 +121,18 @@ async fn bad_updates_are_refused_and_change_nothing() {
     assert_eq!(status, StatusCode::OK, "{p}");
     assert!(p.get("avatar").is_none());
     assert_eq!(p["displayName"], "Some Name");
+
+    // White_Space around a name (NEL, NBSP, line feed) is trimmed before
+    // the control-character check; bidirectional controls are allowed.
+    for (sent, stored) in [
+        ("\u{85}\u{A0}\nAda\u{85}", "Ada"),
+        ("\u{2067}Ada\u{2069}\u{200F}", "\u{2067}Ada\u{2069}\u{200F}"),
+    ] {
+        let body = json!({"displayName": sent});
+        let (status, p) = call(&env, &alice, "PATCH", "/api/me/profile", Some(&body)).await;
+        assert_eq!(status, StatusCode::OK, "{p}");
+        assert_eq!(p["displayName"], stored);
+    }
 }
 
 #[tokio::test]

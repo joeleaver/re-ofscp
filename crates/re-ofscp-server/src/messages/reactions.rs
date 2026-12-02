@@ -50,6 +50,22 @@ pub fn check_key(key: &str) -> Result<(), Invalid> {
     Ok(())
 }
 
+/// The `key` of an **add** (§7.1): a valid [`check_key`], and not exactly
+/// `.` or `..`. No conforming target can carry such a key (§4.4.2,
+/// *Targets*), so an add is refused on every transport, even when the
+/// actor already holds that reaction. A reaction already stored with one
+/// is served unchanged and can still be removed: removes check only
+/// [`check_key`].
+pub fn check_new_key(key: &str) -> Result<(), Invalid> {
+    check_key(key)?;
+    if key == "." || key == ".." {
+        return Err(Invalid(
+            "a reaction key cannot be `.` or `..`: no request target can name it".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// The optional fields of an add (`reaction-put-request.json`): `unicode`
 /// short, `image` an `https` URL.
 pub fn check_put(put: &ReactionPut) -> Result<(), Invalid> {
@@ -98,7 +114,7 @@ impl Messages {
         if message.is_deleted() {
             return Err(MessageError::NotFound(NO_MESSAGE));
         }
-        check_key(key)?;
+        check_new_key(key)?;
         let put = put?;
         check_put(put)?;
         if let Some(r) = self.store.reaction(&message.id, actor, key).await? {
@@ -218,6 +234,15 @@ mod tests {
         for bad in ["", "a\nb", &"k".repeat(MAX_KEY_BYTES + 1)] {
             assert!(check_key(bad).is_err(), "{bad:?}");
         }
+        // An add refuses exactly `.` and `..` (§7.1); a remove does not.
+        for dots in [".", ".."] {
+            assert!(check_new_key(dots).is_err(), "{dots:?}");
+            assert!(check_key(dots).is_ok(), "{dots:?}");
+        }
+        for fine in ["...", ".a", "a.", ". ", "heart"] {
+            assert!(check_new_key(fine).is_ok(), "{fine:?}");
+        }
+        assert!(check_new_key("").is_err());
         let put = |unicode: Option<&str>, image: Option<&str>| ReactionPut {
             unicode: unicode.map(str::to_owned),
             image: image.map(str::to_owned),
