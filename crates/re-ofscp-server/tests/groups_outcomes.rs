@@ -148,7 +148,10 @@ async fn a_kick_whose_answer_is_lost_is_proven_by_its_version_and_revokes_access
     let s = Scene::new().await;
     let mut bobs = s.watching(&s.bob).await;
     s.proxy.lose(RETIRE, Loss::Answer);
-    assert_eq!(answered(&s.kick_bob().await), (StatusCode::NO_CONTENT, None));
+    assert_eq!(
+        answered(&s.kick_bob().await),
+        (StatusCode::NO_CONTENT, None)
+    );
     assert_eq!(s.proxy.copies(RETIRE), 1);
     assert!(!s.is_member(&s.bob).await);
     let e = bobs.next_of("unsubscribed").await;

@@ -12,10 +12,10 @@
 //! covered by the group and channel changes `delete_group` already sends.
 //!
 //! An ended row is invisible to every read (they all want `active`), and
-//! no other write touches it (`remove_member` leaves it) but a transfer's
-//! finisher still running, which deletes the new owner's and announces
-//! them. So a deletion the sweeper finishes can name every ended row again: a
-//! page whose write failed may still have committed without anyone being named.
+//! no other write touches it (removals and transfers leave it) until the
+//! purge deletes it. A deletion the sweeper finishes can name every ended
+//! row again: a page whose write failed may still have committed without
+//! anyone being named.
 
 use re_ofscp_types::Actor;
 use serde::Deserialize;

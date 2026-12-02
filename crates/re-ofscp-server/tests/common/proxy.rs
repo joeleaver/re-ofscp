@@ -44,6 +44,20 @@ struct Shared {
     sent: Mutex<Vec<String>>,
     /// Queries lost until later.
     late: Mutex<Vec<LateQuery>>,
+    /// An armed positional loss.
+    nth: Mutex<Option<Nth>>,
+    /// The text of the query the positional loss took.
+    taken: Mutex<Option<String>>,
+}
+
+/// A loss of the `left`-th query still to come of those `counts` says
+/// count, a query the same as one already counted not counting again.
+#[derive(Debug, Clone)]
+struct Nth {
+    left: usize,
+    loss: Loss,
+    counts: fn(&str) -> bool,
+    counted: Vec<String>,
 }
 
 /// One connection's way back to its client.
@@ -97,6 +111,41 @@ impl Proxy {
         losses.push((needle.to_owned(), loss));
     }
 
+    /// Lose the `n`-th distinct query (from 1) clients send from now on
+    /// of those `counts` says count, as `loss` says. Counting only some
+    /// (writes, say) keeps the count the same whether or not a connection
+    /// is opened on the way; a query sent again unchanged (a write
+    /// repeated after the database refused it for contention) is not
+    /// counted again. So the query lost is the first of its text since
+    /// now: every copy of that text from now on is it or a copy sent
+    /// after it.
+    pub fn lose_nth(&self, n: usize, loss: Loss, counts: fn(&str) -> bool) {
+        *self.shared.nth.lock().unwrap() = Some(Nth {
+            left: n,
+            loss,
+            counts,
+            counted: Vec::new(),
+        });
+        *self.shared.taken.lock().unwrap() = None;
+    }
+
+    /// The text of the query [`Self::lose_nth`] lost, once it came.
+    pub fn taken(&self) -> Option<String> {
+        self.shared.taken.lock().unwrap().clone()
+    }
+
+    /// How many queries have reached the database.
+    pub fn sent_count(&self) -> usize {
+        self.shared.sent.lock().unwrap().len()
+    }
+
+    /// The text of every query that reached the database, from the
+    /// `from`-th (from 0) on, in order.
+    pub fn sent_from(&self, from: usize) -> Vec<String> {
+        let sent = self.shared.sent.lock().unwrap();
+        sent.get(from..).unwrap_or_default().to_vec()
+    }
+
     /// How many queries containing `needle` reached the database.
     pub fn copies(&self, needle: &str) -> usize {
         let sent = self.shared.sent.lock().unwrap();
@@ -127,6 +176,25 @@ impl Shared {
     fn record(&self, bytes: &[u8]) {
         let text = String::from_utf8_lossy(bytes).into_owned();
         self.sent.lock().unwrap().push(text);
+    }
+
+    /// Count `bytes` as sent; the positional loss, if it is its turn.
+    fn take_nth(&self, bytes: &[u8]) -> Option<Loss> {
+        let mut nth = self.nth.lock().unwrap();
+        let armed = nth.as_mut()?;
+        let text = String::from_utf8_lossy(bytes);
+        if !(armed.counts)(&text) || armed.counted.iter().any(|c| *c == text) {
+            return None;
+        }
+        armed.counted.push(text.clone().into_owned());
+        armed.left -= 1;
+        if armed.left > 0 {
+            return None;
+        }
+        let loss = armed.loss;
+        *nth = None;
+        *self.taken.lock().unwrap() = Some(text.into_owned());
+        Some(loss)
     }
 
     /// The loss armed for `bytes`, disarmed now it is taken.
@@ -164,7 +232,8 @@ async fn forward(client: TcpStream, server: TcpStream, shared: Arc<Shared>) {
     let mut buf = vec![0; 64 * 1024];
     while let Ok(n @ 1..) = client_read.read(&mut buf).await {
         let bytes = &buf[..n];
-        match shared.take_loss(bytes) {
+        let nth = shared.take_nth(bytes);
+        match shared.take_loss(bytes).or(nth) {
             None => {}
             // Dropping every half closes both connections.
             Some(Loss::Request) => return,
@@ -182,13 +251,16 @@ async fn forward(client: TcpStream, server: TcpStream, shared: Arc<Shared>) {
                 return;
             }
             Some(Loss::Late) => {
-                drop(link.client.lock().await.take());
+                // Kept before the client learns of anything, so a caller
+                // that gives up at once still finds it to deliver.
+                let client = link.client.lock().await.take();
                 let late = LateQuery {
                     server: server_write,
                     bytes: bytes.to_vec(),
                     link,
                 };
                 shared.late.lock().unwrap().push(late);
+                drop(client);
                 return;
             }
         }

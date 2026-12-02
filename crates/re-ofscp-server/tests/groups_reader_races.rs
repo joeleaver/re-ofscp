@@ -251,12 +251,18 @@ async fn a_deleted_group_is_not_found_late_either() {
     }
 }
 
+/// Mia's entry read across her becoming the owner: the group was read while
+/// she was a member, and her row, which the transfer leaves her dormant, is
+/// read after it. The answer is the one true when the group was read; read
+/// afresh, she is the owner.
 #[tokio::test]
-async fn one_entry_is_the_owners_though_their_row_went_meanwhile() {
+async fn one_entry_read_across_becoming_the_owner_is_one_that_was_so() {
     let s = Scene::new().await;
     let over = s.hand_over(&s.olive, &s.mia);
     let entry = s.entry_across(ONE_ROW, over).await;
-    assert_eq!(entry.unwrap().role, "owner");
+    assert_eq!(entry.unwrap().role, "member");
+    let fresh = s.groups().hosted_entry(&s.mia.id(), &s.g).await.unwrap();
+    assert_eq!(fresh.unwrap().role, "owner");
 }
 
 #[tokio::test]
@@ -297,15 +303,21 @@ async fn a_members_entry_dates_from_their_last_role_change() {
     assert_eq!(entry.as_ref(), list.first());
 }
 
+/// The same when the group she was handed is also being deleted by the time
+/// her row is read: what was read was so when the group was read, and read
+/// afresh there is no entry.
 #[tokio::test]
-async fn one_entry_is_gone_when_the_group_became_theirs_and_is_being_deleted() {
+async fn one_entry_read_across_becoming_the_owner_and_a_deletion_was_so() {
     let s = Scene::new().await;
     let gone = async {
         s.hand_over(&s.olive, &s.mia).await;
-        // Its row is still there, only hidden.
+        // Her row is still there, dormant, and hidden with the group.
         mark_deleting(&s.env, &s.g).await;
     };
-    assert_eq!(s.entry_across(ONE_ROW, gone).await, None);
+    let entry = s.entry_across(ONE_ROW, gone).await;
+    assert_eq!(entry.unwrap().role, "member");
+    let fresh = s.groups().hosted_entry(&s.mia.id(), &s.g).await.unwrap();
+    assert_eq!(fresh, None);
 }
 
 #[tokio::test]
@@ -333,18 +345,18 @@ async fn an_owners_row_written_meanwhile_is_no_membership_to_the_list_limit() {
 
 #[tokio::test]
 async fn a_group_handed_over_meanwhile_counts_to_the_list_limit_on_owned_groups() {
-    let s = Scene::new().await;
-    for i in 0..MAX_GROUPS_PER_OWNER {
-        let body = json!({"name": format!("G{i}"), "tier": "public"});
-        let fields = new_group(serde_json::from_value(body).unwrap()).unwrap();
-        let store = &s.groups().store;
-        let made = store.create_group(&s.mia.id(), &fields, now()).await;
-        made.unwrap();
-    }
-    // Exactly as many as she may own are listed, with the one she is in.
-    let list = s.groups().hosted_entries(&s.mia.id()).await.unwrap();
-    assert_eq!(list.len(), MAX_GROUPS_PER_OWNER + 1);
     for needle in [ROWS, THEIR_GROUPS] {
+        let s = Scene::new().await;
+        for i in 0..MAX_GROUPS_PER_OWNER {
+            let body = json!({"name": format!("G{i}"), "tier": "public"});
+            let fields = new_group(serde_json::from_value(body).unwrap()).unwrap();
+            let store = &s.groups().store;
+            let made = store.create_group(&s.mia.id(), &fields, now()).await;
+            made.unwrap();
+        }
+        // Exactly as many as she may own are listed, with the one she is in.
+        let list = s.groups().hosted_entries(&s.mia.id()).await.unwrap();
+        assert_eq!(list.len(), MAX_GROUPS_PER_OWNER + 1);
         let mut gated = Gated::new(&s.env, needle).await;
         let (groups, who) = (gated.groups.clone(), s.mia.id());
         let reading = tokio::spawn(async move { groups.hosted_entries(&who).await });
@@ -356,7 +368,6 @@ async fn a_group_handed_over_meanwhile_counts_to_the_list_limit_on_owned_groups(
             matches!(refused, Err(ListingError::TooManyOwned(_))),
             "{needle} {refused:?}"
         );
-        s.hand_over(&s.mia, &s.olive).await;
     }
 }
 

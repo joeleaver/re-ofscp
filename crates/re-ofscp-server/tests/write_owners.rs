@@ -197,7 +197,10 @@ fn only_row_write_writes_memberships() {
         _ => false,
     };
     let stray: Vec<_> = others.iter().filter(|w| !exempt(w)).collect();
-    assert!(stray.is_empty(), "Membership written outside row_write.rs: {stray:#?}");
+    assert!(
+        stray.is_empty(),
+        "Membership written outside row_write.rs: {stray:#?}"
+    );
     assert_eq!(others.len(), 2, "the exempt writes, once each: {others:#?}");
 }
 
@@ -221,7 +224,10 @@ fn only_owner_store_writes_owners() {
         .iter()
         .filter(|(file, text)| !(*file == "groups/store.rs" && text.starts_with("Group.create(")))
         .collect();
-    assert!(stray.is_empty(), "owner written outside owner_store.rs: {stray:#?}");
+    assert!(
+        stray.is_empty(),
+        "owner written outside owner_store.rs: {stray:#?}"
+    );
     assert_eq!(others.len(), 1, "creating a group, once: {others:#?}");
 }
 

@@ -15,7 +15,7 @@ use common::groups::{Env, Party, create_channel, env_with_remotes, id, join, loc
 use common::harness::SIGNED_AT;
 use common::joins::{done, group, patch};
 use common::legacy;
-use common::members::{join_http, write_active_row};
+use common::members::join_http;
 use re_ofscp_server::groups::joining::Joined;
 use re_ofscp_server::groups::ops::GroupError;
 use re_ofscp_server::groups::paging::{Direction, PageQuery};
@@ -249,14 +249,17 @@ async fn becoming_the_owner_meanwhile_is_never_missed() {
     }
 }
 
+/// A transfer leaves the new owner their row, dormant: still `member`, still
+/// active, and no reader goes by it.
 #[tokio::test]
 async fn an_owner_whose_row_is_still_there_is_the_owner() {
     for reader in READERS {
         let s = Scene::new().await;
         let over = async {
             s.hand_over(&s.olive, &s.mia).await;
-            let (g, mia) = (&s.g, s.mia.id());
-            write_active_row(&s.env, g, &mia, "member", SIGNED_AT.unix_timestamp()).await;
+            let store = &s.groups().store;
+            let row = store.member_row(&s.g, &s.mia.id()).await.unwrap().unwrap();
+            assert_eq!((row.role.as_str(), row.active), ("member", true));
         };
         assert!(s.across(reader, ONE_ROW, over).await, "{reader:?}");
     }
@@ -564,28 +567,27 @@ async fn joining_a_group_one_was_handed_meanwhile_is_no_join() {
     }
 }
 
+/// Adding a member who became the owner after the group was read, or
+/// before, adds nothing: their row, dormant since the transfer, is left as
+/// the transfer wrote it.
 #[tokio::test]
-async fn adding_someone_who_became_the_owner_meanwhile_leaves_them_no_row() {
-    for needle in [MEMBERS, "Membership.create("] {
+async fn adding_someone_who_became_the_owner_meanwhile_adds_nothing() {
+    for needle in [ONE_GROUP, ONE_ROW] {
         let s = Scene::new().await;
-        let mut gated = Gated::new(&s.env, MEMBERS).await;
+        let mut gated = Gated::new(&s.env, needle).await;
         let (groups, mia, g) = (gated.groups.clone(), s.mia.id(), s.g.clone());
         let now = SIGNED_AT.unix_timestamp();
         let adding = tokio::spawn(async move { groups.add_member(&g, &mia, "member", now).await });
-        let mut held = gated.held().await;
+        let held = gated.held().await;
         s.hand_over(&s.olive, &s.mia).await;
-        if needle != MEMBERS {
-            gated.hold(Some(needle));
-            drop(held);
-            held = gated.held().await;
-            // An edit between is nothing to it.
-            patch(&s.env, &s.mia, &s.g, json!({"name": "N"})).await;
-        }
+        let store = &s.groups().store;
+        let dormant = store.member_row(&s.g, &s.mia.id()).await.unwrap();
         resume(&gated, held);
         assert!(!done(adding).await.unwrap(), "{needle}");
-        let store = &s.groups().store;
         let row = store.member_row(&s.g, &s.mia.id()).await.unwrap();
-        assert!(row.is_none(), "{needle} {row:?}");
+        assert_eq!(row, dormant, "{needle}");
+        let group = store.group(&s.g).await.unwrap().unwrap();
+        assert_eq!(group.owner, s.mia.id(), "{needle}");
     }
     // And joining for real still does.
     let s = Scene::new().await;

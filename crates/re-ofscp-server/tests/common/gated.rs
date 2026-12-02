@@ -106,7 +106,10 @@ impl Gated {
 
     /// The next held query within `wait`, if one comes.
     pub async fn try_held(&mut self, wait: Duration) -> Option<Held> {
-        tokio::time::timeout(wait, self.held.recv()).await.ok().flatten()
+        tokio::time::timeout(wait, self.held.recv())
+            .await
+            .ok()
+            .flatten()
     }
 
     /// The next held query: drop the result to release it.
