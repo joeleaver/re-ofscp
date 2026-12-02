@@ -210,7 +210,7 @@ async fn the_federation_policy_gates_new_remote_follows_only() {
         "https://b.example/api/groups/grp_2/channels/chn_8",
     )
     .await;
-    assert_problem(s, &b, StatusCode::FORBIDDEN, "forbidden");
+    assert_problem(s, &b, StatusCode::FORBIDDEN, "federation_denied");
     // A malformed request is still 400, whatever the policy.
     let (s, b) = call(
         &env,

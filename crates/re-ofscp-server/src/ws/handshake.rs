@@ -10,7 +10,7 @@
 //! A remote actor's provider is checked against federation policy before
 //! any key is fetched (§4.6), and again once the connection is registered,
 //! just before `authenticated`: a denial that lands while the key is being
-//! resolved fails the handshake (`forbidden`, `4001`) rather than
+//! resolved fails the handshake (`federation_denied`, `4001`) rather than
 //! acknowledging a connection about to be closed. A local revocation that
 //! lands meanwhile is caught by the hub's access epoch: if it moved, the
 //! new connection re-checks its key before it is acknowledged.
@@ -193,7 +193,7 @@ impl Handshake<'_> {
             // `authenticated` first.
             match verifier.policy().decide(verified.actor.domain()) {
                 Decision::Permitted => {}
-                Decision::Denied => return Err(Failure::verify(VerifyError::Forbidden)),
+                Decision::Denied => return Err(Failure::verify(VerifyError::FederationDenied)),
                 Decision::Unknown => return Err(Failure::verify(VerifyError::PolicyUnknown)),
             }
         } else if hub.access_epoch() != epoch {
@@ -268,8 +268,8 @@ impl Failure {
             }
             VerifyError::LedgerUnavailable => WsError::service_unavailable(msg, 5),
             VerifyError::PolicyUnknown => WsError::service_unavailable(msg, UNKNOWN_RETRY_SECS),
-            // §8.5: `error` then `4001`.
-            VerifyError::Forbidden => WsError::forbidden(msg),
+            // §7.1, §8.5: `error` (`federation_denied`) then `4001`.
+            VerifyError::FederationDenied => WsError::federation_denied(msg),
             VerifyError::RateLimited { retry_after } => {
                 WsError::too_many_requests(msg, retry_after)
             }

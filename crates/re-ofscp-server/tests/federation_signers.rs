@@ -79,7 +79,7 @@ async fn a_denied_signer_gets_403_and_its_nonce_stays_unused() {
     let app = app(policy.clone());
     let (status, json, _, _) = send(&app, from_bob().build()).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{json}");
-    assert_eq!(json["errorCode"], "forbidden");
+    assert_eq!(json["errorCode"], "federation_denied");
 
     // A provider signer from the denied domain likewise.
     let provider = Req {
@@ -87,7 +87,9 @@ async fn a_denied_signer_gets_403_and_its_nonce_stays_unused() {
         nonce: "provider-nonce-1".into(),
         ..Req::vector()
     };
-    assert_eq!(send(&app, provider.build()).await.0, StatusCode::FORBIDDEN);
+    let (status, json, _, _) = send(&app, provider.build()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{json}");
+    assert_eq!(json["errorCode"], "federation_denied");
 
     // Once federation is allowed, the very same request (same nonce) is
     // accepted: the refused one recorded nothing.
@@ -127,7 +129,9 @@ async fn earlier_steps_answer_first() {
         signature: Some("AAAA".into()),
         ..from_bob()
     };
-    assert_eq!(send(&app, forged.build()).await.0, StatusCode::FORBIDDEN);
+    let (status, json, _, _) = send(&app, forged.build()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{json}");
+    assert_eq!(json["errorCode"], "federation_denied");
 }
 
 #[tokio::test]
@@ -222,6 +226,7 @@ async fn a_cached_key_does_not_rescue_a_denied_actor_and_nothing_is_fetched() {
     ));
     let (status, json, _, _) = send(&app, req()).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{json}");
+    assert_eq!(json["errorCode"], "federation_denied");
     // An unknown key id would force a re-fetch; denied, it fetches nothing.
     let other = signed_as(
         &key,

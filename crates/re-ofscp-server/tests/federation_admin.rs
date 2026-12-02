@@ -347,8 +347,11 @@ async fn a_denied_remote_signer_gets_403_and_a_local_one_never_does() {
     assert_eq!(res.status, StatusCode::NO_CONTENT);
     let (status, json, _, _) = send_signed(&env.app, health()).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{json}");
-    assert_eq!(json["errorCode"], "forbidden");
-    assert_eq!(json["type"], "https://providera.com/problems/forbidden");
+    assert_eq!(json["errorCode"], "federation_denied");
+    assert_eq!(
+        json["type"],
+        "https://providera.com/problems/federation_denied"
+    );
 
     // Allowlist mode with an empty allowlist: every remote signer is
     // refused, but this provider's own accounts are not federation.

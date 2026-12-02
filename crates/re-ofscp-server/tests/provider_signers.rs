@@ -51,7 +51,7 @@ async fn during_the_warm_up_a_denied_actor_still_gets_403() {
         );
         let (status, json, _, retry) = send(&app, req).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {json}");
-        assert_eq!(json["errorCode"], "forbidden", "{method} {path}");
+        assert_eq!(json["errorCode"], "federation_denied", "{method} {path}");
         assert_eq!(retry, None, "{method} {path}");
     }
     // A bad digest is still answered first (§8 *Authorization*: "a digest
@@ -334,7 +334,7 @@ async fn a_denied_provider_gets_403_on_every_route_without_a_fetch() {
         &peer,
         &key,
         StatusCode::FORBIDDEN,
-        "forbidden",
+        "federation_denied",
     )
     .await;
 }
@@ -407,7 +407,7 @@ async fn during_the_warm_up_providers_still_get_401_or_403() {
         &peer,
         &key,
         StatusCode::FORBIDDEN,
-        "forbidden",
+        "federation_denied",
     )
     .await;
 }

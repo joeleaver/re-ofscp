@@ -103,6 +103,6 @@ async fn a_federation_denial_mid_handshake_is_refused_unacknowledged() {
     let (code, events) = c.closed().await;
     assert_eq!(code, 4001);
     assert_eq!(events.len(), 1, "no `authenticated`: {events:?}");
-    assert_eq!(events[0]["data"]["code"], "forbidden");
+    assert_eq!(events[0]["data"]["code"], "federation_denied");
     assert_eq!(events[0]["data"]["status"], 403);
 }
