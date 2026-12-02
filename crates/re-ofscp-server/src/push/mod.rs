@@ -147,7 +147,7 @@ fn unix_ms(t: time::OffsetDateTime) -> i64 {
 /// Why a subscription was refused.
 #[derive(thiserror::Error)]
 pub enum SubscribeError {
-    /// The federation policy denies the endpoint's host (`403`).
+    /// The federation policy denies the endpoint's host (`403` `federation_denied`).
     #[error("this provider's policy denies the endpoint's host")]
     Denied,
     /// The policy is not loaded yet (`503`).

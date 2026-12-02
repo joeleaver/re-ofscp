@@ -2,6 +2,11 @@
 
 - **Status:** accepted
 - **Date:** 2026-11-26
+- **Amended:** 2026-12-02: every refusal by this policy now carries
+  `errorCode` `federation_denied` instead of `forbidden` (spec Q84, §7.3,
+  §8 *Authorization*): signed requests, the WebSocket `authenticate`, and
+  local requests naming a denied provider or push host (remote group
+  pointers, follows, push subscriptions). `forbidden` is never used for it.
 
 ## Context
 
@@ -10,7 +15,7 @@ providers. lost-conn/ofscp#20 (merged) settled the details this change
 builds on:
 
 - §4.5 step 6: when federation policy denies the signer's provider, the
-  answer is `403 forbidden`.
+  answer is `403` (now `federation_denied`, see *Amended*).
 - §4.6 "No fetch is allowed": a denied provider's keys are not fetched, and
   the request gets `403` *even if a cached key would match*. (An outbound
   rule refusing the fetch, such as a private address, gets `401`; that is
@@ -96,7 +101,7 @@ How a policy is expressed is this provider's design.
 - **Verifier (§4.5).** The check sits at the start of step 6, after the
   replay *check* (step 4) and the digest (step 5), and before any key is
   resolved, cached or fetched. So a replayed request still gets `401` and
-  a bad digest still gets `400`. A denied signer gets `403 forbidden`
+  a bad digest still gets `400`. A denied signer gets `403 federation_denied`
   without its signature ever being checked, and its nonce is never
   recorded. It applies to actor and provider signers alike. The signer's
   provider is the actor's domain, or the `X-OFSCP-Provider` authority.

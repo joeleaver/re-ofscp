@@ -52,7 +52,7 @@ impl From<SubscribeError> for Problem {
     fn from(e: SubscribeError) -> Self {
         let detail = e.to_string();
         match e {
-            SubscribeError::Denied => Problem::forbidden().with_detail(detail),
+            SubscribeError::Denied => Problem::federation_denied().with_detail(detail),
             SubscribeError::PolicyUnknown => {
                 Problem::service_unavailable(POLICY_RETRY_SECS).with_detail(detail)
             }

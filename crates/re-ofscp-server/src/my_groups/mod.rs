@@ -49,7 +49,7 @@ const LOCK_STRIPES: usize = 64;
 /// Why a group-list operation failed.
 #[derive(Debug, thiserror::Error)]
 pub enum MyGroupsError {
-    /// Federation with the group's provider is not permitted (`403`).
+    /// Federation with the group's provider is not permitted (`403` `federation_denied`).
     #[error("federation with {0} is not permitted")]
     Denied(Authority),
     /// The federation policy is not loaded yet (`503`).

@@ -41,7 +41,7 @@ const CREATE_ATTEMPTS: usize = 8;
 /// Why a follow operation failed.
 #[derive(Debug, thiserror::Error)]
 pub enum FollowError {
-    /// Federation with the channel's provider is not permitted (`403`).
+    /// Federation with the channel's provider is not permitted (`403` `federation_denied`).
     #[error("federation with {0} is not permitted")]
     Denied(Authority),
     /// The federation policy is not loaded yet (`503`).

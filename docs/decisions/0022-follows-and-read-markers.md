@@ -26,7 +26,7 @@ their devices.
 | Route | Answers |
 | --- | --- |
 | `GET /api/me/follows` | `200` `{follows, metadata: []}`, oldest first, then by channel; `500` (logged) over the limit |
-| `POST /api/me/follows` | `201` new follow; `200` already followed (the stored follow); `400`; `403` denied provider; `404` local channel missing or unreadable; `409` limit; `503` policy not loaded (remote channels only) |
+| `POST /api/me/follows` | `201` new follow; `200` already followed (the stored follow); `400`; `403` `federation_denied` denied provider; `404` local channel missing or unreadable; `409` limit; `503` policy not loaded (remote channels only) |
 | `DELETE /api/me/follows/{channelRef}` | `204` (also when there is none); `400` |
 
 - **Order of checks.** A remote signer gets `403` first (requirement 1),
@@ -52,7 +52,7 @@ their devices.
   allows pruning a stale pointer). A remote follow is a pointer the client
   dereferences at the channel's own provider, which enforces access there;
   this provider never contacts it (requirement 3).
-- **Federation policy.** A new remote follow is refused (`403`) when the
+- **Federation policy.** A new remote follow is refused (`403` `federation_denied`) when the
   policy denies its provider, or `503` while the policy is not loaded (fail
   closed, decision 0008). Existing remote follows stay listed and can
   always be removed: the policy governs talking to a provider, not

@@ -15,8 +15,16 @@ open_enum! {
         BadRequest = "bad_request",
         /// 401: invalid or missing signature or credentials.
         Unauthorized = "unauthorized",
-        /// 403: not permitted, or refused by federation policy.
+        /// 403: authenticated (or an anonymous viewer) but not permitted.
+        /// Never a refusal by federation policy, which is
+        /// [`Self::FederationDenied`]; but a provider that predates that
+        /// code answers `forbidden` for policy too (§8 *Authorization*).
         Forbidden = "forbidden",
+        /// 403: refused by the provider's federation allow/deny policy (§8
+        /// *Authorization*): the caller's provider, or a provider or push
+        /// host the request names, is denied. It says nothing about a
+        /// membership or permission.
+        FederationDenied = "federation_denied",
         /// 403: the provider takes no self-registration.
         RegistrationClosed = "registration_closed",
         /// 403: registration needs a usable account invite.
@@ -40,10 +48,11 @@ open_enum! {
 
 impl ErrorCode {
     /// Every code of the §7.3 registry.
-    pub const REGISTRY: [ErrorCode; 12] = [
+    pub const REGISTRY: [ErrorCode; 13] = [
         Self::BadRequest,
         Self::Unauthorized,
         Self::Forbidden,
+        Self::FederationDenied,
         Self::RegistrationClosed,
         Self::InviteRequired,
         Self::NotFound,
@@ -61,7 +70,10 @@ impl ErrorCode {
         Some(match Self::from(self.as_str()) {
             Self::BadRequest => 400,
             Self::Unauthorized => 401,
-            Self::Forbidden | Self::RegistrationClosed | Self::InviteRequired => 403,
+            Self::Forbidden
+            | Self::FederationDenied
+            | Self::RegistrationClosed
+            | Self::InviteRequired => 403,
             Self::NotFound => 404,
             Self::Conflict | Self::SubscriptionLimit => 409,
             Self::PayloadTooLarge => 413,
@@ -133,10 +145,25 @@ mod tests {
     }
 
     #[test]
+    fn federation_denied_is_known_and_not_forbidden() {
+        let p: ProblemDetails =
+            serde_json::from_value(json!({"status": 403, "errorCode": "federation_denied"}))
+                .unwrap();
+        assert_eq!(p.error_code, Some(ErrorCode::FederationDenied));
+        assert!(ErrorCode::FederationDenied.is_known());
+        assert_ne!(ErrorCode::FederationDenied, ErrorCode::Forbidden);
+        assert_eq!(
+            ErrorCode::Other("federation_denied".into()),
+            ErrorCode::FederationDenied
+        );
+    }
+
+    #[test]
     fn every_registry_code_has_its_status() {
         let statuses: Vec<_> = ErrorCode::REGISTRY.iter().map(ErrorCode::status).collect();
         assert!(statuses.iter().all(Option::is_some));
         assert_eq!(ErrorCode::InviteRequired.status(), Some(403));
+        assert_eq!(ErrorCode::FederationDenied.status(), Some(403));
         assert_eq!(ErrorCode::SubscriptionLimit.status(), Some(409));
         assert_eq!(ErrorCode::Other("not_found".into()).status(), Some(404));
     }

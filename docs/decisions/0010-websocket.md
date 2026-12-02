@@ -41,7 +41,7 @@ being ported from Postrinch's client (decision 0011) once they land.
   connecting client's address.
 - **Federation policy** (§8.5, lost-conn/ofscp#25; decision 0008) is the
   first part of step 6, shared with signed HTTP (`Verifier::check_policy`):
-  - a denied provider gets `error forbidden`, then `4001`, with no key
+  - a denied provider gets `error federation_denied` (`403`), then `4001`, with no key
     fetched and no nonce recorded;
   - a policy not loaded yet gets `error service_unavailable`
     (`retryAfter` 5), then `4001`;
