@@ -15,12 +15,13 @@ use tokio::sync::{mpsc, oneshot};
 use super::groups::Env;
 
 /// The provider's groups, read through a proxy that holds every query
-/// containing a given text until it is released.
+/// containing any of the given texts until it is released.
 pub struct Gated {
     pub groups: Arc<Groups>,
     /// The database as they read it, through the proxy.
     pub db: Arc<Db>,
-    needle: Arc<Mutex<Option<&'static str>>>,
+    addr: String,
+    needles: Arc<Mutex<Vec<&'static str>>>,
     held: mpsc::UnboundedReceiver<Held>,
 }
 
@@ -52,16 +53,16 @@ impl Gated {
         let upstream = env.state.config.rhypedb_addr.clone();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
-        let needle = Arc::new(Mutex::new(Some(needle)));
+        let needles = Arc::new(Mutex::new(vec![needle]));
         let (tx, held) = mpsc::unbounded_channel();
-        let gate = needle.clone();
+        let gate = needles.clone();
         tokio::spawn(async move {
             while let Ok((client, _)) = listener.accept().await {
                 let server = TcpStream::connect(&upstream).await.unwrap();
                 tokio::spawn(forward(client, server, gate.clone(), tx.clone()));
             }
         });
-        let db = Arc::new(Db::new(DbConfig::new(addr)));
+        let db = Arc::new(Db::new(DbConfig::new(addr.clone())));
         let groups = Arc::new(Groups::new(
             env.state.config.domain.clone(),
             db.clone(),
@@ -70,15 +71,27 @@ impl Gated {
         Self {
             groups,
             db,
-            needle,
+            addr,
+            needles,
             held,
         }
+    }
+
+    /// Where the proxy listens, for another client of the same database.
+    pub fn addr(&self) -> &str {
+        &self.addr
     }
 
     /// From now on hold the queries containing `needle`, or none. One held
     /// already stays held.
     pub fn hold(&self, needle: Option<&'static str>) {
-        *self.needle.lock().unwrap() = needle;
+        self.hold_any(needle.as_slice());
+    }
+
+    /// From now on hold the queries containing any of `needles` (none if
+    /// it is empty). One held already stays held.
+    pub fn hold_any(&self, needles: &[&'static str]) {
+        *self.needles.lock().unwrap() = needles.to_vec();
     }
 
     /// Whether no query is held that [`Self::held`] has not answered.
@@ -95,11 +108,11 @@ impl Gated {
     }
 }
 
-/// Copy both ways, holding what the client sends when it has the needle.
+/// Copy both ways, holding what the client sends when it has a needle.
 async fn forward(
     client: TcpStream,
     server: TcpStream,
-    needle: Arc<Mutex<Option<&'static str>>>,
+    needles: Arc<Mutex<Vec<&'static str>>>,
     held: mpsc::UnboundedSender<Held>,
 ) {
     let (mut client_read, mut client_write) = client.into_split();
@@ -117,8 +130,9 @@ async fn forward(
     });
     let mut buf = vec![0; 64 * 1024];
     while let Ok(n @ 1..) = client_read.read(&mut buf).await {
-        let needle = *needle.lock().unwrap();
-        if needle.is_some_and(|text| String::from_utf8_lossy(&buf[..n]).contains(text)) {
+        let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+        let hit = needles.lock().unwrap().iter().any(|n| text.contains(n));
+        if hit {
             let (release, released) = oneshot::channel();
             if held.send(Held(release)).is_ok() {
                 match released.await {

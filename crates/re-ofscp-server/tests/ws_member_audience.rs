@@ -226,7 +226,12 @@ async fn the_affected_members_own_connections_are_told_subscribed_or_not() {
     let mut subscribed = w.watching(&w.mia).await;
     w.rename_mia("M").await;
     for c in [&mut idle, &mut subscribed] {
-        let e = c.event().await;
+        // A nickname is a membership change, so her own connections are
+        // also told of her group list entry (§5.7 `groups.updated`).
+        let mut e = c.event().await;
+        if e["type"] == "groups.updated" {
+            e = c.event().await;
+        }
         assert_eq!(e["type"], "member.updated", "{e}");
         assert_eq!(e["data"]["member"]["user"], json!(w.mia.actor));
         assert_eq!(e["data"]["member"]["displayNameOverride"], "M");

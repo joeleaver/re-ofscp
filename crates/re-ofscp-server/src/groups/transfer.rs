@@ -39,11 +39,12 @@ use re_ofscp_types::Actor;
 
 use super::access::{Standing, roles};
 use super::claims;
+use super::detached::News;
 use super::member_ops::{
     NO_MEMBER, Updated, joined_unix, owner_joined_at, owner_member, row_member,
 };
 use super::model::{Handover, StoredGroup};
-use super::ops::{GroupError, UPDATE_ATTEMPTS, announce_unless, lost_claim};
+use super::ops::{GroupError, UPDATE_ATTEMPTS, lost_claim};
 use super::placing::GROUP_KEPT_CHANGING;
 use super::{Groups, MAX_GROUPS_PER_OWNER, MAX_MEMBERS_PER_GROUP, MAX_MEMBERSHIPS_PER_ACTOR};
 use crate::db::DbError;
@@ -109,6 +110,12 @@ impl Groups {
                 lost_claim(attempt).await;
                 continue;
             }
+            // A commit, or one whose outcome is unknown, changed both
+            // standings; one known to have missed changed nothing.
+            let guard = self.guard(
+                gid,
+                vec![News::Member(actor.clone()), News::Member(target.clone())],
+            );
             let written = self
                 .store
                 .transfer_owner(
@@ -122,11 +129,7 @@ impl Groups {
                     self.now(),
                 )
                 .await;
-            // A failed write may have committed: both standings changed.
-            announce_unless(&written, Option::is_none, || {
-                self.member_changed(gid, actor);
-                self.member_changed(gid, target);
-            });
+            guard.settle(&written, Option::is_none);
             let Some(handed) = written? else {
                 // Wrote nothing: free the revision for the retry (claims.rs).
                 self.store.release(&next, claimed_at).await?;
@@ -217,25 +220,39 @@ impl Groups {
 
     /// Step 6: finish the transfer `group` records, if any. Idempotent, and
     /// safe to run late or twice (see the module docs). Announces both
-    /// parties.
+    /// parties, whatever becomes of it (the commit it finishes may never
+    /// have been announced, its process having died): at once after the
+    /// one write a reader sees, the owner's nickname carried over, and
+    /// otherwise once it ends.
     pub(super) async fn finish_transfer(&self, group: &StoredGroup) -> Result<(), DbError> {
         let Some(transfer) = &group.transfer else {
             return Ok(());
         };
         let (gid, owner, id) = (&group.id, &group.owner, &transfer.id);
+        let mut guard = Some(self.guard(
+            gid,
+            vec![
+                News::Member(transfer.from.clone()),
+                News::Member(owner.clone()),
+            ],
+        ));
         if let Some(row) = self.store.transferred_member(gid, owner, id).await? {
             // A nickname the new owner set on their row after the transfer
             // read it. Guarded on the marker, so never after finishing.
             if row.display_name != group.owner_display_name {
-                self.store
+                let carried = self
+                    .store
                     .carry_owner_display_name(gid, owner, id, row.display_name.as_deref())
-                    .await?;
+                    .await;
+                drop(guard.take());
+                carried?;
             }
+            // Neither is seen by a reader: the row is the owner's, and the
+            // marker only says that this is left to do.
             self.store.remove_transferred_member(gid, owner, id).await?;
         }
         self.store.clear_transfer(gid, id).await?;
-        self.member_changed(gid, &transfer.from);
-        self.member_changed(gid, owner);
+        drop(guard);
         Ok(())
     }
 

@@ -9,9 +9,9 @@ use ofscp_core::wire::{Paged, Reaction, ReactionPut};
 use ofscp_core::ws::{ReactionAdded, ReactionRemoved};
 
 use super::Messages;
+use super::error::MessageError;
 use super::fanout::{Live, Origin};
 use super::model::StoredReaction;
-use super::ops::MessageError;
 use super::pager::{self, CursorKind, PageRequest};
 use super::store::Counter;
 use super::store_reactions::NewReaction;

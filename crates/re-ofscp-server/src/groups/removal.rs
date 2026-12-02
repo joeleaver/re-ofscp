@@ -64,6 +64,7 @@ use re_ofscp_types::Actor;
 
 use super::Groups;
 use super::claims;
+use super::detached::News;
 use super::join_store::Which;
 use super::members::StoredMember;
 use super::ops::{GroupError, UPDATE_ATTEMPTS, lost_claim};
@@ -110,7 +111,11 @@ impl Groups {
     /// sure of it. Success is about the row and the instant it was ended or
     /// found absent; that no transfer under way follows it is assumed (the
     /// module docs). Announces the change.
-    pub async fn remove_member(&self, group_id: &str, actor: &Actor) -> Result<(), GroupError> {
+    pub(super) async fn remove_member_in_task(
+        &self,
+        group_id: &str,
+        actor: &Actor,
+    ) -> Result<(), GroupError> {
         if self.remove(group_id, actor, Which::Any).await? {
             Ok(())
         } else {
@@ -130,23 +135,10 @@ impl Groups {
         self.remove(group_id, actor, Which::Role(role)).await
     }
 
-    /// End the membership meant by `which`, and announce the change: `false`
-    /// if the actor's is another ([`TakenBack::Regraded`]).
+    /// End the membership meant by `which`: `false` if the actor's is
+    /// another ([`TakenBack::Regraded`]). Each write that may have changed
+    /// it is announced ([`Self::retire`]).
     async fn remove(
-        &self,
-        group_id: &str,
-        actor: &Actor,
-        which: Which<'_>,
-    ) -> Result<bool, GroupError> {
-        let removed = self.retire_and_remove(group_id, actor, which).await;
-        // Once, whatever happened: even a failed write may have committed,
-        // and a spurious announcement costs only a re-check.
-        self.member_changed(group_id, actor);
-        removed
-    }
-
-    /// [`Self::remove`], unannounced.
-    async fn retire_and_remove(
         &self,
         group_id: &str,
         actor: &Actor,
@@ -164,7 +156,7 @@ impl Groups {
     }
 
     /// End the membership join `join_id` wrote for `actor`, pending or
-    /// active, as [`Self::remove_member`] does (announcing the change), but
+    /// active, as [`Self::remove_member_in_task`] does (announcing the change), but
     /// never a row another join wrote. Only [`TakenBack::Ended`] says that
     /// the join's row, even one whose activation had an unknown outcome,
     /// leaves no membership; the others and an error leave that unknown.
@@ -174,15 +166,17 @@ impl Groups {
         actor: &Actor,
         join_id: &str,
     ) -> Result<TakenBack, GroupError> {
-        let taken = self.retire(group_id, actor, Which::Join(join_id)).await;
-        self.member_changed(group_id, actor);
-        taken
+        self.retire(group_id, actor, Which::Join(join_id)).await
     }
 
     /// Steps 1 to 3 for `actor`'s row, if it is the one meant by `which`.
     /// An activation may land between the two guarded writes, so it looks
     /// again until neither found the row and it is gone (the module docs
-    /// say how that is known), pausing in between.
+    /// say how that is known), pausing in between. Each retiring write is
+    /// announced at once unless it is known to have missed: even a failed
+    /// one may have committed, and a spurious announcement costs only a
+    /// re-check. A retired row that was pending was no membership, but is
+    /// announced all the same: an activation's outcome may be unknown.
     async fn retire(
         &self,
         group_id: &str,
@@ -192,11 +186,13 @@ impl Groups {
         for attempt in 1..=RETIRE_ATTEMPTS {
             let retired_at = self.now();
             for from in [status::ACTIVE, status::PENDING] {
-                if let Some(retired) = self
+                let guard = self.guard(group_id, vec![News::Member(actor.clone())]);
+                let retired = self
                     .store
                     .retire_row(from, group_id, actor, which, retired_at)
-                    .await?
-                {
+                    .await;
+                guard.settle(&retired, Option::is_none);
+                if let Some(retired) = retired? {
                     return self
                         .remove_retired(group_id, actor, from, &retired, retired_at)
                         .await;
@@ -259,9 +255,14 @@ impl Groups {
             // membership, and the sweeper deletes it after `PENDING_TTL`.
             let undone = match from {
                 status::ACTIVE => {
-                    self.store
+                    // A membership again, perhaps: told as the retiring was.
+                    let guard = self.guard(group_id, vec![News::Member(actor.clone())]);
+                    let restored = self
+                        .store
                         .restore_member(group_id, actor, retired_at, mark)
-                        .await
+                        .await;
+                    guard.settle(&restored, |_| false);
+                    restored
                 }
                 // Never a membership, and not to become one this way.
                 _ => {

@@ -306,7 +306,10 @@ async fn a_deletion_that_may_have_landed_is_not_sent_again() {
     let mut changes = gated.groups.subscribe_changes();
     held.cut();
     let outcome = done(delete).await;
-    assert!(matches!(outcome, Err(GroupError::Db(_))), "{outcome:?}");
+    assert!(
+        matches!(outcome, Err(GroupError::Unknown(_))),
+        "{outcome:?}"
+    );
     assert!(gated.none_held(), "sent twice");
     s.assert_whole(&s.olive, &[&s.mia, &s.bob]).await;
     // For all the deletion knows it landed, so live readers check.
@@ -324,7 +327,10 @@ async fn a_deletion_whose_answer_is_lost_is_an_error_the_sweeper_finishes() {
     let mut changes = gated.groups.subscribe_changes();
     held.lose_answer();
     let outcome = done(delete).await;
-    assert!(matches!(outcome, Err(GroupError::Db(_))), "{outcome:?}");
+    assert!(
+        matches!(outcome, Err(GroupError::Unknown(_))),
+        "{outcome:?}"
+    );
     assert!(gated.none_held(), "sent twice");
     let group_id = s.g.clone();
     assert_eq!(
@@ -407,7 +413,10 @@ async fn a_creation_over_the_limit_that_cannot_take_its_group_back_is_an_error()
     }
     // The group stands, over the limit: a refusal would not be true.
     let outcome = done(create).await;
-    assert!(matches!(outcome, Err(GroupError::Db(_))), "{outcome:?}");
+    assert!(
+        matches!(outcome, Err(GroupError::Unknown(_))),
+        "{outcome:?}"
+    );
     let group = env.state.groups.store.group(&g).await.unwrap().unwrap();
     assert_eq!(group.owner, olive.id());
 }
@@ -459,7 +468,8 @@ async fn taking_a_group_back_tells_everyone_in_it() {
         group_id: g,
         channel_id: channel,
     };
-    assert_eq!(announced, [channel, AccessChange::Group { group_id }]);
+    // The group once it is hidden, then its channel before the purge.
+    assert_eq!(announced, [AccessChange::Group { group_id }, channel]);
 }
 
 #[tokio::test]
@@ -482,11 +492,12 @@ async fn taking_a_group_back_is_done_though_its_purge_fails() {
 }
 
 #[test]
-fn a_known_miss_is_409_and_an_unknown_outcome_500() {
+fn a_known_miss_is_409_and_an_unknown_outcome_503() {
     let status = |e: GroupError| axum::response::IntoResponse::into_response(Problem::from(e));
     let missed = status(GroupError::Conflict("the group kept changing; retry"));
     assert_eq!(missed.status(), StatusCode::CONFLICT);
     let lost = re_ofscp_server::db::DbError::Unavailable("gone".to_owned());
-    let unknown = status(GroupError::Db(lost));
-    assert_eq!(unknown.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let unknown = status(GroupError::Unknown(lost));
+    assert_eq!(unknown.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(unknown.headers()["retry-after"], "1");
 }

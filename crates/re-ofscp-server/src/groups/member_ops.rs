@@ -17,9 +17,10 @@ use tokio::sync::OwnedSemaphorePermit;
 
 use super::access::roles;
 use super::admission::Admission;
+use super::detached::{News, known_miss};
 use super::members::StoredMember;
 use super::model::StoredGroup;
-use super::ops::{ACTIVATE_WITHIN, GroupError, NO_GROUP, SLOW_WRITE, announce_unless, member_role};
+use super::ops::{ACTIVATE_WITHIN, GroupError, NO_GROUP, SLOW_WRITE, member_role};
 use super::removal::TakenBack;
 use super::{Groups, MAX_GROUPS_PER_OWNER, MAX_MEMBERS_PER_GROUP, MAX_MEMBERSHIPS_PER_ACTOR};
 use crate::db::DbError;
@@ -300,13 +301,18 @@ impl Groups {
             this.in_time(&group_id, &actor, &join)
                 .await
                 .map_err(Unjoined::Out)?;
-            let activated = match this.store.activate_join(&group_id, &actor, &join.id).await {
-                Ok(true) => Ok(()),
-                // Known to have activated nothing: nothing to announce.
-                Ok(false) => return Err(Unjoined::Out(this.not_activated(&group_id).await)),
-                // May have committed: settled (and announced) as if it had.
-                Err(e) => Err(e.into()),
-            };
+            let guard = this.guard(&group_id, vec![News::Member(actor.clone())]);
+            let answer = this.store.activate_join(&group_id, &actor, &join.id).await;
+            // Known to have activated nothing, nor ever to (it found no
+            // pending row, or failed with no effect, `db::had_no_effect`):
+            // nothing to announce, and nothing to settle.
+            if known_miss(&answer, |active| !active) {
+                guard.disarm();
+                return Err(Unjoined::Out(this.not_activated(&group_id).await));
+            }
+            // Active, or may be: announced, and settled as if it were.
+            drop(guard);
+            let activated = answer.map(drop).map_err(GroupError::from);
             this.settle_join(&group_id, &actor, &join.id, &admission, activated)
                 .await
         });
@@ -314,19 +320,19 @@ impl Groups {
             match task.await {
                 Ok(settled) => settled,
                 // The task panicked or the runtime is shutting down: the
-                // join's state is unknown.
-                Err(e) => Err(Unjoined::Unknown(GroupError::Db(DbError::Query(format!(
-                    "settling a join failed: {e}"
-                ))))),
+                // join's state is unknown (its guard announced it).
+                Err(e) => Err(Unjoined::Unknown(GroupError::Unknown(DbError::Query(
+                    format!("settling a join failed: {e}"),
+                )))),
             }
         }
     }
 
     /// The rest of [`Self::add_member`] once its row may be active: the
-    /// activation succeeded, or failed in a way that may have committed.
-    /// Every exit from here announces the change, so group lists and live
-    /// subscriptions never miss a membership that may exist (decision
-    /// 0018). A join that cannot be confirmed (the activation or the
+    /// activation succeeded, or failed in a way that may have committed,
+    /// and was announced either way ([`Self::finish_join`]'s guard), so
+    /// group lists and live subscriptions never miss a membership that may
+    /// exist (decision 0018). A join that cannot be confirmed (the activation or the
     /// recount failed), that took the actor past
     /// [`MAX_MEMBERSHIPS_PER_ACTOR`], or whose `admission` no longer holds,
     /// is taken back, which announces again. A pending request of theirs is
@@ -339,7 +345,6 @@ impl Groups {
         admission: &Admission,
         activated: Result<(), GroupError>,
     ) -> Result<bool, Unjoined> {
-        self.member_changed(group_id, actor);
         // Counted again once active, as for owned groups: of concurrent
         // joins past the limit, each finds the excess and takes itself back.
         let confirmed = match activated {
@@ -508,19 +513,11 @@ impl Groups {
         Ok(rows.saturating_sub(usize::from(stray.is_some())))
     }
 
-    /// Change a member's role (the §5.7 seam). `Ok(false)` if not a
-    /// member. The role `owner` is refused, as for [`Self::add_member`].
-    /// Announces the change.
-    pub async fn set_role(
-        &self,
-        group_id: &str,
-        actor: &Actor,
-        role: &str,
-    ) -> Result<bool, GroupError> {
-        Ok(self.write_role(group_id, actor, role).await?.is_some())
-    }
-
-    /// [`Self::set_role`], answering the row as written.
+    /// Change `actor`'s role in `group_id` to `role`, answering the row as
+    /// written, or `None` if they have no active row. The role `owner` is
+    /// refused, as for [`Self::add_member`]. Announces the change unless
+    /// the write is known to have missed. Runs in a change's task
+    /// (`detached.rs`).
     pub(super) async fn write_role(
         &self,
         group_id: &str,
@@ -528,10 +525,9 @@ impl Groups {
         role: &str,
     ) -> Result<Option<StoredMember>, GroupError> {
         member_role(role)?;
+        let guard = self.guard(group_id, vec![News::Member(actor.clone())]);
         let set = self.store.set_role(group_id, actor, role, self.now()).await;
-        announce_unless(&set, Option::is_none, || {
-            self.member_changed(group_id, actor);
-        });
+        guard.settle(&set, Option::is_none);
         Ok(set?)
     }
 }

@@ -9,7 +9,9 @@ use re_ofscp_types::Actor;
 use super::Groups;
 use super::access::{self, Standing, actions, roles};
 use super::claims;
+use super::detached::News;
 use super::member_ops::{NO_MEMBER, Updated, owner_member, row_member};
+use super::members::StoredMember;
 use super::model::StoredGroup;
 use super::ops::{GroupError, NOT_MANAGER, UPDATE_ATTEMPTS, lost_claim};
 use super::removal::KEPT_CHANGING;
@@ -56,7 +58,11 @@ impl Groups {
     /// `POST /api/groups/{groupId}/leave`: end the caller's own
     /// membership. The owner must transfer first (`409`); a caller who is
     /// not a member gets `404` (default 4 of docs/decisions/0020).
-    pub async fn leave(&self, actor: &Actor, group_id: &str) -> Result<(), GroupError> {
+    pub(super) async fn leave_in_task(
+        &self,
+        actor: &Actor,
+        group_id: &str,
+    ) -> Result<(), GroupError> {
         let group = self.settled_group(group_id).await?;
         if group.owner == *actor {
             return Err(GroupError::Conflict(OWNER_LEAVES));
@@ -64,7 +70,7 @@ impl Groups {
         if self.store.member(group_id, actor).await?.is_none() {
             return Err(GroupError::NotFound(NO_MEMBER));
         }
-        self.remove_member(group_id, actor).await
+        self.remove_member_in_task(group_id, actor).await
     }
 
     /// `DELETE /api/groups/{groupId}/members/{userRef}`: needs `moderate`
@@ -73,7 +79,7 @@ impl Groups {
     /// another by then, everything is read and judged again; `409` if it
     /// kept changing. The caller's own standing and the group's policy are
     /// as read by the last judgement. The owner is never removed.
-    pub async fn kick(
+    pub(super) async fn kick_in_task(
         &self,
         actor: &Actor,
         group_id: &str,
@@ -114,7 +120,7 @@ impl Groups {
     /// subset rule against it. `owner` is an owner-only ownership transfer
     /// (`transfer.rs`). Answers each member whose role changed: the
     /// target, and for a transfer also the former owner.
-    pub async fn change_role(
+    pub(super) async fn change_role_in_task(
         &self,
         actor: &Actor,
         group_id: &str,
@@ -182,7 +188,7 @@ impl Groups {
     /// the subset rule against their role. `raw` is the request's value
     /// (`None` for `null`), or why the body is malformed, which is answered
     /// only once the caller is authorized; it is trimmed, and empty clears.
-    pub async fn set_display_name(
+    pub(super) async fn set_display_name_in_task(
         &self,
         actor: &Actor,
         group_id: &str,
@@ -221,10 +227,8 @@ impl Groups {
             });
         }
         let written = self
-            .store
-            .set_member_display_name(group_id, target, name.as_deref())
-            .await?
-            .ok_or(GroupError::NotFound(NO_MEMBER))?;
+            .write_member_display_name(group_id, target, name.as_deref())
+            .await?;
         // An ownership transfer to the target may have committed meanwhile:
         // the nickname then belongs on the group. Finish the transfer first,
         // so that no finisher still running can overwrite the write below.
@@ -270,10 +274,8 @@ impl Groups {
                 // Handed on (and, read through `settled_group`, finished):
                 // the nickname is the former owner's row's.
                 let row = self
-                    .store
-                    .set_member_display_name(&read.id, owner, name.as_deref())
-                    .await?
-                    .ok_or(GroupError::NotFound(NO_MEMBER))?;
+                    .write_member_display_name(&read.id, owner, name.as_deref())
+                    .await?;
                 return Ok(Updated {
                     member: row_member(&row)?,
                     changed: true,
@@ -282,11 +284,13 @@ impl Groups {
             let next = claims::group_key(&read.id, read.revision.saturating_add(1));
             let claimed_at = self.now();
             if self.store.claim(&next, claimed_at).await? {
-                if let Some(written) = self
+                let guard = self.guard(&read.id, vec![News::Member(owner.clone())]);
+                let set = self
                     .store
                     .set_owner_display_name(&read, name.as_deref())
-                    .await?
-                {
+                    .await;
+                guard.settle(&set, Option::is_none);
+                if let Some(written) = set? {
                     return Ok(Updated {
                         member: owner_member(&written)?,
                         changed: true,
@@ -300,6 +304,23 @@ impl Groups {
             read = self.settled_group(&read.id).await?;
         }
         Err(GroupError::Conflict("the group kept changing; retry"))
+    }
+
+    /// Set `actor`'s nickname on their active row of `group_id`, announced
+    /// unless known to have missed (`404` then): the row as written.
+    async fn write_member_display_name(
+        &self,
+        group_id: &str,
+        actor: &Actor,
+        name: Option<&str>,
+    ) -> Result<StoredMember, GroupError> {
+        let guard = self.guard(group_id, vec![News::Member(actor.clone())]);
+        let written = self
+            .store
+            .set_member_display_name(group_id, actor, name)
+            .await;
+        guard.settle(&written, Option::is_none);
+        written?.ok_or(GroupError::NotFound(NO_MEMBER))
     }
 }
 

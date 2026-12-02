@@ -70,7 +70,7 @@ fn verdict(result: Result<(), GroupError>) -> Result<TopicAccess, SeamError> {
     match result {
         Ok(()) => Ok(TopicAccess::Readable),
         Err(GroupError::NotFound(_) | GroupError::Forbidden(_)) => Ok(TopicAccess::Unreadable),
-        Err(GroupError::Db(DbError::Vanished(_))) => Ok(TopicAccess::Unreadable),
+        Err(GroupError::Unknown(DbError::Vanished(_))) => Ok(TopicAccess::Unreadable),
         Err(e) => Err(SeamError(e.to_string())),
     }
 }
@@ -242,7 +242,7 @@ mod tests {
         for e in [
             GroupError::NotFound("no such channel"),
             GroupError::Forbidden("hidden"),
-            GroupError::Db(DbError::Vanished("channel".into())),
+            GroupError::Unknown(DbError::Vanished("channel".into())),
         ] {
             assert_eq!(verdict(Err(e)), Ok(TopicAccess::Unreadable));
         }
@@ -251,9 +251,9 @@ mod tests {
     #[test]
     fn other_failures_cannot_vouch_for_access() {
         for e in [
-            GroupError::Db(DbError::Unavailable("down".into())),
-            GroupError::Db(DbError::Decode("bad row".into())),
-            GroupError::Db(DbError::Contended("raced".into())),
+            GroupError::Unknown(DbError::Unavailable("down".into())),
+            GroupError::Unknown(DbError::Decode("bad row".into())),
+            GroupError::Unknown(DbError::Contended("raced".into())),
             GroupError::Conflict("kept changing"),
             GroupError::Invalid(Invalid("bad".into())),
         ] {

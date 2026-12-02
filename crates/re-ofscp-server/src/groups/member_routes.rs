@@ -42,7 +42,6 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
 
 use super::joining::Joined;
-use super::member_ops::Updated;
 use super::paging::PageQuery;
 use super::routes::{group_id, local_id};
 use super::validate::Invalid;
@@ -104,16 +103,6 @@ fn body<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Invalid> {
 fn target(state: &AppState, user_ref: &str) -> Result<Actor, Problem> {
     resolve_actor(user_ref, &state.config.domain)
         .ok_or_else(|| Problem::not_found().with_detail("no such member"))
-}
-
-/// Tell live readers about each change that `member.updated` carries.
-async fn announce(state: &AppState, group_id: &str, updated: &[Updated]) {
-    for u in updated.iter().filter(|u| u.changed) {
-        state
-            .ws
-            .member_updated(&state.groups, group_id, &u.member)
-            .await;
-    }
 }
 
 /// `POST /api/groups/{groupId}/join` (§5.7): `201` with the `Member`, `202`
@@ -198,8 +187,8 @@ async fn change_role(
     let req = body::<RoleBody>(&bytes);
     let who = target(&state, &user_ref)?;
     let role = req.as_ref().map(|r| r.role.as_str()).map_err(Clone::clone);
+    // `member.updated` is sent by the change's own task (`groups::detached`).
     let updated = state.groups.change_role(actor, &g, &who, role).await?;
-    announce(&state, &g, &updated).await;
     let first = updated.into_iter().next().ok_or_else(Problem::internal)?;
     Ok(Json(first.member))
 }
@@ -246,8 +235,8 @@ async fn set_display_name(
     });
     let who = target(&state, &user_ref)?;
     let raw = raw.as_ref().map(Option::as_deref).map_err(Clone::clone);
+    // `member.updated` is sent by the change's own task (`groups::detached`).
     let updated = state.groups.set_display_name(actor, &g, &who, raw).await?;
-    announce(&state, &g, std::slice::from_ref(&updated)).await;
     Ok(Json(updated.member))
 }
 

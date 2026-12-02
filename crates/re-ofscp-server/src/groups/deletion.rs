@@ -11,11 +11,12 @@
 
 use re_ofscp_types::Actor;
 
+use super::Groups;
+use super::detached::News;
 use super::model::StoredGroup;
-use super::ops::{GroupError, NO_GROUP, UPDATE_ATTEMPTS, announce_unless, lost_claim};
+use super::ops::{GroupError, NO_GROUP, UPDATE_ATTEMPTS, lost_claim};
 use super::placing::GROUP_KEPT_CHANGING;
 use super::store::{GroupStore, status};
-use super::{AccessChange, Groups};
 use crate::db::{DbError, Ql};
 
 const NOT_OWNER: &str = "only the owner may delete a group";
@@ -66,9 +67,10 @@ impl GroupStore {
 
 impl Groups {
     /// Begin deleting `group` (as read) for `owner`, judging it again
-    /// whenever it changed before the write. On an error nobody knows whether
-    /// the group is being deleted: the readers are told to look, and the
-    /// sweeper finishes the deletion if it is.
+    /// whenever it changed before the write. Once this hid the group, its
+    /// `Group` change and the owner's list change are told. On an error
+    /// nobody knows whether the group is being deleted: they are told all
+    /// the same, and the sweeper finishes the deletion if it is.
     pub(super) async fn begin_deletion(
         &self,
         owner: &Actor,
@@ -78,20 +80,13 @@ impl Groups {
             if group.owner != *owner {
                 return Ok(Begun::NotOwner);
             }
+            // A mark that hid the group, or may have (its outcome unknown),
+            // is told to live readers at once, as every revoking write is,
+            // and takes the group from its owner's group list (§5.7,
+            // decision 0018). One known to have missed is not.
+            let guard = self.guard(&group.id, vec![News::Group, News::Listed(owner.clone())]);
             let marked = self.store.mark_deleting(&group).await;
-            // A failed mark may have hidden the group: tell live readers
-            // now, as every revoking write does. It may also have taken the
-            // group from its owner's group list (§5.7, decision 0018).
-            announce_unless(
-                &marked,
-                |_| true,
-                || {
-                    self.changed(AccessChange::Group {
-                        group_id: group.id.clone(),
-                    });
-                    self.tell_listeners(&group.id, owner);
-                },
-            );
+            guard.settle(&marked, |hid| !hid);
             if marked? {
                 return Ok(Begun::Deleting);
             }
@@ -109,7 +104,11 @@ impl Groups {
     /// `DELETE /api/groups/{groupId}`: owner only. The group disappears
     /// at once; its channels and memberships are purged after, and the
     /// sweeper finishes the purge if this one is interrupted.
-    pub async fn delete_group(&self, actor: &Actor, group_id: &str) -> Result<(), GroupError> {
+    pub(super) async fn delete_group_in_task(
+        &self,
+        actor: &Actor,
+        group_id: &str,
+    ) -> Result<(), GroupError> {
         let group = self
             .store
             .group(group_id)
@@ -121,15 +120,16 @@ impl Groups {
             Begun::Gone => return Err(GroupError::NotFound(NO_GROUP)),
             Begun::KeptChanging => return Err(GroupError::Conflict(GROUP_KEPT_CHANGING)),
         }
-        self.finish_own_deletion(actor, group_id).await;
+        self.finish_own_deletion(group_id).await;
         Ok(())
     }
 
-    /// What follows once this call has hidden group `group_id` of `owner`'s:
-    /// everyone is told, and the rows purged. The group is deleted whatever
-    /// becomes of this, so nothing that fails here is the caller's failure:
+    /// What follows once this call has hidden group `group_id` (and
+    /// [`Self::begin_deletion`] told the group's change and its owner's):
+    /// every channel and member is told, and the rows purged. The group is
+    /// deleted whatever becomes of this, so nothing that fails here is the caller's failure:
     /// it is logged, and the sweeper finishes it.
-    pub(super) async fn finish_own_deletion(&self, owner: &Actor, group_id: &str) {
+    pub(super) async fn finish_own_deletion(&self, group_id: &str) {
         // Live readers (WebSocket subscriptions) find a group's channels
         // through its channel rows, which the purge removes: name every
         // channel now, while the rows are still there. They are read after
@@ -143,12 +143,6 @@ impl Groups {
                 self.channel_changed(group_id, channel_id);
             }
         }
-        self.changed(AccessChange::Group {
-            group_id: group_id.to_owned(),
-        });
-        // The owner still is `owner`: the mark wanted that, and no transfer
-        // commits on a group that is not active.
-        self.tell_listeners(group_id, owner);
         // Group lists (§5.7 *My groups*, decision 0018) find members
         // through the membership rows, which the purge also removes: each
         // is ended, and its member named to the listeners, first
