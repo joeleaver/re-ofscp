@@ -26,6 +26,7 @@ use crate::db::{Db, DbError};
 use crate::groups::Groups;
 use crate::signing::Clock;
 
+mod error;
 pub mod fanout;
 pub(crate) mod locks;
 pub mod log;
@@ -46,10 +47,11 @@ mod typing;
 pub mod uploads;
 pub mod validate;
 
+pub use error::{DbOutcome, MessageError, db_outcome};
 pub use fanout::{Fanout, Live, Origin};
 use locks::ChannelLocks;
 pub use notify::{Notify, NotifyFuture};
-pub use ops::{Created, Deleted, MessageError, channel_message, message_deleted};
+pub use ops::{Created, Deleted, channel_message, message_deleted};
 pub use reactions::Added;
 use store::MessageStore;
 pub use timeline::{MAX_REPLAY, MessageTimeline};

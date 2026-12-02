@@ -47,6 +47,7 @@ use serde_json::Value;
 
 pub use self::channels::GroupTopics;
 pub(crate) use self::channels::follow_groups;
+pub(crate) use self::members::HubMemberEvents;
 use self::protocol::{Close, close};
 pub use self::registry::{AccessChange, Admitted, ConnId, Limits, Refused, Registry};
 pub use self::seams::{

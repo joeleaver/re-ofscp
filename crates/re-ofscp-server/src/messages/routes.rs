@@ -32,11 +32,10 @@ use serde_json::Value;
 use serde_json::value::RawValue;
 
 use super::Created;
-use super::ops::MessageError;
+use super::error::{DbOutcome, MessageError, db_outcome};
 use super::reactions::Added;
 use super::validate::Invalid;
 use crate::AppState;
-use crate::db::DbError;
 use crate::groups::Caller;
 use crate::json_text::Bounded;
 use crate::object_body::Object;
@@ -62,24 +61,30 @@ impl From<MessageError> for Problem {
                 tracing::info!(channel = %c, "message operation: channel being numbered");
                 Problem::service_unavailable(super::numbering::RETRY_AFTER_SECS)
             }
-            MessageError::Db(DbError::Unavailable(e)) => {
-                tracing::error!(error = %e, "message operation: database unavailable");
+            MessageError::Unknown(e) => {
+                tracing::error!(error = %e, "message operation: a group read's outcome is unknown");
                 Problem::service_unavailable(1)
             }
-            // Other writers kept winning a compare-and-set, or another
-            // process's create is pending on the log (`ops::foreign_pending`).
-            // Usually nothing was written; if an edit or delete had applied
-            // before its event could be recorded, a retry is still safe (a
-            // repeated edit changes nothing, a repeated delete is already
-            // done).
-            MessageError::Db(DbError::Contended(e)) => {
-                tracing::warn!(error = %e, "message operation: contended");
-                Problem::service_unavailable(1)
-            }
-            MessageError::Db(e) => {
-                tracing::error!(error = %e, "message operation failed");
-                Problem::internal()
-            }
+            MessageError::Db(e) => match db_outcome(&e) {
+                DbOutcome::Unknown => {
+                    tracing::error!(error = %e, "message operation: outcome unknown");
+                    Problem::service_unavailable(1)
+                }
+                // Other writers kept winning a compare-and-set, or another
+                // process's create is pending on the log
+                // (`ops::foreign_pending`). Usually nothing was written; if
+                // an edit or delete had applied before its event could be
+                // recorded, a retry is still safe (a repeated edit changes
+                // nothing, a repeated delete is already done).
+                DbOutcome::Busy => {
+                    tracing::warn!(error = %e, "message operation: contended");
+                    Problem::service_unavailable(1)
+                }
+                DbOutcome::Failed => {
+                    tracing::error!(error = %e, "message operation failed");
+                    Problem::internal()
+                }
+            },
         }
     }
 }
@@ -291,6 +296,8 @@ async fn remove_reaction(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::DbError;
+    use crate::groups::ops::GroupError;
 
     fn retry_after(p: Problem) -> Option<String> {
         let r = p.into_response();
@@ -302,14 +309,46 @@ mod tests {
     }
 
     #[test]
-    fn retryable_database_errors_are_503_and_others_500() {
+    fn only_an_error_known_to_have_had_no_effect_is_answered_500() {
         for e in [
             DbError::Unavailable("down".into()),
+            DbError::Query("rejected".into()),
+            DbError::Decode("garbled".into()),
+            DbError::Contended("busy".into()),
+            DbError::Conflict("unique".into()),
+            DbError::Vanished("gone".into()),
+        ] {
+            let failed = db_outcome(&e) == DbOutcome::Failed;
+            let no_effect = crate::db::had_no_effect(&e);
+            assert_eq!(
+                failed,
+                no_effect && !matches!(e, DbError::Contended(_)),
+                "{e:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn database_errors_that_may_have_had_effect_or_are_busy_are_503() {
+        for e in [
+            DbError::Unavailable("down".into()),
+            DbError::Query("rejected".into()),
+            DbError::Decode("garbled".into()),
             DbError::Contended("busy".into()),
         ] {
             let p = Problem::from(MessageError::Db(e));
             assert_eq!(retry_after(p).as_deref(), Some("1"));
         }
+        // A group operation's unknown outcome, whatever its error.
+        for e in [
+            DbError::Conflict("unique".into()),
+            DbError::Vanished("gone".into()),
+        ] {
+            let p = Problem::from(MessageError::from(GroupError::Unknown(e)));
+            assert_eq!(retry_after(p).as_deref(), Some("1"));
+        }
+        let p = Problem::from(MessageError::from(GroupError::Busy));
+        assert_eq!(retry_after(p).as_deref(), Some("1"));
         // Another process's pending create (decision 0022): transient.
         let p = Problem::from(super::super::ops::foreign_pending("chn_1"));
         assert_eq!(retry_after(p).as_deref(), Some("1"));
@@ -319,8 +358,14 @@ mod tests {
             retry_after(p),
             Some(super::super::numbering::RETRY_AFTER_SECS.to_string())
         );
-        let p = Problem::from(MessageError::Db(DbError::Decode("bad".into())));
-        assert_eq!(p.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        // Known to have had no effect, and no retry would cure it.
+        for e in [
+            DbError::Conflict("unique".into()),
+            DbError::Vanished("gone".into()),
+        ] {
+            let p = Problem::from(MessageError::Db(e));
+            assert_eq!(p.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        }
         let p = Problem::from(MessageError::Conflict("edited"));
         assert_eq!(p.status(), StatusCode::CONFLICT);
     }

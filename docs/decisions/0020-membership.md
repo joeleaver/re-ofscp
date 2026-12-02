@@ -253,7 +253,8 @@ transfer id (`xfr_…`; `groups/transfer.rs`):
    claim, guarded on the revision and the owner as read in step 2. It sets
    `owner = B`, B's nickname and `joinedAt` as the
    owner's, and `transfer_from = A`, `transfer_id`. Both A and B are
-   announced (`AccessChange::Member`) even if the write errored.
+   announced (`AccessChange::Member`) unless the write is known to have
+   missed (decision 0014, "Outcomes"); an unknown outcome is `503`.
 6. **Finish**: if B's row (found by key *and* transfer id) holds a
    nickname other than the group's, carry it to the group, guarded on the
    group still carrying the transfer id; delete the row carrying the id;
@@ -361,7 +362,10 @@ the revoked subscriber, whether or not the group follower has applied the
 change yet. It publishes `{groupId, member}` this way and also sends it
 to the member's own connections. Every membership
 change still announces `AccessChange::Member`, so leaving, kicks and
-demotions end subscriptions with `access_revoked`.
+demotions end subscriptions with `access_revoked`. Nickname changes
+announce it too (they used not to). The
+event is sent from the change's own task, and after an unknown outcome
+carries the member as read afterwards (decision 0014, "Outcomes").
 
 **The group is read before the roles, for both kinds of event.** A kick,
 leave or demotion committed before the roles are read is then always seen.
@@ -389,6 +393,22 @@ A join's activation and settling, and all of a redemption from taking its
 slot on, run in tasks that outlive a dropped request. Graceful shutdown
 waits for them (`Groups::flush`), after the HTTP server has drained and
 before the notification queue, so each is announced or taken back.
+
+The activation is guarded as every visible write is (decision 0014,
+"Outcomes"): announced unless known to have missed. One that failed with
+an error that had no effect (`Contended` after its retries) is such a
+miss, answered as an activation that found nothing (`409`, retry), not
+settled as if it might have landed. What the joiner sees: that join
+answers `409`, and its pending row stays, since nothing on that path
+deletes it (`member_ops.rs`, `finish_join`). Until the sweeper removes it,
+a retried join finds that row (`write_pending` refuses a second row for
+the key, and the actor has no active one) and also answers `409` ("the
+membership is being recorded; retry"). The sweeper deletes pending rows
+older than `PENDING_TTL` (600 s) on its pass every `SWEEP_INTERVAL`
+(300 s), so retries may keep getting `409` for up to about 15 minutes
+after the first attempt, and the row counts toward the group's member
+limit meanwhile. Other group changes run in tasks of
+their own too, under a separate permit pool (decision 0014).
 
 Nothing else bounds these tasks: a client that sends a join and drops the
 connection frees every slot its connection held, and could pile them up as

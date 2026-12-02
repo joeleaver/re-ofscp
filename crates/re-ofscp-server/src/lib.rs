@@ -398,6 +398,9 @@ impl AppStateBuilder {
         accounts.on_revocation(ws.clone());
         // Subscriptions whose access a group change revokes end at once.
         ws::follow_groups(&runtime, &ws, &groups);
+        // Role and nickname changes send `member.updated` from their own
+        // tasks, so a client that goes away cannot stop it.
+        groups.on_member_events(Arc::new(ws::HubMemberEvents(Arc::downgrade(&ws))));
         // Hosted membership changes reach the member's group list (§5.7).
         my_groups::events::follow(&runtime, &ws, &groups, self.group_list_backlog);
         let my_groups = Arc::new(my_groups::MyGroups::new(

@@ -19,6 +19,8 @@
 //! - `belonging.rs`: every group a user belongs to, read so that none is
 //!   missing while it changes hands.
 //! - `deletion.rs`: deleting a group.
+//! - `detached.rs`: the task, permit and announcing guard every group
+//!   change runs under; `entries.rs`: the public operations, each run so.
 //! - `ending.rs`: ending a deleted group's memberships, announcing each to
 //!   the [`MembershipListener`]s, before the purge.
 //!
@@ -32,7 +34,9 @@ mod admission;
 mod belonging;
 mod claims;
 mod deletion;
+mod detached;
 mod ending;
+mod entries;
 pub mod invite_model;
 pub mod invite_routes;
 mod invite_store;
@@ -60,6 +64,7 @@ pub mod store;
 mod transfer;
 pub mod validate;
 
+pub use detached::MemberEvents;
 pub use member_ops::Updated;
 
 use std::sync::{Arc, PoisonError, RwLock};
@@ -80,6 +85,11 @@ pub const MAX_CHANNELS_PER_GROUP: usize = 200;
 /// Most joins and redemptions run at a time, over all callers; one more is
 /// answered `503` with `Retry-After` (docs/decisions/0020).
 pub const MAX_JOINS_AT_ONCE: usize = 256;
+/// Most other group changes (edits, role and nickname changes, removals,
+/// transfers, deletions, channel changes) run at a time, over all callers,
+/// apart from the joins so that a flood of joins cannot stop moderation;
+/// one more is answered `503` with `Retry-After` (`detached.rs`).
+pub const MAX_EDITS_AT_ONCE: usize = 256;
 /// Most members of one group, the owner aside (provider policy). Bounds
 /// the member list, which is read whole to be ordered (docs/decisions/0020).
 pub const MAX_MEMBERS_PER_GROUP: usize = 10_000;
@@ -156,9 +166,9 @@ pub enum Caller {
 /// Groups, channels and minimal membership.
 ///
 /// A clone is the same service, not a copy: it shares the store, the
-/// [`AccessChange`] broadcast and the [`MembershipListener`]s. It lets a
-/// write finish in a task of its own, which outlives a dropped request
-/// (`member_ops.rs`).
+/// [`AccessChange`] broadcast, the [`MembershipListener`]s and the
+/// [`MemberEvents`]. It lets a change finish in a task of its own, which
+/// outlives a dropped request (`detached.rs`).
 #[derive(Clone)]
 pub struct Groups {
     /// Storage.
@@ -167,11 +177,17 @@ pub struct Groups {
     clock: Arc<dyn Clock>,
     changes: broadcast::Sender<AccessChange>,
     listeners: Arc<RwLock<Vec<Arc<dyn MembershipListener>>>>,
-    /// Joins and redemptions being finished, which a shutdown waits for.
+    /// Told of role and nickname changes, to send `member.updated`.
+    member_events: Arc<RwLock<Vec<Arc<dyn MemberEvents>>>>,
+    /// Joins, redemptions and other group changes being finished, which a
+    /// shutdown waits for.
     tasks: TaskTracker,
     /// One permit for each join or redemption that may run at a time
     /// ([`MAX_JOINS_AT_ONCE`]).
     joins: Arc<Semaphore>,
+    /// One permit for each other group change that may run at a time
+    /// ([`MAX_EDITS_AT_ONCE`]).
+    edits: Arc<Semaphore>,
 }
 
 impl std::fmt::Debug for Groups {
@@ -190,8 +206,10 @@ impl Groups {
             clock,
             changes: broadcast::channel(CHANGE_BUFFER).0,
             listeners: Arc::new(RwLock::new(Vec::new())),
+            member_events: Arc::new(RwLock::new(Vec::new())),
             tasks: TaskTracker::new(),
             joins: Arc::new(Semaphore::new(MAX_JOINS_AT_ONCE)),
+            edits: Arc::new(Semaphore::new(MAX_EDITS_AT_ONCE)),
         }
     }
 
@@ -235,8 +253,9 @@ impl Groups {
         let _ = self.changes.send(change);
     }
 
-    /// Wait until no join or redemption is still being finished in a task of
-    /// its own. For shutdown, once no request can start another.
+    /// Wait until no join, redemption or other group change is still being
+    /// finished in a task of its own. For shutdown, once no request can
+    /// start another.
     pub async fn flush(&self) {
         self.tasks.close();
         self.tasks.wait().await;
@@ -259,7 +278,8 @@ impl Groups {
         self.joins.available_permits()
     }
 
-    /// How many joins and redemptions are still being finished.
+    /// How many joins, redemptions and other group changes are still being
+    /// finished.
     pub fn unfinished(&self) -> usize {
         self.tasks.len()
     }

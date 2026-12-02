@@ -15,6 +15,7 @@ use re_ofscp_types::wire::Membership;
 use super::access::{self, Standing, actions, roles};
 use super::claims;
 use super::deletion::Begun;
+use super::detached::News;
 use super::model::{self, StoredChannel, StoredGroup};
 use super::placing::{GROUP_KEPT_CHANGING, Placed};
 use super::validate::Invalid;
@@ -68,12 +69,18 @@ pub enum GroupError {
     /// `409`: the object kept changing underneath the update.
     #[error("{0}")]
     Conflict(&'static str),
-    /// `503`: as many joins as this provider runs at once are running.
-    #[error("too many joins are in progress; retry shortly")]
+    /// `503` with `Retry-After`: as many changes of its kind (joins, or
+    /// other group changes, `detached.rs`) as this provider runs at once are
+    /// running. Nothing was read or written.
+    #[error("too many group changes are in progress; retry shortly")]
     Busy,
-    /// The database failed.
+    /// `503` with `Retry-After`: the database failed, or the task running
+    /// the operation did, so what the operation did is unknown. It may have
+    /// had its whole effect, may have it later, or none; never half of it
+    /// (docs/decisions/0014, "Outcomes"). A read that fails is answered so
+    /// too: it cannot vouch for anything either way.
     #[error(transparent)]
-    Db(#[from] DbError),
+    Unknown(#[from] DbError),
 }
 
 /// A group the caller may read, with their standing.
@@ -215,7 +222,7 @@ impl Groups {
 
     /// `POST /api/groups`: `owner` (a local actor; the route checks) creates
     /// a group and becomes its owner.
-    pub async fn create_group(
+    pub(super) async fn create_group_in_task(
         &self,
         owner: &Actor,
         req: GroupCreateRequest,
@@ -231,7 +238,7 @@ impl Groups {
         // finds its owner over the limit takes its group back.
         if self.store.owned_count(owner, cap + 1).await? > cap {
             match self.begin_deletion(owner, group.clone()).await? {
-                Begun::Deleting => self.finish_own_deletion(owner, &group.id).await,
+                Begun::Deleting => self.finish_own_deletion(&group.id).await,
                 // Gone by another's hand, so taken back all the same.
                 Begun::Gone => {}
                 // Handed on meanwhile: it stands, as another's, and no
@@ -240,7 +247,7 @@ impl Groups {
                 // It stands, and is theirs. Neither a refusal nor a success
                 // would be true.
                 Begun::KeptChanging => {
-                    return Err(GroupError::Db(DbError::Contended(format!(
+                    return Err(GroupError::Unknown(DbError::Contended(format!(
                         "group {}: it kept changing while it was being taken back",
                         group.id
                     ))));
@@ -270,7 +277,7 @@ impl Groups {
     }
 
     /// `PATCH /api/groups/{groupId}`: needs `manage`.
-    pub async fn update_group(
+    pub(super) async fn update_group_in_task(
         &self,
         actor: &Actor,
         group_id: &str,
@@ -301,17 +308,9 @@ impl Groups {
                 lost_claim(attempt).await;
                 continue;
             }
+            let guard = self.guard(group_id, vec![News::Group]);
             let written = self.store.update_group(&group, &fields, now).await;
-            // A failed write may have committed (see `announce_unless`).
-            announce_unless(
-                &written,
-                |w| w.is_none(),
-                || {
-                    self.changed(AccessChange::Group {
-                        group_id: group_id.to_owned(),
-                    });
-                },
-            );
+            guard.settle(&written, Option::is_none);
             if let Some(updated) = written? {
                 return Ok(updated.to_wire());
             }
@@ -341,7 +340,7 @@ impl Groups {
     }
 
     /// `POST /api/groups/{groupId}/channels`: needs `manage`.
-    pub async fn create_channel(
+    pub(super) async fn create_channel_in_task(
         &self,
         actor: &Actor,
         group_id: &str,
@@ -420,7 +419,7 @@ impl Groups {
     }
 
     /// `PATCH /api/groups/{groupId}/channels/{channelId}`: needs `manage`.
-    pub async fn update_channel(
+    pub(super) async fn update_channel_in_task(
         &self,
         actor: &Actor,
         group_id: &str,
@@ -446,14 +445,9 @@ impl Groups {
                 lost_claim(attempt).await;
                 continue;
             }
+            let guard = self.guard(group_id, vec![News::Channel(channel_id.to_owned())]);
             let written = self.store.update_channel(&channel, &fields, now).await;
-            announce_unless(
-                &written,
-                |w| w.is_none(),
-                || {
-                    self.channel_changed(group_id, channel_id);
-                },
-            );
+            guard.settle(&written, Option::is_none);
             if let Some(updated) = written? {
                 return Ok(updated.to_wire());
             }
@@ -463,21 +457,18 @@ impl Groups {
     }
 
     /// `DELETE /api/groups/{groupId}/channels/{channelId}`: needs `manage`.
-    pub async fn delete_channel(
+    pub(super) async fn delete_channel_in_task(
         &self,
         actor: &Actor,
         group_id: &str,
         channel_id: &str,
     ) -> Result<(), GroupError> {
         self.managed_channel(actor, group_id, channel_id).await?;
+        let guard = self.guard(group_id, vec![News::Channel(channel_id.to_owned())]);
+        // Two statements (the log's close, then the row): no error of theirs
+        // proves both missed, so the change is announced whatever happened.
         let deleted = self.store.delete_channel(group_id, channel_id).await;
-        announce_unless(
-            &deleted,
-            |_| false,
-            || {
-                self.channel_changed(group_id, channel_id);
-            },
-        );
+        drop(guard);
         Ok(deleted?)
     }
 
@@ -496,22 +487,6 @@ impl Groups {
             group_id: group_id.to_owned(),
             channel_id: channel_id.to_owned(),
         });
-    }
-}
-
-/// Run `announce` after a write that may have changed access: always, unless
-/// it succeeded and `unchanged` says it wrote nothing. A write that failed
-/// is announced too: it may have committed before the failure reached us
-/// (the connection dropped after the commit), and live readers must not
-/// keep access it revoked until the next periodic re-check. A spurious
-/// announcement costs only a re-check.
-pub(super) fn announce_unless<T, E>(
-    written: &Result<T, E>,
-    unchanged: impl FnOnce(&T) -> bool,
-    announce: impl FnOnce(),
-) {
-    if !matches!(written, Ok(w) if unchanged(w)) {
-        announce();
     }
 }
 

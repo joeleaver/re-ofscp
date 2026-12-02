@@ -162,6 +162,9 @@ const EVENTS: &[&str] = &[
 /// The frames the spec's schemas refuse.
 const INVALID: &[&str] = &[
     "ws-ping.data-not-object.invalid.json",
+    // §7.1: a reaction key may not be `.` or `..` (lost-conn/ofscp#59).
+    "ws-reaction-add.dot-dot-key.invalid.json",
+    "ws-reaction-add.dot-key.invalid.json",
     "ws-subscribe.no-id.invalid.json",
     "ws-subscribed.no-ts.invalid.json",
 ];

@@ -29,25 +29,13 @@ fn unreachable() -> Groups {
     )
 }
 
-#[test]
-fn only_a_write_known_to_change_nothing_goes_unannounced() {
-    let announced = |written: Result<bool, ()>| {
-        let mut announced = false;
-        announce_unless(&written, |set| !set, || announced = true);
-        announced
-    };
-    assert!(announced(Ok(true)));
-    assert!(!announced(Ok(false)));
-    assert!(announced(Err(())));
-}
-
 #[tokio::test]
 async fn a_failed_membership_removal_is_announced() {
     let groups = unreachable();
     let mut changes = groups.subscribe_changes();
     let bob = actor("bob@remote.example");
     let err = groups.remove_member("grp_1", &bob).await.unwrap_err();
-    assert!(matches!(err, GroupError::Db(_)), "{err:?}");
+    assert!(matches!(err, GroupError::Unknown(_)), "{err:?}");
     assert_eq!(
         changes.try_recv(),
         Ok(AccessChange::Member {
@@ -64,7 +52,7 @@ async fn a_failed_role_change_is_announced() {
     let mut changes = groups.subscribe_changes();
     let bob = actor("bob@providera.com");
     let err = groups.set_role("grp_1", &bob, "member").await.unwrap_err();
-    assert!(matches!(err, GroupError::Db(_)), "{err:?}");
+    assert!(matches!(err, GroupError::Unknown(_)), "{err:?}");
     assert_eq!(
         changes.try_recv(),
         Ok(AccessChange::Member {
@@ -130,15 +118,16 @@ async fn settle(activated: Result<(), GroupError>) -> (Unjoined, usize, usize) {
 
 #[tokio::test]
 async fn a_failed_activation_is_announced_and_taken_back() {
-    // The activation's write may have committed although it failed.
-    let lost = GroupError::Db(DbError::Contended("reply lost".into()));
+    // The activation's answer was lost: it may have committed. Its own
+    // guard announced it (`finish_join`); settling it takes it back, whose
+    // write failed too and is announced once more.
+    let lost = GroupError::Unknown(DbError::Unavailable("reply lost".into()));
     let (err, broadcast, told) = settle(Err(lost)).await;
     assert!(
-        matches!(err, Unjoined::Unknown(GroupError::Db(_))),
+        matches!(err, Unjoined::Unknown(GroupError::Unknown(_))),
         "{err:?}"
     );
-    // Once for the join, once for the take-back (whose write failed too).
-    assert_eq!((broadcast, told), (2, 2));
+    assert_eq!((broadcast, told), (1, 1));
 }
 
 #[tokio::test]
@@ -180,19 +169,21 @@ async fn an_awaited_join_answers_its_settled_result() {
         .await
         .unwrap_err();
     assert!(
-        matches!(err, Unjoined::Unknown(GroupError::Db(_))),
+        matches!(err, Unjoined::Unknown(GroupError::Unknown(_))),
         "{err:?}"
     );
 }
 
 #[tokio::test]
-async fn a_failed_recount_after_activation_is_announced_and_taken_back() {
+async fn a_failed_recount_after_activation_is_taken_back_and_announced() {
+    // The activation was announced by its guard (`finish_join`); the
+    // take-back, whose write failed, is announced once.
     let (err, broadcast, told) = settle(Ok(())).await;
     assert!(
-        matches!(err, Unjoined::Unknown(GroupError::Db(_))),
+        matches!(err, Unjoined::Unknown(GroupError::Unknown(_))),
         "{err:?}"
     );
-    assert_eq!((broadcast, told), (2, 2));
+    assert_eq!((broadcast, told), (1, 1));
 }
 
 #[tokio::test]
@@ -211,7 +202,10 @@ async fn a_join_too_slow_to_activate_is_never_activated() {
         .unwrap_err();
     // Its take-back failed here, but an activation that was never tried
     // admitted no one and has nothing to announce.
-    assert!(matches!(err, Unjoined::Out(GroupError::Db(_))), "{err:?}");
+    assert!(
+        matches!(err, Unjoined::Out(GroupError::Unknown(_))),
+        "{err:?}"
+    );
     assert_eq!(changes.try_recv(), Err(TryRecvError::Empty));
 }
 
@@ -245,9 +239,12 @@ async fn only_so_many_joins_run_at_once() {
     held.pop();
     for _ in 0..2 {
         let joined = groups.add_member("grp_1", &bob, "member", 0).await;
-        assert!(matches!(joined, Err(GroupError::Db(_))), "{joined:?}");
+        assert!(matches!(joined, Err(GroupError::Unknown(_))), "{joined:?}");
         let redeemed = groups.use_invite(&invite, &bob).await;
-        assert!(matches!(redeemed, Err(GroupError::Db(_))), "{redeemed:?}");
+        assert!(
+            matches!(redeemed, Err(GroupError::Unknown(_))),
+            "{redeemed:?}"
+        );
     }
     let refusal = axum::response::IntoResponse::into_response(crate::problem::Problem::from(
         GroupError::Busy,

@@ -88,6 +88,11 @@ pub struct Client {
 /// How long a test waits for the next frame.
 pub const WAIT: Duration = Duration::from_secs(5);
 
+/// How long a test waits for an event it expects, whatever comes first
+/// (answered pings, events it skips): a missing announcement fails the
+/// test rather than hanging it.
+pub const EVENT_WAIT: Duration = Duration::from_secs(10);
+
 impl Client {
     /// Connect to `/api/ws` at `addr`, as client address `ip`.
     pub async fn connect(addr: SocketAddr, ip: &str) -> Self {
@@ -119,14 +124,20 @@ impl Client {
         }
     }
 
-    /// The next frame, skipping server `ping` events (answered).
+    /// The next frame, skipping server `ping` events (answered). Panics
+    /// after [`EVENT_WAIT`].
     pub async fn next(&mut self) -> Got {
-        loop {
-            match self.next_raw().await {
-                Got::Event(e) if e["type"] == "ping" => self.pong(&e).await,
-                got => return got,
+        let next = async {
+            loop {
+                match self.next_raw().await {
+                    Got::Event(e) if e["type"] == "ping" => self.pong(&e).await,
+                    got => return got,
+                }
             }
-        }
+        };
+        tokio::time::timeout(EVENT_WAIT, next)
+            .await
+            .expect("timed out waiting for an event")
     }
 
     /// Answer the server's `ping` event.
@@ -165,6 +176,23 @@ impl Client {
             Got::Event(e) => e,
             Got::Closed(code, reason) => panic!("closed {code} {reason}"),
         }
+    }
+
+    /// The next event of type `kind`, skipping others (such as
+    /// `groups.updated`, which a member's own connections also receive).
+    /// Panics if none arrives within [`EVENT_WAIT`].
+    pub async fn next_of(&mut self, kind: &str) -> Value {
+        let found = async {
+            loop {
+                let e = self.event().await;
+                if e["type"] == kind {
+                    return e;
+                }
+            }
+        };
+        tokio::time::timeout(EVENT_WAIT, found)
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for a `{kind}` event"))
     }
 
     /// The close code, after any events (returned with it).

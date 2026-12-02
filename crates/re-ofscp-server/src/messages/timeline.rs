@@ -22,9 +22,10 @@ use std::sync::Arc;
 
 use ofscp_core::Actor;
 
+use super::error::MessageError;
 use super::fanout::Live;
 use super::model::StoredMessage;
-use super::ops::{MessageError, channel_message, message_deleted};
+use super::ops::{channel_message, message_deleted};
 use super::pager::{self, CursorKind};
 use super::store::{StoredEvent, event_kind};
 use super::{Messages, log};

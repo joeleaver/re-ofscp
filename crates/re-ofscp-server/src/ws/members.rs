@@ -2,14 +2,16 @@
 //! ([`Hub::publish_to_group_readers`], closing decision 0010's commit→hold
 //! window).
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
+
+use futures_util::future::BoxFuture;
 
 use ofscp_core::LocalId;
 use ofscp_core::ws::MemberUpdated;
 use re_ofscp_types::wire::Member;
 
 use super::Hub;
-use crate::groups::Groups;
+use crate::groups::{Groups, MemberEvents};
 
 /// The event type (§5.7).
 pub const MEMBER_UPDATED: &str = "member.updated";
@@ -44,5 +46,25 @@ impl Hub {
         self.publish_to_group_readers(groups, group_id, MEMBER_UPDATED, &data)
             .await;
         self.send_to_actor(&member.user, MEMBER_UPDATED, data);
+    }
+}
+
+/// Sends the groups module's `member.updated` events through the hub,
+/// from the changes' own tasks ([`Groups::on_member_events`]), for as long
+/// as the hub lives.
+pub(crate) struct HubMemberEvents(pub(crate) Weak<Hub>);
+
+impl MemberEvents for HubMemberEvents {
+    fn member_updated<'a>(
+        &'a self,
+        groups: &'a Groups,
+        group_id: &'a str,
+        member: &'a Member,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            if let Some(hub) = self.0.upgrade() {
+                hub.member_updated(groups, group_id, member).await;
+            }
+        })
     }
 }

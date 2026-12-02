@@ -42,8 +42,12 @@ use crate::signing::{Authenticated, Verified};
 /// Longest local id (§2.2); longer path segments cannot name anything.
 const MAX_LOCAL_ID: usize = 128;
 
-/// `Retry-After` while as many joins as may run at once are running.
+/// `Retry-After` while as many changes as may run at once are running.
 const BUSY_RETRY_SECS: u64 = 1;
+
+/// `Retry-After` when what an operation did is unknown: by then the
+/// database is usually back, and a retry meets the ordinary rules.
+const UNKNOWN_RETRY_SECS: u64 = 1;
 
 impl From<GroupError> for Problem {
     fn from(e: GroupError) -> Self {
@@ -54,9 +58,11 @@ impl From<GroupError> for Problem {
             GroupError::Conflict(d) => Problem::conflict().with_detail(d),
             GroupError::Busy => Problem::service_unavailable(BUSY_RETRY_SECS)
                 .with_detail(GroupError::Busy.to_string()),
-            GroupError::Db(e) => {
-                tracing::error!(error = %e, "group operation failed");
-                Problem::internal()
+            // Never `500`: the operation may have had its whole effect, may
+            // have it later, or none (decision 0014, "Outcomes").
+            GroupError::Unknown(e) => {
+                tracing::error!(error = %e, "group operation's outcome is unknown");
+                Problem::service_unavailable(UNKNOWN_RETRY_SECS)
             }
         }
     }

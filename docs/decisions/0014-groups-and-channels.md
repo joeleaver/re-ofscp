@@ -196,9 +196,10 @@ guard:
 ### Deletion without transactions
 
 - Deleting a group is two steps. First its `status` becomes `deleting`,
-  which hides it from every read at once. Then an `AccessChange::Channel`
-  is announced for each of its channel rows, and an `AccessChange::Group`
-  for the group, before its channels, memberships and row are purged:
+  which hides it from every read at once, and an `AccessChange::Group` is
+  announced at once (that write's guard, see "Outcomes"). Then an
+  `AccessChange::Channel` is announced for each of its channel rows,
+  before its channels, memberships and row are purged:
   once purged, a receiver could no longer find which channels the group
   had (decision 0010). If the channel rows cannot be read, the purge is
   left to the sweeper.
@@ -218,9 +219,10 @@ guard:
   success it was. If it kept changing, it stands and is still the creator's:
   an error, since a refusal would not be true.
 - **A first step whose outcome is unknown** (its answer was lost) is an
-  error, is not sent again and is followed by nothing: the purge needs to
-  know that the group is being deleted. The `Group` change and the owner's
-  list change are announced in case. If it was applied, the sweeper does the
+  error (`503`, see "Outcomes"), is not sent again and is followed by
+  nothing: the purge needs to know that the group is being deleted. The
+  `Group` change and the owner's list change are announced in case, by the
+  first step's guard. If it was applied, the sweeper does the
   rest. Until then nobody can tell; if it is applied late, it is under the
   same guard, so only to a group nothing has changed in since.
 - A sweeper task (`Groups::sweep_forever`, every 300 s, stopped at
@@ -242,6 +244,92 @@ guard:
 - `add_member` answers a pending membership (another add in flight, or a
   dead writer's row awaiting expiry) with `409` (retry), never with
   "already a member".
+
+### Outcomes
+
+A write whose answer never came (the connection broke, the database
+restarted) may have taken effect, may take effect later, or never will.
+What follows is how the groups module answers and announces it
+(`groups/detached.rs`, `db::had_no_effect`).
+
+- **Which errors leave the outcome unknown.** `DbError::Unavailable`,
+  `Query` and `Decode` do: the statement may have been applied before the
+  failure, or its answer was not understood. `Conflict` (a `@unique` key),
+  `Contended` (a lost write-write conflict, after `write_one_object`'s
+  retries) and `Vanished` (the object went) prove that **a statement that
+  writes one object** had no effect (`db::had_no_effect`). It is never
+  asked of a statement that may write several (a purge, a sweep), since one
+  object's conflict says nothing of the others.
+- **An unknown outcome is `503` with `Retry-After: 1`**, never `500`
+  (`GroupError::Unknown`). A failed read is answered the same way. The
+  answer promises nothing: the change may have had its whole effect, may
+  have it later or never. A retry meets the ordinary rules (a repeated kick
+  is `404`, a repeated edit changes nothing). The message module answers
+  every database error that may have had an effect the same way
+  (`messages::db_outcome`): `Unavailable`, `Query`, `Decode` and
+  `Contended` are `503`; only `Conflict` and `Vanished`, known to have had
+  no effect and not cured by a retry, are `500`. A group operation it ran
+  on that failed with an unknown outcome is `503` whatever the error.
+- **A write with an unknown outcome is never sent again**, and the change
+  does not start over: it answers `503`. `write_one_object` repeats a
+  statement only after the server said `Contended` or `Vanished` of the
+  last copy, which had no effect.
+- **Every change runs in a task of its own, under a permit.** Creating,
+  editing and deleting groups and channels, role changes (ownership
+  transfers included), kicks, leaving, nicknames and the §5.7 seams
+  (`set_role`, `remove_member`) take a permit before their first read
+  (`MAX_EDITS_AT_ONCE`, 256, apart from the joins' own 256, so a flood of
+  joins cannot stop moderation), then run from that read to their last
+  event in a task (`Groups::edit`). A request dropped meanwhile (its client
+  hung up) does not stop the task, and shutdown waits for it
+  (`Groups::flush`). No permit left: `503` with `Retry-After`, nothing read
+  or written. A task that panics is `GroupError::Unknown`: `503`. Joins and
+  redemptions keep their own permit and task (decision 0020).
+- **Each write that can change what a reader sees is guarded.** Just
+  before it is sent, a guard is made naming what to announce: the member
+  (`AccessChange::Member` and the membership listeners), the group
+  (`AccessChange::Group`), the owner's group list, or a channel. The guard
+  announces when it is dropped (on success, on an unknown outcome, on an
+  early return and on a panic alike) unless it is disarmed, which happens
+  only when the write is known to have missed: it answered that it matched
+  nothing, or failed with an error that `had_no_effect`. Nothing is awaited
+  between the write's answer and the guard's end.
+- **`member.updated` is sent from the change's task** (through
+  `Groups::on_member_events`, which the WebSocket hub registers), so a
+  client that hangs up cannot stop it either. On success it carries what
+  the change answered. On an unknown outcome each member concerned (the
+  target, and for a transfer also the owner) is read once afterwards and,
+  if they are a member, sent **as read**, never as the change meant; a
+  failed read sends nothing.
+- Not covered: a write that lands after its announcement. Subscriptions are
+  re-checked every 300 s, and a group list catches up at its next
+  connection.
+
+**Where this differs from the design note it came from.** The note has
+each handler call `Groups::detached` itself. Here the public `Groups`
+methods (`groups/entries.rs`) take the permit and detach themselves, over
+`*_in_task` methods that only they call: so every caller, the §5.7 seams
+and tests included, runs detached, and no change of theirs is written
+before the permit. One path writes outside any permit and task: finishing
+a committed ownership transfer (`Groups::settled_group`, which calls
+`finish_transfer`). Membership reads and invite and join handling call it
+in the request itself, before any permit is taken (`roster.rs`,
+`invites.rs`, `joining.rs` both on entry and after a join's activation),
+as does the sweeper. This is safe because the transfer's commit, the write
+that changes who owns the group and who may read, already landed and was
+announced from its own task; finishing only carries the new owner's
+nickname over to the group (a guarded write, announced like any other)
+and then deletes the row and the marker, which no reader sees. Any later
+caller finishes the same transfer again, so a request dropped part way
+leaves nothing undone for long. The one gap: the carry-over's guard lives
+in the request's future, so a request dropped while that write is in
+flight announces at once, and the nickname may land just after that
+announcement (the case *Not covered* above). Writes that only an invite or a join request's own rows see
+(creating, revoking or answering them) are not detached: no reader's
+access depends on them. A channel's deletion is two statements (its log is
+closed, then its row deleted), so its guard always announces. Retiring a
+row that was only pending is announced too, since an activation's outcome
+may have been unknown.
 
 ### Limits
 

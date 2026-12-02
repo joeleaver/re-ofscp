@@ -29,9 +29,9 @@ use serde_json::Value;
 use super::commands::Session;
 use super::protocol::{self, Command, WsError};
 use super::typing::Typing;
-use crate::db::DbError;
 use crate::messages::{
-    Added, Created, Deleted, Live, MessageError, Messages, Origin, channel_message, message_deleted,
+    Added, Created, DbOutcome, Deleted, Live, MessageError, Messages, Origin, channel_message,
+    db_outcome, message_deleted,
 };
 
 /// The commands this module runs.
@@ -72,22 +72,29 @@ fn ws_error(e: MessageError) -> WsError {
                 crate::messages::numbering::RETRY_AFTER_SECS,
             )
         }
-        MessageError::Db(DbError::Unavailable(e)) => {
-            tracing::error!(error = %e, "message command: database unavailable");
+        MessageError::Unknown(e) => {
+            tracing::error!(error = %e, "message command: a group read's outcome is unknown");
             WsError::service_unavailable("the provider is unavailable; retry", 1)
         }
-        // Other writers kept winning a compare-and-set, or another
-        // process's create is pending on the log. A retry is safe
-        // even if an edit or delete applied before its event was recorded
-        // (a repeated edit changes nothing, a repeated delete is done).
-        MessageError::Db(DbError::Contended(e)) => {
-            tracing::warn!(error = %e, "message command: contended");
-            WsError::service_unavailable("the channel is busy; retry", 1)
-        }
-        MessageError::Db(e) => {
-            tracing::error!(error = %e, "message command failed");
-            WsError::internal("internal error")
-        }
+        MessageError::Db(e) => match db_outcome(&e) {
+            DbOutcome::Unknown => {
+                tracing::error!(error = %e, "message command: outcome unknown");
+                WsError::service_unavailable("the provider is unavailable; retry", 1)
+            }
+            // Other writers kept winning a compare-and-set, or another
+            // process's create is pending on the log. A retry is safe
+            // even if an edit or delete applied before its event was
+            // recorded (a repeated edit changes nothing, a repeated delete
+            // is done).
+            DbOutcome::Busy => {
+                tracing::warn!(error = %e, "message command: contended");
+                WsError::service_unavailable("the channel is busy; retry", 1)
+            }
+            DbOutcome::Failed => {
+                tracing::error!(error = %e, "message command failed");
+                WsError::internal("internal error")
+            }
+        },
     }
 }
 
@@ -309,6 +316,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::db::DbError;
 
     #[test]
     fn the_target_fields_are_not_part_of_the_body() {
@@ -332,6 +340,13 @@ mod tests {
         assert_eq!(e.code, "service_unavailable");
         let e = ws_error(MessageError::Db(DbError::Contended("busy".into())));
         assert_eq!(e.code, "service_unavailable");
+        // Its outcome unknown: retry, never `internal`.
+        let e = ws_error(MessageError::Db(DbError::Decode("garbled".into())));
+        assert_eq!(e.code, "service_unavailable");
+        let e = ws_error(MessageError::Unknown(DbError::Conflict("unique".into())));
+        assert_eq!(e.code, "service_unavailable");
+        let e = ws_error(MessageError::Db(DbError::Conflict("unique".into())));
+        assert_eq!(e.code, "internal_error");
     }
 
     #[test]

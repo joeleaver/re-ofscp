@@ -245,7 +245,7 @@ impl Groups {
             used
         });
         task.await.unwrap_or_else(|e| {
-            Err(GroupError::Db(DbError::Query(format!(
+            Err(GroupError::Unknown(DbError::Query(format!(
                 "redeeming an invite failed: {e}"
             ))))
         })

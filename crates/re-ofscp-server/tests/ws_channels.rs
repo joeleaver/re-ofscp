@@ -333,8 +333,16 @@ async fn deleting_a_group_names_each_channel_before_the_purge() {
 
     ok(&env, &owner, "DELETE", &format!("/api/groups/{gid}"), None).await;
 
+    // The group first, as soon as it is hidden (docs/decisions/0014),
+    // then each channel, named before the purge removes its row.
+    assert_eq!(
+        rx.recv().await.unwrap(),
+        GroupChange::Group {
+            group_id: gid.clone()
+        }
+    );
     let mut named = Vec::new();
-    loop {
+    while named.len() < 2 {
         match rx.recv().await.unwrap() {
             GroupChange::Channel {
                 group_id,
@@ -342,10 +350,6 @@ async fn deleting_a_group_names_each_channel_before_the_purge() {
             } => {
                 assert_eq!(group_id, gid);
                 named.push(channel_id);
-            }
-            GroupChange::Group { group_id } => {
-                assert_eq!(group_id, gid);
-                break;
             }
             other => panic!("unexpected {other:?}"),
         }

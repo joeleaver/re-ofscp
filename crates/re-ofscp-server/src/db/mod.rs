@@ -123,6 +123,29 @@ impl DbError {
     }
 }
 
+/// Whether `e`, the answer to a statement that writes **one** object, proves
+/// that the statement had no effect and never will.
+///
+/// Only the server's own reports prove that: a violated `@unique`
+/// ([`DbError::Conflict`]), a write conflict that aborted the statement
+/// ([`DbError::Contended`]) and an object gone before a point write
+/// ([`DbError::Vanished`]). Every other error after sending leaves the
+/// outcome unknown: the statement may have been applied, may be applied at
+/// any later time, or never. That is so of [`DbError::Unavailable`] (the
+/// connection broke, perhaps after the commit), of [`DbError::Query`] (it
+/// also carries the server's deadline and a failed query task) and of
+/// [`DbError::Decode`] (the statement ran; only its answer was not
+/// understood).
+///
+/// Never ask this about a statement that may write several objects: on
+/// `Contended` those before the conflicting one may have been written.
+pub fn had_no_effect(e: &DbError) -> bool {
+    match e {
+        DbError::Conflict(_) | DbError::Contended(_) | DbError::Vanished(_) => true,
+        DbError::Unavailable(_) | DbError::Query(_) | DbError::Decode(_) => false,
+    }
+}
+
 /// Connection settings.
 #[derive(Debug, Clone)]
 pub struct DbConfig {
@@ -444,5 +467,46 @@ impl Db {
             }
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DbError, had_no_effect};
+
+    fn e(text: &str) -> String {
+        text.to_owned()
+    }
+
+    #[test]
+    fn a_violated_unique_key_had_no_effect() {
+        assert!(had_no_effect(&DbError::Conflict(e("Membership.key"))));
+    }
+
+    #[test]
+    fn a_lost_write_conflict_had_no_effect() {
+        assert!(had_no_effect(&DbError::Contended(e("write conflict"))));
+    }
+
+    #[test]
+    fn a_point_write_to_a_gone_object_had_no_effect() {
+        assert!(had_no_effect(&DbError::Vanished(e("object not found"))));
+    }
+
+    #[test]
+    fn a_broken_connection_leaves_the_outcome_unknown() {
+        assert!(!had_no_effect(&DbError::Unavailable(e("reset by peer"))));
+    }
+
+    #[test]
+    fn a_rejected_query_leaves_the_outcome_unknown() {
+        // The server's deadline and a failed query task are reported so.
+        assert!(!had_no_effect(&DbError::Query(e("deadline exceeded"))));
+    }
+
+    #[test]
+    fn an_answer_not_understood_leaves_the_outcome_unknown() {
+        // The statement ran: only what it answered could not be decoded.
+        assert!(!had_no_effect(&DbError::Decode(e("expected one object"))));
     }
 }

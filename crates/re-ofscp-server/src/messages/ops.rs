@@ -9,81 +9,21 @@ use ofscp_core::wire::{MessageCreate, MessageUpdate, MessagesPage, ReferenceKind
 use ofscp_core::ws::{ChannelMessage, MessageDeleted};
 use serde_json::Value;
 
+use super::error::MessageError;
 use super::fanout::{Live, Origin};
 use super::model::{MessageDoc, StoredMessage};
 use super::numbering::InlineBudget;
-use super::ordinals::CountError;
-use super::pager::{self, BadCursor, CursorKind, PageRequest};
+use super::pager::{self, CursorKind, PageRequest};
 use super::store::{Counter, NewMessage, event_kind};
-use super::validate::{self, AttachmentError, Head, Invalid};
+use super::validate::{self, Head, Invalid};
 use super::{Messages, edit_window, log, tally};
 use crate::db::DbError;
 use crate::db::doc::new_id;
 use crate::groups::Caller;
 use crate::groups::access::{self, ReplyRule, actions};
 use crate::groups::model::StoredChannel;
-use crate::groups::ops::{GroupError, ReadableGroup};
+use crate::groups::ops::ReadableGroup;
 use crate::timefmt;
-
-/// Why a message operation failed. Each maps to one problem (§7.3).
-#[derive(Debug, thiserror::Error)]
-pub enum MessageError {
-    /// `404`: no such group, channel or message, or a channel the caller
-    /// cannot read (§11.3).
-    #[error("{0}")]
-    NotFound(&'static str),
-    /// `403`: the caller may not do this.
-    #[error("{0}")]
-    Forbidden(&'static str),
-    /// `400`: the request is invalid.
-    #[error(transparent)]
-    Invalid(#[from] Invalid),
-    /// `400`: a cursor this endpoint did not issue.
-    #[error(transparent)]
-    BadCursor(#[from] BadCursor),
-    /// `409`: the change could not be applied; retry.
-    #[error("{0}")]
-    Conflict(&'static str),
-    /// `503` with `Retry-After`: the channel predates message ordinals and
-    /// is being numbered (`numbering.rs`).
-    #[error("channel {0} is being numbered")]
-    Numbering(String),
-    /// The database failed.
-    #[error(transparent)]
-    Db(#[from] DbError),
-}
-
-impl From<CountError> for MessageError {
-    fn from(e: CountError) -> Self {
-        match e {
-            CountError::Db(e) => Self::Db(e),
-            CountError::Numbering(c) => Self::Numbering(c),
-        }
-    }
-}
-
-impl From<GroupError> for MessageError {
-    fn from(e: GroupError) -> Self {
-        match e {
-            GroupError::NotFound(d) => Self::NotFound(d),
-            GroupError::Forbidden(d) => Self::Forbidden(d),
-            GroupError::Invalid(i) => Self::Invalid(Invalid(i.0)),
-            GroupError::Conflict(d) => Self::Conflict(d),
-            // Only joins answer it, and no message operation joins.
-            GroupError::Busy => Self::Db(DbError::Query(e.to_string())),
-            GroupError::Db(e) => Self::Db(e),
-        }
-    }
-}
-
-impl From<AttachmentError> for MessageError {
-    fn from(e: AttachmentError) -> Self {
-        match e {
-            AttachmentError::Invalid(i) => Self::Invalid(i),
-            AttachmentError::Db(e) => Self::Db(e),
-        }
-    }
-}
 
 const NO_CHANNEL: &str = "no such channel";
 const NO_MESSAGE: &str = "no such message";

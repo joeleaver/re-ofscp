@@ -7,8 +7,8 @@ use ofscp_core::ws::{ChannelTyping, TypingState};
 use ofscp_core::{Actor, LocalId};
 
 use super::Messages;
+use super::error::MessageError;
 use super::fanout::Live;
-use super::ops::MessageError;
 use crate::groups::Caller;
 use crate::groups::access;
 
