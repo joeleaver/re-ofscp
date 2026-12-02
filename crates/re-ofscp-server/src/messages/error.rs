@@ -81,7 +81,7 @@ impl From<GroupError> for MessageError {
             GroupError::Conflict(d) => Self::Conflict(d),
             // No message operation changes a group, so none should meet
             // it; if one did, it is too many changes at once: `503`.
-            GroupError::Busy => Self::Db(DbError::Contended(e.to_string())),
+            GroupError::Busy | GroupError::OverShare => Self::Db(DbError::Contended(e.to_string())),
             GroupError::Unknown(e) => Self::Unknown(e),
         }
     }

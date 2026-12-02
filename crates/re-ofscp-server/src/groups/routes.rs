@@ -58,6 +58,8 @@ impl From<GroupError> for Problem {
             GroupError::Conflict(d) => Problem::conflict().with_detail(d),
             GroupError::Busy => Problem::service_unavailable(BUSY_RETRY_SECS)
                 .with_detail(GroupError::Busy.to_string()),
+            GroupError::OverShare => Problem::too_many_requests(BUSY_RETRY_SECS)
+                .with_detail(GroupError::OverShare.to_string()),
             // Never `500`: the operation may have had its whole effect, may
             // have it later, or none (decision 0014, "Outcomes").
             GroupError::Unknown(e) => {

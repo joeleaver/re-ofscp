@@ -151,7 +151,7 @@ async fn a_guard_announces_when_its_task_panics() {
 #[tokio::test]
 async fn a_panicking_change_is_unknown_and_503() {
     let groups = unreachable();
-    let permit = groups.begin_edit().unwrap();
+    let permit = groups.begin_edit(None).unwrap();
     let answer: Result<(), GroupError> = groups
         .detached(permit, async { panic!("a change failing halfway") })
         .await;
@@ -186,7 +186,7 @@ async fn only_so_many_changes_run_at_once() {
     let bob = actor("bob@providera.com");
     let mut held = Vec::new();
     for _ in 0..MAX_EDITS_AT_ONCE {
-        held.push(groups.begin_edit().unwrap());
+        held.push(groups.begin_edit(None).unwrap());
     }
     assert_eq!(groups.edits_free(), 0);
     let refused = groups.set_role("grp_1", &bob, "member").await.unwrap_err();

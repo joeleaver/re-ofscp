@@ -62,6 +62,7 @@ pub mod requests;
 mod roster;
 pub mod routes;
 mod row_write;
+pub mod shares;
 pub mod store;
 mod transfer;
 pub mod validate;
@@ -73,7 +74,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use re_ofscp_types::{Actor, Authority};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast};
+use tokio::sync::{Semaphore, broadcast};
 use tokio_util::task::TaskTracker;
 
 use crate::db::{Db, DbError};
@@ -85,12 +86,15 @@ pub const MAX_GROUPS_PER_OWNER: usize = 100;
 /// Most channels in one group; bounds the channel list response.
 pub const MAX_CHANNELS_PER_GROUP: usize = 200;
 /// Most joins and redemptions run at a time, over all callers; one more is
-/// answered `503` with `Retry-After` (docs/decisions/0020).
+/// answered `503` with `Retry-After` (docs/decisions/0020). Each actor, and
+/// each remote provider, has a share of them (`shares.rs`,
+/// docs/decisions/0026).
 pub const MAX_JOINS_AT_ONCE: usize = 256;
 /// Most other group changes (edits, role and nickname changes, removals,
 /// transfers, deletions, channel changes) run at a time, over all callers,
 /// apart from the joins so that a flood of joins cannot stop moderation;
-/// one more is answered `503` with `Retry-After` (`detached.rs`).
+/// one more is answered `503` with `Retry-After` (`detached.rs`). Shared
+/// out as the joins are (`shares.rs`).
 pub const MAX_EDITS_AT_ONCE: usize = 256;
 /// Most members of one group, the owner aside (provider policy). Bounds
 /// the member list, which is read whole to be ordered (docs/decisions/0020).
@@ -187,9 +191,13 @@ pub struct Groups {
     /// One permit for each join or redemption that may run at a time
     /// ([`MAX_JOINS_AT_ONCE`]).
     joins: Arc<Semaphore>,
+    /// Each caller's share of [`Self::joins`].
+    join_shares: Arc<shares::Shares>,
     /// One permit for each other group change that may run at a time
     /// ([`MAX_EDITS_AT_ONCE`]).
     edits: Arc<Semaphore>,
+    /// Each caller's share of [`Self::edits`].
+    edit_shares: Arc<shares::Shares>,
 }
 
 impl std::fmt::Debug for Groups {
@@ -204,14 +212,24 @@ impl Groups {
     pub fn new(home: Authority, db: Arc<Db>, clock: Arc<dyn Clock>) -> Self {
         Self {
             store: GroupStore::new(db),
-            home,
             clock,
             changes: broadcast::channel(CHANGE_BUFFER).0,
             listeners: Arc::new(RwLock::new(Vec::new())),
             member_events: Arc::new(RwLock::new(Vec::new())),
             tasks: TaskTracker::new(),
             joins: Arc::new(Semaphore::new(MAX_JOINS_AT_ONCE)),
+            join_shares: Arc::new(shares::Shares::new(
+                home.clone(),
+                shares::MAX_JOINS_PER_ACTOR,
+                shares::MAX_JOINS_PER_PROVIDER,
+            )),
             edits: Arc::new(Semaphore::new(MAX_EDITS_AT_ONCE)),
+            edit_shares: Arc::new(shares::Shares::new(
+                home.clone(),
+                shares::MAX_EDITS_PER_ACTOR,
+                shares::MAX_EDITS_PER_PROVIDER,
+            )),
+            home,
         }
     }
 
@@ -263,15 +281,14 @@ impl Groups {
         self.tasks.wait().await;
     }
 
-    /// Leave to run one more join or redemption, held until it ends, or
-    /// [`ops::GroupError::Busy`]. They outlive a request whose client went
-    /// away, so without a limit of their own a client that connects and
-    /// drops could pile them up: no limit on its connections counts them.
-    fn begin_join(&self) -> Result<OwnedSemaphorePermit, ops::GroupError> {
-        self.joins
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| ops::GroupError::Busy)
+    /// Leave for `actor` to run one more join or redemption, held until it
+    /// ends: [`ops::GroupError::OverShare`] when `actor` (or its remote
+    /// provider) already has its share running, [`ops::GroupError::Busy`]
+    /// when every permit is. They outlive a request whose client went away,
+    /// so without a limit of their own a client that connects and drops
+    /// could pile them up: no limit on its connections counts them.
+    fn begin_join(&self, actor: &Actor) -> Result<detached::Permit, ops::GroupError> {
+        detached::Permit::take(&self.joins, Some((&self.join_shares, actor)))
     }
 
     /// How many more joins and redemptions may run now, of

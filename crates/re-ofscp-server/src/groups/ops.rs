@@ -74,6 +74,11 @@ pub enum GroupError {
     /// running. Nothing was read or written.
     #[error("too many group changes are in progress; retry shortly")]
     Busy,
+    /// `429` with `Retry-After`: the caller, or its remote provider,
+    /// already has as many changes of this kind running as its share allows
+    /// (`shares.rs`, docs/decisions/0026). Nothing was read or written.
+    #[error("you have too many group changes in progress; retry shortly")]
+    OverShare,
     /// `503` with `Retry-After`: the database failed, or the task running
     /// the operation did, so what the operation did is unknown. It may have
     /// had its whole effect, may have it later, or none; never half of it

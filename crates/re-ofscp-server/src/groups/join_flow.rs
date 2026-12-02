@@ -23,10 +23,9 @@ use std::future::Future;
 use std::time::Instant;
 
 use re_ofscp_types::Actor;
-use tokio::sync::OwnedSemaphorePermit;
 
 use super::admission::Admission;
-use super::detached::News;
+use super::detached::{News, Permit};
 use super::ops::{ACTIVATE_WITHIN, GroupError, NO_GROUP, SLOW_WRITE, member_role};
 use super::removal::{Rounds, unconfirmed};
 use super::row_write::Wrote;
@@ -115,7 +114,7 @@ impl Groups {
         now: i64,
         admission: Admission,
     ) -> Result<bool, Unjoined> {
-        let permit = self.begin_join().map_err(Unjoined::Out)?;
+        let permit = self.begin_join(actor).map_err(Unjoined::Out)?;
         self.join_permitted(group_id, actor, role, now, admission, Some(permit))
             .await
     }
@@ -129,7 +128,7 @@ impl Groups {
         role: &str,
         now: i64,
         admission: Admission,
-        permit: Option<OwnedSemaphorePermit>,
+        permit: Option<Permit>,
     ) -> Result<bool, Unjoined> {
         match self
             .prepare_join(group_id, actor, role, now, &admission)
@@ -275,7 +274,7 @@ impl Groups {
         actor: &Actor,
         join: PendingJoin,
         admission: Admission,
-        permit: Option<OwnedSemaphorePermit>,
+        permit: Option<Permit>,
     ) -> impl Future<Output = Result<bool, Unjoined>> + Send + 'static {
         let this = self.clone();
         let (group_id, actor) = (group_id.to_owned(), actor.clone());

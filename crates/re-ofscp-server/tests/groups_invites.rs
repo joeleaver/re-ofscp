@@ -323,6 +323,31 @@ async fn members_redeeming_keep_their_role_and_use_nothing() {
     assert_eq!(uses(&env, &alice, &g, &id(&inv)).await, 0);
 }
 
+/// A member's redemption spends nothing, so a single-use invite redeemed
+/// by members (the owner and a member, each more than once) still admits a
+/// newcomer, and counts that one use only.
+#[tokio::test]
+async fn a_members_redemption_leaves_the_slot_for_a_newcomer() {
+    let env = env_with_remotes(&[]).await;
+    let alice = local(&env, "alice").await;
+    let bob = local(&env, "bob").await;
+    let carol = local(&env, "carol").await;
+    let g = group(&env, &alice, "private", "invite").await;
+    join(&env, &g, &bob, "member").await;
+    let inv = create_invite(&env, &alice, &g, json!({"maxUses": 1})).await;
+    let t = token(&inv);
+    for who in [&alice, &bob, &alice, &bob] {
+        assert_eq!(redeem(&env, Some(who), &t).await.0, StatusCode::OK);
+    }
+    assert_eq!(uses(&env, &alice, &g, &id(&inv)).await, 0);
+    let (s, r) = redeem(&env, Some(&carol), &t).await;
+    assert_eq!((s, &r["role"]), (StatusCode::OK, &json!("member")), "{r}");
+    assert_eq!(uses(&env, &alice, &g, &id(&inv)).await, 1);
+    // The slot is carol's now: the invite is used up, for her too.
+    assert_eq!(redeem(&env, Some(&carol), &t).await.0, StatusCode::CONFLICT);
+    assert_eq!(uses(&env, &alice, &g, &id(&inv)).await, 1);
+}
+
 #[tokio::test]
 async fn an_exhausted_invite_is_a_conflict_and_a_use_stays_used() {
     let env = env_with_remotes(&[]).await;

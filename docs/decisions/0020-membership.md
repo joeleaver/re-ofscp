@@ -493,7 +493,9 @@ Nothing else bounds these tasks: a client that sends a join and drops the
 connection frees every slot its connection held, and could pile them up as
 fast as it can sign. So at most `MAX_JOINS_AT_ONCE` (256, over all callers)
 run at a time, and one more is refused before it writes anything: `503` with
-`Retry-After`. A redemption and the join within it count once.
+`Retry-After`. A redemption and the join within it count once. Each actor,
+and each remote provider, holds only a share of them; past it the answer is
+`429` (decision 0026).
 
 **A whole shutdown ends within 10 s of the signal** (`shutdown.rs`). Every
 step ends by a time counted from the signal: the HTTP server (2 s of it for
