@@ -36,6 +36,8 @@ const OWNER: &str = ").update({ owner: ";
 const GROUP_EDIT: &str = ").update({ name: ";
 /// Writing the owner's nickname, on the group.
 const OWNER_NICKNAME: &str = ", owner_display_name: ";
+/// Editing a channel.
+const CHANNEL_EDIT: &str = ").update({ tier: ";
 
 /// Alice's open group with one channel, mia an admin and bob a member, and
 /// a second provider process over the same database whose link to it is
@@ -137,16 +139,6 @@ fn announced(changes: &mut broadcast::Receiver<AccessChange>) -> Vec<AccessChang
     std::iter::from_fn(|| changes.try_recv().ok()).collect()
 }
 
-/// The next event of type `kind`, skipping others.
-async fn next_of(c: &mut Client, kind: &str) -> Value {
-    loop {
-        let e = c.event().await;
-        if e["type"] == kind {
-            return e;
-        }
-    }
-}
-
 #[tokio::test]
 async fn a_kick_whose_answer_is_lost_is_503_and_still_revokes_access() {
     let s = Scene::new().await;
@@ -155,7 +147,7 @@ async fn a_kick_whose_answer_is_lost_is_503_and_still_revokes_access() {
     assert_eq!(answered(&s.kick_bob().await), UNAVAILABLE);
     assert_eq!(s.proxy.copies(RETIRE), 1);
     assert!(!s.is_member(&s.bob).await);
-    let e = next_of(&mut bobs, "unsubscribed").await;
+    let e = bobs.next_of("unsubscribed").await;
     assert_eq!(
         e["data"],
         json!({"channels": [&s.ch], "reason": "access_revoked"})
@@ -197,7 +189,7 @@ async fn a_role_change_whose_answer_is_lost_tells_watchers_what_it_reads() {
     assert_eq!(answered(&got), UNAVAILABLE);
     assert_eq!(s.proxy.copies(ROLE), 1);
     // It landed: what is read afterwards is what is sent.
-    let e = next_of(&mut alices, "member.updated").await;
+    let e = alices.next_of("member.updated").await;
     assert_eq!(e["data"]["member"]["user"], json!(s.bob.actor));
     assert_eq!(e["data"]["member"]["role"], "admin");
 }
@@ -214,7 +206,7 @@ async fn a_nickname_whose_answer_is_lost_tells_the_member_what_it_reads() {
     assert_eq!(answered(&got), UNAVAILABLE);
     assert_eq!(s.proxy.copies(NICKNAME), 1);
     assert!(announced(&mut changes).contains(&s.member_change(&s.bob)));
-    let e = next_of(&mut mine, "member.updated").await;
+    let e = mine.next_of("member.updated").await;
     assert_eq!(e["data"]["member"]["displayNameOverride"], "B");
 }
 
@@ -320,6 +312,49 @@ async fn a_group_edit_whose_answer_is_lost_is_503_and_rechecks_readers() {
     assert!(announced(&mut changes).contains(&AccessChange::Group { group_id }));
     let store = &s.env.state.groups.store;
     assert_eq!(store.group(&s.g).await.unwrap().unwrap().name, "Renamed");
+}
+
+#[tokio::test]
+async fn a_channel_edit_whose_answer_is_lost_is_503_and_rechecks_readers() {
+    let s = Scene::new().await;
+    let mut bobs = s.watching(&s.bob).await;
+    let mut changes = s.state.groups.subscribe_changes();
+    s.proxy.lose(CHANNEL_EDIT, Loss::Answer);
+    let path = format!("/api/groups/{}/channels/{}", s.g, s.ch);
+    // Admins only: bob, a member, may no longer read it.
+    let body = json!({"type": "text", "permissions": {"view": ["admin"]}});
+    let got = s.call(&s.alice, "PATCH", &path, Some(body)).await;
+    assert_eq!(answered(&got), UNAVAILABLE);
+    assert_eq!(s.proxy.copies(CHANNEL_EDIT), 1);
+    let change = AccessChange::Channel {
+        group_id: s.g.clone(),
+        channel_id: s.ch.clone(),
+    };
+    assert!(announced(&mut changes).contains(&change));
+    let e = bobs.next_of("unsubscribed").await;
+    assert_eq!(
+        e["data"],
+        json!({"channels": [&s.ch], "reason": "access_revoked"})
+    );
+}
+
+#[tokio::test]
+async fn a_leave_whose_answer_is_lost_is_503_and_still_revokes_access() {
+    let s = Scene::new().await;
+    let mut bobs = s.watching(&s.bob).await;
+    let mut changes = s.state.groups.subscribe_changes();
+    s.proxy.lose(RETIRE, Loss::Answer);
+    let path = format!("/api/groups/{}/leave", s.g);
+    let got = s.call(&s.bob, "POST", &path, None).await;
+    assert_eq!(answered(&got), UNAVAILABLE);
+    assert_eq!(s.proxy.copies(RETIRE), 1);
+    assert!(!s.is_member(&s.bob).await);
+    assert!(announced(&mut changes).contains(&s.member_change(&s.bob)));
+    let e = bobs.next_of("unsubscribed").await;
+    assert_eq!(
+        e["data"],
+        json!({"channels": [&s.ch], "reason": "access_revoked"})
+    );
 }
 
 #[tokio::test]

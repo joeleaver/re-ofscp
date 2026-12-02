@@ -20,7 +20,7 @@ use common::members::{delete_row, group_with_policy, kick, leave, members, nickn
 use common::ws::{Client, serve};
 use common::{assert_valid, schema};
 use re_ofscp_types::wire::Member;
-use serde_json::{Value, json};
+use serde_json::json;
 
 const QUIET: Duration = Duration::from_millis(300);
 
@@ -44,24 +44,13 @@ async fn subscribed(c: &mut Client, channel: &str) {
     assert_eq!(ack["data"]["channels"], json!([channel]), "{ack}");
 }
 
-/// The next event of type `kind`, skipping others (such as
-/// `groups.updated`, which the member's own connections also receive).
-async fn next_of(c: &mut Client, kind: &str) -> Value {
-    loop {
-        let e = c.event().await;
-        if e["type"] == kind {
-            return e;
-        }
-    }
-}
-
 /// Expect `channel`'s subscription ended for lost access, and nothing
 /// published to it afterwards to arrive. The member's own connections are
 /// also told of the change to their groups (§5.7 `groups.updated`), in no
 /// set order relative to `unsubscribed`, so that one event may still
 /// arrive; nothing else may.
 async fn revoked(env: &Env, c: &mut Client, channel: &str) {
-    let e = next_of(c, "unsubscribed").await;
+    let e = c.next_of("unsubscribed").await;
     assert_eq!(
         e["data"],
         json!({"channels": [channel], "reason": "access_revoked"})
@@ -174,7 +163,7 @@ async fn a_demotion_out_of_view_revokes_and_tells_everyone_watching() {
         .publish(&ch, "message.created", json!({"n": 1}));
     assert!(c.silent_for(QUIET).await);
     // The owner, still able to read the channel, sees the change.
-    let e = next_of(&mut o, "member.updated").await;
+    let e = o.next_of("member.updated").await;
     assert_valid(&schema("ws/member-updated.json"), &e);
     assert_eq!(e["data"]["groupId"], json!(g));
     assert_eq!(
@@ -196,9 +185,9 @@ async fn nickname_changes_reach_subscribers_and_the_member_once_each() {
 
     let (s, _) = nickname(&env, &mia, &g, "mia", json!({"displayNameOverride": "M"})).await;
     assert_eq!(s, StatusCode::OK);
-    let e = next_of(&mut o, "member.updated").await;
+    let e = o.next_of("member.updated").await;
     assert_eq!(e["data"]["member"]["displayNameOverride"], "M");
-    let e = next_of(&mut mine, "member.updated").await;
+    let e = mine.next_of("member.updated").await;
     assert_eq!(e["data"]["member"]["displayNameOverride"], "M");
     // Setting the same value changes nothing and says nothing.
     nickname(&env, &mia, &g, "mia", json!({"displayNameOverride": "M"})).await;
@@ -228,7 +217,7 @@ async fn an_event_published_before_the_follower_applies_a_revocation_is_not_leak
         .ws
         .member_updated(&env.state.groups, &g, &bob_member)
         .await;
-    let e = next_of(&mut o, "member.updated").await;
+    let e = o.next_of("member.updated").await;
     assert_eq!(
         e["data"]["member"]["user"],
         json!(bob.actor),
@@ -248,7 +237,7 @@ async fn an_event_published_before_the_follower_applies_a_revocation_is_not_leak
         .ws
         .publish_to_readers(&env.state.groups, &g, &ch, "message.created", &text, None)
         .await;
-    next_of(&mut o, "message.created").await;
+    o.next_of("message.created").await;
     assert!(
         c.silent_for(QUIET).await,
         "no message reaches the revoked subscriber"
@@ -294,7 +283,7 @@ async fn an_event_published_before_the_follower_applies_a_demotion_is_not_leaked
     // The owner gets that channel's copy, and mia that of the channel she
     // still reads.
     for c in [&mut o, &mut in_everyone] {
-        let e = next_of(c, "member.updated").await;
+        let e = c.next_of("member.updated").await;
         assert_eq!(e["data"]["member"]["user"], json!(bob.actor));
     }
     assert!(
@@ -318,7 +307,7 @@ async fn handing_the_group_on_revokes_the_former_owners_view() {
     assert_eq!(s, StatusCode::OK, "{m}");
     // Alice is an admin now, which the channel's `view` leaves out. Her own
     // connection is also told of her new role (and of mia's), so skip those.
-    let e = next_of(&mut c, "unsubscribed").await;
+    let e = c.next_of("unsubscribed").await;
     assert_eq!(
         e["data"],
         json!({"channels": [&ch], "reason": "access_revoked"})

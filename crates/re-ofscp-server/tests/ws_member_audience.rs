@@ -20,6 +20,7 @@ use common::groups::{
 use common::harness::SIGNED_AT;
 use common::members::{kick, leave, members, nickname, set_role};
 use common::messages::{self, Chan};
+use common::my_groups::hosted;
 use common::ws::{Client, serve};
 use common::{assert_valid, schema};
 use re_ofscp_server::db::{Db, DbConfig};
@@ -227,11 +228,16 @@ async fn the_affected_members_own_connections_are_told_subscribed_or_not() {
     w.rename_mia("M").await;
     for c in [&mut idle, &mut subscribed] {
         // A nickname is a membership change, so her own connections are
-        // also told of her group list entry (§5.7 `groups.updated`).
-        let mut e = c.event().await;
-        if e["type"] == "groups.updated" {
-            e = c.event().await;
-        }
+        // also told of her group list entry (§5.7 `groups.updated`), in no
+        // set order relative to `member.updated`.
+        let mut got = [c.event().await, c.event().await];
+        got.sort_by_key(|e| e["type"].to_string());
+        let [listed, e] = got;
+        assert_eq!(listed["type"], "groups.updated", "{listed}");
+        assert_valid(&schema("ws/groups-updated.json"), &listed);
+        let entry = &listed["data"]["groups"][0];
+        assert_eq!(entry["group"], hosted(&w.chan.g).as_str(), "{listed}");
+        assert_eq!(entry["role"], "member", "{listed}");
         assert_eq!(e["type"], "member.updated", "{e}");
         assert_eq!(e["data"]["member"]["user"], json!(w.mia.actor));
         assert_eq!(e["data"]["member"]["displayNameOverride"], "M");

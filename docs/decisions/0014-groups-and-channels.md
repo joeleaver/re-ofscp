@@ -309,8 +309,22 @@ What follows is how the groups module answers and announces it
 each handler call `Groups::detached` itself. Here the public `Groups`
 methods (`groups/entries.rs`) take the permit and detach themselves, over
 `*_in_task` methods that only they call: so every caller, the §5.7 seams
-and tests included, runs detached, and no write is reachable before the
-permit. Writes that only an invite or a join request's own rows see
+and tests included, runs detached, and no change of theirs is written
+before the permit. One path writes outside any permit and task: finishing
+a committed ownership transfer (`Groups::settled_group`, which calls
+`finish_transfer`). Membership reads and invite and join handling call it
+in the request itself, before any permit is taken (`roster.rs`,
+`invites.rs`, `joining.rs` both on entry and after a join's activation),
+as does the sweeper. This is safe because the transfer's commit, the write
+that changes who owns the group and who may read, already landed and was
+announced from its own task; finishing only carries the new owner's
+nickname over to the group (a guarded write, announced like any other)
+and then deletes the row and the marker, which no reader sees. Any later
+caller finishes the same transfer again, so a request dropped part way
+leaves nothing undone for long. The one gap: the carry-over's guard lives
+in the request's future, so a request dropped while that write is in
+flight announces at once, and the nickname may land just after that
+announcement (the case *Not covered* above). Writes that only an invite or a join request's own rows see
 (creating, revoking or answering them) are not detached: no reader's
 access depends on them. A channel's deletion is two statements (its log is
 closed, then its row deleted), so its guard always announces. Retiring a

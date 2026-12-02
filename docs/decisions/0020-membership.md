@@ -398,7 +398,16 @@ The activation is guarded as every visible write is (decision 0014,
 "Outcomes"): announced unless known to have missed. One that failed with
 an error that had no effect (`Contended` after its retries) is such a
 miss, answered as an activation that found nothing (`409`, retry), not
-settled as if it might have landed. Other group changes run in tasks of
+settled as if it might have landed. What the joiner sees: that join
+answers `409`, and its pending row stays, since nothing on that path
+deletes it (`member_ops.rs`, `finish_join`). Until the sweeper removes it,
+a retried join finds that row (`write_pending` refuses a second row for
+the key, and the actor has no active one) and also answers `409` ("the
+membership is being recorded; retry"). The sweeper deletes pending rows
+older than `PENDING_TTL` (600 s) on its pass every `SWEEP_INTERVAL`
+(300 s), so retries may keep getting `409` for up to about 15 minutes
+after the first attempt, and the row counts toward the group's member
+limit meanwhile. Other group changes run in tasks of
 their own too, under a separate permit pool (decision 0014).
 
 Nothing else bounds these tasks: a client that sends a join and drops the
