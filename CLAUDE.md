@@ -124,3 +124,11 @@ Each of these was a real bug, or a gap a by-the-letter implementation would ship
 
 - Work on a branch, open PRs to `main`, and keep CI green.
 - When the work exposes a spec gap, open a spec PR on `lost-conn/ofscp` from the `joeleaver/ofscp` fork. You only have read access upstream.
+
+## CI
+
+`.github/workflows/ci.yml` runs on every pull request and every push to `main`: the `server` job (fmt, clippy, tests against a built rhypedb) and `admin-web` (fmt, clippy, tests, build). A run takes about 20–25 minutes.
+
+- **Per PR and per landing:** the same full run. The PR's own green run is the landing gate; there's no batching.
+- **Not covered by CI:** doctests. If you touch one, run `cargo test --doc` locally.
+- Global rules: `~/.claude/rules/git-autonomy.md`, `batched-ci.md`.
