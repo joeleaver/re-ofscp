@@ -127,7 +127,7 @@ Each of these was a real bug, or a gap a by-the-letter implementation would ship
 
 ## CI
 
-`.github/workflows/ci.yml` runs on every pull request and every push to `main`: the `server` job (fmt, clippy, tests against a built rhypedb) and `admin-web` (fmt, clippy, tests, build). A run takes about 20–25 minutes.
+`.github/workflows/ci.yml` runs on every pull request and every push to `main`. The `server` job runs fmt, clippy, the wasm32 check and clippy of `ofscp-core` and `re-ofscp-types`, and the tests against a built rhypedb. The `admin-web` job runs fmt, clippy, tests and the build. A run takes about 5–25 minutes.
 
 - **Per PR and per landing:** the same full run. The PR's own green run is the landing gate; there's no batching.
 - **Not covered by CI:** doctests. If you touch one, run `cargo test --doc` locally.
