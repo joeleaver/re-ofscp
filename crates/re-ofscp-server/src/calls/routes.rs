@@ -11,10 +11,13 @@
 //!   `POST …/move`, `POST …/call/end`): signed. Each answers `404` for a
 //!   channel the caller cannot read, a channel with no call, and a
 //!   `{userRef}` that is not a participant, then `403` for a missing
-//!   permission or a failed subset rule (§9.6), in that order.
+//!   permission or a failed subset rule (§9.6), in that order. A body is
+//!   read only after those (decision 0014), so a malformed one is `400`
+//!   only to a caller who passed them.
 
 use std::collections::HashMap;
 
+use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::StatusCode;
 use axum::response::Response;
@@ -24,6 +27,7 @@ use ofscp_core::wire::{
     CallMoveRequest, CallParticipant, CallParticipantUpdate, CallScope, CallSnapshot,
 };
 use ofscp_core::{Actor, LocalId};
+use serde::de::DeserializeOwned;
 
 use super::hub::CallHub;
 use super::{CallError, MoveRequest, MoveTarget, ServerFlags};
@@ -169,16 +173,39 @@ async fn authorize(state: &AppState, t: &Target, needed: &[&str]) -> Result<(), 
     }
 }
 
-/// `PATCH …/call/participants/{userRef}` (§9.6).
+/// A moderation body, read only once the caller is authorized (decision
+/// 0014: a malformed body must not tell an outsider anything), or the
+/// `400` saying why it is malformed.
+fn body<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Problem> {
+    serde_json::from_slice::<Object<T>>(bytes)
+        .map(|Object(body)| body)
+        .map_err(|e| Problem::bad_request().with_detail(format!("invalid request body: {e}")))
+}
+
+/// `PATCH …/call/participants/{userRef}` (§9.6). The body is read after
+/// the `404`s and only answered `400` to a caller holding `call:mute` or
+/// `call:deafen` who may moderate the participant; anyone else is `403`.
 async fn moderate(
     State(state): State<AppState>,
     auth: Authenticated,
     Path((g, c, user)): Path<(String, String, String)>,
-    Json(Object(body)): Json<Object<CallParticipantUpdate>>,
+    bytes: Bytes,
 ) -> Result<Json<CallParticipant>, Problem> {
     let hub = hub(&state)?;
     let by = auth.actor();
     let t = target(&state, hub, by, (&g, &c, &user)).await?;
+    let body: CallParticipantUpdate = match body(&bytes) {
+        Ok(body) => body,
+        Err(invalid) => {
+            if !t.channel.grants(actions::CALL_MUTE) && !t.channel.grants(actions::CALL_DEAFEN) {
+                return Err(
+                    Problem::forbidden().with_detail("this needs `call:mute` or `call:deafen`")
+                );
+            }
+            authorize(&state, &t, &[]).await?;
+            return Err(invalid);
+        }
+    };
     let mut needed = Vec::new();
     if body.server_muted.is_some() {
         needed.push(actions::CALL_MUTE);
@@ -220,17 +247,25 @@ async fn remove(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// `POST …/call/participants/{userRef}/move` (§9.6).
+/// `POST …/call/participants/{userRef}/move` (§9.6). The body is read
+/// once the caller is authorized in the source channel (decision 0014).
 async fn move_participant(
     State(state): State<AppState>,
     auth: Authenticated,
     Path((g, c, user)): Path<(String, String, String)>,
-    Json(Object(body)): Json<Object<CallMoveRequest>>,
+    bytes: Bytes,
 ) -> Result<Json<CallParticipant>, Problem> {
     let hub = hub(&state)?;
+    // Read before the participant's access to the target is: if an access
+    // change reaches the follower between that read and the commit, the
+    // follower's re-check may not see the participant in the target yet,
+    // so the move asks for one (§9.3, security requirement 5), as a join
+    // does (`commands.rs`).
+    let epoch = hub.access_epoch();
     let by = auth.actor();
     let t = target(&state, hub, by, (&g, &c, &user)).await?;
     authorize(&state, &t, &[actions::CALL_MOVE]).await?;
+    let body: CallMoveRequest = body(&bytes)?;
     // Registered before the target is read: a `callLimit` change that lands
     // after the read is kept for this move (`call_limit.rs`).
     let limit_read = hub.book().read_limit(&t.group_id, &body.channel_id);
@@ -275,7 +310,11 @@ async fn move_participant(
     };
     let servers = HashMap::from([(session, minted.unwrap_or_default())]);
     hub.apply(moved.effects, &servers);
+    let stale = hub.access_epoch() != epoch;
     drop(calls);
+    if stale {
+        hub.recheck_later(t.group_id);
+    }
     Ok(Json(moved.participant))
 }
 

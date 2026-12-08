@@ -29,9 +29,8 @@ use ofscp_core::LocalId;
 use ofscp_core::wire::{IceServer, SessionId, Timestamp};
 use ofscp_core::ws::{Body as _, Event, ParticipantChange};
 use tokio::runtime::Handle;
-use tokio::sync::mpsc;
 
-use super::fanout::{self, FanOut};
+use super::fanout::{self, FanOut, FanOutQueue};
 use super::ice::IceProvider;
 use super::limits::{ACTOR_BURST, ACTOR_RATE, ActorBuckets};
 use super::live::CallBook;
@@ -55,7 +54,7 @@ pub struct CallHub {
     sessions: Mutex<HashMap<SessionId, Vec<IceServer>>>,
     /// The per-actor bucket for joins, updates and declines.
     pub(super) actor_limits: ActorBuckets,
-    fanout: mpsc::UnboundedSender<FanOut>,
+    fanout: FanOutQueue,
     runtime: Handle,
     me: Weak<CallHub>,
     /// Bumped as each access change reaches the follower, before it
@@ -83,7 +82,7 @@ impl CallHub {
         runtime: Handle,
     ) -> Arc<Self> {
         Arc::new_cyclic(|me: &Weak<Self>| {
-            let (fanout, jobs) = mpsc::unbounded_channel();
+            let (fanout, jobs) = FanOutQueue::new();
             runtime.spawn(fanout::run(me.clone(), jobs));
             Self {
                 book,
@@ -297,11 +296,9 @@ impl CallHub {
                     text,
                     skip: participants,
                 };
-                // The worker lives as long as the hub; a send fails only
-                // while both are being dropped.
-                if self.fanout.send(job).is_err() {
-                    tracing::debug!("call fan-out worker gone; event not sent to subscribers");
-                }
+                // Never waits (this runs under the lock): a full queue drops
+                // the event for the subscribers only (`fanout.rs`).
+                self.fanout.push(job);
             }
         }
     }

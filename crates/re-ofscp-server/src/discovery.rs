@@ -92,15 +92,10 @@ pub fn document(config: &Config, max_upload_bytes: Option<u64>) -> DiscoveryDocu
                 discover_feed: Some(true),
             }),
             // Calls are hosted once the operator switches them on and an ICE
-            // provider is configured (§9.1; `calls::host`). Only `mesh` is
-            // advertised, even when the SFU is configured: the forwarding
-            // unit ships later, and §9.1 forbids offering a topology no join
-            // can use (decision 0028, *Delivery*). Otherwise the §9.1
-            // refusals apply.
-            calls: config.calls.capabilities().map(|mut caps| {
-                caps.sfu = None;
-                caps
-            }),
+            // provider is configured (§9.1; `calls::host`), and then only
+            // `mesh` (`CallsConfig::capabilities`; decision 0028,
+            // *Delivery*). Otherwise the §9.1 refusals apply.
+            calls: config.calls.capabilities(),
             // Neither §6.8 blocking nor §6.9 DM consent is advertised: the
             // block and DM-settings bodies served here (docs/decisions/0030)
             // carry no `metadata`, and message requests (`consent`,

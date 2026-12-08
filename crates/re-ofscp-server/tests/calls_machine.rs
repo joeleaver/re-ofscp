@@ -267,13 +267,14 @@ fn a_channel_calls_snapshots_summaries_and_events_match_the_schemas() {
     run.take(effects);
     assert!(run.calls.call(&jane.call.id).is_none(), "voice ended empty");
 
-    run.enter("dan@a.com", 4, "chn_lounge", 20);
+    let dan = run.enter("dan@a.com", 4, "chn_lounge", 20);
     let effects = run.calls.access_lost(
         &actor("dan@a.com"),
         &CallScope::Channel {
             group_id: g.clone(),
             channel_id: lounge.clone(),
         },
+        &dan.session,
         t(21),
     );
     run.take(effects);

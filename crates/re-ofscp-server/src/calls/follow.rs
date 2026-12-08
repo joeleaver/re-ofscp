@@ -97,10 +97,13 @@ fn group_of(change: &AccessChange) -> &str {
 }
 
 impl CallHub {
-    /// Re-check every participant of `group_id`'s channel calls.
+    /// Re-check every participant of `group_id`'s channel calls. Each is
+    /// read with its session before the check, and only that participation
+    /// is ended: one begun while the check awaited (a leave and a fresh
+    /// join) read access itself, so this check's answer is not its own.
     pub(super) async fn recheck_group(&self, group_id: &LocalId) {
         let participants = self.book().lock().channel_participants(group_id);
-        for (channel_id, actor) in participants {
+        for (channel_id, actor, session) in participants {
             let found = self.standing(group_id, &channel_id, &actor).await;
             let now = self.now();
             let mut calls = self.book().lock();
@@ -112,7 +115,7 @@ impl CallHub {
                         group_id: group_id.clone(),
                         channel_id: channel_id.clone(),
                     };
-                    calls.access_lost(&actor, &scope, now)
+                    calls.access_lost(&actor, &scope, &session, now)
                 }
             };
             self.apply(effects, &HashMap::new());

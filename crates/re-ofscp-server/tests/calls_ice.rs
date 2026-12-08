@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use axum::http::StatusCode;
 use common::calls::{QUIET, World, error_for};
+use common::cloudflare::{CRED, KEY_ID, MINT, TOKEN, answer, stand_in};
 use common::groups::call;
 use common::remote_peer::{RemotePeer, Reply};
 use common::schema_value;
@@ -16,13 +17,8 @@ use ofscp_core::wire::{IceServer, SessionId};
 use re_ofscp_server::calls::config::CallsConfig;
 use re_ofscp_server::calls::ice::{IceError, IceProvider};
 use re_ofscp_server::outbound::OutboundError;
-use re_ofscp_server::outbound::service::{ServiceClient, ServiceConfig};
+use re_ofscp_server::outbound::service::ServiceConfig;
 use serde_json::{Value, json};
-
-const KEY_ID: &str = "0123abcd";
-const TOKEN: &str = "cf-api-token-not-for-printing";
-const MINT: &str = "/v1/turn/keys/0123abcd/credentials/generate-ice-servers";
-const CRED: &str = "minted-credential-not-for-printing";
 
 fn config(pairs: &[(&str, &str)]) -> CallsConfig {
     CallsConfig::from_lookup(&|k: &str| {
@@ -42,18 +38,6 @@ fn cloudflare_config() -> CallsConfig {
     ])
 }
 
-/// A client for `peer`, standing in for Cloudflare's origin, with `tweak`
-/// applied to its settings.
-fn stand_in(peer: &RemotePeer, tweak: impl FnOnce(&mut ServiceConfig)) -> ServiceClient {
-    let mut service = ServiceConfig {
-        extra_roots: vec![peer.ca_der.clone()],
-        public_only: false,
-        ..ServiceConfig::new()
-    };
-    tweak(&mut service);
-    ServiceClient::new(&format!("https://localhost:{}", peer.port), &service).unwrap()
-}
-
 /// A Cloudflare provider pointed at `peer`, with `tweak` applied to the
 /// client settings.
 fn cloudflare(peer: &RemotePeer, tweak: impl FnOnce(&mut ServiceConfig)) -> IceProvider {
@@ -61,23 +45,6 @@ fn cloudflare(peer: &RemotePeer, tweak: impl FnOnce(&mut ServiceConfig)) -> IceP
     IceProvider::with_cloudflare_client(&cloudflare_config(), || Ok(client))
         .unwrap()
         .unwrap()
-}
-
-fn answer() -> Value {
-    json!({
-        "iceServers": [
-            { "urls": ["stun:stun.cloudflare.com:3478", "stun:stun.cloudflare.com:443"] },
-            {
-                "urls": [
-                    "turn:turn.cloudflare.com:3478?transport=udp",
-                    "turn:turn.cloudflare.com:3478?transport=tcp",
-                    "turns:turn.cloudflare.com:443?transport=tcp"
-                ],
-                "username": "a1b2c3d4",
-                "credential": CRED
-            }
-        ]
-    })
 }
 
 fn session() -> SessionId {

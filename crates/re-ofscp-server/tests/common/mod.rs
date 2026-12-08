@@ -4,6 +4,7 @@
 pub mod accounts;
 pub mod admin;
 pub mod calls;
+pub mod cloudflare;
 pub mod contacts;
 pub mod follows;
 pub mod gated;
