@@ -207,6 +207,22 @@ fn an_answer_from_a_new_connection_gets_an_initial_offer_from_a_new_one() {
     assert_eq!(r.core().peers().count(), 3);
 }
 
+/// A host initial offer stays answerable past the answer timeout: rolled
+/// back, it would leave a connection with no transport and nothing the
+/// host could renegotiate.
+#[test]
+fn a_late_answer_to_the_hosts_initial_offer_is_applied() {
+    let mut r = Rig::new(Duration::from_millis(300));
+    let (a, b, c) = a_offer_in_flight(&mut r);
+    a_replaced(&mut r, &a);
+    r.run(Duration::from_millis(900));
+    r.silent.clear();
+    r.release(&a);
+    r.run_until(SETTLE, |r| {
+        r.clients[&a].connected && r.clients[&a].got(&b, MIC) > 0 && r.clients[&a].got(&c, MIC) > 0
+    });
+}
+
 /// §9.4 *SFU*: with nothing to forward, the host's initial offer carries
 /// one receive-only audio section (0028, *Negotiation*), and the client
 /// can go on from it.

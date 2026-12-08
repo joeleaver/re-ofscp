@@ -254,6 +254,7 @@ impl Peer {
         }
         self.rollback();
         self.stalled = true;
+        self.ignoring = false;
         true
     }
 
@@ -359,10 +360,15 @@ impl Peer {
 
     /// Drop the host's offer in flight if its answer is overdue.
     fn expire(&mut self, now: Instant) {
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|p| now.saturating_duration_since(p.since) >= self.answer_timeout)
+        // A host initial offer (no remote description yet) stays
+        // answerable however late its answer: rolled back, it would leave
+        // a connection with no transport and nothing to renegotiate. A
+        // resume or the client's own initial offer replaces it instead.
+        if self.remote_session.is_some()
+            && self
+                .pending
+                .as_ref()
+                .is_some_and(|p| now.saturating_duration_since(p.since) >= self.answer_timeout)
         {
             self.rollback();
             self.stalled = true;

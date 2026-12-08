@@ -177,7 +177,12 @@ impl Peer {
 
     /// When the connection next wants [`Self::tick`].
     pub fn deadline(&self) -> Option<Instant> {
-        let answer = self.pending.as_ref().map(|p| p.due(self.answer_timeout));
+        // A host initial offer never expires ([`Self::expire`]).
+        let answer = self
+            .pending
+            .as_ref()
+            .filter(|_| self.remote_session.is_some())
+            .map(|p| p.due(self.answer_timeout));
         match (self.deadline, answer) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
