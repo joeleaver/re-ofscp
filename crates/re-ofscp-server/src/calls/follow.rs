@@ -78,6 +78,9 @@ async fn follow(
         let Some(hub) = hub.upgrade() else {
             return;
         };
+        // Before the snapshot below: a join that commits after it sees the
+        // epoch moved and asks for its own re-check (`commands.rs`).
+        hub.bump_access_epoch();
         for group in groups {
             hub.recheck_group(&group).await;
         }

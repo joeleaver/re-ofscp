@@ -21,6 +21,7 @@
 //!   `call.participant` `left` says it ended.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
@@ -57,6 +58,11 @@ pub struct CallHub {
     fanout: mpsc::UnboundedSender<FanOut>,
     runtime: Handle,
     me: Weak<CallHub>,
+    /// Bumped as each access change reaches the follower, before it
+    /// snapshots the participants to re-check (`follow.rs`). A join that
+    /// sees it move between its access read and its commit may have read
+    /// access a change has since revoked, and asks for a re-check.
+    access_epoch: AtomicU64,
 }
 
 impl std::fmt::Debug for CallHub {
@@ -90,8 +96,28 @@ impl CallHub {
                 fanout,
                 runtime,
                 me: me.clone(),
+                access_epoch: AtomicU64::new(0),
             }
         })
+    }
+
+    /// The access epoch, read before an access check.
+    pub(super) fn access_epoch(&self) -> u64 {
+        self.access_epoch.load(Ordering::SeqCst)
+    }
+
+    /// An access change arrived: move the epoch on.
+    pub(super) fn bump_access_epoch(&self) {
+        self.access_epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Re-check `group`'s participants in the background.
+    pub(super) fn recheck_later(&self, group: LocalId) {
+        let Some(hub) = self.me.upgrade() else {
+            return;
+        };
+        self.runtime
+            .spawn(async move { hub.recheck_group(&group).await });
     }
 
     /// Deliver through `ws` from now on. Called once, where the state is

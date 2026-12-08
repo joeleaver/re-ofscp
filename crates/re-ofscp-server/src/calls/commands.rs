@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 
-use ofscp_core::wire::{CallSession, SessionId, SignalPeer};
+use ofscp_core::wire::{CallScope, CallSession, SessionId, SignalPeer};
 use ofscp_core::ws::{
     CallJoin, CallRef, CallSignal, CallSignalEvent, CallTarget, CallUpdate, CallUpdated, Event,
 };
@@ -65,6 +65,11 @@ impl CallHub {
     /// `call.join` (§9.3).
     async fn join(&self, from: Sender<'_>, cmd: &Command) -> Result<(), WsError> {
         let join: CallJoin = decode(cmd)?;
+        // Read before the access check: if an access change reaches the
+        // follower between the check and the commit, the follower's
+        // re-check may not see this participant yet, so the join asks for
+        // one (§9.3, security requirement 5).
+        let epoch = self.access_epoch();
         let admission = match &join.target {
             CallTarget::Channel {
                 group_id,
@@ -162,6 +167,11 @@ impl CallHub {
             }
         };
         self.apply(joined.effects, &HashMap::new());
+        let stale = self.access_epoch() != epoch;
+        let group = match &joined.call.scope {
+            CallScope::Channel { group_id, .. } => Some(group_id.clone()),
+            CallScope::Direct { .. } => None,
+        };
         if let Some(ws) = self.ws() {
             let ack = Event::CallJoined(CallSession {
                 call: joined.call,
@@ -171,6 +181,9 @@ impl CallHub {
             self.send(&ws, from.conn, &ack, Some(&cmd.id));
         }
         drop(calls);
+        if let (true, Some(group)) = (stale, group) {
+            self.recheck_later(group);
+        }
         Ok(())
     }
 
