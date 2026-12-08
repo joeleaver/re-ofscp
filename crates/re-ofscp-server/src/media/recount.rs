@@ -202,12 +202,20 @@ impl Media {
         let page = self.rows.uploaders(offset, UPLOAD_SCAN).await?;
         let mut adopted = 0;
         for owner in page.iter().collect::<BTreeSet<_>>() {
-            if self.rows.adopt_usage(owner).await? {
-                tracing::info!("gave an uploader without media usage a usage row");
-                adopted += 1;
+            // One failing uploader must not hold the scan on this page for
+            // everyone after it: log it and go on; the next sweep retries.
+            match self.rows.adopt_usage(owner).await {
+                Ok(true) => {
+                    tracing::info!("gave an uploader without media usage a usage row");
+                    adopted += 1;
+                }
+                Ok(false) => {}
+                Err(e) => tracing::warn!(
+                    error = e.kind(),
+                    "giving an uploader a media usage row failed"
+                ),
             }
         }
-        // Only once the page is done, so a failure reads it again.
         self.recount.lock().upload_offset = if page.len() < UPLOAD_SCAN {
             0
         } else {
