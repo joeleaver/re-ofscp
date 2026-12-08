@@ -32,7 +32,9 @@ calls/
   commands.rs   the call.* WebSocket commands -> machine
   routes.rs     REST: snapshot reads, moderation
   ice/          the IceProvider seam: Cloudflare Realtime TURN, coturn shared secret
-  sfu/          str0m forwarding unit (not built yet; see Delivery)
+  sfu/          the str0m forwarding unit: core.rs (sans-IO, every peer), peer.rs (one
+                Rtc and its negotiation), route.rs (the §9.5 rules), roster.rs (the
+                flags, written under the book lock), io.rs (the UDP socket and task)
 ```
 
 **Ordering.** §9.3 requires `call.participant joined` to reach the other participants before any `call.signal` from the new session. Both go through each connection's single outbound queue (`ConnShared::deliver`). The join's events are queued while the state lock is held, before the `call.joined` ack is sent to the joiner. A connection's commands are handled one at a time, in order, so any signal from the new session is handled after its join has finished queueing those events. That holds whether the signal goes to a peer or to `sfu`, and whether or not the client waited for the ack (a channel call's id is already public in the channel's summary). So at every peer, every signal the joiner sends is queued after the event.
@@ -87,7 +89,7 @@ Call events carry no cursor and are never replayed, and §9.8 gives a connected 
 - *Sans-IO.* str0m owns no sockets or tasks. We feed it datagrams and time, and it returns datagrams and events. That's what lets one UDP socket serve every participant (all that jkbase's L4 plane gives us), demultiplexed with `Rtc::accepts`. It also makes the SFU testable with controlled time.
 - *Built for forwarding.* It supports ICE-lite, receiving simulcast (`rid`), TWCC bandwidth estimation per peer, PLI/FIR keyframe requests, and the direct (non-SDP-negotiated) media API an SFU uses to add and remove forwarded tracks.
 - *Size and quality.* It's one maintained crate (0.26), MIT/Apache-2.0, with no async runtime of its own. webrtc-rs is a large async port of Pion. It brings its own tasks and interior locking into our runtime, and its sans-IO rewrite is not yet released. We need an SFU, not a browser-like peer, so str0m is the better fit.
-- *Crypto backend:* `rust-crypto` (pure Rust DTLS/SRTP). This keeps the jkbase Rust buildpack free of a C toolchain (aws-lc-sys). We'll revisit if profiling shows SRTP cost matters at our caps.
+- *Crypto backend:* `rust-crypto` (pure Rust DTLS/SRTP), with str0m's default features off. We'll revisit if profiling shows SRTP cost matters at our caps. **Correction (stage 4a):** this does not keep the build free of a C toolchain. str0m's DTLS crate, dimpl 0.9, depends on `aws-lc-rs` both directly and through its `rcgen` feature, which str0m-rust-crypto turns on unconditionally, so `aws-lc-sys` is built (it needs `cmake` and a C compiler). No str0m 0.26 feature set avoids it. The jkbase Rust buildpack must therefore carry a C toolchain; check this on the first deploy along with `rust-toolchain.toml`.
 
 **In process, not beside it.**
 - jkbase launches one binary per app, and the guest VM binds loopback only. An L4 port is forwarded to `127.0.0.1:guest_port`.
@@ -100,6 +102,14 @@ Call events carry no cursor and are never replayed, and §9.8 gives a connected 
 - When the set of forwarded tracks for a client changes, the host sends its own `offer`. The host is impolite and the client polite (§9.4).
 - Each forwarded media section is labelled with its source `session` in the host's `tracks`.
 - The router drops audio from a participant who is muted, server-muted or server-deafened. It sends no audio to a server-deafened participant. It drops a camera or screen track whose flag is false (§9.5).
+- *Codecs:* each `Rtc` offers Opus, VP8 and H.264 only, so every sender's payload can be forwarded to every receiver unchanged.
+- *The roster.* The media loop never reads the call machine. The hub keeps a `Roster` of each `sfu` session's call and flags (`muted`, `camera`, `screen`, `serverMuted`, `serverDeafened`), written under the book lock: a session is admitted when it first signals `"sfu"`, updated on every `call.participant` `joined` or `updated`, and removed on `left`. Each write bumps a version, and the loop syncs from it before it handles the next signal or datagram. So the flags the router enforces are exactly the machine's, and a session that left loses its `Rtc` and every forwarded section of its media on the next sync.
+- *`screenAudio`* is shown only while `screen` is true, and is audio: it is dropped while the sender is muted, server-muted or server-deafened, and not sent to a server-deafened receiver. §9.5 says a muted participant "sends no audio", and does not separate shared-screen audio; this is the conservative reading.
+- *Unlabelled and simulcast sections.* A client section with no `tracks` label, or a label whose kind or direction does not match its SDP, is not forwarded. Packets carrying a `rid` are dropped until simulcast lands (stage 4b).
+- *Keyframes.* A receiver's PLI/FIR is forwarded to the sender of that section (at most one a second per sender track), and a keyframe is asked for when a section is first opened and when a sender's stream has a gap.
+- *Negotiation.* Perfect negotiation with the host impolite: a client offer that collides with a pending host offer is ignored, and the client (polite) rolls its own back and answers. The host's first answer is followed by an end-of-candidates `ice` signal; its one host candidate is in the SDP, and it learns the client's address from ICE itself (ICE-lite), so client candidates are accepted but not needed. A host offer not answered within 10 seconds is rolled back, as is one that could not be delivered (the session is suspended or gone). The peer then waits: the host offers again only after the client's next signal, so a silent client costs nothing.
+- *Delivery of host signals.* The loop hands each signal to the hub, which delivers it under the book lock only if the session is still present, bound and not suspended, as `call.signal` with `from: "sfu"` and no `fromUser`.
+- *Back-pressure.* Client signals reach the loop over a bounded queue (1024). When it is full, `call.signal` is refused with `service_unavailable` and a retry hint. No limit is keyed on a source IP; the per-actor signal bucket (§9.9) still applies first.
 - **Simulcast** is advertised when enabled. The router forwards one layer per sender to each receiver, choosing the set that fits the smaller of the receiver's media budget (see *Egress*) and its measured bandwidth (str0m's TWCC estimate). It switches only at a keyframe, asking for one with PLI when it switches. A receiver can't yet pick a layer itself; the spec leaves that to future work (§13).
 
 ### ICE servers and TURN
@@ -144,18 +154,20 @@ The platform caps UDP egress per receiver IP (1 MiB/s, about 8 Mbps, counted on 
 
 ## Delivery
 
-As built so far: stages 1 to 3, mesh only. Discovery advertises `mesh` once calls are switched on and an ICE provider is configured, and never `sfu`, even when the SFU is configured. Direct calls answer `not_found`, and `GET /api/dms/{dmId}/call` answers `404` to a signed caller.
+As built so far: stages 1 to 3, and stage 4a. Discovery advertises `mesh` once calls are switched on and an ICE provider is configured, and never `sfu`, even when the SFU is configured. Direct calls answer `not_found`, and `GET /api/dms/{dmId}/call` answers `404` to a signed caller.
+
+**Stage 4a (built): the forwarding unit, behind an internal switch.** The `calls::sfu` module forwards media between the participants of an `sfu` call, with the §9.5 enforcement, the host's renegotiation and its `tracks` labels (*How it forwards*). Production never hands it out: channel calls are `sfu` only when the provider is built with `AppStateBuilder::sfu_topology(bind)`, a test seam with no environment variable, which binds the UDP socket at `bind` and adds `sfu` to the call policy without advertising it. `CALLS_SFU_GUEST_PORT` (default 24000) is read and validated but not yet bound. Stage 4b switches it on: simulcast, the egress budget and monthly ceiling, binding `127.0.0.1:CALLS_SFU_GUEST_PORT`, the `jkbase.toml` L4 port, and advertising `sfu`.
 
 1. **Gate:** the refusals above, the `call` summary on call channels (always `inactive`), and the §9.6 `CallSummary` and `CallsCapabilities` in ofscp-core. Production conforms from here on.
 2. **Core:** the machine, hub, call commands, events, snapshot routes, a live `call` summary, suspend/resume, access loss, the mesh relay, and the ICE provider (Cloudflare and coturn). `mesh` is advertised once calls are switched on and a provider is configured.
 3. **Moderation:** `call:*` actions, the participant routes (mute, deafen, remove, move), and `call/end`.
-4. **SFU:** str0m forwarding, enforcement and simulcast. Tests use real str0m peers over loopback UDP.
+4. **SFU:** str0m forwarding, enforcement and simulcast. Tests use real str0m peers over loopback UDP. 4a (built) is the forwarding unit behind `sfu_topology`; 4b adds simulcast and the egress limits and advertises it.
 5. **Direct calls** (§9.7): after the DM model lands (docs/decisions/0036-direct-messages.md; contacts, blocks and consent in 0030). Ringing, `call.ring` on authenticate, and ring, missed and ring-ended pushes.
 
 ## Testing
 
 - The machine is unit-tested exhaustively: join order, one call per actor, swap and resume, video caps, every end reason.
 - The hub and commands are tested over real WebSockets against a real rhypedb, as the existing ws tests are.
-- The SFU is tested with str0m client peers over loopback UDP that send RTP. The tests check forwarding, mute and flag enforcement, renegotiation on join and leave, and simulcast layer choice, including a receiver whose measured bandwidth is far below its budget (the shared-NAT case), which must step down cleanly.
+- The SFU is tested with str0m client peers over loopback UDP that send RTP. The tests check forwarding, mute and flag enforcement, renegotiation on join and leave, and simulcast layer choice, including a receiver whose measured bandwidth is far below its budget (the shared-NAT case), which must step down cleanly. Stage 4a's tests: `tests/calls_sfu_media.rs` drives the sans-IO core directly with a test rig in place of the hub (forwarding, every §9.5 flag, re-offers and labels, cleanup, unanswered and undelivered offers); `tests/calls_sfu.rs` runs the same peers end to end over WebSockets against a provider built with `sfu_topology`, validating every host signal against `ws/call-signal-event.json`.
 - The ICE providers are tested against a local HTTP stand-in for Cloudflare's API (request shape, the token never logged, a failure is an error) and the coturn scheme against RFC-style vectors. A provider hosting calls through that stand-in (`AppStateBuilder::cloudflare_client`, a test seam with no environment variable) shows that a failed mint answers `call.join` with `service_unavailable` and changes nothing.
 - Responses and events are validated against the spec's JSON Schemas (`call.json`, `call-session.json`, `ws/call-*.json`).
