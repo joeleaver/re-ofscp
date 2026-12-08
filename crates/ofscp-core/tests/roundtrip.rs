@@ -314,6 +314,13 @@ fn a_non_https_provider_icon_is_ignored() {
     let doc: DiscoveryDocument =
         serde_json::from_str(&read("provider-discovery.sample.json")).unwrap();
     assert!(doc.provider.https_icon().is_some());
+    let mut bad: Value = serde_json::from_str(&read("provider-discovery.sample.json")).unwrap();
+    for icon in [json!(5), json!({"url": "https://a.com/i.png"}), Value::Null] {
+        bad["provider"]["icon"] = icon.clone();
+        let doc: DiscoveryDocument = serde_json::from_value(bad.clone())
+            .unwrap_or_else(|e| panic!("icon {icon} rejects the document: {e}"));
+        assert_eq!(doc.provider.icon, None, "{icon}");
+    }
 }
 
 /// The schema refuses a push preview over 120 code points (§10.3,
