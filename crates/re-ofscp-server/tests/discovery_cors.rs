@@ -160,9 +160,11 @@ async fn discovery_validates_against_the_spec_schema() {
     // discovery feed is always offered (docs/decisions/0034).
     assert_eq!(caps["discovery"]["sharesKnownProviders"], false);
     assert_eq!(caps["discovery"]["discoverFeed"], true);
-    // Blocking is served (§6.8); DM consent waits for DMs (§6.9).
+    // Blocking is served (§6.8); DM consent (§6.9) follows its switch,
+    // off until DMs gate on it.
     assert_eq!(caps["blocking"], true);
-    assert!(caps.get("dmConsent").is_none());
+    let consent = re_ofscp_server::discovery::DM_CONSENT;
+    assert_eq!(caps.get("dmConsent"), consent.then_some(&Value::Bool(true)));
 }
 
 #[tokio::test]

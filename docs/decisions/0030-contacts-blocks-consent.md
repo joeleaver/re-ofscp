@@ -33,6 +33,10 @@ A `ContactPair` row holds one relationship this provider knows, keyed
 `"{lo} {hi}"` by the two canonical actors sorted (`@unique`), with `a`
 and `b` (`@indexed`, sorted), `requester` (who sent the request),
 `state` (`pending` or `accepted`), `created_at` and `updated_at`.
+A row's rhypedb object id names that row for its life, accepted since or
+not: rhypedb never reuses an id, so a later row of the same pair always
+has another. The deletes a block makes go by it (*Blocking*), so the
+schema needs no field of its own for that and no migration.
 
 - When both users are local, the one row *is* both users' entries, so
   the two sides cannot diverge and every change is one compare-and-set on
@@ -57,6 +61,7 @@ forms, as on the profile routes.
 | | `pending`, requester = `user` | **accepted** (*Crossed requests*): **`200`** |
 | | `accepted` | unchanged, never downgraded: **`200`** |
 | `POST …/{userRef}/accept` | `pending`, requester = `user` | `accepted`: **`200`** |
+| | `pending`, requester = caller, `user` remote | `accepted`: **`200`** (a reported acceptance) |
 | | anything else | **`404`**, nothing changes |
 | `DELETE …/{userRef}` | any | row deleted (cancel, decline or remove): **`204`** |
 | | none | **`204`** (idempotent) |
@@ -87,6 +92,17 @@ forms, as on the profile routes.
   block deleted the pair's row, so while it lasts every request is new
   and an `accept` finds no row: `404`, exactly as without a block. A row
   they meet in a race is one the blocker deletes (*Blocking*).
+- **A reported acceptance** (§6.7 lifecycle step 2 and step 7,
+  lost-conn/ofscp#64). When `{userRef}` is a remote user, `…/accept`
+  also promotes the caller's own `outgoing` request. The remote user's
+  consent lives at their provider, which reported it to the caller's
+  client by answering the `request` mirror `accepted` (§6.7 *Delivery*
+  item 3); the caller's `accepted` row opens only the caller's own
+  `contacts`-tier data. Towards a local user it stays `404`: this
+  provider holds both sides, so only the other user's own call accepts
+  (requirement 4). The federation route's `accept` always names a user
+  hosted here (`to`), so it never takes this path. `decide::Counterparty`
+  carries the difference.
 - A caller holds at most `MAX_OUTGOING_PENDING` (200) outgoing requests
   and `MAX_CONTACTS` (5,000) rows in all; past either, a new request is
   `409`. The same caps count a remote asker's rows here. Like the
@@ -151,7 +167,9 @@ In §6.7's order of checks:
    is `404` for every action, `remove` included. A `remove` naming a
    local handle is applied first, deleting the row whatever the
    account's state, and then answered with the same `404`: a disabled
-   account's row would otherwise come back when it is re-enabled.
+   account's row would otherwise come back when it is re-enabled. A
+   local guest is the exception (*Guests*): to a remote `from` it is no
+   user here at all, so a `remove` naming one deletes nothing.
 4. `request`: as the local `POST` with the roles swapped (`from` asks
    `to`). A new row is `pending` with requester `from`. A new request
    blocked by `to`, or with `to` at its incoming limit: `403`
@@ -202,9 +220,23 @@ A local user may block any actor, local or remote. Discovery advertises
 
 **A block racing a contact request.** The blocker creates the `Block`,
 then deletes the pair's row. A request creates its row, then checks for a
-block in either direction and, if it finds one, deletes the pair's row
+block in either direction and, if it finds one, deletes its own row
 whatever it holds by then (accepted meanwhile too), as the blocker does.
-Whichever order the steps interleave in, no row survives both. An
+Whichever order the steps interleave in, no row survives both.
+
+Both deletes name one row, by its object id, guarded on the pair's key
+(`PairStore::delete_instance`), never the pair as such. So a delete that
+lands late, after the blocker unblocked and someone asked again, leaves
+that newer row alone: it is not the row the block stood beside. The
+blocker reads the pair's row after writing (or meeting) its block, then
+reads its block again, and deletes the row only if that is still the same
+block (its `rev`; an unblock and a new block make another). The block
+then stood all the while, so the row read stood beside it. If the block
+is gone, the blocker deletes nothing, since a row read after an unblock
+may be one a request made since. A request's delete needs no second
+read: the row it made existed when its check saw the block. Neither
+delete can remove a row of the pair created after an unblock; the
+interleavings are forced in `tests/blocks_races.rs`. An
 `accept`, and a crossed or repeated request, skip the *Blocks* step and
 need no second check, since none creates a row: the row they meet was
 created either before the blocker's delete, which then removes it
@@ -244,6 +276,24 @@ provider for its own sent messages (§7.4 *Reading a whole conversation*),
 so a "delivered" message that is not there is a contradiction, not
 discretion.
 
+**What `capabilities.blocking: true` depends on.** §6.8 makes a provider
+that advertises blocking enforce all of *What a block does*, so the
+capability stays `true` only if each of these lands with its block check,
+in the change that adds the surface:
+
+- **DMs** (decision 0036): `403` `dm_refused` on a new DM from A to B, on
+  A's edits of the messages A sent B, and on A's reaction adds in the
+  conversation; a `typing.start` from A not delivered and answered with
+  an `error` `dm_refused`.
+- **Direct-call rings** (§9.7, decision 0028): a `call.join` by A that
+  would ring B refused with an `error` `dm_refused`.
+- **Guest claim and merge** (§4.8.1): blocks re-keyed to the new actor,
+  and every contact row of a pair left blocking (in either direction)
+  deleted, whatever the contact rules below would keep.
+
+A change that adds one of these surfaces without its check must turn
+`blocking` off in `discovery::document` until the check lands.
+
 **Blocks are never federated.** B's provider holds B's inbox and is the
 only place a block can be enforced; telling A's provider would reveal the
 block and enforce nothing more.
@@ -257,9 +307,17 @@ as ofscp-core's `DmSettings` and `DmSettingsUpdate`:
 { "allow": "sharedGroups", "others": "requests", "metadata": [] }
 ```
 
-`capabilities.dmConsent` is not advertised yet: the settings are served,
-but the message requests they lead to (the conversation's consent state,
-accept and decline) come with DMs (decision 0036).
+DM consent is not served yet: the settings mean nothing until DMs and
+the message requests they lead to (the conversation's consent state,
+accept and decline) come with decision 0036. One switch,
+`discovery::DM_CONSENT` (off), gates both `capabilities.dmConsent` and
+the mounting of `GET|PUT /api/me/dm-settings`. While it is off the routes
+are not mounted and answer the router's ordinary `404`, as §6.9 has a
+provider that does not advertise `dmConsent` do; the tests that check
+the served behaviour run when it is on, and the store behind the routes
+is tested directly. Turning DM consent on is that one change, made with
+the DM work. Everything below describes the routes as they are served
+then.
 
 - `allow` is the tier whose members may DM the user directly:
   `authenticated` (anyone), `sharedGroups` (shares a group hosted here,
@@ -346,8 +404,11 @@ Guest accounts (§4.8) are never federated:
 
 - A local guest's contact request naming a remote user is `403`
   `forbidden` ("guest accounts are not federated").
-- A federation request whose `to` is a local guest is `404`, as if the
-  guest were not local; a remote party never learns a guest exists.
+- A federation event whose `to` is a local guest is `404`, as if the
+  guest were not local, for every action: a `request` records nothing, an
+  `accept` accepts nothing, and a `remove` deletes nothing (unlike a
+  disabled account's, which is applied first). The answer is the one an
+  unknown handle gets, so a remote party never learns a guest exists.
 - Between local users, guests ask, accept, remove and block like anyone.
 
 The account decides who is a guest (`AccountStore::is_local_guest`, or
@@ -402,9 +463,9 @@ Proposed to the OFSCP oracle on 2026-12-07, which answered the same day:
   `from`; `404` for an `accept` without an outgoing pending request;
   `federation_denied` per §8; a local `from` applied as the local
   endpoint would); and `DELETE /api/me/contacts/{userRef}` with no entry
-  answering `204`. These land in one spec PR (oracle questions
-  Q108–Q111); code comments cite "spec Q108–Q111" where the behaviour
-  depends on them, until the PR has a number.
+  answering `204`. These landed in lost-conn/ofscp#64 (oracle
+  questions Q108–Q111), with the reported acceptance (lifecycle step 2);
+  older code comments cite "spec Q108–Q111" for them.
 - **Blocking and DM consent** were new public API, so they went to Joe
   and Seth. They are now spec §6.8 and §6.9 (lost-conn/ofscp#70),
   with the three codes registered. This record was revised on
