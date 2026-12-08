@@ -201,21 +201,67 @@ object store, because only that way can every response carry the headers
   nothing enumerates tokens, and the paths are redacted in logs like
   invite tokens are.
 - **Origin.** §5.8 says a provider SHOULD serve attachments from an
-  origin that serves no web client. Our only web client is the admin
-  console at `/admin`. With the default `MEDIA_BASE_URL` they share an
-  origin; the admin cookie is `SameSite=Strict` and path-scoped, and every
-  attachment response is sandboxed by CSP, so a file cannot act with that
-  origin. Pointing `MEDIA_BASE_URL` at a second host that routes to the same
-  server (a jkbase domain) meets the SHOULD outright, and production does
-  so. The server then splits by Host: the media host serves `/media/…` and
-  nothing else (`404`), and `DOMAIN` serves no attachments, so a file never
-  shares an origin with the API or the admin console. `MEDIA_BASE_URL` is
-  an origin only, because `/media/` is the one path the server routes
-  attachments on.
+  origin that serves no web client. Production gives attachments a host of
+  their own (*Hosts* below), which meets it outright. With the default
+  `MEDIA_BASE_URL` they share `DOMAIN`, which still serves no web client
+  once the console has its own host; every attachment response is
+  sandboxed by CSP, so a file cannot act with that origin either way.
+  `MEDIA_BASE_URL` is an origin only, because `/media/` is the one path the
+  server routes attachments on.
 - **All URLs are stable**: no short-lived URLs and no `expiresAt`. Avatars,
   reaction images and remote uploads must be stable anyway, and serving
   from our own server makes stable URLs cheap. Revocation is by removal
   (below).
+
+## Hosts
+
+Up to three hosts route to the one server, and each serves only its own
+surfaces (`src/hosts.rs`, a layer outside the signature layer, so a refused
+request is never authenticated or read):
+
+| Host | Set by | Serves | Anything else |
+|---|---|---|---|
+| console host | `ADMIN_BASE_URL` | `/api/admin/…`; jkbase serves the console's files at `/` | `404` |
+| attachment host | `MEDIA_BASE_URL` | `/media/…` | `404` |
+| `DOMAIN` (and any other host) | `DOMAIN` | the OFSCP API | `404` for `/api/admin/…` and `/media/…` once they have hosts of their own; `301` from `/admin[/…]` to the same path on the console host |
+
+- `ADMIN_BASE_URL` is required whenever the admin API is on
+  (`ADMIN_SECRET_KEY` set). Where the console's files are served is a
+  deployment fact the server can't see, and a wrong guess left the
+  console unusable: its page on its own host would be refused by an
+  `Origin` check expecting `DOMAIN`. Naming `DOMAIN` itself keeps the
+  console on the provider's host, for a single-host or local deployment
+  (that needs a `jkbase.toml` serving the console on `DOMAIN`; ours gives
+  it its own host). `MEDIA_BASE_URL` left unset, or naming `DOMAIN`,
+  keeps attachments on `DOMAIN`.
+- A host of its own means another host name, not another port:
+  browsers don't isolate cookies by port, so `DOMAIN`'s host on another
+  port is refused, and so are a console and attachment host that differ
+  only by port. The console and attachments may share `DOMAIN` (both
+  variables naming it); the console's cookie then reaches attachment
+  requests, which are sandboxed by CSP and never read cookies.
+- A host that is none of the configured ones (an alias, an IP, a
+  `Host` with a trailing dot) is treated as `DOMAIN`, so it never reaches
+  the console's or the attachment host's surfaces.
+- CORS preflights are answered by the CORS layer, outside this split
+  (decision 0007). A preflight carries no credentials and gets no body, so
+  answering it on any host discloses nothing.
+- **Why the console moved too:** with the console at `DOMAIN/admin`, the
+  OFSCP API and the console shared an origin, so the console's cookie and
+  origin checks had to share it with every OFSCP client. On its own host,
+  the console's session cookie is `__Host-` scoped (decision 0005), its
+  `Origin` check accepts only that host, and `DOMAIN` serves no web client
+  at all.
+- **The old path:** `/admin` on `DOMAIN` routes to the app (`jkbase.toml`)
+  and answers `301` to the console host, keeping the rest of the path and
+  the query. The target's origin is fixed by configuration, so the
+  redirect can't be turned into an open one.
+- **Production:** the console at `https://re-ofscp-admin.jkbase.app` (the
+  `domain` of `[sites.admin]`) and attachments at
+  `https://re-ofscp-media.jkbase.app` (`jkbase domain add re-ofscp-media`).
+  jkbase routes by path on every host, so `[routes]` send `/api/*`,
+  `/.well-known/*`, `/media/*` and `/admin` to the app whichever host is
+  asked, and this split is what keeps each host to its surfaces.
 
 ## Attachments in messages, avatars, reactions
 

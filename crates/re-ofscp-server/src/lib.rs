@@ -18,6 +18,7 @@ pub mod federation;
 pub mod follows;
 pub mod groups;
 pub mod guest_provision;
+pub mod hosts;
 pub mod inflight;
 pub mod json_text;
 pub mod logpath;
@@ -27,6 +28,7 @@ pub mod my_groups;
 pub mod notifications;
 pub mod object_body;
 pub mod optional_body;
+pub mod origin;
 pub mod outbound;
 pub mod peers;
 pub mod person_name;
@@ -56,7 +58,7 @@ pub use problem::Problem;
 pub use router::router;
 
 use accounts::Accounts;
-use admin::{AdminSecrets, Admins, ConsoleOrigins};
+use admin::{AdminSecrets, Admins};
 use db::{Db, DbConfig, DbError};
 use federation::FederationPolicy;
 use federation::store::PolicyStore;
@@ -367,7 +369,7 @@ impl AppStateBuilder {
         ));
         let admins = Arc::new(Admins::new(
             config.domain.clone(),
-            ConsoleOrigins::new(&config.domain, config.admin_loopback_http),
+            config.admin_origin.console_origins(),
             db.clone(),
             accounts.passwords.clone(),
             AdminSecrets {
