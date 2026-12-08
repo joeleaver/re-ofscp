@@ -12,6 +12,7 @@ use ofscp_core::wire::{
 use ofscp_core::{Actor, LocalId};
 use serde::{Deserialize, Serialize};
 
+use super::scope::Scope;
 use crate::db::stored_json::StoredList;
 use crate::db::unreadable;
 use crate::timefmt;
@@ -73,11 +74,10 @@ impl MessageDoc {
 pub struct StoredMessage {
     /// Its id (`msg_…`).
     pub id: LocalId,
-    /// Its channel.
-    pub channel_id: LocalId,
-    /// The channel's group.
-    pub group_id: LocalId,
-    /// Its creation position in the channel's timeline.
+    /// Its log: a channel's timeline or a direct conversation's
+    /// (docs/decisions/0029).
+    pub scope: Scope,
+    /// Its creation position in the log's timeline.
     pub seq: i64,
     /// Its creation ordinal among the channel's messages (§7.7 counts;
     /// docs/decisions/0022): `None` on a message from before ordinals until

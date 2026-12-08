@@ -1,0 +1,191 @@
+//! Reading a [`ScopedLog`] (§7.2): history, replies and reaction listings,
+//! paged, and the timeline after a resume cursor (§7.1 "Resuming after a
+//! disconnect"), once the caller has decided the reader may read the log
+//! (`scoped.rs`).
+
+use std::collections::HashMap;
+
+use ofscp_core::wire::{MessagesPage, Paged, Reaction, TimelineItem};
+
+use super::error::MessageError;
+use super::fanout::Live;
+use super::model::StoredMessage;
+use super::pager::{self, CursorKind, PageRequest};
+use super::scoped::ScopedLog;
+use super::store::{StoredEvent, event_kind};
+use super::{MAX_REPLAY, log};
+use crate::query::QueryParams;
+
+/// What a timeline position replays as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplayKind {
+    /// A create.
+    Created,
+    /// An edit.
+    Updated,
+    /// A delete.
+    Deleted,
+}
+
+/// One replayed timeline position: the message as it stands now.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Replayed {
+    /// The position.
+    pub pos: i64,
+    /// What landed there.
+    pub kind: ReplayKind,
+    /// The message, as it stands now.
+    pub message: StoredMessage,
+}
+
+impl Replayed {
+    /// Its live event, with its own cursor: `None` where the scope has no
+    /// events (`fanout.rs`).
+    pub fn live(&self) -> Option<Live> {
+        let (m, pos) = (&self.message, Some(self.pos));
+        match self.kind {
+            ReplayKind::Created => Live::created(m, pos),
+            ReplayKind::Updated => Live::updated(m, pos),
+            ReplayKind::Deleted => Live::deleted(m, pos),
+        }
+    }
+}
+
+impl ScopedLog<'_> {
+    /// One page of the log's messages, tombstones included, in timeline
+    /// order. `query` is checked here, so a caller answers any `404`
+    /// first (§2.5).
+    pub async fn history(&self, query: &QueryParams) -> Result<MessagesPage, MessageError> {
+        let req = PageRequest::from_query(CursorKind::Timeline, query)?;
+        let key = self.scope.log_key();
+        let store = &self.messages.store;
+        let last = log::read(store.db(), key).await?.last();
+        let walked = pager::walk(CursorKind::Timeline, req, last, |positions| async move {
+            store.at_positions(key, &positions).await
+        })
+        .await?;
+        Ok(page(walked))
+    }
+
+    /// One page of message `message_id`'s replies, in the order they were
+    /// written: `404` if the log holds no such message.
+    pub async fn replies(
+        &self,
+        message_id: &str,
+        query: &QueryParams,
+    ) -> Result<MessagesPage, MessageError> {
+        let parent = self.message(message_id).await?;
+        // The parameters are checked after any `404` (§2.5).
+        let req = PageRequest::from_query(CursorKind::Replies, query)?;
+        let store = &self.messages.store;
+        let id = &parent.id;
+        let walked = pager::walk(
+            CursorKind::Replies,
+            req,
+            parent.reply_seq,
+            |ns| async move { store.replies_at(id, &ns).await },
+        )
+        .await?;
+        Ok(page(walked))
+    }
+
+    /// One page of message `message_id`'s reactions, in the order they
+    /// were added: `404` if the log holds no such message.
+    pub async fn reactions(
+        &self,
+        message_id: &str,
+        query: &QueryParams,
+    ) -> Result<Paged<Reaction>, MessageError> {
+        let message = self.message(message_id).await?;
+        // The parameters are checked after any `404` (§2.5).
+        let req = PageRequest::from_query(CursorKind::Reactions, query)?;
+        let store = &self.messages.store;
+        let id = &message.id;
+        let walked = pager::walk(
+            CursorKind::Reactions,
+            req,
+            message.reaction_seq,
+            |ns| async move { store.reactions_at(id, &ns).await },
+        )
+        .await?;
+        Ok(Paged {
+            items: walked.items.into_iter().map(|(_, r)| r.to_wire()).collect(),
+            page: walked.page,
+        })
+    }
+
+    /// The timeline positions after position `after`, oldest first, each
+    /// with the message as it stands now (decision 0017, "Resume").
+    /// Positions nothing landed on, and events of a kind this version does
+    /// not write, are skipped. `None` when the resume is truncated: `after`
+    /// is past the end, or more than [`MAX_REPLAY`] positions follow it.
+    pub async fn replay_after(&self, after: i64) -> Result<Option<Vec<Replayed>>, MessageError> {
+        let (key, store) = (self.scope.log_key(), &self.messages.store);
+        let last = log::read(store.db(), key).await?.last();
+        if after > last || last - after > MAX_REPLAY {
+            return Ok(None);
+        }
+        let positions: Vec<i64> = (after + 1..=last).collect();
+        if positions.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let mut created: HashMap<i64, StoredMessage> = store
+            .at_positions(key, &positions)
+            .await?
+            .into_iter()
+            .collect();
+        let events: Vec<StoredEvent> = store.events_at(key, &positions).await?;
+        let mut ids: Vec<String> = events.iter().map(|e| e.message_id.clone()).collect();
+        ids.sort();
+        ids.dedup();
+        let current: HashMap<String, StoredMessage> = store
+            .by_ids(&ids)
+            .await?
+            .into_iter()
+            .map(|m| (m.id.as_str().to_owned(), m))
+            .collect();
+        let events: HashMap<i64, StoredEvent> = events.into_iter().map(|e| (e.seq, e)).collect();
+        let mut out = Vec::new();
+        for pos in positions {
+            // Both lookups read the messages as they stand now.
+            if let Some(message) = created.remove(&pos) {
+                out.push(Replayed {
+                    pos,
+                    kind: ReplayKind::Created,
+                    message,
+                });
+            } else if let Some(e) = events.get(&pos)
+                && let Some(kind) = replayed_kind(e)
+                && let Some(m) = current.get(e.message_id.as_str())
+            {
+                out.push(Replayed {
+                    pos,
+                    kind,
+                    message: m.clone(),
+                });
+            }
+        }
+        Ok(Some(out))
+    }
+}
+
+/// What an edit or delete replays as. An event of a kind this version
+/// does not write replays as nothing.
+fn replayed_kind(e: &StoredEvent) -> Option<ReplayKind> {
+    match e.kind.as_str() {
+        event_kind::UPDATED => Some(ReplayKind::Updated),
+        event_kind::DELETED => Some(ReplayKind::Deleted),
+        _ => None,
+    }
+}
+
+fn page(walked: pager::Walked<StoredMessage>) -> MessagesPage {
+    MessagesPage {
+        items: walked
+            .items
+            .into_iter()
+            .map(|(_, m)| TimelineItem::Message(Box::new(m.to_wire())))
+            .collect(),
+        page: walked.page,
+    }
+}

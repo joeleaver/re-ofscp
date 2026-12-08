@@ -5,7 +5,7 @@
 //! messages, and `author_n`, its ordinal among its author's messages there
 //! (`Message.apos` finds it by that). The channel's log counts its messages
 //! (`log.rs`) and each author's tally counts theirs (`tally.rs`). A create
-//! takes all three under the channel's lock (`ops.rs`), so ordinals are
+//! takes all three under the log's lock (`scoped_write.rs`), so ordinals are
 //! dense and in creation order, and a reader's unread count is
 //! `(messages − marker.n) − (own tally − marker.own)` from a few point
 //! lookups, however long the channel.
@@ -145,8 +145,9 @@ impl Messages {
     /// if it took one, so the parent's `reply_seq` stays its exact
     /// `replyCount` (§7.2, docs/decisions/0017). The parent's last reply
     /// position is the create's exactly when no message holds it: replies
-    /// share their parent's channel, and only the create pending on that
-    /// channel's log can be taking a position under any of its messages.
+    /// share their parent's log (a channel's, or a direct conversation's),
+    /// and only the create pending on that log can be taking a position
+    /// under any of its messages.
     async fn give_back_reply(&self, channel_id: &str, parent: &str) -> Result<(), DbError> {
         let Some(p) = self.store.message(channel_id, parent).await? else {
             return Ok(());

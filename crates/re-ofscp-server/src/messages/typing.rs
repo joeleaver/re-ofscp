@@ -9,6 +9,7 @@ use ofscp_core::{Actor, LocalId};
 use super::Messages;
 use super::error::MessageError;
 use super::fanout::Live;
+use super::scope::Scope;
 use crate::groups::Caller;
 use crate::groups::access;
 
@@ -26,7 +27,7 @@ impl Messages {
         &self,
         actor: &Actor,
         channel_id: &LocalId,
-    ) -> Result<String, MessageError> {
+    ) -> Result<LocalId, MessageError> {
         let Some(group_id) = self.groups.channel_group(channel_id.as_str()).await? else {
             return Err(MessageError::NotFound(NO_CHANNEL));
         };
@@ -39,14 +40,15 @@ impl Messages {
         if !may_post_any {
             return Err(MessageError::Forbidden(MAY_NOT_TYPE));
         }
-        Ok(group_id)
+        // A stored group's id is always a local id.
+        LocalId::new(&group_id).map_err(|_| MessageError::NotFound(NO_CHANNEL))
     }
 
     /// Fan out `channel.typing` for `actor` in the channel, to the
     /// subscribers who can read it now.
     pub async fn typing(
         &self,
-        group_id: &str,
+        group_id: &LocalId,
         channel_id: &LocalId,
         actor: &Actor,
         state: TypingState,
@@ -56,8 +58,10 @@ impl Messages {
             user: actor.clone(),
             state,
         });
-        self.fanout
-            .deliver(group_id, channel_id.as_str(), live, None)
-            .await;
+        let scope = Scope::Channel {
+            group_id: group_id.clone(),
+            channel_id: channel_id.clone(),
+        };
+        self.fanout.deliver(&scope, live, None).await;
     }
 }

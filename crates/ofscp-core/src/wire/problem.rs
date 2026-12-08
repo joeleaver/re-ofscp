@@ -13,6 +13,10 @@ open_enum! {
     pub enum ErrorCode {
         /// 400: invalid payload, parameters, or schema mismatch.
         BadRequest = "bad_request",
+        /// 400: the account-recovery token is unknown, expired, used,
+        /// superseded, or for an account since disabled or deleted
+        /// (§4.1.3). Never says which.
+        RecoveryTokenInvalid = "recovery_token_invalid",
         /// 401: invalid or missing signature or credentials.
         Unauthorized = "unauthorized",
         /// 403: authenticated (or an anonymous viewer) but not permitted.
@@ -48,8 +52,9 @@ open_enum! {
 
 impl ErrorCode {
     /// Every code of the §7.3 registry.
-    pub const REGISTRY: [ErrorCode; 13] = [
+    pub const REGISTRY: [ErrorCode; 14] = [
         Self::BadRequest,
+        Self::RecoveryTokenInvalid,
         Self::Unauthorized,
         Self::Forbidden,
         Self::FederationDenied,
@@ -68,7 +73,7 @@ impl ErrorCode {
     /// for an extension code, whose status only its provider knows.
     pub fn status(&self) -> Option<u16> {
         Some(match Self::from(self.as_str()) {
-            Self::BadRequest => 400,
+            Self::BadRequest | Self::RecoveryTokenInvalid => 400,
             Self::Unauthorized => 401,
             Self::Forbidden
             | Self::FederationDenied
