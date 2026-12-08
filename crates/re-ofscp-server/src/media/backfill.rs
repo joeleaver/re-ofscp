@@ -139,6 +139,7 @@ impl Media {
 
     /// Step 3 alone, for upload `upload_id`: `claims` = 0 if it still
     /// lacks it, and nothing if it has it by now. Whether it was written.
+    /// Only tests call it, to reach step 3 without steps 1 and 2.
     pub async fn settle_claims(&self, upload_id: &str) -> Result<bool, DbError> {
         set_claims(self.rows.db(), upload_id).await
     }

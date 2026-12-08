@@ -466,7 +466,9 @@ background owns the retry, not requests:
 So a broken row cannot make every request re-read every upload, and a
 burst of requests during an outage costs one run a minute at most, not
 one each. A run that is dropped (its task cancelled or panicking) is not
-a failure: the next caller runs it at once.
+a failure: the next caller runs it at once. So a backfill that panicked
+on every run would be run again by every caller, as before this backoff;
+a panic is a bug to fix, not a state to pace.
 
 ### Retiring the backfill
 

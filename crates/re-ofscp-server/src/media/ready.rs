@@ -133,14 +133,23 @@ impl Media {
                 _ => false,
             });
             if let Some(failures) = taken_after {
+                // The caller that takes the run waits for it whole, even a
+                // request: there is no one else to finish it. In a server
+                // that is never a request, as `main` takes the first run
+                // before serving and only the background takes a retry.
                 return self.run(failures).await;
             }
             let seen = *changes.borrow_and_update();
             match seen {
                 Phase::Done => return Ok(()),
                 Phase::Pending { failures, retry_at } => {
+                    let next = if retry_at == i64::MIN {
+                        "the background tries again at once".to_owned()
+                    } else {
+                        format!("next try from {retry_at}")
+                    };
                     return Err(DbError::Unavailable(format!(
-                        "media backfill failed {failures} times; next try from {retry_at}"
+                        "media backfill failed {failures} times; {next}"
                     )));
                 }
                 Phase::Running { .. } => {
