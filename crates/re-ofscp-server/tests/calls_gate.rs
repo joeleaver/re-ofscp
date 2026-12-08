@@ -27,6 +27,7 @@ async fn stored_call_channel(env: &Env, group: &str) -> String {
             name: Some("voice".into()),
             ..ChannelDoc::default()
         },
+        call_limit: None,
     };
     let now = unix(common::accounts::NOW).unwrap();
     let c = store

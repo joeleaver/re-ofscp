@@ -121,6 +121,7 @@ impl World {
         let mut fields = ChannelFields {
             tier: before.tier,
             doc: before.doc.clone(),
+            call_limit: before.call_limit,
         };
         let view = [("view".to_owned(), vec!["owner".to_owned()])];
         fields.doc.permissions = Some(view.into());

@@ -20,6 +20,7 @@ mod events;
 pub mod ice;
 mod join;
 mod join_apply;
+pub mod live;
 mod moderation;
 mod policy;
 mod session;

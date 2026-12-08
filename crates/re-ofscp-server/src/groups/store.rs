@@ -10,6 +10,7 @@
 //! outlives its group, whatever a writer's timing.
 
 use std::future::Future;
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use re_ofscp_types::Actor;
@@ -103,6 +104,9 @@ struct ChannelRow {
     tier: String,
     revision: i64,
     doc: String,
+    /// Absent (or `null`) for no limit.
+    #[serde(default)]
+    call_limit: Option<i64>,
     created_at: String,
     updated_at: String,
 }
@@ -122,6 +126,15 @@ impl ChannelRow {
             kind: ChannelType::parse(&self.kind).ok_or_else(|| bad("kind"))?,
             tier: Tier::parse(&self.tier).ok_or_else(|| bad("tier"))?,
             doc: ChannelDoc::from_stored(&self.channel_id, &self.doc),
+            call_limit: match self.call_limit {
+                None => None,
+                Some(n) => Some(
+                    u32::try_from(n)
+                        .ok()
+                        .and_then(NonZeroU32::new)
+                        .ok_or_else(|| bad("call_limit"))?,
+                ),
+            },
             id: self.channel_id,
             group_id: self.group_id,
             revision: self.revision,
@@ -438,6 +451,8 @@ impl GroupStore {
                 .str(status::PENDING)
                 .raw(", revision: 0, doc: ")
                 .str(&json(&fields.doc)?)
+                .raw(", call_limit: ")
+                .uint_or_null(fields.call_limit.map(|n| u64::from(n.get())))
                 .raw(", created_at: ")
                 .unix_seconds(now)
                 .raw(", updated_at: ")
@@ -617,6 +632,8 @@ impl GroupStore {
             .int(channel.revision.saturating_add(1))
             .raw(", doc: ")
             .str(&json(&fields.doc)?)
+            .raw(", call_limit: ")
+            .uint_or_null(fields.call_limit.map(|n| u64::from(n.get())))
             .raw(", updated_at: ")
             .unix_seconds(now)
             .raw(" })");

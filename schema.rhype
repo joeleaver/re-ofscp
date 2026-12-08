@@ -260,6 +260,9 @@ type Channel {
     revision: i64
     // JSON: name, topic, tags, permissions, metadata (model::ChannelDoc).
     doc: String
+    // The most participants the channel's call may hold (§9.6), a positive
+    // integer; absent or null for no limit. `call` channels only.
+    call_limit: i64
     created_at: DateTime
     updated_at: DateTime
 }

@@ -27,7 +27,7 @@ fn now() -> i64 {
 /// before confirming it leaves it.
 async fn pending_channel(env: &Env, gid: &str) -> String {
     let req: ChannelCreateRequest = serde_json::from_value(json!({"type": "text"})).unwrap();
-    let (kind, fields) = model::new_channel(req).unwrap();
+    let (kind, fields) = model::new_channel(req, false).unwrap();
     let store = &env.state.groups.store;
     store
         .create_channel(gid, kind, &fields, now())
