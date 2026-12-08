@@ -118,7 +118,7 @@ type AccountSettlement {
     settled_at: DateTime
 }
 
-// ---- Replay protection (spec §4.4; docs/decisions/0001) ----
+// ---- Replay protection (spec §4.4, §4.5; docs/decisions/0001) ----
 
 // The persistent replay ledger (spec §4.5 "Restarts"; docs/decisions/0001).
 // One row per accepted nonce, written before the request is accepted and
@@ -376,7 +376,7 @@ type GroupClaim {
     expires_at: DateTime @indexed
 }
 
-// ---- Federation policy and known providers (spec §8; docs/decisions/0034) ----
+// ---- Federation policy and known providers (spec §8, §8.6; docs/decisions/0008, 0034) ----
 
 // The federation policy's mode (spec §8 Authorization,
 // docs/decisions/0008). One row, "federation"; absent means "open".
