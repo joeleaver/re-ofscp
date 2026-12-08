@@ -8,7 +8,7 @@ use crate::wire::some;
 use crate::wire::{MessageCreate, MessageUpdate, PresenceUpdate};
 use crate::{Actor, LocalId};
 
-use super::{Empty, ws_body};
+use super::{CallJoin, CallRef, CallSignal, CallUpdate, Empty, ws_body};
 
 ws_body! {
     /// A command a client sends.
@@ -39,6 +39,16 @@ ws_body! {
         PresenceUnsubscribe(PresenceUsers) = "presence.unsubscribe",
         /// Set your own presence.
         PresenceSet(PresenceUpdate) = "presence.set",
+        /// Join a call, starting or ringing it if there is none (§9.3).
+        CallJoin(CallJoin) = "call.join",
+        /// Leave the call this connection is in.
+        CallLeave(CallRef) = "call.leave",
+        /// Change your own participant state.
+        CallUpdate(CallUpdate) = "call.update",
+        /// Send one signal to one participant or the forwarding unit.
+        CallSignal(CallSignal) = "call.signal",
+        /// Decline a direct call that is ringing you (§9.7).
+        CallDecline(CallRef) = "call.decline",
         /// Are you there? The provider answers `pong`.
         Ping(Empty) = "ping",
         /// The answer to the provider's `ping`, with its `id` as

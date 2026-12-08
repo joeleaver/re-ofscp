@@ -23,6 +23,9 @@
 //!   which are snake_case (§2.5).
 
 mod auth;
+mod call;
+mod call_object;
+mod call_signal;
 mod common;
 mod contact;
 mod delivery;
@@ -44,6 +47,9 @@ mod problem;
 mod profile;
 
 pub use auth::*;
+pub use call::*;
+pub use call_object::*;
+pub use call_signal::*;
 pub use common::*;
 pub use contact::*;
 pub use delivery::*;
