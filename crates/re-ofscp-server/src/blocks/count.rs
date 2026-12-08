@@ -101,8 +101,11 @@ impl BlockCounts {
     ///
     /// No row of `owner`'s is added or removed while it has none, as every
     /// such write ensures it first (module docs), so the rows counted are
-    /// what the count must start from. Of concurrent makers one creates it
-    /// (`owner` is `@unique`) and the others read it.
+    /// what the count must start from. (A guest upgrade moves a guest's
+    /// rows out without the guest's count, but deletes that count last,
+    /// so no count of the guest is relied on afterwards: decision 0038.)
+    /// Of concurrent makers one creates it (`owner` is `@unique`) and the
+    /// others read it.
     pub async fn ensure(&self, owner: &Actor) -> Result<Count, DbError> {
         for _ in 0..ATTEMPTS {
             if let Some(c) = self.get(owner).await? {

@@ -201,18 +201,28 @@ impl BlockList {
     /// `DELETE /api/me/blocks/{userRef}`. Idempotent. Unblocking restores
     /// nothing: a contact the block removed stays removed.
     ///
-    /// The owner's count is made first if it has none, then the block is
-    /// marked as being unblocked, deleted, and its place given back. Of
+    /// An unblock that finds no block writes nothing and returns at once,
+    /// so it never makes the count (which can mean listing up to
+    /// `MAX_BLOCKS` rows). One that finds a block makes the owner's count
+    /// first if it has none; then the block is marked as being unblocked,
+    /// deleted, and its place given back. Of
     /// concurrent unblocks only the one whose mark won gives it back; one
     /// that meets a block another has marked deletes it and gives nothing
     /// back (if that other crashed, an over-count). A crash after the
     /// delete over-counts too (docs/decisions/0038).
     pub async fn unblock(&self, owner: &Actor, actor: &Actor, now: i64) -> Result<(), BlockError> {
-        self.counts.ensure(owner).await?;
+        let mut counted = false;
         for _ in 0..ATTEMPTS {
             let Some(block) = self.store.get(owner, actor).await? else {
                 return Ok(());
             };
+            // Before the first write. A row read before the count was made
+            // is still safe to act on: the mark and the delete are guarded
+            // on its rev.
+            if !counted {
+                self.counts.ensure(owner).await?;
+                counted = true;
+            }
             if block.rev.starts_with(UNBLOCKING) {
                 return Ok(self.store.delete_exact(&block).await?);
             }
