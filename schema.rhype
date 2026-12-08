@@ -856,8 +856,9 @@ type UpgradedGuest {
 // `claims` is bumped, compare-and-set, by every claim and every release
 // of a use (`UploadUse`), and the sweeper writes only guarded on the value
 // it read before counting uses, so it can never remove an upload a writer
-// has just claimed. Added with `UploadUse` (media PR 2), before any
-// `Upload` row existed in production, so every row has it.
+// has just claimed. Added with `UploadUse` (media PR 2); rows from media
+// PR 1 lack it until the startup backfill gives them 0
+// (docs/decisions/0029 *Upgrading from PR 1 data*).
 type Upload {
     upload_id: String @unique
     uploader: String @indexed

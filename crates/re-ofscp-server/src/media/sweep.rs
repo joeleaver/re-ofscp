@@ -79,6 +79,10 @@ impl Media {
     /// fails to delete is logged and its upload left due, and the pass
     /// goes on to the others; a database failure ends the pass.
     pub async fn sweep(&self, now: i64) -> Result<Swept, SweepError> {
+        // Never before rows from before `claims` are made whole
+        // (`backfill.rs`): they would stop the pass, or lose their
+        // reactions' images.
+        self.ready().await?;
         let mut swept = Swept::default();
         for due in self.rows.due(now).await?.into_iter().take(MAX_VISITS) {
             // Read afresh: a claim, a release or a removal may have
