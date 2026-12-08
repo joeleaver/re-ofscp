@@ -19,9 +19,10 @@
 //!   provider, which applies its own access rule.
 //!
 //! A peer whose fetch fails keeps its last items until they are
-//! [`STALE_AFTER_SECS`] old. A peer denied later is left out at once.
+//! [`STALE_AFTER_SECS`] old. A peer denied later, removed by an admin or
+//! evicted from the list is left out at once.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -31,7 +32,7 @@ use re_ofscp_types::wire::DiscoveryDocument;
 use re_ofscp_types::wire::Paged;
 use serde_json::Value;
 
-use crate::federation::Decision;
+use crate::db::DbError;
 use crate::follows::request::{ChannelRef, channel_ref, channel_uri};
 use crate::outbound::OutboundClient;
 use crate::peers::KnownProviders;
@@ -123,18 +124,24 @@ impl PeerFeeds {
         }
     }
 
-    /// The items to show now: from peers the policy permits now, fetched
-    /// within [`STALE_AFTER_SECS`].
-    pub fn items(&self) -> Vec<RemoteItem> {
+    /// The items to show now: from peers on the list now (an admin removal
+    /// or an eviction takes effect at once, not at the next refresh) that
+    /// the policy permits now, fetched within [`STALE_AFTER_SECS`].
+    pub async fn items(&self) -> Result<Vec<RemoteItem>, DbError> {
+        let listed: HashSet<Authority> = self
+            .peers
+            .permitted()
+            .await?
+            .into_iter()
+            .map(|p| p.domain)
+            .collect();
         let now = self.clock.now().unix_timestamp();
-        let policy = self.client.policy();
-        self.cache()
+        Ok(self
+            .cache()
             .iter()
-            .filter(|(peer, c)| {
-                now - c.fetched_at < STALE_AFTER_SECS && policy.decide(peer) == Decision::Permitted
-            })
+            .filter(|(peer, c)| now - c.fetched_at < STALE_AFTER_SECS && listed.contains(*peer))
             .flat_map(|(_, c)| c.items.iter().cloned())
-            .collect()
+            .collect())
     }
 
     /// Fetch every permitted peer's feed once (at most

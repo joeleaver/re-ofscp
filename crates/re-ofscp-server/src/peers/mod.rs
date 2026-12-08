@@ -11,6 +11,10 @@
 //! * **Bounded** at [`MAX_KNOWN_PROVIDERS`]: a new federated peer evicts
 //!   the federated entry seen longest ago; with only manual entries left,
 //!   it is not recorded and an admin add is refused.
+//! * **At most [`MAX_FEDERATED_PER_GROUP`] federated entries per
+//!   registrable domain** ([`registrable_group`]): wildcard DNS makes
+//!   signing domains free under one name, so a new one past the cap evicts
+//!   its own group's entry seen longest ago, never another provider's.
 //! * **Policy first** (§8 *Authorization*): a peer the federation policy
 //!   denies is never recorded, never added, never shared and never fetched
 //!   from. An entry whose peer is denied later stays stored (lifting the
@@ -33,11 +37,15 @@ use tokio::sync::Semaphore;
 use self::store::{PeerStore, StoredPeer};
 use crate::db::{Db, DbError};
 use crate::federation::{Decision, FederationPolicy};
+use crate::registrable::registrable_group;
 use crate::signing::{Clock, PeerSink};
 
 /// How often one provider's entry is written for its verified signatures:
 /// `last_seen_at` is accurate to this.
 pub const NOTE_INTERVAL_SECS: i64 = 3600;
+
+/// Most federated entries under one registrable domain.
+pub const MAX_FEDERATED_PER_GROUP: usize = 10;
 
 /// Most providers remembered as recently written. Past it the memory is
 /// forgotten, which costs at most one more write per provider.
@@ -71,6 +79,18 @@ pub enum PeerError {
     /// The database failed.
     #[error(transparent)]
     Db(#[from] DbError),
+}
+
+/// What [`KnownProviders::record`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Recorded {
+    /// The entry was written: created, or its `last_seen_at` moved.
+    Written,
+    /// Nothing was written: the peer is this provider, or the policy does
+    /// not permit it now (denied, or not loaded yet).
+    NotPermitted,
+    /// Nothing was written: the list is full of manual entries.
+    Full,
 }
 
 /// What an admin add did.
@@ -156,18 +176,19 @@ impl KnownProviders {
 
     /// Record that a remote actor of `domain` verified at `now`: a new
     /// federated entry, or the entry's `last_seen_at`.
-    pub async fn record(&self, domain: &Authority, now: i64) -> Result<(), DbError> {
+    pub async fn record(&self, domain: &Authority, now: i64) -> Result<Recorded, DbError> {
         let inner = &self.inner;
-        if *domain == inner.own || inner.policy.decide(domain) != Decision::Permitted {
-            return Ok(());
+        if !self.may_record(domain) {
+            return Ok(Recorded::NotPermitted);
         }
         let _write = inner.write.lock().await;
         if inner.store.get(domain).await?.is_some() {
-            return inner.store.touch(domain, now).await;
+            inner.store.touch(domain, now).await?;
+            return Ok(Recorded::Written);
         }
-        if !self.make_room().await? {
+        if !self.make_room(Some(domain)).await? {
             tracing::debug!(peer = %domain, "known-providers list full of manual entries");
-            return Ok(());
+            return Ok(Recorded::Full);
         }
         let peer = StoredPeer {
             domain: domain.clone(),
@@ -181,12 +202,21 @@ impl KnownProviders {
         match inner.store.create(&peer).await {
             Ok(_) => {
                 tracing::info!(peer = %domain, "learned a known provider");
-                Ok(())
+                Ok(Recorded::Written)
             }
             // Another process recorded it meanwhile.
-            Err(DbError::Conflict(_)) => inner.store.touch(domain, now).await,
+            Err(DbError::Conflict(_)) => {
+                inner.store.touch(domain, now).await?;
+                Ok(Recorded::Written)
+            }
             Err(e) => Err(e),
         }
+    }
+
+    /// Whether a verified actor of `domain` may be recorded now: another
+    /// provider the policy permits.
+    fn may_record(&self, domain: &Authority) -> bool {
+        *domain != self.inner.own && self.inner.policy.decide(domain) == Decision::Permitted
     }
 
     /// Add `req` as a manual entry by admin `by`, or pin the federated
@@ -225,7 +255,7 @@ impl KnownProviders {
                 None => Err(PeerError::NotFound),
             };
         }
-        if !self.make_room().await? {
+        if !self.make_room(None).await? {
             return Err(PeerError::Full);
         }
         match inner.store.create(&peer).await {
@@ -262,28 +292,44 @@ impl KnownProviders {
         Ok(domain)
     }
 
-    /// Whether the list has room for one more entry, evicting the
-    /// federated entry seen longest ago if it is full. Call under `write`.
-    async fn make_room(&self) -> Result<bool, DbError> {
+    /// Whether the list has room for one more entry, evicting a federated
+    /// entry if need be. For a new federated entry (`federated` names it)
+    /// whose registrable domain already holds [`MAX_FEDERATED_PER_GROUP`]
+    /// federated entries, that group's entry seen longest ago goes;
+    /// otherwise, when the list is full, the federated entry seen longest
+    /// ago. Call under `write`.
+    async fn make_room(&self, federated: Option<&Authority>) -> Result<bool, DbError> {
         let all = self.inner.store.all().await?;
+        let candidates = all.iter().filter(|p| p.source == PeerSource::Federated);
+        if let Some(domain) = federated {
+            let group = registrable_group(domain.as_str());
+            let mates: Vec<&StoredPeer> = candidates
+                .clone()
+                .filter(|p| registrable_group(p.domain.as_str()) == group)
+                .collect();
+            if mates.len() >= MAX_FEDERATED_PER_GROUP {
+                if let Some(oldest) = seen_longest_ago(mates) {
+                    tracing::info!(peer = %oldest.domain, group, "evicting a known provider: its registrable domain is at its cap");
+                    self.evict(&oldest.domain).await?;
+                }
+                return Ok(true);
+            }
+        }
         if all.len() < MAX_KNOWN_PROVIDERS {
             return Ok(true);
         }
-        let oldest = all
-            .iter()
-            .filter(|p| p.source == PeerSource::Federated)
-            .min_by(|a, b| {
-                a.last_seen_at
-                    .cmp(&b.last_seen_at)
-                    .then_with(|| a.domain.as_str().cmp(b.domain.as_str()))
-            });
-        let Some(oldest) = oldest else {
+        let Some(oldest) = seen_longest_ago(candidates) else {
             return Ok(false);
         };
         tracing::info!(peer = %oldest.domain, "evicting the known provider seen longest ago");
-        self.inner.store.remove(&oldest.domain).await?;
-        self.inner.noted().remove(&oldest.domain);
+        self.evict(&oldest.domain).await?;
         Ok(true)
+    }
+
+    async fn evict(&self, domain: &Authority) -> Result<(), DbError> {
+        self.inner.store.remove(domain).await?;
+        self.inner.noted().remove(domain);
+        Ok(())
     }
 }
 
@@ -294,9 +340,19 @@ impl Inner {
 }
 
 impl PeerSink for KnownProviders {
+    /// A provider is marked as noted when its write is started, so the
+    /// verifications that follow do not each start one. The mark is taken
+    /// back unless the entry was written ([`Recorded::Written`]) or the
+    /// list is full of manual entries ([`Recorded::Full`]: then the mark
+    /// spaces out retries, each of which would read the whole list). A
+    /// peer the policy does not permit (denied, or not loaded yet) is
+    /// never marked.
     fn verified(&self, provider: &Authority) {
         let inner = &self.inner;
         let now = inner.clock.now().unix_timestamp();
+        if !self.may_record(provider) {
+            return;
+        }
         {
             let mut noted = inner.noted();
             if noted
@@ -316,9 +372,15 @@ impl PeerSink for KnownProviders {
             let provider = provider.clone();
             tokio::spawn(async move {
                 let _permit = permit;
-                if let Err(e) = this.record(&provider, now).await {
-                    tracing::warn!(peer = %provider, error = %e, "recording a known provider failed");
-                    this.inner.noted().remove(&provider);
+                match this.record(&provider, now).await {
+                    Ok(Recorded::Written | Recorded::Full) => {}
+                    Ok(Recorded::NotPermitted) => {
+                        this.inner.noted().remove(&provider);
+                    }
+                    Err(e) => {
+                        tracing::warn!(peer = %provider, error = %e, "recording a known provider failed");
+                        this.inner.noted().remove(&provider);
+                    }
                 }
             });
         }
@@ -337,4 +399,13 @@ fn bounded(raw: Option<&str>, max: usize, what: &str) -> Result<String, PeerErro
         )));
     }
     Ok(value.to_owned())
+}
+
+/// The entry of `peers` seen longest ago (ties: the first domain).
+fn seen_longest_ago<'a>(peers: impl IntoIterator<Item = &'a StoredPeer>) -> Option<&'a StoredPeer> {
+    peers.into_iter().min_by(|a, b| {
+        a.last_seen_at
+            .cmp(&b.last_seen_at)
+            .then_with(|| a.domain.as_str().cmp(b.domain.as_str()))
+    })
 }

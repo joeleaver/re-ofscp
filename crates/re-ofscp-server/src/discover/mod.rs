@@ -31,6 +31,7 @@ use crate::groups::validate::Invalid;
 use crate::groups::{Caller, Groups};
 use crate::messages::{MessageError, Messages};
 use crate::query::QueryParams;
+use crate::ratelimit::{Limited, RateLimiter};
 
 /// The paging scope of the feed's cursors.
 const SCOPE: &str = "discover";
@@ -38,6 +39,16 @@ const SCOPE: &str = "discover";
 /// How many of a channel's newest timeline items are read looking for a
 /// sample (reactions and tombstones are skipped).
 const SAMPLE_WINDOW: usize = 20;
+
+/// Feed requests one client may make at once, and per minute after that:
+/// each reads every candidate channel and up to a page of histories, so an
+/// unsigned endpoint needs a bound (decision 0034, "Finding the
+/// candidates").
+pub const PER_SOURCE_BURST: u32 = 20;
+/// See [`PER_SOURCE_BURST`].
+pub const PER_SOURCE_PER_MINUTE: u32 = 30;
+/// Most clients the limiter tracks at once.
+const PER_SOURCE_CLIENTS: usize = 100_000;
 
 /// Why the feed could not be answered.
 #[derive(Debug, thiserror::Error)]
@@ -66,6 +77,7 @@ pub struct Discover {
     groups: Arc<Groups>,
     messages: Arc<Messages>,
     feeds: Arc<PeerFeeds>,
+    per_source: RateLimiter,
 }
 
 impl std::fmt::Debug for Discover {
@@ -89,7 +101,18 @@ impl Discover {
             groups,
             messages,
             feeds,
+            per_source: RateLimiter::new(
+                PER_SOURCE_BURST,
+                PER_SOURCE_PER_MINUTE,
+                PER_SOURCE_CLIENTS,
+            ),
         }
+    }
+
+    /// Take one feed request from the client `source` at `now` (unix
+    /// seconds), or say when it may ask again.
+    pub fn admit(&self, source: &str, now: i64) -> Result<(), Limited> {
+        self.per_source.check(source, now)
     }
 
     /// The known providers' feeds.
@@ -119,7 +142,7 @@ impl Discover {
                 },
             ));
         }
-        for item in self.feeds.items() {
+        for item in self.feeds.items().await? {
             let key = SortKey {
                 at: item.first_seen,
                 id: item.channel.clone(),
@@ -127,6 +150,11 @@ impl Discover {
             entries.push((key, Entry::Remote(item)));
         }
         let page = paging::page(SCOPE, entries, &query)?;
+        // An entry `item` drops (a local channel that stopped being
+        // readable since it was listed, or a malformed pointer) leaves the
+        // page short while its cursors still step past it. §7.2 asks for no
+        // more than `limit` items, never for exactly that many, and
+        // `nextCursor` still says whether more follow, so clients page on.
         let mut items = Vec::with_capacity(page.items.len());
         for entry in page.items {
             if let Some(item) = self.item(caller, entry).await {

@@ -65,6 +65,28 @@ every entry is manual, a new federated peer is not recorded and an admin
 add gets `409`. Names are at most 100 characters and notes at most 200,
 with no control characters.
 
+**List poisoning.** Wildcard DNS makes signing domains free under one
+name: anyone with `*.wild.example` can sign from as many authorities as
+they like, each a new federated entry. Unchecked, they would evict genuine
+peers and then lead the feed fetch (most recently seen first). So one
+registrable domain (`crate::registrable::registrable_group`: the ICANN
+section of the Public Suffix List, private suffixes such as `workers.dev`
+folded into their ICANN parent, as for the replay and outbound quotas in
+0001 and 0006) holds at most 10 federated entries
+(`MAX_FEDERATED_PER_GROUP`). A new one past that evicts its own group's
+entry seen longest ago, never another provider's. Manual entries don't
+count towards the cap.
+
+*Residual risk:* someone who registers many distinct registrable domains
+(and serves keys and verified signatures from each) can still fill the
+federated part of the list, 10 entries per domain they pay for. The
+damage is bounded: manual entries are never evicted, the policy can deny
+them, the feed fetch keeps only pointers to the peer's own channels, and
+every fetch goes through the SSRF rules. Weighting by what our users do
+(entries our users follow or message rank above signers we only verified)
+would narrow it further; it needs counting that interaction, which nothing
+records yet.
+
 ### Sharing: `SHARE_KNOWN_PROVIDERS`, default off
 
 `GET /api/providers` answers `403` unless the operator sets
@@ -119,8 +141,37 @@ A local channel is listed only when:
   viewer out hides the channel, and from an anonymous viewer always.
 
 The check runs per request against the rows as they are then, never from a
-cache. `Channel.tier` gained `@indexed` so the candidates are one indexed
-query (at most 1000 are considered).
+cache.
+
+### Finding the candidates
+
+The candidates are one query, `Channel.filter(.tier == "discoverable" &&
+.status == "active").limit(1000)`, with both conditions in the query so the
+limit counts only rows that qualify.
+
+`Channel.tier` is deliberately **not** `@indexed`. At the pinned rhypedb
+(b33eed5), adding `@indexed` to a field of a populated type indexes only
+rows written afterwards; it does not backfill (`rhypedb-server`'s
+`POST /admin/reload` notes say so, and only `@fulltext` backfills). An
+indexed filter would then miss every channel made discoverable before the
+deploy. `tests/schema_upgrade.rs` seeds such a channel under the previous
+schema and checks the feed lists it after the upgrade; it fails if the
+index is put back. A rewrite of every channel at startup would populate
+the index, but it races any concurrent tier change and costs a write per
+channel on each start. Type-level `@index(...)`, which does build for
+existing rows, arrives in a later rhypedb; using it waits for a rhypedb
+bump, which is its own PR.
+
+Without the index the query reads the active channels. Each feed request
+also reads up to a page of histories for samples, and the endpoint is
+unsigned, so it is rate-limited per client address: 20 at once, then 30 a
+minute (`discover::PER_SOURCE_BURST`, `PER_SOURCE_PER_MINUTE`), `429` with
+`Retry-After` past that.
+
+An entry that is dropped after paging (a channel the viewer can no longer
+read by the time its sample is read) leaves that page short, while its
+cursors still step past it. §7.2 caps a page at `limit` without asking for
+a full one, and `nextCursor` still says whether more follow.
 
 Each local item carries `channel` and `groupId` as object URIs, `provider`,
 and a `sample`. The sample is the newest message that is not deleted, among
@@ -157,7 +208,9 @@ checked again. For each peer:
    channel live from its home provider, which applies its own access rule.
 
 If a peer's fetch fails, its last items are kept until they are 6 hours
-old. A peer removed from the list, or denied, drops out at once.
+old. A peer removed from the list (by an admin, or evicted), or denied,
+drops out at once: every feed request reads the list and the policy, and
+shows cached items only of peers that are on it and permitted now.
 
 ### Ranking
 

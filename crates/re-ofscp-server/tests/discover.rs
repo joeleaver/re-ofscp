@@ -12,6 +12,8 @@ use common::harness::new_key;
 use common::messages::{Chan, call, post, text};
 use common::remote_peer::{DISCOVERY_PATH, RemotePeer, Reply, discovery_doc};
 use common::{assert_valid, schema};
+use re_ofscp_server::federation::Snapshot;
+use re_ofscp_types::federation::FederationMode;
 use re_ofscp_types::peers::AddKnownProvider;
 use serde_json::{Value, json};
 
@@ -157,6 +159,17 @@ async fn the_feed_pages_newest_first_with_cursors() {
 }
 
 #[tokio::test]
+async fn the_feed_is_rate_limited_per_client() {
+    let env = env_with(EnvOptions::default()).await;
+    for _ in 0..re_ofscp_server::discover::PER_SOURCE_BURST {
+        let (s, page) = feed(&env, None, "").await;
+        assert_eq!(s, StatusCode::OK, "{page}");
+    }
+    let (s, problem) = feed(&env, None, "").await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{problem}");
+}
+
+#[tokio::test]
 async fn known_providers_feeds_add_pointers_to_their_own_channels_only() {
     let peer = RemotePeer::start().await;
     let authority = peer.authority();
@@ -204,6 +217,27 @@ async fn known_providers_feeds_add_pointers_to_their_own_channels_only() {
     let item = &page["items"][0];
     assert_eq!(item["provider"], authority.as_str());
     assert!(item.get("sample").is_none(), "{item}");
+
+    // Removed by an admin: gone at once, not at the next refresh.
+    env.state.peers.remove(authority.as_str()).await.unwrap();
+    let (_, page) = feed(&env, None, "").await;
+    assert!(channels(&page).is_empty(), "{page}");
+    env.state.peers.add(&add, "test", 0).await.unwrap();
+    let (_, page) = feed(&env, None, "").await;
+    assert_eq!(channels(&page), std::slice::from_ref(&theirs));
+
+    // Denied after the fetch: gone at once too, and back when lifted.
+    let policy = env.state.federation.policy().clone();
+    let open = policy.snapshot().expect("the policy is loaded");
+    policy.install(Snapshot {
+        mode: FederationMode::Allowlist,
+        ..Snapshot::default()
+    });
+    let (_, page) = feed(&env, None, "").await;
+    assert!(channels(&page).is_empty(), "{page}");
+    policy.install((*open).clone());
+    let (_, page) = feed(&env, None, "").await;
+    assert_eq!(channels(&page), std::slice::from_ref(&theirs));
 
     // A peer that stops offering a feed contributes nothing.
     doc["capabilities"] = json!({});

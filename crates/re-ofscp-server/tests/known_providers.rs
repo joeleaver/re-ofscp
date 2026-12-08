@@ -13,7 +13,9 @@ use common::admin::*;
 use common::harness::{new_key, send as send_signed, signed};
 use common::{assert_valid, schema};
 use ed25519_dalek::SigningKey;
-use re_ofscp_server::signing::StaticKeys;
+use re_ofscp_server::federation::{FederationPolicy, Snapshot};
+use re_ofscp_server::peers::{KnownProviders, MAX_FEDERATED_PER_GROUP, Recorded};
+use re_ofscp_server::signing::{PeerSink, StaticKeys, SystemClock};
 use re_ofscp_types::{Actor, Authority};
 use serde_json::{Value, json};
 
@@ -274,10 +276,11 @@ async fn admins_curate_the_list_and_every_change_is_audited() {
     )
     .await;
     assert_eq!(res.status, StatusCode::NO_CONTENT, "{}", res.json);
+    // Audited under the canonical domain, however the path spells it.
     let res = call(
         &env,
         Method::DELETE,
-        &format!("{path}/friends.example"),
+        &format!("{path}/Friends.Example"),
         None,
         &ops,
     )
@@ -323,4 +326,76 @@ async fn admins_curate_the_list_and_every_change_is_audited() {
         "friends.example",
         "viewer"
     ));
+}
+
+#[tokio::test]
+async fn one_registrable_domain_holds_a_bounded_share_of_the_list() {
+    let env = shared_env(StaticKeys::default()).await;
+    let peers = &env.state.peers;
+    let at = |d: &str| Authority::parse_canonical(d).unwrap();
+    assert_eq!(
+        peers.record(&at("peer.example"), 1).await.unwrap(),
+        Recorded::Written
+    );
+    // Wildcard DNS: as many signing domains as anyone likes under one name.
+    let minted = MAX_FEDERATED_PER_GROUP + 5;
+    for i in 0..minted {
+        let domain = at(&format!("n{i:02}.wild.example"));
+        let now = 10 + i as i64;
+        assert_eq!(peers.record(&domain, now).await.unwrap(), Recorded::Written);
+    }
+    let all: Vec<String> = peers
+        .all()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(p, _)| p.domain.to_string())
+        .collect();
+    let wild: Vec<&String> = all
+        .iter()
+        .filter(|d| d.ends_with(".wild.example"))
+        .collect();
+    assert_eq!(wild.len(), MAX_FEDERATED_PER_GROUP, "{all:?}");
+    // The group's own entries seen longest ago made way; the other
+    // provider was never touched.
+    assert!(all.contains(&"peer.example".to_owned()), "{all:?}");
+    assert!(!all.contains(&"n00.wild.example".to_owned()), "{all:?}");
+    assert!(
+        all.contains(&format!("n{:02}.wild.example", minted - 1)),
+        "{all:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_signer_seen_before_the_policy_loads_is_recorded_once_it_has() {
+    let env = shared_env(StaticKeys::default()).await;
+    let policy = std::sync::Arc::new(FederationPolicy::unloaded());
+    let own = Authority::parse_canonical("providera.com").unwrap();
+    let list = KnownProviders::new(
+        env.state.db.clone(),
+        policy.clone(),
+        own,
+        std::sync::Arc::new(SystemClock),
+    );
+    let peer = Authority::parse_canonical("peer.example").unwrap();
+    list.verified(&peer);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(list.all().await.unwrap().is_empty());
+
+    // Not suppressed for an hour: the next verification records it.
+    policy.install(Snapshot::default());
+    list.verified(&peer);
+    for _ in 0..200 {
+        if list
+            .all()
+            .await
+            .unwrap()
+            .iter()
+            .any(|(p, _)| p.domain == peer)
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("{peer} was never recorded");
 }

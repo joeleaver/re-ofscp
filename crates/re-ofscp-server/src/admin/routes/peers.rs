@@ -79,9 +79,7 @@ pub async fn add(
     ctx: AdminCtx,
     SecretBody(req): SecretBody<AddKnownProvider>,
 ) -> Result<Response, Problem> {
-    let target = re_ofscp_types::Authority::canonicalize(req.domain.trim())
-        .map(|a| a.to_string())
-        .unwrap_or_else(|_| req.domain.trim().to_owned());
+    let target = audit_target(&req.domain);
     ctx.require(&state, AdminRole::Operator, "known_provider.add", &target)
         .await?;
     let note = req.note.as_deref().unwrap_or("").trim().to_owned();
@@ -111,15 +109,16 @@ pub async fn remove(
     ctx: AdminCtx,
     Path(domain): Path<String>,
 ) -> Result<StatusCode, Problem> {
+    let target = audit_target(&domain);
     ctx.require(
         &state,
         AdminRole::Operator,
         "known_provider.remove",
-        &domain,
+        &target,
     )
     .await?;
     let entry = ctx
-        .begin(&state, "known_provider.remove", &domain, "")
+        .begin(&state, "known_provider.remove", &target, "")
         .await?;
     match state.peers.remove(&domain).await {
         Ok(p) => {
@@ -131,4 +130,12 @@ pub async fn remove(
             Err(peer_problem(&e))
         }
     }
+}
+
+/// The audit log's target for a domain an admin named: its canonical
+/// authority, or the trimmed text when it is not one.
+fn audit_target(raw: &str) -> String {
+    re_ofscp_types::Authority::canonicalize(raw.trim())
+        .map(|a| a.to_string())
+        .unwrap_or_else(|_| raw.trim().to_owned())
 }

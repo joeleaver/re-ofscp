@@ -241,9 +241,7 @@ type Channel {
     group_id: String @indexed
     // "text" or "call"; immutable.
     kind: String
-    // Indexed so the discovery feed (§11.2, docs/decisions/0034) finds the
-    // `discoverable` channels without reading every channel.
-    tier: String @indexed
+    tier: String
     // "pending" (written, not yet confirmed: invisible) or "active"; the
     // sweeper removes pending rows older than groups::PENDING_TTL.
     status: String @indexed
@@ -378,8 +376,9 @@ type FederationRule {
 // authority. Learned when a remote actor's signature verifies here (source
 // "federated"), or added by an admin (source "manual"). Bounded by
 // peers::MAX_KNOWN_PROVIDERS: a new federated peer evicts the federated
-// entry seen longest ago, and manual entries are never evicted. Peers the
-// federation policy denies are never recorded nor listed.
+// entry seen longest ago (of its own registrable domain once that holds
+// peers::MAX_FEDERATED_PER_GROUP), and manual entries are never evicted.
+// Peers the federation policy denies are never recorded nor listed.
 type KnownProvider {
     domain: String @unique
     // "federated" or "manual".

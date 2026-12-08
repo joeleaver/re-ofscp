@@ -2,9 +2,11 @@
 
 use axum::Json;
 use axum::extract::State;
+use axum::http::HeaderMap;
 use re_ofscp_types::wire::DiscoverResponse;
 
 use super::DiscoverError;
+use crate::client::{Peer, client_key};
 use crate::groups::Caller;
 use crate::query::QueryParams;
 use crate::{AppState, Problem};
@@ -25,11 +27,18 @@ impl From<DiscoverError> for Problem {
 }
 
 /// `GET /api/discover`: one page of the feed, as the caller (signed or
-/// anonymous) may see it.
+/// anonymous) may see it. Rate-limited per client address (`429`).
 pub async fn feed(
     State(state): State<AppState>,
+    peer: Peer,
+    headers: HeaderMap,
     caller: Caller,
     query: QueryParams,
 ) -> Result<Json<DiscoverResponse>, Problem> {
+    let source = client_key(&state.config, &headers, &peer);
+    state
+        .discover
+        .admit(&source, state.verifier.now())
+        .map_err(|l| Problem::too_many_requests(l.retry_after))?;
     Ok(Json(state.discover.feed(&caller, &query).await?))
 }
