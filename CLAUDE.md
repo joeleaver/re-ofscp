@@ -83,7 +83,7 @@ Each question should include:
 - **Conformance:**
   - Validate real responses against the spec's own JSON Schemas, referenced from the sibling `../ofscp` checkout. CI should clone `lost-conn/ofscp` beside the repo, as Forumall's CI does.
   - Reproduce the signing, WebSocket-auth and `dmId` vectors byte-for-byte.
-  - Track coverage against the spec's §12 checklist, the way Forumall's `CONFORMANCE.md` does.
+  - `CONFORMANCE.md` maps every item of the spec's §12 checklist to its status and evidence. **Every PR keeps it true:** a change that finishes, starts or breaks a §12 item updates that row in the same PR. `crates/re-ofscp-server/tests/conformance_doc.rs` fails when a §12 item has no row, a row's text no longer matches the spec, or cited evidence is missing. When the spec adds or rewords an item, update the file.
 - **Operations:**
   - Structured JSON logs (`tracing`), `/api/health`, graceful shutdown, and rate limits on auth and federation ingest.
   - An audit log for admin actions.
