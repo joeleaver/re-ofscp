@@ -11,6 +11,7 @@ use re_ofscp_types::groups::{
     Channel, ChannelCreateRequest, ChannelType, ChannelUpdateRequest, Group, GroupCreateRequest,
     GroupUpdateRequest, JoinPolicy, MetadataObject, PermissionMap, RoleDefinition, Tier,
 };
+use re_ofscp_types::wire::CallSummary;
 use serde::{Deserialize, Serialize};
 
 use super::access::{self, ChannelPolicy, GroupPolicy, actions, effective_permissions};
@@ -316,6 +317,10 @@ impl StoredChannel {
             topic: self.doc.topic.clone(),
             tags: self.doc.tags.clone(),
             permissions: self.doc.permissions.clone(),
+            // This provider hosts no calls yet (§9.1, docs/decisions/0030),
+            // so a `call` channel, which only an earlier release could have
+            // created, never has one.
+            call: (self.kind == ChannelType::Call).then(CallSummary::inactive),
             created_at: self.created_at.clone(),
             updated_at: self.updated_at.clone(),
             metadata: self.doc.metadata.to_vec(),
@@ -348,8 +353,16 @@ fn check_channel_doc(doc: &ChannelDoc) -> Result<(), Invalid> {
     validate::metadata(&doc.metadata)
 }
 
-/// A new channel's type and fields, defaults applied.
+/// Why a `call` channel cannot be created: this provider does not
+/// advertise `capabilities.calls` (§9.1).
+pub const NO_CALLS: &str = "this provider hosts no calls, so it cannot create a `call` channel";
+
+/// A new channel's type and fields, defaults applied. A `call` channel is
+/// refused while this provider hosts no calls (§9.1).
 pub fn new_channel(req: ChannelCreateRequest) -> Result<(ChannelType, ChannelFields), Invalid> {
+    if req.kind == ChannelType::Call {
+        return Err(Invalid(NO_CALLS.to_owned()));
+    }
     let doc = ChannelDoc {
         name: req.name,
         topic: req.topic,
@@ -500,5 +513,31 @@ mod tests {
             ..Default::default()
         };
         assert!(patch_channel(&c, &other).is_err());
+        assert_eq!(c.to_wire().call, None, "a text channel has no summary");
+    }
+
+    #[test]
+    fn a_call_channel_is_refused_and_a_stored_one_reads_as_inactive() {
+        let req = ChannelCreateRequest {
+            name: None,
+            kind: ChannelType::Call,
+            tier: None,
+            topic: None,
+            tags: None,
+            permissions: None,
+            metadata: None,
+        };
+        assert_eq!(new_channel(req), Err(Invalid(NO_CALLS.to_owned())));
+        let stored = StoredChannel {
+            id: "chn_v".into(),
+            group_id: "grp_x".into(),
+            kind: ChannelType::Call,
+            tier: Tier::Private,
+            revision: 0,
+            doc: ChannelDoc::default(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        assert_eq!(stored.to_wire().call, Some(CallSummary::inactive()));
     }
 }

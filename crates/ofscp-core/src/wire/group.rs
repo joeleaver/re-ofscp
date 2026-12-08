@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
-use super::{Membership, MessageType, MetadataObject, Tier, Timestamp, object_struct, open_enum};
+use super::{
+    CallSummary, Membership, MessageType, MetadataObject, Tier, Timestamp, object_struct, open_enum,
+};
 use crate::{Actor, LocalId};
 
 /// A role's name within a group, such as `owner`, `admin`, `member`,
@@ -209,16 +211,6 @@ pub struct GroupUpdateRequest {
     pub metadata: Option<Vec<MetadataObject>>,
 }
 
-/// Whether a call channel has a call going (§9.1).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CallSummary {
-    /// Whether a call is active.
-    pub active: bool,
-    /// Who is in it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub participants: Option<Vec<Actor>>,
-}
-
 /// A channel in a group (§5.2).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -244,7 +236,8 @@ pub struct Channel {
     /// Which roles may do what here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permissions: Option<ChannelPermissions>,
-    /// The call, for a call channel.
+    /// The call summary: present on a `call` channel, absent on a `text`
+    /// channel (§9.6).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call: Option<CallSummary>,
     /// When it was made.

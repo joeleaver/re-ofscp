@@ -204,6 +204,10 @@ pub struct Channel {
     /// Per-channel permissions (§5.2.1), when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permissions: Option<PermissionMap>,
+    /// The call summary (§9.6): present on a `call` channel, absent on a
+    /// `text` channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call: Option<ofscp_core::wire::CallSummary>,
     /// RFC 3339 creation time.
     pub created_at: String,
     /// RFC 3339 time of the last change.
