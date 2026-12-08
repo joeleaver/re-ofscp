@@ -1,6 +1,6 @@
 //! OFSCP accounts: search by handle, view, create and disable.
 
-use re_ofscp_types::admin::{AccountList, AccountView};
+use re_ofscp_types::admin::{AccountList, AccountView, GuestView};
 use rinch::prelude::*;
 use rinch::reactive::Effect;
 
@@ -198,6 +198,9 @@ pub fn AccountsScreen() -> NodeHandle {
                                 tr { th { "Display name" } td { {a.display_name.clone()} } }
                                 tr { th { "Status" } td { StatusBadge { status: a.status.clone() } } }
                                 tr { th { "Created" } td { {display(&a.created_at)} } }
+                                if let Some(g) = a.guest.clone() {
+                                    tr { th { "Guest" } td { {guest_summary(&g)} } }
+                                }
                             }
                         },
                     }
@@ -239,7 +242,10 @@ pub fn AccountsScreen() -> NodeHandle {
                                                 }
                                             }
                                             td { {a.display_name.clone()} }
-                                            td { StatusBadge { status: a.status.clone() } }
+                                            td {
+                                                StatusBadge { status: a.status.clone() }
+                                                GuestBadge { guest: a.guest.is_some() }
+                                            }
                                             td { {display(&a.created_at)} }
                                             td { class: "actions",
                                                 if a.status == "active" {
@@ -351,6 +357,32 @@ fn CreateAccountForm(on_close: Callback, on_created: InputCallback) -> NodeHandl
     }
 }
 
+/// What the account panel says of a guest account (§4.8): the group it is
+/// bound to and when it expires.
+fn guest_summary(g: &GuestView) -> String {
+    let group = match &g.group_id {
+        Some(id) => format!("bound to group {id}"),
+        None => "no group binding recorded (it can join nothing)".to_owned(),
+    };
+    match &g.expires_at {
+        Some(at) => format!("{group}; expires {}", display(at)),
+        None => format!("{group}; never expires"),
+    }
+}
+
+/// A "guest" badge beside a guest account's status (§4.8); nothing for
+/// any other account.
+#[component]
+fn GuestBadge(guest: bool) -> NodeHandle {
+    rsx! {
+        span {
+            if guest {
+                Badge { variant: "outline", color: "violet", style: "margin-left: 4px", "guest" }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -362,5 +394,24 @@ mod tests {
         assert!(!reload_panel_after_disable(Some("bob"), "alice"));
         // The panel is closed.
         assert!(!reload_panel_after_disable(None, "alice"));
+    }
+
+    #[test]
+    fn a_guest_summary_names_its_group_and_expiry() {
+        let bound = GuestView {
+            group_id: Some("grp_1".to_owned()),
+            expires_at: Some("2026-12-31T12:00:00Z".to_owned()),
+        };
+        let s = guest_summary(&bound);
+        assert!(s.starts_with("bound to group grp_1; expires "), "{s}");
+        assert!(s.contains("2026"), "{s}");
+        let unbound = GuestView {
+            group_id: None,
+            expires_at: None,
+        };
+        assert_eq!(
+            guest_summary(&unbound),
+            "no group binding recorded (it can join nothing); never expires"
+        );
     }
 }

@@ -45,9 +45,9 @@ zero-length or non-JSON body is `400` (§5.6, lost-conn/ofscp#50). It must be an
    perms(creator)`, or `403`. An admin cannot mint a link to a role
    holding a permission the admin lacks.
 3. **`channelId`** must name an active channel of the group, or `400`.
-4. **`grantsGuest: true`** is `400`. This provider offers no guest
-   accounts (§4.8 lets a provider decline them), and the problem detail
-   says so. `false` and absent are the same.
+4. **`grantsGuest`** is stored with the invite (`false` when absent) and
+   served in the list and the create's answer. *Amended by 0031:* this
+   used to be `400`, when the provider offered no guest accounts.
 5. **Bounds (provider policy).**
    - `maxUses` is in `1..=1000`. Absent means unlimited.
    - `expiresAt` must be in the future and at most a year ahead. Absent
@@ -228,11 +228,10 @@ of at most 50 rows. Counting slot rows instead would read up to 50,000
 
 ### Guests (`POST /api/invites/{token}/guest`)
 
-Since lost-conn/ofscp#35, a guest would always join with role `guest`,
-and the invite's `role` applies only to `/redeem`. This endpoint is
-nevertheless always `403`, whether or not the request is signed and whatever
-the token (confirmed by the oracle). Guests are optional (§4.8), and no
-invite here can carry `grantsGuest: true`.
+*Superseded by docs/decisions/0031.* This endpoint used to be always
+`403`, as guests are optional (§4.8). It now provisions a guest account
+from an invite whose `grantsGuest` is true; 0031 records how, and the
+guest rules of `/redeem`, joins and approvals.
 
 ### Cleanup
 

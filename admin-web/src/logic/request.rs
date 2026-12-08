@@ -8,6 +8,7 @@ use re_ofscp_types::admin::{
     UpdateAdmin,
 };
 use re_ofscp_types::federation::{AddFederationRule, SetFederationMode};
+use re_ofscp_types::peers::AddKnownProvider;
 use serde::Serialize;
 
 use super::problem::ApiError;
@@ -219,6 +220,21 @@ pub fn remove_federation_rule(id: &str) -> ApiCall {
     ApiCall::new(Method::Delete, &format!("/federation/rules/{}", seg(id)))
 }
 
+/// `GET /known-providers`.
+pub fn get_known_providers() -> ApiCall {
+    ApiCall::new(Method::Get, "/known-providers")
+}
+
+/// `POST /known-providers`.
+pub fn add_known_provider(req: &AddKnownProvider) -> Result<ApiCall, ApiError> {
+    ApiCall::new(Method::Post, "/known-providers").with_json(req)
+}
+
+/// `DELETE /known-providers/{domain}`.
+pub fn remove_known_provider(domain: &str) -> ApiCall {
+    ApiCall::new(Method::Delete, &format!("/known-providers/{}", seg(domain)))
+}
+
 #[cfg(test)]
 mod tests {
     use re_ofscp_types::admin::AdminRole;
@@ -233,6 +249,7 @@ mod tests {
             list_invites(),
             list_admins(),
             get_federation(),
+            get_known_providers(),
         ] {
             assert_eq!(call.method, Method::Get);
             assert!(!call.is_mutation());
@@ -250,6 +267,7 @@ mod tests {
             revoke_invite("x"),
             reset_totp("ops"),
             remove_federation_rule("fr_1"),
+            remove_known_provider("peer.example"),
         ] {
             assert!(call.is_mutation(), "{call:?}");
         }
@@ -265,6 +283,23 @@ mod tests {
         assert_eq!(
             remove_federation_rule("fr/../x").url,
             "/api/admin/federation/rules/fr%2F..%2Fx"
+        );
+        assert_eq!(
+            remove_known_provider("peer.example:8443").url,
+            "/api/admin/known-providers/peer.example%3A8443"
+        );
+        let add = AddKnownProvider {
+            domain: "peer.example".into(),
+            name: Some("Peer".into()),
+            note: None,
+        };
+        let call = add_known_provider(&add).unwrap();
+        assert_eq!(call.method, Method::Post);
+        assert!(call.is_mutation());
+        assert_eq!(call.url, "/api/admin/known-providers");
+        assert_eq!(
+            call.body.as_deref(),
+            Some(r#"{"domain":"peer.example","name":"Peer","note":null}"#)
         );
     }
 
