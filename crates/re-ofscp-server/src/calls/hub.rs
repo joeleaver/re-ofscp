@@ -66,8 +66,9 @@ pub struct CallHub {
     /// access a change has since revoked, and asks for a re-check.
     access_epoch: AtomicU64,
     /// The channel events' step numbers and the snapshots that cover them
-    /// (`snapshots.rs`). Locked only with the book's lock held, and never
-    /// while taking the registry's.
+    /// (`snapshots.rs`). Locked only with the book's lock held. Lock
+    /// order: the book, then this, then the registry (the worker holds it
+    /// while it publishes); never the other way round.
     snapshots: Mutex<Snapshots>,
 }
 

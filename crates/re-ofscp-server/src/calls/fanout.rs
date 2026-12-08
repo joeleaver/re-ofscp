@@ -185,7 +185,8 @@ async fn deliver(hub: &CallHub, job: FanOut) {
         }
     };
     // Held across the delivery, so no join can slip between reading the
-    // participants and delivering (lock order: book, then registry).
+    // participants and delivering (lock order: book, snapshots, then
+    // registry).
     let calls = hub.book().lock();
     let mut snapshots = hub.snapshots();
     finish(
