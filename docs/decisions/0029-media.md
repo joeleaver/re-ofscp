@@ -213,10 +213,27 @@ request is never authenticated or read):
 | attachment host | `MEDIA_BASE_URL` | `/media/…` | `404` |
 | `DOMAIN` (and any other host) | `DOMAIN` | the OFSCP API | `404` for `/api/admin/…` and `/media/…` once they have hosts of their own; `301` from `/admin[/…]` to the same path on the console host |
 
-- A variable left unset, or naming `DOMAIN` itself, keeps that surface
-  on `DOMAIN`, as a single-host deployment or a local one needs.
-  `ADMIN_BASE_URL` and `MEDIA_BASE_URL` may not name the same host, since
-  the console is a web client.
+- `ADMIN_BASE_URL` is required whenever the admin API is on
+  (`ADMIN_SECRET_KEY` set). Where the console's files are served is a
+  deployment fact the server can't see, and a wrong guess left the
+  console unusable: its page on its own host would be refused by an
+  `Origin` check expecting `DOMAIN`. Naming `DOMAIN` itself keeps the
+  console on the provider's host, for a single-host or local deployment
+  (that needs a `jkbase.toml` serving the console on `DOMAIN`; ours gives
+  it its own host). `MEDIA_BASE_URL` left unset, or naming `DOMAIN`,
+  keeps attachments on `DOMAIN`.
+- A host of its own means another host name, not another port:
+  browsers don't isolate cookies by port, so `DOMAIN`'s host on another
+  port is refused, and so are a console and attachment host that differ
+  only by port. The console and attachments may share `DOMAIN` (both
+  variables naming it); the console's cookie then reaches attachment
+  requests, which are sandboxed by CSP and never read cookies.
+- A host that is none of the configured ones (an alias, an IP, a
+  `Host` with a trailing dot) is treated as `DOMAIN`, so it never reaches
+  the console's or the attachment host's surfaces.
+- CORS preflights are answered by the CORS layer, outside this split
+  (decision 0007). A preflight carries no credentials and gets no body, so
+  answering it on any host discloses nothing.
 - **Why the console moved too:** with the console at `DOMAIN/admin`, the
   OFSCP API and the console shared an origin, so the console's cookie and
   origin checks had to share it with every OFSCP client. On its own host,

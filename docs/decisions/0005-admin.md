@@ -40,8 +40,9 @@
   second factor without the key, and no admin access without a second factor.
 - **`ADMIN_SETUP_TOKEN`** (at least 32 characters) is only needed for the
   first-admin bootstrap. Both are jkbase secrets.
-- **`ADMIN_BASE_URL`** (an `https` origin, default `https://{DOMAIN}`) is
-  where the console is served from. Production gives the console a host of
+- **`ADMIN_BASE_URL`** (an `https` origin; required with
+  `ADMIN_SECRET_KEY`) is where the console is served from, possibly
+  `https://{DOMAIN}` itself. Production gives the console a host of
   its own (`https://re-ofscp-admin.jkbase.app`); that host then serves the
   admin API and nothing else, and `DOMAIN` serves no admin API
   (decision 0029 *Hosts*).

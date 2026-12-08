@@ -25,7 +25,8 @@
 #   /api/admin to the app:
 #   jkbase secret set ADMIN_SECRET_KEY=$(openssl rand -base64 32)
 #   jkbase secret set ADMIN_SETUP_TOKEN=$(openssl rand -hex 24)   # remove once an admin exists
-#   jkbase secret set ADMIN_BASE_URL=https://re-ofscp-admin.jkbase.app   # must match that domain
+#   jkbase secret set ADMIN_BASE_URL=https://re-ofscp-admin.jkbase.app   # required with
+#     ADMIN_SECRET_KEY; must be that domain
 #   jkbase deploy
 #
 # The runtime clears the environment: every env var the server reads

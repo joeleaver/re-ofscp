@@ -39,9 +39,45 @@ pub fn url_authority(url: &Url) -> String {
 }
 
 /// The authority of `url` when it is not `domain`'s: a host of its own.
-pub fn separate_host(url: &Url, domain: &Authority) -> Option<String> {
+/// `domain`'s host on another port is refused: browsers do not isolate
+/// cookies by port, so it would not be a host of its own.
+pub fn separate_host(
+    name: &'static str,
+    url: &Url,
+    domain: &Authority,
+) -> Result<Option<String>, ConfigError> {
     let authority = url_authority(url);
-    (authority != domain.to_string().to_ascii_lowercase()).then_some(authority)
+    let domain = domain.to_string().to_ascii_lowercase();
+    if authority == domain {
+        return Ok(None);
+    }
+    if same_host(&authority, &domain) {
+        return Err(ConfigError::Invalid {
+            name,
+            reason: "must not name DOMAIN's host on another port (cookies are not \
+                     isolated by port)"
+                .to_owned(),
+        });
+    }
+    Ok(Some(authority))
+}
+
+/// Whether two `host[:port]` authorities (lower case) name the same host,
+/// whatever their ports.
+pub fn same_host(a: &str, b: &str) -> bool {
+    host_part(a) == host_part(b)
+}
+
+/// `authority` without its `:port` (an IPv6 literal keeps its brackets).
+fn host_part(authority: &str) -> &str {
+    if authority.starts_with('[') {
+        return authority
+            .find(']')
+            .map_or(authority, |end| &authority[..=end]);
+    }
+    authority
+        .rsplit_once(':')
+        .map_or(authority, |(host, _)| host)
 }
 
 #[cfg(test)]
@@ -80,11 +116,21 @@ mod tests {
     fn a_host_is_separate_unless_it_is_the_domain() {
         let domain = Authority::canonicalize("ProviderA.com").unwrap();
         let same = https_origin("X", "https://providera.com").unwrap();
-        assert_eq!(separate_host(&same, &domain), None);
+        assert_eq!(separate_host("X", &same, &domain).unwrap(), None);
         let other = https_origin("X", "https://files.providera.com").unwrap();
         assert_eq!(
-            separate_host(&other, &domain).as_deref(),
+            separate_host("X", &other, &domain).unwrap().as_deref(),
             Some("files.providera.com")
         );
+        let port = https_origin("X", "https://providera.com:8443").unwrap();
+        assert!(matches!(
+            separate_host("X", &port, &domain),
+            Err(ConfigError::Invalid { name: "X", .. })
+        ));
+        let local = Authority::canonicalize("localhost:8090").unwrap();
+        let elsewhere = https_origin("X", "https://localhost:8091").unwrap();
+        assert!(separate_host("X", &elsewhere, &local).is_err());
+        assert!(same_host("[::1]:8443", "[::1]"));
+        assert!(!same_host("a.example:1", "b.example:1"));
     }
 }

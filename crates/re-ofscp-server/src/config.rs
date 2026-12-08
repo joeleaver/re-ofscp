@@ -11,6 +11,7 @@ use re_ofscp_types::auth::RegistrationMode;
 
 use crate::admin::origin::AdminOrigin;
 use crate::media::config::MediaConfig;
+use crate::origin::same_host;
 use crate::provider_key::ProviderKey;
 use crate::push::vapid::VapidKey;
 use crate::replay::ReplayLimits;
@@ -180,7 +181,7 @@ impl Config {
                 });
             }
         };
-        let admin_origin = AdminOrigin::from_lookup(&get, &domain)?;
+        let admin_origin = AdminOrigin::from_lookup(&get, &domain, admin_secret_key.is_some())?;
         let outbound_allow_hosts = match get("OUTBOUND_ALLOW_HOSTS") {
             None => Vec::new(),
             Some(v) => v
@@ -231,10 +232,11 @@ impl Config {
             )),
         };
         let media = MediaConfig::from_lookup(&get, &domain)?;
-        if admin_origin.separate_host.is_some() && admin_origin.separate_host == media.separate_host
+        if let (Some(admin), Some(files)) = (&admin_origin.separate_host, &media.separate_host)
+            && same_host(admin, files)
         {
             // §5.8: attachments come from an origin that serves no web
-            // client; the console is one.
+            // client; the console is one (and cookies ignore ports).
             return Err(ConfigError::Invalid {
                 name: "MEDIA_BASE_URL",
                 reason: "must not name the admin console's host (ADMIN_BASE_URL)".to_owned(),
@@ -498,6 +500,7 @@ mod tests {
             ("DOMAIN", "a.example"),
             ("ADMIN_SECRET_KEY", key),
             ("ADMIN_SETUP_TOKEN", &"t".repeat(32)),
+            ("ADMIN_BASE_URL", "https://admin.a.example"),
         ]))
         .unwrap();
         let k = c.admin_secret_key.clone().unwrap().0;
@@ -531,13 +534,18 @@ mod tests {
         };
         assert!(read("https://admin.a.example", "https://files.a.example").is_ok());
         assert!(read("https://a.example", "https://a.example").is_ok());
-        assert!(matches!(
-            read("https://admin.a.example", "https://Admin.a.example/"),
-            Err(ConfigError::Invalid {
-                name: "MEDIA_BASE_URL",
-                ..
-            })
-        ));
+        for files in ["https://Admin.a.example/", "https://admin.a.example:8443"] {
+            assert!(
+                matches!(
+                    read("https://admin.a.example", files),
+                    Err(ConfigError::Invalid {
+                        name: "MEDIA_BASE_URL",
+                        ..
+                    })
+                ),
+                "{files}"
+            );
+        }
     }
 
     #[test]

@@ -80,7 +80,7 @@ impl MediaConfig {
                 .filter(|v| !v.is_empty())
         };
         let base_url = base_url(&value("MEDIA_BASE_URL").unwrap_or(format!("https://{domain}")))?;
-        let separate_host = separate_host(&base_url, domain);
+        let separate_host = separate_host("MEDIA_BASE_URL", &base_url, domain)?;
         Ok(Self {
             s3: s3(&value)?,
             base_url,

@@ -8,11 +8,17 @@ use super::ConsoleOrigins;
 use crate::config::ConfigError;
 use crate::origin::{https_origin, separate_host, url_authority};
 
+/// Why `ADMIN_BASE_URL` must be set whenever the admin API is on.
+const REQUIRED: &str = "required when ADMIN_SECRET_KEY is set: the console's origin \
+                        (its own host in production, or https://{DOMAIN} for a console \
+                        served on the provider's host)";
+
 /// The console's origin, from which it is served and calls `/api/admin`.
 #[derive(Debug, Clone)]
 pub struct AdminOrigin {
-    /// `ADMIN_BASE_URL` (an `https` origin, path `/`), default
-    /// `https://{DOMAIN}/`.
+    /// `ADMIN_BASE_URL` (an `https` origin, path `/`). Required when the
+    /// admin API is on, since where the console is served is a deployment
+    /// fact the server cannot guess; otherwise `https://{DOMAIN}/`.
     pub url: Url,
     /// The console's host when `ADMIN_BASE_URL` names one other than
     /// `DOMAIN`: that host then serves `/api/admin` and nothing else, and
@@ -29,16 +35,24 @@ pub struct AdminOrigin {
 
 impl AdminOrigin {
     /// Read `ADMIN_BASE_URL` and `ADMIN_LOOPBACK_HTTP` through `get`, for
-    /// the provider `domain`.
+    /// the provider `domain`; `enabled` says whether the admin API is on
+    /// (`ADMIN_SECRET_KEY` is set).
     pub fn from_lookup(
         get: &impl Fn(&str) -> Option<String>,
         domain: &Authority,
+        enabled: bool,
     ) -> Result<Self, ConfigError> {
         let base = get("ADMIN_BASE_URL")
             .map(|v| v.trim().to_owned())
             .filter(|v| !v.is_empty());
         let url = match base {
             Some(v) => https_origin("ADMIN_BASE_URL", &v)?,
+            None if enabled => {
+                return Err(ConfigError::Invalid {
+                    name: "ADMIN_BASE_URL",
+                    reason: REQUIRED.to_owned(),
+                });
+            }
             None => https_origin("DOMAIN", &format!("https://{domain}"))?,
         };
         let loopback_http = match get("ADMIN_LOOPBACK_HTTP").as_deref().map(str::trim) {
@@ -60,7 +74,7 @@ impl AdminOrigin {
             }
         };
         Ok(Self {
-            separate_host: separate_host(&url, domain),
+            separate_host: separate_host("ADMIN_BASE_URL", &url, domain)?,
             url,
             loopback_http,
         })
@@ -95,7 +109,25 @@ mod tests {
                 .find(|(n, _)| *n == k)
                 .map(|(_, v)| (*v).to_owned())
         };
-        AdminOrigin::from_lookup(&get, &domain)
+        AdminOrigin::from_lookup(&get, &domain, false)
+    }
+
+    #[test]
+    fn with_the_admin_api_on_the_base_url_is_required() {
+        let domain = Authority::canonicalize("providera.com").unwrap();
+        let none = |_: &str| None;
+        assert!(matches!(
+            AdminOrigin::from_lookup(&none, &domain, true),
+            Err(ConfigError::Invalid {
+                name: "ADMIN_BASE_URL",
+                ..
+            })
+        ));
+        let blank = |k: &str| (k == "ADMIN_BASE_URL").then(|| " ".to_owned());
+        assert!(AdminOrigin::from_lookup(&blank, &domain, true).is_err());
+        let set = |k: &str| (k == "ADMIN_BASE_URL").then(|| "https://providera.com".to_owned());
+        let o = AdminOrigin::from_lookup(&set, &domain, true).unwrap();
+        assert_eq!(o.separate_host, None);
     }
 
     #[test]
@@ -128,6 +160,7 @@ mod tests {
             ConsoleOrigins::new("admin.providera.com", false)
         );
         for bad in [
+            "https://providera.com:8443",
             "http://admin.providera.com",
             "https://admin.providera.com/admin",
             "https://admin.providera.com/?a=1",
