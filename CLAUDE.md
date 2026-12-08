@@ -79,6 +79,7 @@ Each question should include:
 - **Checks:**
   - `cargo fmt`, `cargo clippy --all-targets -- -D warnings` and `cargo test` must pass. CI runs them plus `trunk build`.
   - No `unwrap`/`expect` outside tests and startup.
+  - `schema.rhype` is exempt from the ~700-line source-file limit (Joe, 2026-12-08). The pinned rhypedb takes one `--schema` file with no include, and jkbase's `[database] schema` is one path (decision 0003). Keep it organized by its `// ---- Section ----` headings.
   - Errors are RFC 7807 problem+json (§2.6).
 - **Conformance:**
   - Validate real responses against the spec's own JSON Schemas, referenced from the sibling `../ofscp` checkout. CI should clone `lost-conn/ofscp` beside the repo, as Forumall's CI does.
