@@ -34,6 +34,15 @@ pub const RECOVER_PATH: &str = "/api/auth/recover";
 /// Implementation name in `provider.software`.
 pub const SOFTWARE_NAME: &str = "re-ofscp";
 
+/// Whether §6.9 DM consent is served: advertised as `capabilities.dmConsent`
+/// and, with it, `GET|PUT /api/me/dm-settings` mounted
+/// (`blocks::routes::router`). §6.9 has a provider that does not advertise
+/// it answer those routes `404`, which the router's fallback does while
+/// they are not mounted. Off until DM consent gates DMs and message
+/// requests come with it (docs/decisions/0030, *DM consent*); turning it
+/// on is this one change.
+pub const DM_CONSENT: bool = false;
+
 /// The document for `config`. `recovery` says whether recovery mail can
 /// be sent, which alone puts `recovery_endpoint` in it (§4.1.3,
 /// lost-conn/ofscp#71; docs/decisions/0033), and `max_upload_bytes` (§3.1)
@@ -102,12 +111,12 @@ pub fn document(
             // No calls are hosted yet (docs/decisions/0028): the §9.1
             // refusals apply.
             calls: None,
-            // Neither §6.8 blocking nor §6.9 DM consent is advertised: the
-            // block and DM-settings bodies served here (docs/decisions/0030)
-            // carry no `metadata`, and message requests (`consent`,
-            // accept/decline) are not served, so neither meets the spec yet.
-            blocking: None,
-            dm_consent: None,
+            // §6.8 blocking is served (docs/decisions/0030): the block
+            // routes, the contact refusals at each §6.7 *Blocks* step, the
+            // privacy and notification effects. §6.9 DM consent follows
+            // `DM_CONSENT`, with its routes.
+            blocking: Some(true),
+            dm_consent: DM_CONSENT.then_some(true),
         },
         endpoints: None,
     }
@@ -279,5 +288,22 @@ mod tests {
         assert_eq!(off.discover_feed, Some(true));
         let on = caps(&[("SHARE_KNOWN_PROVIDERS", "true")]);
         assert_eq!(on.shares_known_providers, Some(true));
+    }
+
+    #[test]
+    fn blocking_is_advertised_and_dm_consent_is_not() {
+        let caps = document(&config(&[]), false, None).capabilities;
+        assert_eq!(caps.blocking, Some(true));
+        assert_eq!(caps.dm_consent, DM_CONSENT.then_some(true));
+    }
+
+    /// DM consent stays off until DMs and message requests enforce it
+    /// (decision 0030, *DM consent*): advertising it earlier would claim a
+    /// guarantee the server does not keep. The DM-consent work turns
+    /// `DM_CONSENT` on and removes this test with it.
+    #[test]
+    #[allow(clippy::assertions_on_constants)]
+    fn dm_consent_stays_off_until_dms_enforce_it() {
+        assert!(!DM_CONSENT);
     }
 }
