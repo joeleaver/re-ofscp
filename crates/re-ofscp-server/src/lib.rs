@@ -52,6 +52,7 @@ pub mod signing;
 mod state_builder;
 pub mod timefmt;
 pub mod upgrade;
+pub mod web;
 pub mod ws;
 
 use std::sync::Arc;
