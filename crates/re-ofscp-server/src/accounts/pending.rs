@@ -369,7 +369,8 @@ impl AccountStore {
             return Ok(Holder::Account);
         }
         // A pending row without a key cannot be settled: fail closed (the
-        // handle stays taken) rather than guess.
+        // handle stays taken) rather than guess. A guest claim's reservation
+        // is one (`upgrades.rs`): only its upgrade releases or finishes it.
         let Some(key) = row.data.pending_key else {
             return Ok(Holder::Account);
         };

@@ -377,7 +377,7 @@ async fn old_row(env: &Env, gid: &str, actor: &Actor, role: &str, now: i64) {
         .raw(", group_id: ")
         .str(gid)
         .raw(", actor: ")
-        .str(&actor.to_string())
+        .actor(&actor.to_string())
         .raw(", role: ")
         .str(role)
         .raw(", status: \"active\", joined_at: ")

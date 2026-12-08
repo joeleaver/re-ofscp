@@ -117,6 +117,16 @@ async fn main() -> anyhow::Result<()> {
     // Channels from before message ordinals, numbered in the background
     // (docs/decisions/0022).
     let number_messages = tokio::spawn(state.messages.clone().number_forever());
+    // Guest upgrades whose request failed or whose process died part-way
+    // (docs/decisions/0032).
+    let resume_upgrades = tokio::spawn(re_ofscp_server::upgrade::Upgrades::sweep_forever(
+        state.clone(),
+    ));
+    // Writes that land under an upgraded guest's name (docs/decisions/0032,
+    // *Writes that land late*).
+    let fence_upgrades = tokio::spawn(re_ofscp_server::upgrade::Upgrades::fence_forever(
+        state.clone(),
+    ));
     let ws_recheck = tokio::spawn(state.ws.clone().recheck_forever());
     // Known providers' discovery feeds (docs/decisions/0034).
     let peer_feeds = tokio::spawn(state.discover.feeds().clone().refresh_forever());
@@ -124,6 +134,7 @@ async fn main() -> anyhow::Result<()> {
     let groups = state.groups.clone();
     let notifications = state.notifications.clone();
     let push = state.push.clone();
+    let fence_state = state.clone();
     let app = router(state);
     let (began_tx, began_rx) = tokio::sync::oneshot::channel();
     let server = axum::serve(
@@ -165,6 +176,14 @@ async fn main() -> anyhow::Result<()> {
             "shutting down with pushes not sent"
         );
     }
+    // The fence's last round: the queues just flushed wrote rows naming
+    // guests, and the notes of those writes live only in memory. Its
+    // background task is stopped first (what it had taken is put back),
+    // and so is everything else that writes, then what is noted is fenced,
+    // in bounded time. What this does not reach is left in the settling
+    // records the fence keeps, for the next process's sweeper.
+    fence_upgrades.abort();
+    let _ = fence_upgrades.await;
     ws_recheck.abort();
     peer_feeds.abort();
     stop_replay.abort();
@@ -176,6 +195,11 @@ async fn main() -> anyhow::Result<()> {
     sweep_guests.abort();
     sweep_messages.abort();
     number_messages.abort();
+    resume_upgrades.abort();
+    let fence = re_ofscp_server::upgrade::Upgrades::fence_at_shutdown(&fence_state);
+    if !shutdown::wait(began, shutdown::FENCE, fence).await {
+        tracing::warn!("shutting down with late writes of upgraded guests not fenced");
+    }
     Ok(())
 }
 

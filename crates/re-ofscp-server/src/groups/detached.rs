@@ -237,37 +237,64 @@ impl Groups {
         outcome: &Result<Vec<Updated>, GroupError>,
         concerned: &[Actor],
     ) {
-        let events: Vec<Arc<dyn MemberEvents>> = self
-            .member_events
+        match outcome {
+            Ok(updated) => {
+                let changed = updated.iter().filter(|u| u.changed).map(|u| &u.member);
+                self.dispatch_member_events(group_id, changed).await;
+            }
+            Err(GroupError::Unknown(_)) => self.send_as_read(group_id, concerned).await,
+            Err(_) => {}
+        }
+    }
+
+    /// `member.updated` for `actor` in `group_id` as read now, after a
+    /// guest merge made them the group's owner (§4.8.1, §5.7: for that
+    /// member only; the guest's membership ends rather than changes). A
+    /// failed read is logged and sends nothing.
+    pub(crate) async fn announce_owner(&self, group_id: &str, actor: &Actor) {
+        self.send_as_read(group_id, std::slice::from_ref(actor))
+            .await;
+    }
+
+    /// `member.updated` for each of `concerned` that is a member of
+    /// `group_id`, as read now (a failed read is logged and sends nothing).
+    async fn send_as_read(&self, group_id: &str, concerned: &[Actor]) {
+        if self.member_listeners().is_empty() {
+            return;
+        }
+        let mut read = Vec::new();
+        for actor in concerned {
+            match self.roster_entry(group_id, actor).await {
+                Ok(Some(m)) => read.push(m),
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!(group = %group_id, member = %actor, error = %e,
+                        "reading a member to announce it failed");
+                }
+            }
+        }
+        self.dispatch_member_events(group_id, read.iter()).await;
+    }
+
+    /// The registered [`MemberEvents`] listeners.
+    fn member_listeners(&self) -> Vec<Arc<dyn MemberEvents>> {
+        self.member_events
             .read()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+            .clone()
+    }
+
+    /// Send `member.updated` for each of `members` to every listener.
+    async fn dispatch_member_events<'m>(
+        &self,
+        group_id: &str,
+        members: impl Iterator<Item = &'m Member>,
+    ) {
+        let events = self.member_listeners();
         if events.is_empty() {
             return;
         }
-        let members: Vec<Member> = match outcome {
-            Ok(updated) => updated
-                .iter()
-                .filter(|u| u.changed)
-                .map(|u| u.member.clone())
-                .collect(),
-            Err(GroupError::Unknown(_)) => {
-                let mut read = Vec::new();
-                for actor in concerned {
-                    match self.roster_entry(group_id, actor).await {
-                        Ok(Some(m)) => read.push(m),
-                        Ok(None) => {}
-                        Err(e) => {
-                            tracing::warn!(group = %group_id, member = %actor, error = %e,
-                                "reading a member after an unknown outcome failed");
-                        }
-                    }
-                }
-                read
-            }
-            Err(_) => Vec::new(),
-        };
-        for member in &members {
+        for member in members {
             for e in &events {
                 e.member_updated(self, group_id, member).await;
             }

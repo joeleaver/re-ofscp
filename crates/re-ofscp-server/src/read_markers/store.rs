@@ -157,7 +157,7 @@ impl MarkerStore {
                     let q = Ql::new("ReadMarker.create({ key: ")
                         .str(&key(owner, scope))
                         .raw(", owner: ")
-                        .str(&owner.to_string())
+                        .actor(&owner.to_string())
                         .raw(", scope_id: ")
                         .str(scope)
                         .raw(", message_id: ")

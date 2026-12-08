@@ -13,6 +13,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
 use serde::Deserialize;
 
+use super::Disabled;
 use super::guests::{GuestBinding, GuestFields};
 use super::pending::Resolution;
 use ofscp_core::wire::Timestamp;
@@ -32,6 +33,11 @@ pub mod status {
     /// Shown by the admin listings for a registration in flight (a row
     /// with `pending: true`); never stored in `User.status`.
     pub const PENDING: &str = "pending";
+    /// A guest being claimed or merged (§4.8.1; docs/decisions/0032): it
+    /// can no longer log in or sign, and its records are being re-keyed.
+    /// The account is deleted when the upgrade finishes, or set back to
+    /// [`ACTIVE`] if the upgrade is refused before re-keying begins.
+    pub const UPGRADING: &str = "upgrading";
 }
 
 /// An account.
@@ -45,7 +51,8 @@ pub struct User {
     pub display_name: String,
     /// Argon2id PHC string.
     pub password_hash: String,
-    /// [`status::ACTIVE`] or [`status::DISABLED`].
+    /// [`status::ACTIVE`], [`status::DISABLED`] or, for a guest being
+    /// upgraded, [`status::UPGRADING`].
     pub status: String,
     /// Set for a guest account (§4.8): its binding and expiry.
     pub guest: Option<GuestBinding>,
@@ -363,14 +370,33 @@ impl AccountStore {
             .map(|r| r.data.into()))
     }
 
-    /// Set an account's status.
-    pub async fn set_status(&self, user: &User, status: &str) -> Result<(), StoreError> {
-        let q = Ql::new("User.get(")
-            .uint(user.id)
+    /// Disable an account (or confirm it disabled). While it is a guest
+    /// being upgraded ([`status::UPGRADING`]) nothing changes: the upgrade
+    /// decides what becomes of it, and a disable must not be lost under it
+    /// (docs/decisions/0032, *Expired guests may upgrade*).
+    pub async fn disable(&self, user: &User) -> Result<Disabled, StoreError> {
+        let q = Ql::new("User.filter(.handle == ")
+            .str(&user.handle)
+            .raw(" && .status != ")
+            .str(status::UPGRADING)
             .raw(").update({ status: ")
-            .str(status)
+            .str(status::DISABLED)
             .raw(" })");
-        Ok(self.db.execute(&q).await?)
+        if !self
+            .db
+            .write_one_object(&q)
+            .await?
+            .into_objects()
+            .is_empty()
+        {
+            return Ok(Disabled::Done);
+        }
+        // Nothing matched: the row is frozen, or gone (deleted, or a guest
+        // whose upgrade finished, meanwhile).
+        Ok(match self.find_user(&user.handle).await? {
+            Some(_) => Disabled::Upgrading,
+            None => Disabled::Gone,
+        })
     }
 
     /// Register a key for `user`. Returns the new key.
@@ -389,7 +415,7 @@ impl AccountStore {
             let q = Ql::new("DeviceKey.create({ key_id: ")
                 .str(&key_id)
                 .raw(", handle: ")
-                .str(&user.handle)
+                .actor(&user.handle)
                 .raw(", public_key: ")
                 .str(public_key)
                 .raw(", algorithm: ")

@@ -17,7 +17,7 @@ use re_ofscp_server::outbound::service::ServiceClient;
 use re_ofscp_server::privacy::{GroupMemberships, Liveness};
 use re_ofscp_server::push::Pace;
 use re_ofscp_server::push::queue::Limits;
-use re_ofscp_server::signing::StaticKeys;
+use re_ofscp_server::signing::{KeyResolver, StaticKeys};
 use re_ofscp_server::ws::WsConfig;
 use re_ofscp_server::{AppState, Config, router};
 use re_ofscp_types::Authority;
@@ -84,6 +84,8 @@ pub struct EnvOptions {
     pub cloudflare_client: Option<ServiceClient>,
     /// The call suspend grace (`AppStateBuilder::call_grace`).
     pub call_grace: Option<Duration>,
+    /// Resolves every signing key (`AppStateBuilder::keys`).
+    pub keys: Option<Arc<dyn KeyResolver>>,
 }
 
 /// `CALLS_TURN_COTURN_SECRET` when [`EnvOptions::calls`] is set.
@@ -163,6 +165,9 @@ pub async fn env_with(opts: EnvOptions) -> Env {
     b = b.push_allow_hosts(opts.push_allow_hosts);
     if let Some(r) = opts.remote {
         b = b.remote_keys(Arc::new(r));
+    }
+    if let Some(k) = opts.keys {
+        b = b.keys(k);
     }
     if let Some(g) = opts.groups {
         b = b.group_memberships(g);

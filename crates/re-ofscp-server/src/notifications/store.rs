@@ -144,7 +144,7 @@ impl FeedStore {
             let next = last.saturating_add(1);
             let written = if last == 0 {
                 let q = Ql::new("NotificationFeed.create({ owner: ")
-                    .str(owner)
+                    .actor(owner)
                     .raw(", last_n: 1 })");
                 match self.db.execute(&q).await {
                     Ok(()) => true,
@@ -187,7 +187,7 @@ impl FeedStore {
             .raw(", source_key: ")
             .str(&source_key(entry.owner, entry.message_id))
             .raw(", owner: ")
-            .str(entry.owner)
+            .actor(entry.owner)
             .raw(", n: ")
             .int(n)
             .raw(", kind: ")
@@ -199,7 +199,7 @@ impl FeedStore {
             .raw(", group_id: ")
             .str(entry.group_id)
             .raw(", author: ")
-            .str(entry.author)
+            .actor(entry.author)
             .raw(", created_at: ")
             .int(entry.now)
             .raw(", seen_at: 0, read_at: 0 })");
@@ -259,6 +259,63 @@ impl FeedStore {
             .into_iter()
             .map(|r| r.data)
             .collect())
+    }
+
+    /// Move `from`'s entries to the end of `to`'s feed, oldest first, for a
+    /// guest upgrade (§4.8.1; docs/decisions/0032), then delete what is
+    /// left of `from`'s feed. An entry for a message `to` already has one
+    /// for is dropped (the target's record wins). Each entry takes a new
+    /// position before it moves; a crash in between leaves a gap, which
+    /// costs nothing, and running this again moves the rest.
+    pub async fn move_owner(&self, from: &str, to: &str) -> Result<(), DbError> {
+        let mut moving = self.entries(from).await?;
+        moving.sort_by_key(|e| e.n);
+        for e in &moving {
+            let n = self.take(to).await?;
+            let q = Ql::new("Notification.filter(.id == ")
+                .str(&e.id)
+                .raw(" && .owner == ")
+                .str(from)
+                .raw(").update({ owner: ")
+                .str(to)
+                .raw(", source_key: ")
+                .str(&source_key(to, &e.message_id))
+                .raw(", n: ")
+                .int(n)
+                .raw(" })");
+            match self.db.write_one_object(&q).await {
+                Ok(_) => {}
+                Err(DbError::Conflict(_)) => {
+                    let gone = Ql::new("Notification.filter(.id == ")
+                        .str(&e.id)
+                        .raw(" && .owner == ")
+                        .str(from)
+                        .raw(").delete()");
+                    self.db.write_one_object(&gone).await?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        // Pruned whenever the feed is past its bound, not only when this
+        // run moved entries: a run that stopped between moving them and
+        // pruning is finished by the next, which moves nothing.
+        let last = self.last(to).await?;
+        if last > FEED_CAP {
+            let prune = Ql::new("Notification.filter(.owner == ")
+                .str(to)
+                .raw(" && .n <= ")
+                .int(last.saturating_sub(FEED_CAP))
+                .raw(").delete()");
+            self.db.execute(&prune).await?;
+        }
+        let rest = Ql::new("Notification.filter(.owner == ")
+            .str(from)
+            .raw(").delete()");
+        self.db.execute(&rest).await?;
+        let feed = Ql::new("NotificationFeed.filter(.owner == ")
+            .str(from)
+            .raw(").delete()");
+        self.db.execute(&feed).await
     }
 
     /// Set `mark` at `now` on those of `owner`'s entries `ids` that lack
