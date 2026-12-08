@@ -46,9 +46,13 @@ async fn subscribe_acks_then_snapshots_each_user_as_rest_shows_them() {
     let _alice = connect(addr, &p[0]).await;
     let mut bob = connect(addr, &p[1]).await;
 
-    // Non-canonical spellings name the same users; the ack and the
-    // snapshots use the canonical actor.
-    let cmd = subscribe_cmd(&mut bob, &["alice", "carol@PROVIDERA.COM", ALICE]).await;
+    // Non-canonical spellings the schema admits name the same users (§2.2:
+    // converted); the ack and the snapshots use the canonical actor.
+    let cmd = subscribe_cmd(
+        &mut bob,
+        &["alice@providera.com.", "carol@providera.com:443", ALICE],
+    )
+    .await;
     let ack = event(&mut bob).await;
     assert_eq!(ack["type"], "presence.subscribed", "{ack}");
     assert_eq!(ack["correlationId"], cmd);
@@ -78,12 +82,14 @@ async fn refused_users_get_one_not_found_naming_them_after_the_ack() {
     let addr = serve_env(&env).await;
     let mut bob = connect(addr, &p[1]).await;
 
+    // Refused as listed: unknown, another provider's, a host that is no
+    // DNS name (the schema admits it), disabled.
     let listed = [
-        "alice",
+        ALICE,
         "nobody@providera.com",
         "dave@providerb.com",
-        "not a handle",
-        "carol",
+        "zed@bad..host",
+        "carol@providera.com",
     ];
     let cmd = subscribe_cmd(&mut bob, &listed).await;
     let ack = event(&mut bob).await;
@@ -114,17 +120,48 @@ async fn when_every_user_is_refused_only_the_error_is_sent() {
     let p = parties(&env, &["alice", "bob"]).await;
     let addr = serve_env(&env).await;
     let mut bob = connect(addr, &p[1]).await;
-    let cmd = subscribe_cmd(&mut bob, &["ghost", "eve@providerb.com"]).await;
+    let cmd = subscribe_cmd(&mut bob, &["ghost@providera.com", "eve@providerb.com"]).await;
     let e = error(&mut bob, &cmd).await;
     assert_eq!(e["code"], "not_found");
-    assert_eq!(e["details"]["users"], json!(["ghost", "eve@providerb.com"]));
+    assert_eq!(
+        e["details"]["users"],
+        json!(["ghost@providera.com", "eve@providerb.com"])
+    );
     assert!(bob.silent_for(QUIET).await);
+}
 
-    // A malformed command is a bad request, not a refusal.
-    for data in [json!({"users": []}), json!({"users": "alice"}), json!({})] {
-        let cmd = bob.command("presence.subscribe", data).await;
-        assert_eq!(error(&mut bob, &cmd).await["code"], "bad_request");
+#[tokio::test]
+async fn an_entry_that_is_not_a_user_ref_is_a_bad_request() {
+    let env = env_with_remotes(&[]).await;
+    let p = parties(&env, &["alice", "bob"]).await;
+    let addr = serve_env(&env).await;
+    let _alice = connect(addr, &p[0]).await;
+    let mut bob = connect(addr, &p[1]).await;
+    // The `UserRef` schema takes only `handle@domain`, lowercase (§7.1: a
+    // mismatch is `bad_request`): no bare handle, no URI, no uppercase.
+    // The whole command is refused, its valid entries included.
+    for data in [
+        json!({"users": []}),
+        json!({"users": "alice"}),
+        json!({}),
+        json!({"users": [ALICE, "bob"]}),
+        json!({"users": [ALICE, "https://providera.com/api/users/bob"]}),
+        json!({"users": ["alice@PROVIDERA.COM"]}),
+        json!({"users": [ALICE, 7]}),
+    ] {
+        for kind in ["presence.subscribe", "presence.unsubscribe"] {
+            let cmd = bob.command(kind, data.clone()).await;
+            let e = error(&mut bob, &cmd).await;
+            assert_eq!(
+                (&e["code"], &e["status"]),
+                (&json!("bad_request"), &json!(400)),
+                "{kind} {data}"
+            );
+        }
     }
+    // Nothing was subscribed.
+    put_presence(&env, &p[0], json!({"availability": "dnd"})).await;
+    assert!(bob.silent_for(QUIET).await);
 }
 
 #[tokio::test]
@@ -136,7 +173,10 @@ async fn unsubscribe_acks_and_stops_updates() {
     subscribe(&mut bob, &[ALICE]).await;
 
     let cmd = bob
-        .command("presence.unsubscribe", json!({"users": ["alice", "ghost"]}))
+        .command(
+            "presence.unsubscribe",
+            json!({"users": ["alice@providera.com.", "ghost@providera.com"]}),
+        )
         .await;
     let ack = event(&mut bob).await;
     assert_eq!(ack["type"], "presence.unsubscribed", "{ack}");
@@ -283,6 +323,11 @@ async fn an_explicit_away_or_dnd_and_status_survive_reconnects() {
     );
 }
 
+/// The presence cap (§7.5 *Presence subscription cap*, lost-conn/ofscp#66):
+/// it counts accepted users not already subscribed, each actor once
+/// however spelled, hidden ones included; a refusal is one
+/// `subscription_limit` and subscribes nothing. The early refusal counts
+/// distinct strings.
 #[tokio::test]
 async fn the_presence_cap_counts_only_accepted_users_all_or_none() {
     let env = env_with(EnvOptions {
@@ -301,26 +346,74 @@ async fn the_presence_cap_counts_only_accepted_users_all_or_none() {
     let actors: Vec<String> = names.iter().map(|n| format!("{n}@providera.com")).collect();
     let all: Vec<&str> = actors.iter().map(String::as_str).collect();
 
-    // More distinct users than the whole cap: refused before any lookup.
+    // More distinct entries than the whole cap: refused before any lookup.
+    // Compared as strings, two spellings of one actor count twice here.
     let cmd = subscribe_cmd(&mut c, &all).await;
     assert_eq!(error(&mut c, &cmd).await["code"], "subscription_limit");
-    assert!(c.silent_for(QUIET).await);
-
-    // Refused users do not count against it.
-    let mut first: Vec<&str> = all[..8].to_vec();
-    first.extend(["ghost1", "ghost2"]);
-    let cmd = subscribe_cmd(&mut c, &first).await;
-    let ack = event(&mut c).await;
-    assert_eq!(ack["data"]["users"], json!(all[..8]));
-    snapshots(&mut c, &all[..8]).await;
-    assert_eq!(error(&mut c, &cmd).await["code"], "not_found");
-
-    // Past the room left: nothing subscribed, one answer.
-    let cmd = subscribe_cmd(&mut c, &all[7..]).await;
+    let mut aliased: Vec<&str> = all[..10].to_vec();
+    aliased.push("user00@providera.com.");
+    let cmd = subscribe_cmd(&mut c, &aliased).await;
     assert_eq!(error(&mut c, &cmd).await["code"], "subscription_limit");
     assert!(c.silent_for(QUIET).await);
 
-    // An existing subscription counts once.
-    subscribe(&mut c, &all[6..10]).await;
+    // Eight subscribed; users hidden by their visibility are accepted
+    // (and count) like any other.
+    let shown = subscribe(&mut c, &all[..8]).await;
+    assert_eq!(shown[1], hidden());
+
+    // Two more fill the cap exactly: an alias, a refused user and a user
+    // already subscribed do not count. Were any of them counted, this
+    // would pass the cap.
+    let cmd = subscribe_cmd(
+        &mut c,
+        &[
+            all[8],
+            "user08@providera.com.",
+            all[9],
+            "ghost@providera.com",
+            all[0],
+        ],
+    )
+    .await;
+    let ack = event(&mut c).await;
+    assert_eq!(ack["type"], "presence.subscribed", "{ack}");
+    assert_eq!(ack["data"]["users"], json!([all[8], all[9], all[0]]));
+    snapshots(&mut c, &[all[8], all[9], all[0]]).await;
+    let e = error(&mut c, &cmd).await;
+    assert_eq!(e["code"], "not_found");
+    assert_eq!(e["details"]["users"], json!(["ghost@providera.com"]));
+
+    // Past the room left, though some listed users would be refused: the
+    // one answer is the limit, with no ack and no `not_found`.
+    let cmd = subscribe_cmd(
+        &mut c,
+        &[all[10], "ghost@providera.com", "eve@providerb.com"],
+    )
+    .await;
+    let e = error(&mut c, &cmd).await;
+    assert_eq!(
+        (&e["code"], &e["status"]),
+        (&json!("subscription_limit"), &json!(409))
+    );
+    assert!(c.silent_for(QUIET).await);
+
+    // Nothing from the refused commands was subscribed: user10, made
+    // visible to everyone, comes online and sets a presence, unseen.
+    put_privacy(&env, &users[10], json!({"presenceVisibility": "public"})).await;
+    let _user10 = connect(addr, &users[10]).await;
+    put_presence(&env, &users[10], json!({"availability": "dnd"})).await;
+    assert!(c.silent_for(QUIET).await);
+
+    // With room made, a fresh subscribe to user10 works.
+    let cmd = c
+        .command("presence.unsubscribe", json!({"users": [all[9]]}))
+        .await;
+    let ack = event(&mut c).await;
+    assert_eq!(
+        (&ack["type"], &ack["correlationId"]),
+        (&json!("presence.unsubscribed"), &json!(cmd))
+    );
+    let dnd = json!({"availability": "dnd", "metadata": []});
+    assert_eq!(subscribe(&mut c, &all[10..]).await, [dnd]);
     assert!(c.silent_for(QUIET).await);
 }

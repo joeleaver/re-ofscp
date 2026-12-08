@@ -4,8 +4,9 @@
 - **Date:** 2026-12-07
 - **Spec:** §7.5 *Real-time presence*, §6.1 *Visibility policy*, §6.4
   *Presence endpoint*, the §12 line "Support real-time presence over
-  WebSocket" (spec main 682e3a1); schemas `ws/presence-*.json`,
-  `presence.json`.
+  WebSocket" (spec main 682e3a1); the presence subscription cap,
+  lost-conn/ofscp#66 (spec main 460bb99); schemas `ws/presence-*.json`,
+  `presence.json`, `defs/identity.json` (`UserRef`).
 
 Decision 0009 built presence over REST, deriving online/offline from the
 `Liveness` seam. Decision 0010 made the WebSocket hub that seam and left
@@ -57,8 +58,29 @@ viewer:
   whether by close or heartbeat timeout;
 - `PUT /api/me/privacy` by the subject;
 - a membership change of the subject or of a subscriber (the
-  `sharedGroups` tier), through `Hub::access_changed`;
+  `sharedGroups` tier): joining, leaving, being removed, a role change,
+  and the deletion of a group they were in;
+- the subject's account being disabled;
 - the periodic re-check (`recheck_interval`, `Hub::recheck_forever`).
+
+Membership changes come from the groups module's `MembershipListener`,
+which `HubPresence` implements, not from the bounded `AccessChange`
+broadcast that re-checks channel subscriptions. A group's deletion ends
+every membership and names each member only to the listeners (in pages,
+far more than the broadcast buffers); the broadcast carries only the
+deleted group's channels. Each named member's own presence, and every
+presence they subscribe to, is fanned out again.
+
+### Online means a confirmed connection
+
+The handshake registers a connection before its last checks (a key
+revoked while it verified, a federation denial that landed meanwhile), so
+that revocations can reach it. Registered is not online: the registry
+counts an actor's *confirmed* connections, and the handshake confirms one
+only as it sends `authenticated`, under the registry lock. Liveness, and
+whether a closing connection was the actor's last, count confirmed
+connections only. So a handshake that fails after registering never shows
+its actor online, sends no `presence.update` and stores no `lastSeen`.
 
 Every computation of a subject's presence takes that subject's *turn* (an
 async mutex), reads the state only once it holds the turn, and delivers
@@ -87,8 +109,7 @@ viewer who lost visibility is sent the uniform offline presence right
 away, and one who gained it gets the real presence. Otherwise a viewer
 just denied would keep showing the last real presence until the next
 change, which is what the denial was meant to stop. Group membership
-changes are handled the same way (`AccessChange::Actor`, for the actor's
-own presence and every presence they subscribe to). The periodic sweep is
+changes are handled the same way (above). The periodic sweep is
 the backstop for any visibility change nobody reports. Today that means
 contacts: the `Contacts` seam (`NoContacts` until §6.7 lands) has no
 change feed.
@@ -100,14 +121,37 @@ after 1 s and 2 s. If it still fails, the viewers it could not evaluate are
 sent the uniform offline presence, which is never a leak. The next
 successful fan-out, at the latest the periodic sweep, sends the real
 value. A snapshot that cannot be read is reported in a
-`service_unavailable` error naming the users in `details.users`; they stay
-subscribed and get their next change.
+`service_unavailable` error naming the users in `details.users`, as
+listed (like every refusal); they stay subscribed and get their next
+change. A presence command that finds the profiles gone (the provider is
+shutting down) is answered `service_unavailable` too, with its
+`correlationId`: every command gets an answer (§7.1).
+
+### Subjects that stop being subjects
+
+`Profiles::presence_view` returns nothing for a subject that is no longer
+an active account (disabled, or gone), and REST answers that `404`. The
+fan-out then sends each subscriber the uniform offline presence (once:
+not if that is what it last sent) and ends every subscription to the
+subject; a snapshot that finds it so does the same for its connection,
+which closes the race with a subscribe that looked the subject up just
+before. Disabling an account announces a `Revocation` of every key, and
+`HubPresence` turns that into a fan-out of the subject, so its
+subscribers learn at once. A later `presence.subscribe` refuses the user
+`not_found`, as REST does.
 
 ### Commands
 
-- **`presence.subscribe`:** entries are read as strings and resolved like
-  a REST `{userRef}` (bare handle, actor, or user URI; deduplicated by
-  actor). In order, the provider sends:
+- **`presence.subscribe`:** every entry must match the `UserRef` schema
+  (`^[a-z0-9_-]{3,32}@[a-z0-9.-]+(:[0-9]{1,5})?$`); a command with one
+  that does not (a bare handle, a user URI, uppercase) is `bad_request`
+  as a whole (§7.1: a command whose data does not match its schema).
+  Unlike a REST `{userRef}`, no short form can arrive. The pattern is
+  looser than a canonical actor, so each entry is converted to canonical
+  form (§2.2: `bob@b.com.` and `bob@b.com:443` are `bob@b.com`) and the
+  list deduplicated by actor; an entry that matches the pattern but names
+  no actor (a host that is no DNS name, a bad port) is refused like an
+  unknown user. In order, the provider sends:
   1. the `presence.subscribed` ack, listing the accepted users as canonical
      actors (the `UserRef` form). It is delivered under the registry lock,
      so no update for them can precede it;
@@ -116,12 +160,15 @@ subscribed and get their next change.
      in `details.users`, so the client can match them even when they are
      malformed.
 
-  Refused entries are another provider's users and unknown, disabled,
-  pending or malformed local handles. If none is accepted, only the
-  error is sent. An empty or malformed `users` is `bad_request`.
-- **`presence.unsubscribe`:** idempotent. The ack lists every entry that
-  names an actor, whether it was subscribed or not. An entry that names
-  no actor could not have been subscribed, and is left out.
+  Refused entries are another provider's users, unknown, disabled or
+  pending local handles, and entries that name no actor. If none is
+  accepted, only the error is sent. An empty or malformed `users` is
+  `bad_request`.
+- **`presence.unsubscribe`:** idempotent. Its entries are checked against
+  the same schema (`bad_request` otherwise). The ack lists every entry
+  that names an actor, canonical, whether it was subscribed or not. An
+  entry that names no actor could not have been subscribed, and is left
+  out.
 - **`presence.set`:** the `PUT /api/me/presence` body, decoded the same
   way. `offline` and a missing `availability` cannot be decoded, and a bad
   status fails validation: each is `bad_request`. §7.5 defines no
@@ -140,11 +187,33 @@ requirement 1), checked against the lists and tiers like any other.
 
 ### Limits
 
-`Limits::max_presence_subscriptions` (default 1,000 per connection). It
-works like the channel cap (decision 0010, lost-conn/ofscp#29). Only
-accepted users count, all or none. A command naming more distinct users
-than the whole cap is answered `subscription_limit` before any lookup,
-and past the room left nothing is subscribed and that is the one answer.
+`Limits::max_presence_subscriptions` (default 1,000 per connection),
+separate from the channel cap. §7.5 defined no presence cap when this was
+built; we asked the spec oracle (Q114), it was accepted as a spec gap,
+and the answer is now spec text: lost-conn/ofscp#66, merged as spec main
+460bb99 (§7.5 *Presence subscription cap* and *Oversized
+`presence.subscribe`*). We implement it as written:
+
+- The cap counts distinct subjects in canonical form: two spellings of
+  one actor count once, and a user the connection already subscribes to
+  does not count again.
+- Only users that would not be refused `not_found` count. A user the
+  visibility policy hides is not refused: it is subscribed, shown the
+  uniform offline presence, and counts, so the limit reveals nothing
+  about the policy.
+- All or nothing. If the accepted users not yet subscribed would pass the
+  cap, nothing is subscribed and the one answer is `subscription_limit`
+  (`409`, with the `correlationId`): no `presence.subscribed`, and no
+  `not_found` for refused users, even when some were refused.
+- Early refusal: after the schema check and before resolving anyone, a
+  list holding more distinct entries than the whole cap is answered the
+  same way. Entries are compared as exact strings, so here two spellings
+  of one actor count twice, and refused or already-subscribed users
+  count too. The spec allows this even where the full count would have
+  let the command through.
+- We convert non-canonical spellings rather than reject them (§2.2's
+  other option, which would be `bad_request` before the cap).
+
 The per-connection command rate limit bounds `presence.set`, and the
 coalescing above bounds the fan-out work per subject.
 

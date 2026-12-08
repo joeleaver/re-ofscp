@@ -3,11 +3,13 @@
 //! `presence.update` follows the subject's presence visibility, its allow
 //! and deny lists, and shared groups, as the REST presence endpoint does
 //! for the same viewer; a privacy or membership change re-sends what each
-//! subscriber may now see; remote viewers subscribe by their full actor.
+//! subscriber may now see, including every way shared membership ends
+//! (leaving, being removed, the group's deletion); remote viewers
+//! subscribe by their full actor.
 
 mod common;
 
-use common::groups::{create_group, env_with_remotes, group_body, id, join, local, remote};
+use common::groups::{call, create_group, env_with_remotes, group_body, id, join, local, remote};
 use common::presence::{
     QUIET, connect, error, event, hidden, put_privacy, rest_presence, serve_env, subscribe,
     update_of,
@@ -102,6 +104,63 @@ async fn shared_groups_follow_membership_changes() {
     assert_eq!(shown[0]["data"]["user"], ALICE);
     assert_eq!(shown[0]["data"]["presence"], online);
     assert_eq!(rest_presence(&env, &erin, "alice").await, online);
+}
+
+/// How alice and erin stop sharing their one group.
+#[derive(Debug, Clone, Copy)]
+enum Parting {
+    ErinLeaves,
+    AliceRemovesErin,
+    AliceDeletesTheGroup,
+}
+
+/// Alice (`sharedGroups`, the default) and erin share only one group;
+/// erin is subscribed to alice and sees her online. When they stop
+/// sharing it, erin is sent the hidden presence at once, not at the next
+/// periodic re-check (minutes away under the default config).
+async fn losing_the_shared_group(parting: Parting) {
+    let env = env_with_remotes(&[]).await;
+    let alice = local(&env, "alice").await;
+    let erin = local(&env, "erin").await;
+    let gid = id(&create_group(&env, &alice, group_body("G", "public")).await);
+    join(&env, &gid, &erin, "member").await;
+    let addr = serve_env(&env).await;
+    let _a = connect(addr, &alice).await;
+    let mut e = connect(addr, &erin).await;
+    let online = json!({"availability": "online", "metadata": []});
+    assert_eq!(subscribe(&mut e, &[ALICE]).await, [online]);
+
+    let (by, method, path) = match parting {
+        Parting::ErinLeaves => (&erin, "POST", format!("/api/groups/{gid}/leave")),
+        Parting::AliceRemovesErin => (
+            &alice,
+            "DELETE",
+            format!("/api/groups/{gid}/members/erin@providera.com"),
+        ),
+        Parting::AliceDeletesTheGroup => (&alice, "DELETE", format!("/api/groups/{gid}")),
+    };
+    let (status, body) = call(&env, Some(by), method, &path, None).await;
+    assert!(status.is_success(), "{parting:?}: {status} {body}");
+    // Erin's own group-list events come too; the presence is what counts.
+    let shown = e.next_of("presence.update").await;
+    assert_eq!(shown["data"]["user"], ALICE, "{parting:?}");
+    assert_eq!(shown["data"]["presence"], hidden(), "{parting:?}");
+    assert_eq!(rest_presence(&env, &erin, "alice").await, hidden());
+}
+
+#[tokio::test]
+async fn leaving_the_shared_group_hides_presence_at_once() {
+    losing_the_shared_group(Parting::ErinLeaves).await;
+}
+
+#[tokio::test]
+async fn being_removed_from_the_shared_group_hides_presence_at_once() {
+    losing_the_shared_group(Parting::AliceRemovesErin).await;
+}
+
+#[tokio::test]
+async fn the_shared_group_being_deleted_hides_presence_at_once() {
+    losing_the_shared_group(Parting::AliceDeletesTheGroup).await;
 }
 
 #[tokio::test]

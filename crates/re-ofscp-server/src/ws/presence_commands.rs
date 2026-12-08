@@ -6,9 +6,12 @@
 //!   `presence.update` snapshot; every other listed user (another
 //!   provider's, or an unknown, disabled or invalid local handle: exactly
 //!   the subjects `GET /api/users/{userRef}/presence` answers `404`) is
-//!   refused in one `not_found` error naming them in `details.users`.
-//!   The presence subscription cap counts only accepted users, all or
-//!   none; past it the one answer is `subscription_limit`.
+//!   refused in one `not_found` error naming them, as listed, in
+//!   `details.users`. An entry that is not a `UserRef` (`handle@domain`)
+//!   fails the schema: `bad_request`. The presence subscription cap
+//!   (lost-conn/ofscp#66) counts only accepted users not already
+//!   subscribed, each actor once, all or none; past it the one answer is
+//!   `subscription_limit`.
 //! * `presence.unsubscribe`: dropped, and acknowledged with
 //!   `presence.unsubscribed`.
 //! * `presence.set`: `PUT /api/me/presence` over the WebSocket, through
@@ -18,19 +21,19 @@
 //!   refusal is an `error` carrying the command's id.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use futures_util::StreamExt as _;
 use ofscp_core::ws::PresenceUsersAck;
-use re_ofscp_types::Actor;
 use re_ofscp_types::profile::PresenceUpdate;
+use re_ofscp_types::{Actor, is_valid_handle};
 use serde::Deserialize;
 use serde_json::json;
 
 use super::commands::Session;
 use super::protocol::{self, Command, MAX_ID_LEN, WsError};
 use super::registry::OverCap;
-use crate::profiles::SetPresenceError;
-use crate::profiles::user_ref::resolve_actor;
+use crate::profiles::{Profiles, SetPresenceError};
 
 /// The commands this module runs.
 pub const PRESENCE_COMMANDS: &[&str] =
@@ -40,14 +43,18 @@ pub const PRESENCE_COMMANDS: &[&str] =
 const SNAPSHOT_CONCURRENCY: usize = 8;
 
 /// The data of `presence.subscribe` and `presence.unsubscribe`. Entries
-/// are read as strings, not actors, so that one malformed entry is
-/// refused on its own (`not_found`, §7.5) rather than failing the command.
+/// are read as strings, then each checked against the `UserRef` schema
+/// ([`is_user_ref`]), so a malformed entry gets the schema's
+/// `bad_request` (§7.1) with a message naming it.
 #[derive(Deserialize)]
 struct Users {
     users: Vec<String>,
 }
 
-/// The users a command lists, or the `bad_request` for a malformed list.
+/// The users a command lists, or the `bad_request` for a list that does
+/// not match its schema (§7.1 *WebSocket message types*): not an array of
+/// strings, empty, or holding an entry that is not a `UserRef`
+/// (`handle@domain`, `defs/identity.json`).
 fn users(cmd: &Command) -> Result<Vec<String>, WsError> {
     let parsed = serde_json::from_value::<Users>(cmd.data.clone()).map_err(|_| {
         WsError::bad_request(format!("{} needs users, an array of actors", cmd.kind))
@@ -55,21 +62,54 @@ fn users(cmd: &Command) -> Result<Vec<String>, WsError> {
     if parsed.users.is_empty() {
         return Err(WsError::bad_request("users must not be empty"));
     }
+    if let Some(i) = parsed.users.iter().position(|u| !is_user_ref(u)) {
+        return Err(WsError::bad_request(format!(
+            "users[{i}] is not an actor handle@domain"
+        )));
+    }
     Ok(parsed.users)
 }
 
-/// The listed users, each as the actor it names (§2.2) with its first
-/// entry as listed, deduplicated in order; and, as listed, the entries
-/// that name no actor.
-fn resolve(
-    listed: Vec<String>,
-    home: &re_ofscp_types::Authority,
-) -> (Vec<(Actor, String)>, Vec<String>) {
+/// Whether `entry` matches the `UserRef` schema pattern,
+/// `^[a-z0-9_-]{3,32}@[a-z0-9.-]+(:[0-9]{1,5})?$`. It is looser than a
+/// canonical actor (§2.2): `bob@b.com.` and `bob@b.com:443` match it.
+fn is_user_ref(entry: &str) -> bool {
+    let Some((handle, domain)) = entry.split_once('@') else {
+        return false;
+    };
+    let (host, port) = match domain.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (domain, None),
+    };
+    let host_ok = !host.is_empty()
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-');
+    let port_ok =
+        port.is_none_or(|p| (1..=5).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()));
+    is_valid_handle(handle) && host_ok && port_ok
+}
+
+/// How many distinct entries `listed` holds, compared exactly, with no
+/// canonicalization: what the early refusal of an oversized
+/// `presence.subscribe` counts (§7.5, lost-conn/ofscp#66).
+fn distinct_entries(listed: &[String]) -> usize {
+    listed.iter().collect::<HashSet<_>>().len()
+}
+
+/// The listed users, each converted to its canonical actor (§2.2) with
+/// its first entry as listed, deduplicated in order (two spellings of one
+/// actor are one user); and, as listed, the entries that match the schema
+/// but name no actor (a host that is not a valid DNS name, a bad port).
+fn resolve(listed: Vec<String>) -> (Vec<(Actor, String)>, Vec<String>) {
     let mut seen = HashSet::new();
     let mut actors = Vec::new();
     let mut malformed = Vec::new();
     for entry in listed {
-        match resolve_actor(&entry, home).filter(|_| entry.len() <= MAX_ID_LEN) {
+        match Actor::canonicalize(&entry)
+            .ok()
+            .filter(|_| entry.len() <= MAX_ID_LEN)
+        {
             Some(actor) => {
                 if seen.insert(actor.clone()) {
                     actors.push((actor, entry));
@@ -91,6 +131,18 @@ impl Session {
         self.error(correlation, &e);
     }
 
+    /// The profiles presence is read from, or `None` having answered `cmd`
+    /// `service_unavailable` (they are gone: the provider is shutting
+    /// down). Every command gets an answer (§7.1).
+    fn presence_profiles(&self, cmd: &Command) -> Option<Arc<Profiles>> {
+        let profiles = self.hub.profiles();
+        if profiles.is_none() {
+            let e = WsError::service_unavailable("presence is not available; retry shortly", 5);
+            self.error(&cmd.id, &e);
+        }
+        profiles
+    }
+
     /// Run one of the [`PRESENCE_COMMANDS`].
     pub(super) async fn presence_command(&self, cmd: &Command) {
         match cmd.kind.as_str() {
@@ -103,20 +155,21 @@ impl Session {
 
     async fn presence_subscribe(&self, cmd: &Command) {
         let hub = &self.hub;
-        let Some(profiles) = hub.profiles() else {
-            return;
-        };
         let listed = match users(cmd) {
             Ok(u) => u,
             Err(e) => return self.error(&cmd.id, &e),
         };
-        let (actors, mut refused) = resolve(listed, &hub.local);
-        // More distinct users than the whole cap could not fit even if all
-        // were accepted: the answer is the limit, before any lookup (as
-        // for channels, lost-conn/ofscp#29).
-        if actors.len() > hub.registry.limits().max_presence_subscriptions {
+        // More distinct entries than the whole cap: the answer is the
+        // limit, before resolving anyone (§7.5 *Oversized
+        // `presence.subscribe`*, lost-conn/ofscp#66). Entries are compared
+        // as strings, so two spellings of one actor count twice here.
+        if distinct_entries(&listed) > hub.registry.limits().max_presence_subscriptions {
             return self.presence_over_cap(&cmd.id);
         }
+        let Some(profiles) = self.presence_profiles(cmd) else {
+            return;
+        };
+        let (actors, mut refused) = resolve(listed);
         let mut accepted = Vec::with_capacity(actors.len());
         let mut unavailable = Vec::new();
         // The subjects §6.1 serves: hosted here, and active. A refusal
@@ -127,7 +180,7 @@ impl Session {
                 continue;
             }
             match profiles.hosted_subject(actor.handle()).await {
-                Ok(Some(_)) => accepted.push(actor),
+                Ok(Some(_)) => accepted.push((actor, entry)),
                 Ok(None) => refused.push(entry),
                 Err(e) => {
                     tracing::warn!(conn = %self.id, subject = %actor, error = %e, "presence subject lookup failed");
@@ -136,22 +189,26 @@ impl Session {
             }
         }
         if !accepted.is_empty() {
+            let subjects: Vec<Actor> = accepted.iter().map(|(a, _)| a.clone()).collect();
             let now = hub.now();
             let ack = || {
                 let data = serde_json::to_value(PresenceUsersAck {
-                    users: accepted.clone(),
+                    users: subjects.clone(),
                 })
                 .unwrap_or_else(|_| json!({"users": []}));
                 protocol::event("presence.subscribed", Some(&cmd.id), data, now).into()
             };
-            match hub.registry.subscribe_presence(self.id, &accepted, ack) {
+            // All or nothing: only accepted users not already subscribed
+            // count (§7.5 *Presence subscription cap*).
+            match hub.registry.subscribe_presence(self.id, &subjects, ack) {
                 Some(Ok(())) => {}
-                // Nothing subscribed; the one answer is the limit.
+                // Nothing subscribed; the one answer is the limit, with no
+                // `not_found` for the refused.
                 Some(Err(OverCap)) => return self.presence_over_cap(&cmd.id),
                 // The connection is gone.
                 None => return,
             }
-            self.snapshots(&accepted, &mut unavailable).await;
+            self.snapshots(&profiles, &accepted, &mut unavailable).await;
         }
         if !refused.is_empty() {
             let e = WsError::not_found("no such user on this provider")
@@ -165,25 +222,31 @@ impl Session {
         }
     }
 
-    /// Send the initial `presence.update` of each of `subjects`; those
-    /// that could not be read are added to `unavailable` (they stay
-    /// subscribed: their next change reaches the client).
-    async fn snapshots(&self, subjects: &[Actor], unavailable: &mut Vec<String>) {
+    /// Send the initial `presence.update` of each of `subjects` (each with
+    /// its entry as listed); the entries of those that could not be read
+    /// are added to `unavailable`, as listed (they stay subscribed: their
+    /// next change reaches the client).
+    async fn snapshots(
+        &self,
+        profiles: &Profiles,
+        subjects: &[(Actor, String)],
+        unavailable: &mut Vec<String>,
+    ) {
         let failed = std::sync::Mutex::new(Vec::new());
-        futures_util::stream::iter(subjects.to_vec())
-            .for_each_concurrent(SNAPSHOT_CONCURRENCY, |subject| {
+        futures_util::stream::iter(subjects)
+            .for_each_concurrent(SNAPSHOT_CONCURRENCY, |(subject, entry)| {
                 let failed = &failed;
                 async move {
                     if let Err(e) = self
                         .hub
-                        .presence_snapshot(self.id, &self.actor, &subject)
+                        .presence_snapshot(profiles, self.id, &self.actor, subject)
                         .await
                     {
                         tracing::warn!(conn = %self.id, subject = %subject, error = %e, "presence snapshot failed");
                         failed
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .push(subject.to_string());
+                            .push(entry.clone());
                     }
                 }
             })
@@ -205,7 +268,7 @@ impl Session {
             Ok(u) => u,
             Err(e) => return self.error(&cmd.id, &e),
         };
-        let actors: Vec<Actor> = resolve(listed, &hub.local)
+        let actors: Vec<Actor> = resolve(listed)
             .0
             .into_iter()
             .map(|(actor, _)| actor)
@@ -226,13 +289,13 @@ impl Session {
     /// a local-account operation, §6.4): `forbidden`.
     async fn presence_set(&self, cmd: &Command) {
         let hub = &self.hub;
-        let Some(profiles) = hub.profiles() else {
-            return;
-        };
         if !self.actor.is_local_to(&hub.local) {
             let e = WsError::forbidden("presence.set is for this provider's own users");
             return self.error(&cmd.id, &e);
         }
+        let Some(profiles) = self.presence_profiles(cmd) else {
+            return;
+        };
         let update = match serde_json::from_value::<PresenceUpdate>(cmd.data.clone()) {
             Ok(u) => u,
             Err(e) => {
@@ -261,17 +324,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn users_resolve_to_distinct_actors_and_the_rest_are_kept_as_listed() {
-        let home = re_ofscp_types::Authority::parse_canonical("a.com").unwrap();
+    fn users_resolve_to_distinct_canonical_actors_and_the_rest_are_kept_as_listed() {
         let listed = [
-            "jane",
             "jane@a.com",
-            "https://a.com/api/users/jane",
+            "jane@a.com.",
+            "jane@a.com:443",
             "bob@b.com",
-            "no such",
-            "",
+            "bob@a..com",
+            "bob@a.com:0443",
         ];
-        let (actors, malformed) = resolve(listed.map(str::to_owned).to_vec(), &home);
+        let (actors, malformed) = resolve(listed.map(str::to_owned).to_vec());
         let names: Vec<(String, String)> = actors
             .iter()
             .map(|(a, entry)| (a.to_string(), entry.clone()))
@@ -279,12 +341,47 @@ mod tests {
         assert_eq!(
             names,
             [
-                ("jane@a.com".to_owned(), "jane".to_owned()),
+                ("jane@a.com".to_owned(), "jane@a.com".to_owned()),
                 ("bob@b.com".to_owned(), "bob@b.com".to_owned())
             ]
         );
-        assert_eq!(malformed, ["no such", ""]);
+        assert_eq!(malformed, ["bob@a..com", "bob@a.com:0443"]);
         let long = format!("jane@{}.com", "a".repeat(MAX_ID_LEN));
-        assert_eq!(resolve(vec![long.clone()], &home).1, [long]);
+        assert_eq!(resolve(vec![long.clone()]).1, [long]);
+    }
+
+    #[test]
+    fn entries_are_checked_against_the_user_ref_pattern() {
+        for ok in [
+            "jane@a.com",
+            "jane@a.com.",
+            "jane@a.com:443",
+            "j_n-1@a-b.c:8443",
+            "bob@a..com",
+        ] {
+            assert!(is_user_ref(ok), "{ok}");
+        }
+        for bad in [
+            "jane",
+            "https://a.com/api/users/jane",
+            "jane@A.COM",
+            "Jane@a.com",
+            "jo@a.com",
+            "jane@",
+            "jane@a.com:",
+            "jane@a.com:123456",
+            "jane@a.com:44:3",
+            "jane@a@b.com",
+            "not a handle",
+            "",
+        ] {
+            assert!(!is_user_ref(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_early_count_compares_entries_exactly() {
+        let listed = ["bob@b.com", "bob@b.com.", "bob@b.com", "bob@b.com:443"];
+        assert_eq!(distinct_entries(&listed.map(str::to_owned)), 3);
     }
 }

@@ -56,10 +56,12 @@ impl Hub {
     /// Effective read access changed for what `change` names (a channel's
     /// tier or `view`, a membership or role, a group-wide setting):
     /// re-check the subscriptions it concerns, in the background.
+    ///
+    /// Presence is not re-sent from here: membership changes reach it in
+    /// full through the [`crate::groups::MembershipListener`] it registers
+    /// ([`super::HubPresence`]), which, unlike this bounded broadcast,
+    /// also names every member of a deleted group.
     pub fn access_changed(self: &Arc<Self>, change: AccessChange) {
-        // A membership change may also change who may see whose presence
-        // (the `sharedGroups` tier, §6.1).
-        self.presence_access_changed(&change);
         let held = self.registry.hold_matching(&change);
         if held.is_empty() {
             return;
@@ -76,7 +78,7 @@ impl Hub {
         let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         loop {
             tick.tick().await;
-            self.presence_access_changed(&AccessChange::All);
+            self.presence_recheck_all();
             let held = self.registry.hold_matching(&AccessChange::All);
             self.recheck(held).await;
         }
@@ -139,10 +141,10 @@ impl Hub {
     }
 }
 
-/// Presence derives online/offline from live connections (§7.5).
+/// Presence derives online/offline from confirmed connections (§7.5).
 impl Liveness for Hub {
     fn is_connected(&self, actor: &Actor) -> bool {
-        self.registry.is_connected(actor)
+        self.registry.is_online(actor)
     }
 }
 

@@ -399,6 +399,11 @@ impl AppStateBuilder {
             accounts.on_revocation(push.clone());
         }
         accounts.on_revocation(ws.clone());
+        // Presence follows every membership change, a group's deletion
+        // included, and the disabling of an account (§7.5, §6.1).
+        let hub_presence = Arc::new(ws::HubPresence(Arc::downgrade(&ws)));
+        accounts.on_revocation(hub_presence.clone());
+        groups.on_membership(hub_presence.clone());
         // Subscriptions whose access a group change revokes end at once.
         ws::follow_groups(&runtime, &ws, &groups);
         // Role and nickname changes send `member.updated` from their own
@@ -429,7 +434,7 @@ impl AppStateBuilder {
             db.clone(),
             relationships,
             liveness,
-            Arc::new(ws::HubPresence(Arc::downgrade(&ws))),
+            hub_presence,
         ));
         // Presence commands and the `presence.update` fan-out (§7.5) read
         // and filter presence through the profiles.

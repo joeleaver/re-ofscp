@@ -30,7 +30,7 @@ use re_ofscp_types::profile::{
 use serde_json::Map;
 
 use super::validate::{self, Invalid};
-use super::{SetPresenceError, StoredProfile, render_privacy};
+use super::{SetPresenceError, StoredProfile, render_privacy, user_ref};
 use crate::AppState;
 use crate::object_body::Object;
 use crate::privacy::Viewer;
@@ -195,19 +195,23 @@ pub async fn user_profile(
     Ok(Json(shown))
 }
 
-/// `GET /api/users/{userRef}/presence` (§6.4).
+/// `GET /api/users/{userRef}/presence` (§6.4). The subject check is
+/// [`crate::profiles::Profiles::presence_view`]'s, the one the WebSocket
+/// fan-out uses (§7.5), so a disabled user is `404` here exactly when
+/// their presence subscriptions end.
 pub async fn user_presence(
     State(state): State<AppState>,
     auth: MaybeAuthenticated,
     Path(user_ref): Path<String>,
 ) -> Result<Json<Presence>, Problem> {
-    let profile = subject(&state, &user_ref).await?;
+    let profiles = &state.profiles;
+    let handle = user_ref::local_handle(&user_ref, &profiles.domain).ok_or_else(no_such_user)?;
     let viewer = Viewer::from_verified(auth.0.as_ref());
-    let shown = state
-        .profiles
-        .presence_for(&profile.handle, &viewer)
+    let shown = profiles
+        .presence_for(&handle, &viewer)
         .await
-        .map_err(internal)?;
+        .map_err(internal)?
+        .ok_or_else(no_such_user)?;
     Ok(Json(shown))
 }
 

@@ -75,6 +75,22 @@ impl Registry {
         }
     }
 
+    /// End the presence subscriptions of connections `ids` to `subject`
+    /// (those they still have): the subject is no longer one. Only the
+    /// connections a computation covered are named, so a subscription made
+    /// meanwhile keeps its own snapshot, which finds the same and ends it.
+    pub fn end_presence(&self, subject: &Actor, ids: &[ConnId]) {
+        let mut s = self.lock();
+        let s = &mut *s;
+        for id in ids {
+            if let Some(conn) = s.conns.get_mut(id)
+                && conn.presence.remove(subject).is_some()
+            {
+                unindex(&mut s.by_subject, subject, *id);
+            }
+        }
+    }
+
     /// The viewers subscribed to `subject`'s presence: each connection and
     /// its actor.
     pub fn presence_subscribers(&self, subject: &Actor) -> Vec<(ConnId, Actor)> {

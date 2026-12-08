@@ -213,6 +213,9 @@ struct Conn {
     client: String,
     actor: Option<Actor>,
     key_id: Option<String>,
+    /// Acknowledged with `authenticated` ([`Registry::confirm`]): only a
+    /// confirmed connection makes its actor online (§7.5).
+    confirmed: bool,
     group: Option<String>,
     subs: HashMap<String, Sub>,
     /// Presence subscriptions (§7.5), by subject, with the presence last
@@ -227,6 +230,8 @@ struct State {
     next_generation: u64,
     conns: HashMap<ConnId, Conn>,
     by_actor: HashMap<Actor, HashSet<ConnId>>,
+    /// Confirmed connections, by actor: who is online.
+    online: HashMap<Actor, usize>,
     by_client: HashMap<String, usize>,
     by_group: HashMap<String, usize>,
     by_topic: HashMap<String, HashSet<ConnId>>,
@@ -263,6 +268,7 @@ impl Registry {
                 next_generation: 1,
                 conns: HashMap::new(),
                 by_actor: HashMap::new(),
+                online: HashMap::new(),
                 by_client: HashMap::new(),
                 by_group: HashMap::new(),
                 by_topic: HashMap::new(),
@@ -309,6 +315,7 @@ impl Registry {
                 client: client.to_owned(),
                 actor: None,
                 key_id: None,
+                confirmed: false,
                 group: None,
                 subs: HashMap::new(),
                 presence: HashMap::new(),
@@ -349,9 +356,33 @@ impl Registry {
         Ok(())
     }
 
+    /// Confirm connection `id`'s authentication and deliver `ack` (its
+    /// `authenticated`) under the lock: from now on its actor is online.
+    /// Until then a registered connection is reachable by revocations and
+    /// caps but does not count as live, so a handshake that fails after
+    /// [`Registry::authenticate`] (a key revoked meanwhile, a federation
+    /// denial) never shows its actor online nor ends with `lastSeen`.
+    /// `false` when the connection is gone or never authenticated.
+    pub fn confirm(&self, id: ConnId, ack: Arc<str>) -> bool {
+        let mut s = self.lock();
+        let s = &mut *s;
+        let Some(conn) = s.conns.get_mut(&id) else {
+            return false;
+        };
+        let Some(actor) = &conn.actor else {
+            return false;
+        };
+        if !conn.confirmed {
+            conn.confirmed = true;
+            *s.online.entry(actor.clone()).or_default() += 1;
+        }
+        conn.shared.deliver(ack);
+        true
+    }
+
     /// Forget connection `id` and everything indexed under it. Returns
     /// its actor, if it had authenticated, and whether that was the
-    /// actor's last connection.
+    /// actor's last confirmed connection (so they are now offline).
     pub fn remove(&self, id: ConnId) -> Option<(Actor, bool)> {
         let mut s = self.lock();
         let conn = s.conns.remove(&id)?;
@@ -360,13 +391,21 @@ impl Registry {
             decrement(&mut s.by_group, g);
         }
         let mut last = false;
-        if let Some(actor) = &conn.actor
-            && let Some(ids) = s.by_actor.get_mut(actor)
-        {
-            ids.remove(&id);
-            if ids.is_empty() {
-                s.by_actor.remove(actor);
-                last = true;
+        if let Some(actor) = &conn.actor {
+            if let Some(ids) = s.by_actor.get_mut(actor) {
+                ids.remove(&id);
+                if ids.is_empty() {
+                    s.by_actor.remove(actor);
+                }
+            }
+            if conn.confirmed
+                && let Some(n) = s.online.get_mut(actor)
+            {
+                *n -= 1;
+                if *n == 0 {
+                    s.online.remove(actor);
+                    last = true;
+                }
             }
         }
         for topic in conn.subs.keys() {
@@ -378,12 +417,19 @@ impl Registry {
         conn.actor.map(|actor| (actor, last))
     }
 
-    /// Whether `actor` has at least one authenticated connection.
+    /// Whether `actor` has at least one authenticated connection
+    /// (confirmed or still finishing its handshake).
     pub fn is_connected(&self, actor: &Actor) -> bool {
         self.lock()
             .by_actor
             .get(actor)
             .is_some_and(|ids| !ids.is_empty())
+    }
+
+    /// Whether `actor` has at least one confirmed connection: whether
+    /// they are online (§7.5).
+    pub fn is_online(&self, actor: &Actor) -> bool {
+        self.lock().online.contains_key(actor)
     }
 
     /// Queue `text` for every authenticated connection of `actor`.

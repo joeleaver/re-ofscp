@@ -90,17 +90,23 @@ impl Profiles {
         }
     }
 
-    /// Local user `handle`'s presence and presence policy, as they are now.
-    pub async fn presence_view(&self, handle: &str) -> Result<PresenceView, ProfileError> {
+    /// Local user `handle`'s presence and presence policy, as they are now;
+    /// `None` unless `handle` is an active account (unknown, disabled or
+    /// pending users have no presence to show: REST answers them `404`,
+    /// and the WebSocket ends their subscriptions).
+    pub async fn presence_view(&self, handle: &str) -> Result<Option<PresenceView>, ProfileError> {
+        if self.store.profile(handle).await?.is_none() {
+            return Ok(None);
+        }
         let subject = self.local_actor(handle)?;
         let privacy = self.store.privacy(handle).await?;
         let stored = self.store.presence(handle).await?;
         let presence = self.effective_presence(&subject, stored);
-        Ok(PresenceView {
+        Ok(Some(PresenceView {
             subject,
             privacy,
             presence,
-        })
+        }))
     }
 
     /// What `viewer` sees of `view` (§6.1, §6.4, §7.5): the subject's
@@ -121,14 +127,17 @@ impl Profiles {
         })
     }
 
-    /// What `viewer` sees of local user `handle`'s presence (§6.4, §7.5).
+    /// What `viewer` sees of local user `handle`'s presence (§6.4, §7.5);
+    /// `None` unless `handle` is an active account.
     pub async fn presence_for(
         &self,
         handle: &str,
         viewer: &Viewer,
-    ) -> Result<Presence, ProfileError> {
-        let view = self.presence_view(handle).await?;
-        self.shown_to(&view, viewer).await
+    ) -> Result<Option<Presence>, ProfileError> {
+        let Some(view) = self.presence_view(handle).await? else {
+            return Ok(None);
+        };
+        self.shown_to(&view, viewer).await.map(Some)
     }
 
     /// Replace local `actor`'s explicit presence with `update` (§6.4

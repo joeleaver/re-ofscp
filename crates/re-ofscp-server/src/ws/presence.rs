@@ -24,10 +24,13 @@
 //! for some viewer: `presence.set` and `PUT /api/me/presence`, a
 //! successful `authenticate`, the end of the subject's last connection
 //! (with `lastSeen` stored), `PUT /api/me/privacy`, a membership change
-//! of the subject or of a viewer (the `sharedGroups` tier, through
-//! [`Hub::access_changed`]), and the periodic re-check
+//! of the subject or of a viewer, a group deletion included (the
+//! `sharedGroups` tier, through [`HubPresence`] as a membership listener),
+//! the subject's account being disabled, and the periodic re-check
 //! ([`Hub::recheck_forever`]). A subscriber whose view did not change is
-//! sent nothing ([`super::registry::Registry::deliver_presence`]).
+//! sent nothing ([`super::registry::Registry::deliver_presence`]). A
+//! subject that is no longer an active local user ends its subscriptions,
+//! each viewer last seeing the uniform offline presence.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -41,7 +44,9 @@ use tokio::sync::Semaphore;
 
 use super::Hub;
 use super::protocol;
-use super::registry::{AccessChange, ConnId, ShownPresence};
+use super::registry::{ConnId, ShownPresence};
+use crate::accounts::{Revocation, RevocationListener};
+use crate::groups::MembershipListener;
 use crate::privacy::Viewer;
 use crate::profiles::{PresenceWatch, ProfileError, Profiles, hidden_presence};
 
@@ -108,15 +113,48 @@ impl PresenceState {
     }
 }
 
-/// Tells the hub when what a subject shows may have changed, from the
-/// profiles ([`Profiles::set_presence`], [`Profiles::privacy_changed`],
-/// [`Profiles::last_connection_ended`]), for as long as the hub lives.
+/// Tells the hub when what a subject shows may have changed, for as long
+/// as the hub lives:
+///
+/// * from the profiles ([`Profiles::set_presence`],
+///   [`Profiles::privacy_changed`], [`Profiles::last_connection_ended`]);
+/// * from the groups, as a [`MembershipListener`]: any membership change,
+///   including every member of a deleted group, re-sends the member's own
+///   presence and every presence they subscribe to (the `sharedGroups`
+///   tier, §6.1);
+/// * from the accounts, as a [`RevocationListener`]: a disabled account
+///   (every key revoked) is no longer a subject, so its subscribers are
+///   sent the hidden presence and their subscriptions to it end.
+#[derive(Debug)]
 pub struct HubPresence(pub Weak<Hub>);
 
 impl PresenceWatch for HubPresence {
     fn presence_changed(&self, subject: &Actor) {
         if let Some(hub) = self.0.upgrade() {
             hub.presence_changed(subject);
+        }
+    }
+}
+
+impl MembershipListener for HubPresence {
+    fn membership_changed(&self, _group_id: &str, actor: &Actor) {
+        if let Some(hub) = self.0.upgrade() {
+            hub.presence_viewer_changed(actor);
+        }
+    }
+}
+
+impl RevocationListener for HubPresence {
+    fn revoked(&self, r: &Revocation) {
+        // One key revoked changes nothing presence shows: the connections
+        // it closes take the actor offline through their own close.
+        if r.key_id.is_some() {
+            return;
+        }
+        if let Some(hub) = self.0.upgrade()
+            && let Ok(actor) = Actor::new(&r.handle, hub.local.clone())
+        {
+            hub.presence_changed(&actor);
         }
     }
 }
@@ -176,22 +214,22 @@ impl Hub {
         });
     }
 
-    /// The subjects `change` may have changed presence visibility for: a
-    /// membership change of an actor concerns their own presence and
-    /// every presence they subscribe to (the `sharedGroups` tier); the
-    /// periodic sweep concerns every subscribed subject. Channel changes
-    /// concern no presence.
-    pub(super) fn presence_access_changed(self: &Arc<Self>, change: &AccessChange) {
-        let subjects = match change {
-            AccessChange::Actor(actor) => {
-                let mut subjects = self.registry.presence_subjects_of(actor);
-                subjects.push(actor.clone());
-                subjects
-            }
-            AccessChange::All => self.registry.presence_subjects(),
-            AccessChange::Topics(_) => return,
-        };
+    /// Who `actor` shares groups with may have changed (a membership of
+    /// theirs began, ended or changed, or a group of theirs was deleted):
+    /// re-send their own presence and every presence they subscribe to
+    /// (the `sharedGroups` tier, §6.1).
+    pub(super) fn presence_viewer_changed(self: &Arc<Self>, actor: &Actor) {
+        let mut subjects = self.registry.presence_subjects_of(actor);
+        subjects.push(actor.clone());
         for subject in &subjects {
+            self.presence_changed(subject);
+        }
+    }
+
+    /// Re-send every subscribed subject's presence: the periodic backstop
+    /// for visibility changes nobody reports.
+    pub(super) fn presence_recheck_all(self: &Arc<Self>) {
+        for subject in &self.registry.presence_subjects() {
             self.presence_changed(subject);
         }
     }
@@ -227,6 +265,7 @@ impl Hub {
         let Ok(_permit) = self.presence.permits.acquire().await else {
             return;
         };
+        let conns: Vec<ConnId> = subscribers.iter().map(|(id, _)| *id).collect();
         let viewers: Vec<Actor> = subscribers
             .into_iter()
             .map(|(_, viewer)| viewer)
@@ -241,48 +280,77 @@ impl Hub {
             tokio::time::sleep(wait).await;
             result = self.show(&profiles, subject, &viewers).await;
         }
-        let shown = result.unwrap_or_else(|e| {
-            tracing::warn!(subject = %subject, error = %e, "presence could not be evaluated; sending it hidden");
-            let hidden = hidden_presence();
-            let now = self.now();
-            viewers
-                .iter()
-                .map(|v| (v.clone(), render(subject, &hidden, now)))
-                .collect()
-        });
-        self.registry.deliver_presence(subject, &shown, None);
+        match result {
+            Ok(Some(shown)) => self.registry.deliver_presence(subject, &shown, None),
+            Ok(None) => {
+                // No longer a subject (disabled, or gone): as REST now
+                // answers `404`, the subscriptions end, each viewer last
+                // seeing the uniform offline presence. A subscription made
+                // since `conns` was read ends with its own snapshot.
+                let shown = self.hidden_to(subject, &viewers);
+                self.registry.deliver_presence(subject, &shown, None);
+                self.registry.end_presence(subject, &conns);
+            }
+            Err(e) => {
+                tracing::warn!(subject = %subject, error = %e, "presence could not be evaluated; sending it hidden");
+                let shown = self.hidden_to(subject, &viewers);
+                self.registry.deliver_presence(subject, &shown, None);
+            }
+        }
+    }
+
+    /// The uniform offline presence of `subject`, for each of `viewers`.
+    fn hidden_to(&self, subject: &Actor, viewers: &[Actor]) -> HashMap<Actor, ShownPresence> {
+        let hidden = hidden_presence();
+        let now = self.now();
+        viewers
+            .iter()
+            .map(|v| (v.clone(), render(subject, &hidden, now)))
+            .collect()
     }
 
     /// Send connection `conn` (of `viewer`) its snapshot of `subject`'s
-    /// presence (§7.5: right after `presence.subscribed`), in its turn.
+    /// presence (§7.5: right after `presence.subscribed`), in its turn,
+    /// reading it from `profiles`. A subject disabled since it was
+    /// accepted is sent the uniform offline presence and the subscription
+    /// ends, as a fan-out would have ended it.
     pub(super) async fn presence_snapshot(
         &self,
+        profiles: &Profiles,
         conn: ConnId,
         viewer: &Actor,
         subject: &Actor,
     ) -> Result<(), ProfileError> {
-        let Some(profiles) = self.profiles() else {
-            return Ok(());
-        };
         let slot = self.presence.slot(subject);
         let result = {
             let _turn = slot.turn.lock().await;
-            self.show(&profiles, subject, std::slice::from_ref(viewer))
+            let viewers = std::slice::from_ref(viewer);
+            self.show(profiles, subject, viewers)
                 .await
-                .map(|shown| self.registry.deliver_presence(subject, &shown, Some(conn)))
+                .map(|shown| match shown {
+                    Some(shown) => self.registry.deliver_presence(subject, &shown, Some(conn)),
+                    None => {
+                        let shown = self.hidden_to(subject, viewers);
+                        self.registry.deliver_presence(subject, &shown, Some(conn));
+                        self.registry.end_presence(subject, &[conn]);
+                    }
+                })
         };
         self.presence.give_back(subject, slot);
         result
     }
 
-    /// What each of `viewers` sees of `subject`'s presence now.
+    /// What each of `viewers` sees of `subject`'s presence now; `None`
+    /// when `subject` is no longer an active local user.
     async fn show(
         &self,
         profiles: &Profiles,
         subject: &Actor,
         viewers: &[Actor],
-    ) -> Result<HashMap<Actor, ShownPresence>, ProfileError> {
-        let view = profiles.presence_view(subject.handle()).await?;
+    ) -> Result<Option<HashMap<Actor, ShownPresence>>, ProfileError> {
+        let Some(view) = profiles.presence_view(subject.handle()).await? else {
+            return Ok(None);
+        };
         let now = self.now();
         let mut shown = HashMap::with_capacity(viewers.len());
         for viewer in viewers {
@@ -291,7 +359,7 @@ impl Hub {
                 .await?;
             shown.insert(viewer.clone(), render(subject, &presence, now));
         }
-        Ok(shown)
+        Ok(Some(shown))
     }
 }
 
