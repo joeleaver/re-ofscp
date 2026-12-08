@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
@@ -15,6 +16,7 @@ use re_ofscp_server::privacy::{GroupMemberships, Liveness};
 use re_ofscp_server::push::Pace;
 use re_ofscp_server::push::queue::Limits;
 use re_ofscp_server::signing::StaticKeys;
+use re_ofscp_server::ws::WsConfig;
 use re_ofscp_server::{AppState, Config, router};
 use re_ofscp_types::Authority;
 use serde_json::{Value, json};
@@ -66,7 +68,18 @@ pub struct EnvOptions {
     pub push_allow_hosts: Vec<Authority>,
     /// `SHARE_KNOWN_PROVIDERS=true`.
     pub share_known_providers: bool,
+    /// Configure a coturn ICE provider, so the provider hosts calls (§9.1).
+    pub calls: bool,
+    /// The call suspend grace (`AppStateBuilder::call_grace`).
+    pub call_grace: Option<Duration>,
+    /// The WebSocket configuration (`AppStateBuilder::ws_config`).
+    pub ws_config: Option<WsConfig>,
 }
+
+/// `CALLS_TURN_COTURN_SECRET` when [`EnvOptions::calls`] is set.
+pub const COTURN_SECRET: &str = "coturn-shared-secret-for-tests";
+/// `CALLS_TURN_COTURN_URLS` when [`EnvOptions::calls`] is set.
+pub const COTURN_URLS: &str = "turn:turn.providera.com:3478?transport=udp";
 
 /// `ADMIN_SETUP_TOKEN` in tests.
 pub const SETUP_TOKEN: &str = "setup-token-for-tests-0123456789abcdef";
@@ -80,9 +93,12 @@ fn config(
     admin: bool,
     vapid: Option<&'static str>,
     share_known_providers: bool,
+    calls: bool,
 ) -> Config {
     let addr = server.tcp_addr();
     Config::from_lookup(move |k| match k {
+        "CALLS_TURN_COTURN_SECRET" if calls => Some(COTURN_SECRET.into()),
+        "CALLS_TURN_COTURN_URLS" if calls => Some(COTURN_URLS.into()),
         "SHARE_KNOWN_PROVIDERS" if share_known_providers => Some("true".into()),
         "DOMAIN" => Some("providera.com".into()),
         "PROVIDER_SIGNING_KEY" => Some(super::PROVIDER_SIGNING_KEY.into()),
@@ -110,6 +126,7 @@ pub async fn env_with(opts: EnvOptions) -> Env {
         !opts.no_admin,
         opts.vapid,
         opts.share_known_providers,
+        opts.calls,
     );
     let mut b = AppState::builder(config).clock(clock.clone());
     if let Some(o) = opts.outbound {
@@ -130,6 +147,12 @@ pub async fn env_with(opts: EnvOptions) -> Env {
     }
     if let Some(n) = opts.group_list_backlog {
         b = b.group_list_backlog(n);
+    }
+    if let Some(grace) = opts.call_grace {
+        b = b.call_grace(grace);
+    }
+    if let Some(ws) = opts.ws_config {
+        b = b.ws_config(ws);
     }
     let state = b.build().unwrap();
     state.restore_replay().await.unwrap();
@@ -160,7 +183,7 @@ pub async fn restarted_with(
     outbound: Option<Arc<OutboundClient>>,
     push_hosts: Vec<Authority>,
 ) -> AppState {
-    let mut b = AppState::builder(config(&env.server, None, true, vapid, false));
+    let mut b = AppState::builder(config(&env.server, None, true, vapid, false, false));
     if let Some(o) = outbound {
         b = b.outbound(o);
     }

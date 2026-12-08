@@ -1,0 +1,166 @@
+//! A provider that hosts calls (§9), with a group, a `call` channel and
+//! connected parties, for the calls integration tests.
+
+use std::time::Duration;
+
+use axum::http::StatusCode;
+use re_ofscp_server::ws::WsConfig;
+use serde_json::{Value, json};
+
+use super::accounts::{EnvOptions, env_with};
+use super::groups::{Env, Party, call, create_channel, create_group, group_body, id, join, local};
+use super::harness::SIGNED_AT;
+use super::ws::{Client, fast_config, serve};
+use super::{assert_valid, schema};
+
+/// The suspend grace the tests run with: long enough for a resume, short
+/// enough to wait out.
+pub const GRACE: Duration = Duration::from_millis(600);
+
+/// How long to wait to be sure nothing more arrives.
+pub const QUIET: Duration = Duration::from_millis(300);
+
+/// A `group`-tier group owned by alice, with mia and max members, eve an
+/// outsider, and a `call` channel.
+pub struct World {
+    /// The provider.
+    pub env: Env,
+    /// Where it serves.
+    pub addr: std::net::SocketAddr,
+    /// The group's owner.
+    pub alice: Party,
+    /// A member.
+    pub mia: Party,
+    /// A member.
+    pub max: Party,
+    /// Not a member.
+    pub eve: Party,
+    /// The group.
+    pub g: String,
+    /// The `call` channel.
+    pub c: String,
+}
+
+impl World {
+    /// A world whose provider hosts calls.
+    pub async fn new() -> Self {
+        Self::with(true).await
+    }
+
+    /// A world whose provider hosts calls only if `calls`.
+    pub async fn with(calls: bool) -> Self {
+        // The production outbound queue, so a peer's full signal burst
+        // (§9.9) fits while the test is not reading.
+        let mut ws = fast_config();
+        ws.limits.outbound_queue = WsConfig::default().limits.outbound_queue;
+        let env = env_with(EnvOptions {
+            calls,
+            call_grace: Some(GRACE),
+            ws_config: Some(ws),
+            ..EnvOptions::default()
+        })
+        .await;
+        let alice = local(&env, "alice").await;
+        let mia = local(&env, "mia").await;
+        let max = local(&env, "max").await;
+        let eve = local(&env, "eve").await;
+        let g = id(&create_group(&env, &alice, group_body("G", "group")).await);
+        join(&env, &g, &mia, "member").await;
+        join(&env, &g, &max, "member").await;
+        let c = if calls {
+            id(&create_channel(&env, &alice, &g, json!({"type": "call", "name": "voice"})).await)
+        } else {
+            String::new()
+        };
+        let addr = serve(env.app.clone()).await;
+        Self {
+            env,
+            addr,
+            alice,
+            mia,
+            max,
+            eve,
+            g,
+            c,
+        }
+    }
+
+    /// `who`, connected and authenticated from `ip`.
+    pub async fn connect(&self, who: &Party, ip: &str) -> Client {
+        let mut c = Client::connect(self.addr, ip).await;
+        c.authenticate(
+            &who.actor,
+            &who.key_id,
+            &who.key,
+            SIGNED_AT.unix_timestamp(),
+        )
+        .await;
+        c
+    }
+
+    /// `who`, connected and subscribed to the call channel.
+    pub async fn watching(&self, who: &Party, ip: &str) -> Client {
+        let mut c = self.connect(who, ip).await;
+        let id = c.command("subscribe", json!({"channels": [self.c]})).await;
+        let ack = c.next_of("subscribed").await;
+        assert_eq!(ack["correlationId"], id, "{ack}");
+        c
+    }
+
+    /// The `call.join` data for this world's channel, with `extra` fields.
+    pub fn join_data(&self, extra: Value) -> Value {
+        let mut data = json!({"groupId": self.g, "channelId": self.c, "muted": false});
+        if let (Some(d), Some(e)) = (data.as_object_mut(), extra.as_object()) {
+            d.extend(e.clone());
+        }
+        data
+    }
+
+    /// Join the call from `client`; the `call.joined` ack, validated.
+    pub async fn join_call(&self, client: &mut Client, extra: Value) -> Value {
+        let id = client.command("call.join", self.join_data(extra)).await;
+        let ack = client.next_of("call.joined").await;
+        assert_eq!(ack["correlationId"], id, "{ack}");
+        assert_valid(&schema("ws/call-joined.json"), &ack);
+        ack
+    }
+
+    /// The call channel's path, with `rest` appended.
+    pub fn path(&self, rest: &str) -> String {
+        format!("/api/groups/{}/channels/{}{rest}", self.g, self.c)
+    }
+
+    /// `GET …/call` as `by`; the snapshot, validated.
+    pub async fn snapshot(&self, by: &Party) -> Value {
+        let (s, body) = call(&self.env, Some(by), "GET", &self.path("/call"), None).await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        assert_valid(&schema("call-snapshot-response.json"), &body);
+        body
+    }
+}
+
+/// The next error answering the command `id`, validated against the spec.
+pub async fn error_for(client: &mut Client, id: &str) -> Value {
+    let e = client.next_of("error").await;
+    assert_valid(&schema("ws/error.json"), &e);
+    assert_eq!(e["correlationId"], id, "{e}");
+    e
+}
+
+/// The next `call.participant` event, validated against the spec.
+pub async fn participant_event(client: &mut Client) -> Value {
+    let e = client.next_of("call.participant").await;
+    assert_valid(&schema("ws/call-participant.json"), &e);
+    e
+}
+
+/// An ICE `call.signal` to `to` in `call`.
+pub fn ice_signal(call: &str, to: &str) -> Value {
+    json!({
+        "call": call,
+        "to": to,
+        "kind": "ice",
+        "candidate": {"candidate": "candidate:1 1 udp 2122260223 192.0.2.7 54400 typ host",
+                      "sdpMid": "0", "sdpMLineIndex": 0},
+    })
+}

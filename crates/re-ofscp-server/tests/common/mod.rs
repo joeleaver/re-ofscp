@@ -3,6 +3,7 @@
 
 pub mod accounts;
 pub mod admin;
+pub mod calls;
 pub mod follows;
 pub mod gated;
 pub mod groups;

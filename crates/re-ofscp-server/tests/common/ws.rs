@@ -195,6 +195,22 @@ impl Client {
             .unwrap_or_else(|_| panic!("timed out waiting for a `{kind}` event"))
     }
 
+    /// The next event whose type is one of `kinds`, skipping others.
+    /// Panics if none arrives within [`EVENT_WAIT`].
+    pub async fn next_of_any(&mut self, kinds: &[&str]) -> Value {
+        let found = async {
+            loop {
+                let e = self.event().await;
+                if kinds.iter().any(|k| e["type"] == *k) {
+                    return e;
+                }
+            }
+        };
+        tokio::time::timeout(EVENT_WAIT, found)
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for one of {kinds:?}"))
+    }
+
     /// The close code, after any events (returned with it).
     pub async fn closed(&mut self) -> (u16, Vec<Value>) {
         let mut events = Vec::new();
