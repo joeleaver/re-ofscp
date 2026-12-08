@@ -119,6 +119,15 @@ spec's optional modes); the default stays `invite`.
     per-source request budgets are never refunded: they meter attempts,
     not accounts. A charge is kept once the account exists, even if
     issuing its bootstrap token then fails.
+  - **Known gaps, accepted:** a request the client abandons mid-flight
+    (it disconnects during the password hash) is dropped before it can be
+    refunded, so its tokens stay spent though no account was made. A
+    refund guard on drop would wrongly refund a cancel that lands just
+    after the account is stored, and draining the budget this way costs an
+    attacker as many addresses as filling it with real accounts. In the
+    other direction, a server error reported after the store did commit
+    is refunded, letting through at most one uncounted account per such
+    error, which an attacker cannot trigger.
 - **All or nothing:** a request takes a token from every budget it needs or
   from none (all are peeked, then taken, under one lock,
   `accounts/limits.rs`). A refusal therefore spends nothing elsewhere and
