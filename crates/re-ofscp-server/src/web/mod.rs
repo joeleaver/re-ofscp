@@ -102,10 +102,12 @@ pub fn router() -> Router<AppState> {
     let assets = ASSETS
         .iter()
         .fold(Router::new(), |r, asset: &'static Asset| {
+            // Tagged once: the files are compiled in.
+            let tag = etag::strong(asset.body.as_bytes()).ok();
             r.route(
                 &format!("{ASSET_PREFIX}{}", asset.name),
                 secured(get(move |headers: HeaderMap| async move {
-                    serve(asset, &headers)
+                    serve(asset, tag, &headers)
                 })),
             )
         });
@@ -127,17 +129,17 @@ fn secured(route: MethodRouter<AppState>) -> MethodRouter<AppState> {
 /// `asset`, tagged with a strong `ETag` of its bytes and `no-cache`, so a
 /// browser revalidates it on each use (a deploy never pairs a fresh page
 /// with a stale script) and gets `304 Not Modified` while it is unchanged.
-fn serve(asset: &Asset, headers: &HeaderMap) -> Response {
+fn serve(asset: &Asset, tag: Option<HeaderValue>, headers: &HeaderMap) -> Response {
     let no_cache = (CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     let content_type = (CONTENT_TYPE, HeaderValue::from_static(asset.content_type));
-    match etag::strong(asset.body.as_bytes()) {
-        Ok(tag) if etag::not_modified(&tag, headers) => {
+    match tag {
+        Some(tag) if etag::not_modified(&tag, headers) => {
             (StatusCode::NOT_MODIFIED, [no_cache, (ETAG, tag)]).into_response()
         }
-        Ok(tag) => ([content_type, no_cache, (ETAG, tag)], asset.body).into_response(),
+        Some(tag) => ([content_type, no_cache, (ETAG, tag)], asset.body).into_response(),
         // A base64 digest is always a valid header value; were it not, the
         // file is still served, only without a tag.
-        Err(_) => ([content_type, no_cache], asset.body).into_response(),
+        None => ([content_type, no_cache], asset.body).into_response(),
     }
 }
 

@@ -112,12 +112,13 @@
     var text = "";
     if (bytes < min) {
       text =
-        "Use at least " + min + " characters. Letters outside A–Z may " +
-        "count as more than one.";
+        "Use at least " + min + " characters. Accented letters, emoji and " +
+        "other non-English characters may count as more than one.";
     } else if (bytes > max) {
       text =
-        "That password is too long. The limit is " + max + " bytes, and " +
-        "letters outside A–Z count as more than one.";
+        "That password is too long. Use a shorter one: the limit is " + max +
+        " characters, and accented letters, emoji and other non-English " +
+        "characters count as more than one.";
     }
     input.setCustomValidity(text);
   }

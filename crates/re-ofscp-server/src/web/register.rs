@@ -90,7 +90,8 @@ fn form(authority: &str, invite: bool) -> String {
          autocomplete=\"new-password\" \
          aria-describedby=\"password-help\">\n\
          <p class=\"help\" id=\"password-help\">At least {min} characters. \
-         Letters outside A–Z may count as more than one.</p>\n\
+         Accented letters, emoji and other \
+         non-English characters may count as more than one.</p>\n\
          </div>\n\
          <div class=\"field\">\n\
          <label for=\"password2\">Repeat password</label>\n\

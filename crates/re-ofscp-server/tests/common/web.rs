@@ -98,6 +98,12 @@ pub fn capture_logs() -> (Captured, tracing::subscriber::DefaultGuard) {
 /// (an intermittent empty capture). Two no-op dispatchers that are never
 /// dropped keep the list at two or more, so each registration reads the
 /// list, capturing subscribers included, under its lock.
+///
+/// This leaves one window, once per test process. A registration that
+/// read the old single-dispatcher state just before the first call here
+/// can still store its result after the rebuilds this call triggers.
+/// Closing it would need the dispatchers registered before any test
+/// thread runs, which libtest offers no hook for.
 fn keep_registrations_locked() {
     static KEEP: OnceLock<[tracing::Dispatch; 2]> = OnceLock::new();
     KEEP.get_or_init(|| {

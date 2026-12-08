@@ -5,7 +5,7 @@
 mod common;
 
 use axum::body::Body;
-use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, ETAG, IF_NONE_MATCH};
+use axum::http::header::{ALLOW, CACHE_CONTROL, CONTENT_TYPE, ETAG, IF_NONE_MATCH};
 use axum::http::{HeaderMap, Request, StatusCode};
 use common::accounts::{EnvOptions, env, env_with, post_json};
 use common::harness::SIGNED_AT;
@@ -76,6 +76,11 @@ async fn the_page_and_its_files_carry_the_headers() {
     let res = env.app.clone().oneshot(req).await.unwrap();
     assert_eq!(res.status(), StatusCode::METHOD_NOT_ALLOWED);
     assert_secured(res.headers(), "POST /register");
+    assert_eq!(
+        header(res.headers(), CONTENT_TYPE),
+        "application/problem+json"
+    );
+    assert_eq!(header(res.headers(), ALLOW), "GET,HEAD");
 }
 
 /// GET `path` on the provider's host with `If-None-Match: tag`.
