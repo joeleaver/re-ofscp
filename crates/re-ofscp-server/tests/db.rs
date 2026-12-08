@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use axum::http::StatusCode;
 use common::harness::*;
-use common::rhypedb::RhypeServer;
+use common::rhypedb::{RhypeServer, port_is_leased};
 use re_ofscp_server::db::{Db, DbConfig, DbError, Ql};
 use re_ofscp_server::groups::store::GroupStore;
 use re_ofscp_server::replay::ledger::RhypeLedger;
@@ -253,6 +253,23 @@ async fn nonces_survive_a_restart_and_the_warm_up_is_skipped() {
     let mut fresh = Req::health();
     fresh.nonce = "fresh-nonce-0123456789ab".into();
     assert_eq!(send(&app, fresh.build()).await.0, StatusCode::OK);
+}
+
+/// A stopped server keeps its ports leased, so no other test's server can
+/// take them before `restart` binds them again.
+#[test]
+fn a_stopped_server_keeps_its_ports() {
+    let mut server = RhypeServer::start();
+    server.stop();
+    for port in server.ports() {
+        assert!(port_is_leased(port), "port {port} was released");
+    }
+    server.restart();
+    let ports = server.ports();
+    drop(server);
+    for port in ports {
+        assert!(!port_is_leased(port), "port {port} is still leased");
+    }
 }
 
 /// If the ledger cannot be written, the request fails closed with 503, and
