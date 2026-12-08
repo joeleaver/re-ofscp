@@ -51,8 +51,9 @@ fn an_event_without_to_is_refused() {
 
 /// An action the spec does not define is refused by the schema. The type
 /// keeps it as an unknown value (§2.3: open enums decode what a later
-/// version may add), so a receiver refuses it by checking `is_known`, which
-/// is false here and true for every defined action.
+/// version may add), so a receiver must refuse it itself: `is_known` is false
+/// here and true for every defined action. re-ofscp's federation handler
+/// refuses it with 400 (`contacts::request`, PR #74).
 #[test]
 fn an_unknown_action_is_refused() {
     let bad = sample("contact-event.unknown-action.invalid.json");
