@@ -378,6 +378,8 @@ Proposed to the OFSCP oracle on 2026-12-07, which answered the same day:
   Seth to decide. Meanwhile the three extension codes (`dm_refused`,
   `dm_request_pending`, `contact_refused`, all `403`) are allowed now as
   extension codes (§7.3), and everything else stays this provider's
-  extension, behind the seams above.
+  extension, behind the seams above. (lost-conn/ofscp#70 has since added
+  the three codes to the §7.3 registry, with these statuses; ofscp-core
+  and the server now treat them as registered codes.)
 - **The consent state** stays out of `DmConversation`'s top level until
   the spec adopts it: it travels as the metadata object above.
