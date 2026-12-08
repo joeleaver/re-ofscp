@@ -11,6 +11,11 @@
 //! write. So whatever lands late resolves to the account the guest became,
 //! however long the work that wrote it took; nothing waits for a queue to
 //! drain or a connection to close.
+//!
+//! A write whose round trip failed is noted too, but may be applied after
+//! the fence's pass, at any time. The fence starts the guest's watch over
+//! (`watch.rs`), whose passes go on for good and re-key it whenever it
+//! lands.
 
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -148,13 +153,14 @@ const ATTEMPTS: usize = 4;
 /// - A finished one gets a settling record first, then a pass now.
 ///
 /// The record is left behind settling in both cases, so the sweeper runs
-/// a final pass once it has been idle for [`super::RESUME_AFTER_SECS`]: a
-/// write noted because its round trip failed may still be applied after
-/// this pass, and a crash after it loses the in-memory notes but not the
-/// record.
+/// one more pass once it has been idle for [`super::RESUME_AFTER_SECS`].
+/// First, the guest's watch starts over ([`tombstone::rewatch`]): a write
+/// noted because its round trip failed may be applied after both passes,
+/// at any time, and the watch's passes, which never stop, re-key it then.
 async fn resettle(state: &AppState, guest: &str) -> Result<(), UpgradeError> {
     let _turn = state.upgrades.turn(guest).await;
     let db = &state.db;
+    tombstone::rewatch(db, guest, state.verifier.now()).await?;
     for _ in 0..ATTEMPTS {
         match record::get(db, guest).await? {
             Some(rec) if rec.stage == Stage::Settling => {

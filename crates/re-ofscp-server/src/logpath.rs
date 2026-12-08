@@ -3,8 +3,8 @@
 //! which must never reach the logs, and an attachment URL (`/media/{token}/
 //! {name}`, §5.8) is a capability. Query strings are never logged at all:
 //! they can carry account invite tokens (the sign-up page's
-//! `/register?invite=`, §4.1.1; tests/web_pages.rs) and, with a recovery
-//! page, recovery tokens (`/recover?token=`, §4.1.3).
+//! `/register?invite=`, §4.1.1; tests/web_pages.rs) and recovery tokens
+//! (the recovery page's `/recover?token=`, §4.1.3; tests/web_recover.rs).
 
 use std::borrow::Cow;
 

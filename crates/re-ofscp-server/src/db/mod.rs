@@ -177,7 +177,8 @@ pub fn had_no_effect(e: &DbError) -> bool {
 
 /// The bound on each query round trip by default ([`DbConfig::new`]).
 /// A write that runs past it fails on the client, but the server may still
-/// apply it (`upgrade::RESUME_AFTER_SECS` is longer for that reason).
+/// apply it, at any later time (the guest upgrade's watch is there for
+/// that: `upgrade/watch.rs`).
 pub const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Connection settings.
@@ -340,15 +341,7 @@ impl Db {
         // Every write that stores a guest declares it, or the fence cannot
         // see it land late ([`declared`]).
         #[cfg(debug_assertions)]
-        {
-            let covered = crate::upgrade::rekey::covered_tables();
-            let missing = declared::undeclared(q.as_str(), q.named(), &covered);
-            assert!(
-                missing.is_empty(),
-                "a write stores {missing:?} without declaring it (Ql::actor or Ql::names): {}",
-                q.as_str()
-            );
-        }
+        declared::check(q, crate::upgrade::actor_fields::all());
         let (mut slot, mut client) = self.client().await?;
         for attempt in 0..2 {
             if attempt > 0 {

@@ -180,8 +180,9 @@ refuses to start, naming what is missing.
   that a whole cycle passed by (its account gone) is forgotten. `MediaUsage`
   rows written by `develop`'s media code before `recounted_at` existed have
   no such field, and a filter never matches an absent field, so the recount
-  would never visit them. None exist anywhere that matters: media has not
-  reached `main`, and `develop` is never deployed.
+  would never visit them. None exist anywhere that matters: `develop` is
+  never deployed, and the media PR that reached `main` already wrote
+  `recounted_at`.
 
 ## Serving: capability URLs on our own server
 
@@ -367,10 +368,26 @@ request is never authenticated or read):
   write. With no use left, the upload is moved to `removing` (the guarded
   write above), then its `MediaObject` rows are deleted (so its URLs
   answer `404` at once), then its objects, its use rows and its `Upload`
-  row, and the quota is recounted. A failure leaves it `removing`, and the
-  next pass finishes it. An upload still `storing` when it comes due is
+  row, and the quota is recounted. A failure leaves it `removing`, and a
+  later pass finishes it. An upload still `storing` when it comes due is
   removed the same way. Removal happens within minutes of the last
   reference ending, well inside §5.8's recommended 24 hours.
+- **A pass is bounded.** It visits at most the 2,000 uploads whose
+  `sweep_at` came longest ago (`MediaRows::due`, `media/due.rs`). The
+  pinned rhypedb cannot order a query, so the pass reads every due row by
+  ranges of `upload_id` and keeps only the oldest 2,000 as it reads:
+  memory per pass is that plus one range of 200, however many are due.
+  Its reads are not bounded: a pass makes about one query per 200 due
+  rows, until rhypedb can order a query.
+- **A removal that fails backs off.** When the object store fails to
+  delete a `removing` upload's objects (its URLs already answer `404`),
+  its `sweep_at` is pushed to now + one minute, doubling with each further
+  failure up to an hour, counted in `Upload.removal_failures`. The write
+  is guarded on the upload still being `removing` with the `claims` and
+  `sweep_at` the pass read, so it cannot undo a release or another pass's
+  removal that landed meanwhile. So removals that keep failing go to the
+  back of the queue rather than filling every pass, and newer uploads are
+  still removed on time.
 - **Remote uploads** never keep a `sweep_at` once live, and are never
   claimed or released: their uses are on providers we cannot see. They
   are kept as long as the account is (accounts are disabled, never
@@ -385,9 +402,98 @@ request is never authenticated or read):
   recounted from the rows they own (`MediaRows::settle_moved_usage`), so
   no recount in between can leave the target uncharged for them.
 - **No upload predates targets** here, so the one-time decision for
-  untargeted uploads never arises. Nor does any predate `claims`: the
-  first media PR was never promoted, so the schema adds `Upload.claims`
-  and the `UploadUse` type with no data to migrate.
+  untargeted uploads never arises. Uploads do predate `claims`: the
+  first media PR reached production without it (see *Upgrading from
+  PR 1 data*).
+
+## Upgrading from PR 1 data
+
+The first media PR was deployed (v31) before `Upload.claims` and
+`UploadUse` existed. Adding them is safe in rhypedb, but every upload v31
+wrote reads `claims` back as absent, and no filter on `claims` matches an
+absent value (not even `== null`, at the pinned commit). Two things would
+break on the first deploy:
+
+- **Old uploads.** They cannot be read as references (`UploadRow`), nor
+  claimed, and they are due (v31 set `sweep_at` = created + 24 h on local
+  uploads and never cleared it), so the sweeper would meet them first and
+  every pass would end in a database error.
+- **Reaction images.** v31 refused local authors' attachments and every
+  avatar, but took any `https` reaction `image`, so a reaction may name one
+  of our attachment URLs with no use row behind it. Once the uploads were
+  readable the sweeper would remove them, and the images would break.
+
+`Media::backfill` (`media/backfill.rs`) mends both, in an order a crash
+at any point leaves to the next run: it reads every `Upload` row (by
+ranges of `upload_id`) for those lacking `claims`; it writes the use row
+of every reaction whose image is one of those uploads and which the
+upload would be held by under the rule above (a live local upload of the
+reaction's author), through the claim path's own `upsert_use`, which
+refreshes an existing row rather than adding one; and only then gives
+each of those uploads `claims` = 0. Its write cannot be guarded on
+`claims` being absent, so it is guarded on the `state` and `sweep_at` it
+re-read, and skipped if the row has `claims` by then. The one write it
+cannot see, a claim's bump, never runs meanwhile, as below; nor does a
+second process (decision 0028). Uploads that no reaction of their own
+author holds are then removed by the sweeper's first pass, as in v31
+they could hold nothing else; someone else's upload in a reaction is
+only a URL, as for a new reaction. A local user's reaction on a channel or DM homed
+on another provider has no `Reaction` row here, so nothing holds its
+image either: that upload is removed too, and the image breaks on the
+remote side, as PR 2's rule has it for a new reaction.
+
+It runs before anything reads an upload as a reference: every read of
+an `Upload` row as a reference (`Media::hosted`), every claim and release,
+and every sweeper pass first awaits it (`media/ready.rs`). `main` starts
+it before serving and waits for it up to the startup limit, so in
+practice nothing waits. With nothing to mend it only reads; it reads
+every upload on each start, which also keeps it right after a rollback
+to v31 and back.
+
+**When it fails** (the database is down, or a row it cannot read), the
+background owns the retry, not requests:
+
+- *Background* callers (`main`'s startup task and the sweeper, which
+  runs every minute) run it again after a backoff of 60 s, doubling with
+  each failure in a row up to 16 minutes, and wait for a run in progress
+  however long it takes.
+- *Requests* never run it after a failure. They wait for a run in
+  progress up to 5 s, and otherwise answer 503 with `Retry-After`
+  (`DbError::Unavailable`), as for any database outage. The only run a
+  request starts is the first one in a process (a test, or a request
+  that beats `main`'s task to it).
+
+So a broken row cannot make every request re-read every upload, and a
+burst of requests during an outage costs one run a minute at most, not
+one each. A run that is dropped (its task cancelled or panicking) is not
+a failure: the next caller runs it at once. So a backfill that panicked
+on every run would be run again by every caller, as before this backoff;
+a panic is a bug to fix, not a state to pace.
+
+### Retiring the backfill
+
+The backfill exists only for rows v31 wrote. Once every deployment is
+past it, and none can roll back to v31, it is dead weight: every start
+reads every upload, and every request awaits it. Its removal is its own
+PR, once the release that brought `UploadUse` has been deployed
+everywhere and no deployment can go back to v31:
+
+1. Confirm on each deployment that no `Upload` row lacks `claims` (the
+   backfill's own step 1, run as a query, finds none).
+2. Remove `media/backfill.rs` and `media/ready.rs`, the `Media::ready`
+   awaits in `hosted.rs`, `refs.rs` and `sweep.rs`, `main`'s startup
+   task, and `tests/media_backfill.rs`.
+3. Leave `UploadRow` strict: a row without `claims` after that is a bug
+   to fail loudly on, not one to mend.
+
+**`UploadRow` stays strict.** It could read an absent `claims` as 0
+(`#[serde(default)]`), but every guarded write compares `claims` with
+the value read, and an absent value never compares equal: such a row
+would read fine and then fail every claim, release and removal as
+"contended", far from the cause. Keeping the field required makes the
+invariant (every row has `claims`) something the backfill establishes
+before any reader runs, and a row that broke it would fail loudly at
+the read. Only the backfill reads `claims` as optional.
 
 ## Discovery
 

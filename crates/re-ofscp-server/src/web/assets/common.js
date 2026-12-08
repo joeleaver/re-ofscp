@@ -100,7 +100,31 @@
     el.hidden = !text;
   }
 
+  // Mark `input` invalid unless its password's length is within the
+  // provider's bounds, given in its data-min-bytes and data-max-bytes. The
+  // provider counts UTF-8 bytes (MIN_PASSWORD_LEN / MAX_PASSWORD_LEN), not
+  // characters, so neither may minlength/maxlength, which count UTF-16
+  // code units and would turn away a password the provider accepts.
+  function checkPassword(input) {
+    var min = parseInt(input.getAttribute("data-min-bytes"), 10);
+    var max = parseInt(input.getAttribute("data-max-bytes"), 10);
+    var bytes = new TextEncoder().encode(input.value).length;
+    var text = "";
+    if (bytes < min) {
+      text =
+        "Use at least " + min + " characters. Accented letters, emoji and " +
+        "other non-English characters may count as more than one.";
+    } else if (bytes > max) {
+      text =
+        "That password is too long. Use a shorter one: the limit is " + max +
+        " characters, and accented letters, emoji and other non-English " +
+        "characters count as more than one.";
+    }
+    input.setCustomValidity(text);
+  }
+
   window.ofscpPage = {
+    checkPassword: checkPassword,
     takeQueryParam: takeQueryParam,
     postJson: postJson,
     problemText: problemText,

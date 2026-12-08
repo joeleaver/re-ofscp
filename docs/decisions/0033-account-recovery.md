@@ -222,9 +222,10 @@ racing resets can't produce the same stamp.
 - The API key, the SMTP password and tokens are never logged, and `Debug`
   redacts them. The same goes for mail bodies and recipients, so the
   `Debug` of `Mail`, the request types and the sender types is redacted.
-- The mail holds the token on a line of its own. It holds no link, because
-  the provider serves no recovery page; the spec makes the link form a
-  MAY.
+- The mail holds the token on a line of its own. It holds no link (the
+  spec makes the link form a MAY). The provider now serves the recovery
+  page at `/recover` (0035 *The recovery page*), and the bare token can be
+  pasted into it, so the mail did not change when the page came.
 
 ### Guests
 
@@ -241,7 +242,8 @@ and the console shows the token once, with a copy button.
 An unknown account is `404`; a guest or disabled account is `409`.
 Issuing supersedes any outstanding token. The user spends the token at
 the standard confirm endpoint, which works whether or not mail is
-configured.
+configured, or at the recovery page (`/recover`, 0035), which is served
+whether or not mail is configured for the same reason.
 
 ### Shutdown
 

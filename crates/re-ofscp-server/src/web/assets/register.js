@@ -40,7 +40,10 @@
       password2.value === password.value ? "" : "The passwords don't match."
     );
   };
-  password.addEventListener("input", checkRepeat);
+  password.addEventListener("input", function () {
+    page.checkPassword(password);
+    checkRepeat();
+  });
   password2.addEventListener("input", checkRepeat);
 
   // What each registration error (§4.1.1) means for someone at this page.
@@ -57,6 +60,7 @@
   form.addEventListener("submit", function (event) {
     event.preventDefault();
     page.showError(error, "");
+    page.checkPassword(password);
     checkRepeat();
     if (!form.reportValidity()) {
       if (inviteInput && !inviteInput.validity.valid) {

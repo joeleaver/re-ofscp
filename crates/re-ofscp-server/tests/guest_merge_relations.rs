@@ -7,10 +7,10 @@ mod common;
 
 use axum::http::StatusCode;
 use common::contacts::actor;
-use common::groups::{Env, Party, join};
+use common::groups::{Env, Party, call, join};
 use common::harness::SIGNED_AT;
 use common::members::members;
-use common::upgrade::{PASSWORD, account, account_invite, claim, merge, setup};
+use common::upgrade::{PASSWORD, account, account_invite, claim, guest_of, merge, setup};
 use ofscp_core::wire::{SetDmAllow, SetDmOthers};
 use re_ofscp_server::blocks::store::BlockStore;
 use re_ofscp_server::contacts::store::{Created, PairStore, StoredPair, state};
@@ -271,4 +271,33 @@ async fn a_guest_owner_brings_the_group_to_the_target_member() {
         !items.iter().any(|m| m["user"] == json!(guest.actor)),
         "{page}"
     );
+}
+
+/// `by`'s privacy lists, as stored (`GET /api/me/privacy`).
+async fn lists_of(env: &Env, by: &Party) -> (Vec<String>, Vec<String>) {
+    let (s, p) = call(env, Some(by), "GET", "/api/me/privacy", None).await;
+    assert_eq!(s, StatusCode::OK, "{p}");
+    let list = |k: &str| serde_json::from_value::<Vec<String>>(p[k].clone()).unwrap();
+    (list("allowList"), list("denyList"))
+}
+
+/// A third party's privacy lists naming the merged guest and another
+/// guest: the merged one becomes the target, the other stays a guest. The re-keying write stores that other guest again, so it
+/// declares it, as every write of a list naming a guest does
+/// (`db::declared`); a debug build refuses the write otherwise.
+#[tokio::test]
+async fn privacy_lists_naming_another_guest_are_re_keyed_for_the_merged_one_only() {
+    let (env, alice, _chan, guest) = setup().await;
+    let bob = account(&env, "bob").await;
+    let (_chan2, other) = guest_of(&env, &alice).await;
+    let body = json!({"allowList": [other.actor], "denyList": [guest.actor]});
+    let (s, p) = call(&env, Some(&alice), "PUT", "/api/me/privacy", Some(body)).await;
+    assert_eq!(s, StatusCode::OK, "{p}");
+
+    let (s, p) = merge(&env, &guest, "bob", PASSWORD).await;
+    assert_eq!(s, StatusCode::OK, "{p}");
+
+    let (allow, deny) = lists_of(&env, &alice).await;
+    assert_eq!(allow, std::slice::from_ref(&other.actor));
+    assert_eq!(deny, std::slice::from_ref(&bob.actor));
 }

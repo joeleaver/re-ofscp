@@ -833,6 +833,13 @@ type UpgradedGuest {
     // The account it became or was merged into.
     target: String
     finished_at: DateTime
+    // The watch (upgrade/watch.rs): when the guest's next registry pass is
+    // due, and the interval it was due after, in seconds. Doubled after
+    // each pass up to a week, and reset to the first interval whenever the
+    // fence sees a write naming the guest; never stopped. Absent on rows
+    // written before the watch, which are given one at startup.
+    watch_due: DateTime @indexed
+    watch_every: i64
 }
 
 // ---- Media (spec §5.8; docs/decisions/0029) ----
@@ -849,8 +856,15 @@ type UpgradedGuest {
 // `claims` is bumped, compare-and-set, by every claim and every release
 // of a use (`UploadUse`), and the sweeper writes only guarded on the value
 // it read before counting uses, so it can never remove an upload a writer
-// has just claimed. Added with `UploadUse` (media PR 2), before any
-// `Upload` row existed in production, so every row has it.
+// has just claimed. Added with `UploadUse` (media PR 2); rows from media
+// PR 1 lack it until the startup backfill gives them 0
+// (docs/decisions/0029 *Upgrading from PR 1 data*).
+//
+// `removal_failures` counts the times the object store failed to delete a
+// `removing` upload's objects; each failure puts its next try off for
+// longer (media/due.rs). Rows written before it existed (media PR 1's,
+// which production holds) lack it, which reads as none; nothing filters
+// on it.
 type Upload {
     upload_id: String @unique
     uploader: String @indexed
@@ -862,6 +876,7 @@ type Upload {
     sweep_at: i64 @indexed
     created_at: i64
     claims: i64
+    removal_failures: i64
 }
 
 // A use of an upload (§5.8 *Revocation*; docs/decisions/0029): `key` is

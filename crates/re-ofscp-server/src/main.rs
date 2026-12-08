@@ -84,7 +84,32 @@ async fn main() -> anyhow::Result<()> {
             }
         }
     };
-    let ((), load_policy) = tokio::join!(wait_replay, load_policy);
+    // Rows from media PR 1 are made whole before anything uses an upload
+    // as a reference (docs/decisions/0029 *Upgrading from PR 1 data*).
+    // Requests that need them wait for it briefly and answer 503 while it
+    // has not run; the sweeper retries a failed run, backing off
+    // (media/ready.rs, which logs how a run went). Serving waits for it
+    // too, up to STARTUP_WAIT, while it runs on in its own task.
+    let backfill_media = state
+        .media
+        .clone()
+        .map(|media| tokio::spawn(async move { media.run_backfill().await }));
+    let wait_media = async {
+        let Some(task) = backfill_media else { return };
+        match tokio::time::timeout_at(deadline, task).await {
+            Ok(Ok(_)) => {}
+            // A panic in the task leaves the backfill pending, uncounted:
+            // the next use of the media runs it again.
+            Ok(Err(e)) => tracing::error!(
+                error = %e,
+                "making uploads from media PR 1 whole panicked; its next use retries it"
+            ),
+            Err(_) => {
+                tracing::warn!("uploads from media PR 1 not made whole yet; serving while it runs");
+            }
+        }
+    };
+    let ((), load_policy, ()) = tokio::join!(wait_replay, load_policy, wait_media);
     if state.admins.enabled() {
         tracing::info!("admin console enabled");
         if state.config.admin_origin.loopback_http {
