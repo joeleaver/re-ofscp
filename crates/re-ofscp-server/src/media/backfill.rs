@@ -78,6 +78,8 @@ struct AnyUpload {
     sweep_at: i64,
     #[serde(default)]
     claims: Option<i64>,
+    #[serde(default)]
+    removal_failures: Option<i64>,
 }
 
 impl AnyUpload {
@@ -92,6 +94,7 @@ impl AnyUpload {
             bytes: self.bytes,
             sweep_at: self.sweep_at,
             claims: 0,
+            removal_failures: self.removal_failures,
         }
     }
 }

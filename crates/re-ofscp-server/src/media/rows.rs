@@ -18,8 +18,9 @@ pub const LIVE: &str = "live";
 /// `Upload.state` once the sweeper has begun removing it.
 pub const REMOVING: &str = "removing";
 
-/// `Upload` rows read per query when summing an account's usage.
-const SUM_PAGE: usize = 200;
+/// `Upload` rows read per query when summing an account's usage or
+/// listing the due ones.
+pub(super) const SUM_PAGE: usize = 200;
 
 /// `MediaObject.role` of an upload's file.
 pub const ROLE_FILE: &str = "file";
@@ -82,13 +83,11 @@ pub struct UploadRow {
     pub bytes: i64,
     pub sweep_at: i64,
     pub claims: i64,
-}
-
-/// An upload the sweeper is due to visit ([`MediaRows::due`]).
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct Due {
-    pub upload_id: String,
-    pub sweep_at: i64,
+    /// How many times the object store failed to delete its objects while
+    /// it was `removing` (`media/due.rs`). Absent or null, on rows written
+    /// before the field existed, is none.
+    #[serde(default)]
+    pub removal_failures: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -137,7 +136,7 @@ fn usage_of(owner: &str) -> Ql {
     Ql::new("MediaUsage.filter(.owner == ").str(owner)
 }
 
-fn upload(upload_id: &str) -> Ql {
+pub(super) fn upload(upload_id: &str) -> Ql {
     Ql::new("Upload.filter(.upload_id == ").str(upload_id)
 }
 
@@ -327,7 +326,7 @@ impl MediaRows {
             .int(u.sweep_at)
             .raw(", created_at: ")
             .int(u.created_at)
-            .raw(", claims: 0 })");
+            .raw(", claims: 0, removal_failures: 0 })");
         self.db.write_one_object(&q).await.map(|_| ())
     }
 
@@ -368,38 +367,6 @@ impl MediaRows {
     pub async fn upload_row(&self, upload_id: &str) -> Result<Option<UploadRow>, DbError> {
         let q = upload(upload_id).raw(")");
         Ok(self.db.fetch::<UploadRow>(&q).await?.pop().map(|r| r.data))
-    }
-
-    /// Every upload whose `sweep_at` has come by `now`, oldest `sweep_at`
-    /// first (ties by id), read by ranges of `upload_id`: rhypedb has no
-    /// ordering, so the sweeper's order is made here, and each due upload
-    /// is listed exactly once.
-    pub async fn due(&self, now: i64) -> Result<Vec<Due>, DbError> {
-        let db = &self.db;
-        let mut due = key_range::read_all(
-            SUM_PAGE,
-            |d: &Due| d.upload_id.as_str(),
-            |after, through, limit| async move {
-                let q = Ql::new("Upload.filter(.sweep_at > 0 && .sweep_at <= ")
-                    .int(now)
-                    .raw(" && .upload_id > ")
-                    .str(&after);
-                let q = match through {
-                    Some(t) => q.raw(" && .upload_id <= ").str(&t),
-                    None => q,
-                };
-                let q = q.raw(").limit(").uint(limit).raw(")");
-                Ok(db
-                    .fetch::<Due>(&q)
-                    .await?
-                    .into_iter()
-                    .map(|r| r.data)
-                    .collect())
-            },
-        )
-        .await?;
-        due.sort_unstable_by(|a, b| (a.sweep_at, &a.upload_id).cmp(&(b.sweep_at, &b.upload_id)));
-        Ok(due)
     }
 
     /// If upload `upload_id`'s `claims` is still `claims` (and its state
@@ -445,7 +412,7 @@ impl MediaRows {
     }
 
     /// Run a guarded update of one object; whether it wrote it.
-    async fn wrote(&self, q: Ql) -> Result<bool, DbError> {
+    pub(super) async fn wrote(&self, q: Ql) -> Result<bool, DbError> {
         Ok(!self
             .db
             .write_one_object(&q)

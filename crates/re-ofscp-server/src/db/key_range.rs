@@ -37,6 +37,30 @@ where
     Ok(out)
 }
 
+/// Every row `read` finds, as [`read_all`] finds them, handed to `sink`
+/// one range at a time instead of collected: a caller that keeps only some
+/// of the rows holds at most `page + 1` of them at once (plus the range
+/// bounds still to read, one per halving), however many match. `read`,
+/// `key` and `page` are as for [`read_all`].
+pub async fn for_each<R, K, F, Fut, S>(
+    page: usize,
+    key: K,
+    mut read: F,
+    mut sink: S,
+) -> Result<(), DbError>
+where
+    K: Fn(&R) -> &str,
+    F: FnMut(String, Option<String>, u64) -> Fut,
+    Fut: Future<Output = Result<Vec<R>, DbError>>,
+    S: FnMut(Vec<R>),
+{
+    let mut ranges = Ranges::new(page);
+    while let Some(rows) = ranges.next(&key, &mut read).await? {
+        sink(rows);
+    }
+    Ok(())
+}
+
 /// The same walk as [`read_all`], a range at a time, for a caller that
 /// handles each range's rows before reading the next rather than holding
 /// them all.
@@ -161,6 +185,28 @@ mod tests {
         assert_eq!(got.into_iter().collect::<BTreeSet<_>>(), keys);
         // Narrowing halves a range each time: far fewer than one query per row.
         assert!(*queries.borrow() < 300, "{} queries", queries.borrow());
+    }
+
+    #[test]
+    fn for_each_hands_over_every_row_at_most_a_page_at_a_time() {
+        let keys: BTreeSet<String> = (0..537).map(|i| format!("user{i:04}")).collect();
+        let rows = RefCell::new(keys.clone());
+        let queries = RefCell::new(0);
+        let mut seen = Vec::new();
+        let mut largest = 0;
+        run(for_each(
+            10,
+            |k: &String| k.as_str(),
+            reader(&rows, &queries),
+            |range| {
+                largest = largest.max(range.len());
+                seen.extend(range);
+            },
+        ))
+        .unwrap();
+        assert_eq!(seen.len(), keys.len());
+        assert_eq!(seen.into_iter().collect::<BTreeSet<_>>(), keys);
+        assert!(largest <= 10, "a range of {largest} rows");
     }
 
     #[test]

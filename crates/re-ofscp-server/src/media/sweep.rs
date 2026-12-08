@@ -21,10 +21,12 @@
 //! `404` at once), then its objects in the store, its leftover use rows
 //! and its row, and the uploader's usage is recounted from their rows.
 //!
-//! A pass visits each due upload once, oldest `sweep_at` first. If the
-//! object store fails to delete an upload's objects, that upload stays
-//! `removing` and due, and the pass moves on, so one bad object cannot
-//! hold up the others.
+//! A pass visits each of the oldest [`MAX_VISITS`] due uploads once,
+//! oldest `sweep_at` first (`due.rs`). If the object store fails to delete
+//! an upload's objects, that upload stays `removing`, its retry is put off
+//! for longer after each failure (up to an hour), and the pass moves on,
+//! so uploads whose removal keeps failing cannot hold up the others, in
+//! this pass or later ones.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -42,7 +44,7 @@ use crate::db::DbError;
 pub const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 /// Uploads visited per pass at most, oldest `sweep_at` first, so one pass
 /// cannot run unbounded; the rest are visited by the next.
-const MAX_VISITS: usize = 2_000;
+pub const MAX_VISITS: usize = 2_000;
 
 /// What one sweeper pass did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -51,8 +53,8 @@ pub struct Swept {
     pub visited: usize,
     /// Uploads removed.
     pub removed: usize,
-    /// Uploads whose removal the object store failed: still `removing`
-    /// and due, so a later pass retries them.
+    /// Uploads whose removal the object store failed: still `removing`,
+    /// retried by a later pass once their backoff ends.
     pub failed: usize,
 }
 
@@ -74,17 +76,26 @@ enum Visit {
 }
 
 impl Media {
-    /// One sweeper pass at `now` (unix seconds): each due upload is
-    /// visited at most once, oldest `sweep_at` first. An object the store
-    /// fails to delete is logged and its upload left due, and the pass
-    /// goes on to the others; a database failure ends the pass.
+    /// One sweeper pass at `now` (unix seconds), visiting at most
+    /// [`MAX_VISITS`] uploads: [`Media::sweep_visiting`].
     pub async fn sweep(&self, now: i64) -> Result<Swept, SweepError> {
+        self.sweep_visiting(now, MAX_VISITS).await
+    }
+
+    /// One sweeper pass at `now` (unix seconds): each of the oldest
+    /// `limit` due uploads is visited at most once, oldest `sweep_at`
+    /// first. An object the store fails to delete is logged, its upload's
+    /// retry put off ([`MediaRows::defer_removal`]), and the pass goes on
+    /// to the others; a database failure ends the pass.
+    ///
+    /// [`MediaRows::defer_removal`]: super::rows::MediaRows::defer_removal
+    pub async fn sweep_visiting(&self, now: i64, limit: usize) -> Result<Swept, SweepError> {
         // Never before rows from before `claims` are made whole
         // (`backfill.rs`): they would stop the pass, or lose their
         // reactions' images.
         self.ready().await?;
         let mut swept = Swept::default();
-        for due in self.rows.due(now).await?.into_iter().take(MAX_VISITS) {
+        for due in self.rows.due(now, limit).await? {
             // Read afresh: a claim, a release or a removal may have
             // landed since it was listed, and `claims` must be read
             // before its uses are.
@@ -95,14 +106,21 @@ impl Media {
                 continue;
             }
             swept.visited += 1;
-            match self.visit(row, now).await {
+            match self.visit(&row, now).await {
                 Ok(Visit::Removed) => swept.removed += 1,
                 Ok(Visit::Kept) => {}
                 Err(SweepError::Store(e)) => {
+                    // Put its retry off, so that removals that keep
+                    // failing cannot fill every pass. If something
+                    // changed it meanwhile, it is left as that write left
+                    // it.
+                    let deferred = self.rows.defer_removal(&row, now).await?;
                     tracing::warn!(
                         upload_id = due.upload_id,
+                        failures = row.removal_failures.unwrap_or(0).max(0).saturating_add(1),
+                        deferred,
                         error = %e,
-                        "removing an upload's objects failed; retried next pass"
+                        "removing an upload's objects failed; retried later"
                     );
                     swept.failed += 1;
                 }
@@ -131,13 +149,13 @@ impl Media {
         }
     }
 
-    async fn visit(&self, row: UploadRow, now: i64) -> Result<Visit, SweepError> {
+    async fn visit(&self, row: &UploadRow, now: i64) -> Result<Visit, SweepError> {
         match row.state.as_str() {
             rows::REMOVING => {
-                self.finish_removal(&row).await?;
+                self.finish_removal(row).await?;
                 Ok(Visit::Removed)
             }
-            rows::STORING => self.remove(&row, rows::STORING).await,
+            rows::STORING => self.remove(row, rows::STORING).await,
             rows::LIVE if !row.local => {
                 self.rows
                     .set_sweep_at(&row.upload_id, row.claims, 0)
@@ -161,8 +179,8 @@ impl Media {
 
     /// Visit a live local upload: recheck its uses, remove it if none is
     /// left. `row.claims` was read before the uses are listed here.
-    async fn visit_local(&self, row: UploadRow, now: i64) -> Result<Visit, SweepError> {
-        let Some(url) = file_url(&row) else {
+    async fn visit_local(&self, row: &UploadRow, now: i64) -> Result<Visit, SweepError> {
+        let Some(url) = file_url(row) else {
             // Without its record nothing can be checked against it; such a
             // row is never written, so keep it rather than guess.
             tracing::warn!(
@@ -180,7 +198,7 @@ impl Media {
         };
         let mut kept = false;
         let mut revisit: Option<i64> = None;
-        for u in self.uses_of(&row).await? {
+        for u in self.uses_of(row).await? {
             if u.claimed_at > now.saturating_sub(STALE_SECS) {
                 // Its writer may not have written the holder yet.
                 let at = u.claimed_at.saturating_add(STALE_SECS);
@@ -203,7 +221,7 @@ impl Media {
                 .await?;
             return Ok(Visit::Kept);
         }
-        self.remove(&row, rows::LIVE).await
+        self.remove(row, rows::LIVE).await
     }
 
     /// Remove an upload in state `from`, unless a claim or release has

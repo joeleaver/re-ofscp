@@ -9,7 +9,7 @@
 //! * [`routes`] and [`serve`]: `POST /api/media` and the attachment `GET`.
 //! * [`token`]: capability URLs.
 //! * [`hosted`]: uploads as attachments, avatars and reaction images.
-//! * [`refs`], [`holders`] and [`sweep`]: the references that hold an
+//! * [`refs`], [`holders`], [`sweep`] and [`due`]: the references that hold an
 //!   upload, and the sweeper that removes one nothing holds.
 //! * [`recount`]: the background task that corrects usage that drifted
 //!   from the uploads.
@@ -18,6 +18,7 @@
 
 pub mod backfill;
 pub mod config;
+pub mod due;
 pub mod form;
 pub mod holders;
 pub mod hosted;
