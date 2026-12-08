@@ -252,7 +252,9 @@ registration and settlement records (`RegistrationInvite`,
 tables (an audit names who acted then), and tables that name no user
 (`Channel`, `GroupClaim`, federation policy, `KnownProvider` (its
 `added_by` is an admin), `TimelineEvent`, `MediaObject` (its upload
-names the uploader)). Mentions inside message text
+names the uploader)), and password resets (`PasswordReset`, 0033: a
+guest has no password, so none is ever issued for one, and confirming
+refuses a guest's handle). Mentions inside message text
 are words a person wrote and are not rewritten.
 
 There are no DM conversation tables yet (0028): a DM log keeps its

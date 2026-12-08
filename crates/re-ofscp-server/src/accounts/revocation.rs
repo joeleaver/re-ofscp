@@ -101,7 +101,12 @@ impl Accounts {
     /// [`Disabled::Upgrading`]. Its upgrade either finishes, and the account
     /// it became is the one to disable, or is refused, and the guest can be
     /// disabled again (docs/decisions/0032, *Revoked guests*). Nothing is
-    /// revoked then, nor for [`Disabled::Gone`].
+    /// revoked then, nor for [`Disabled::Gone`]. A write that answers with
+    /// an error is treated as having landed, so the in-process revocation
+    /// runs even if the account was in fact an upgrading guest: its status
+    /// is unchanged, so its keys still verify; it loses only its
+    /// outstanding bootstrap tokens and its live connections, which
+    /// reconnect.
     pub async fn disable_account(
         self: &Arc<Self>,
         user: &User,
