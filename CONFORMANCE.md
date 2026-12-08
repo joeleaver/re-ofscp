@@ -147,7 +147,7 @@ re-ofscp means to implement the whole spec, optional parts included, so no item 
 | Y13 | Keep read markers and unread counts by message id, with… | In progress | `src/read_markers/`; Channel scopes done: `tests/read_markers.rs`, `tests/read_marker_counts.rs`; decision 0022. DM scopes come with DMs (session `dms-contacts`) | `ae977d2fb4b2` |
 | Y14 | Host calls (§9): advertise `capabilities.calls` (§9.1); bind each participation to… | In progress | Session `calls` | `24b9e0f16e7b` |
 | Y15 | For call signalling: deliver a `call.signal` only to the participant… | In progress | Session `calls` | `b2d93a9df701` |
-| Y16 | For call state: keep the §9.5 participant flags, refuse a… | In progress | Session `calls` | `9046974e2cc1` |
+| Y16 | For call state: keep the §9.5 participant flags, refuse a… | In progress | Session `calls` | `6f03a29f797e` |
 | Y17 | For channel calls: carry the `call` summary on every `call`… | In progress | Session `calls` | `479519958238` |
 | Y18 | For direct calls (advertising `directCalls` and `ringSeconds`): host a call… | In progress | Session `calls` (needs DMs from session `dms-contacts`) | `fbbcf2462631` |
 | Y19 | Support blocking (§6.8): advertise `capabilities.blocking`; keep blocks at `GET /api/me/blocks`… | In progress | Blocks, and their effects on contacts, privacy and notifications, done, and `capabilities.blocking` advertised: `src/blocks/`; `tests/blocks.rs`, `tests/blocks_races.rs`; `src/discovery.rs::blocking_and_dm_consent_are_advertised`; decision 0030. A block refuses DMs (`dm_refused`): `tests/dms_consent.rs::blocks_refusals_and_allow_decide_in_order`. The refusals of DM edits, reactions and typing come with them (session `dms-contacts`) | `0ecb13c93690` |
@@ -177,7 +177,7 @@ re-ofscp means to implement the whole spec, optional parts included, so no item 
 | C18 | Render `text/plain` and CommonMark `text/markdown`, showing raw HTML in Markdown… | N/A | Client duty (see *Client items*) | `ee9c48f322b4` |
 | C19 | Resolve `attachment:<id>` references against the message's own attachments, show unreferenced… | N/A | Client duty (see *Client items*) | `4cbe55930ebc` |
 | C20 | Treat attachment metadata and files as untrusted, never opening a… | N/A | Client duty (see *Client items*) | `4ca9e041ecca` |
-| C21 | When supporting calls: re-read a call's snapshot after connecting, reconnecting,… | N/A | Client duty (see *Client items*) | `234c0e08ed99` |
+| C21 | When supporting calls: re-read a call's snapshot after connecting, reconnecting,… | N/A | Client duty (see *Client items*) | `7ce2d5cdab1e` |
 
 ### Client SHOULD
 
