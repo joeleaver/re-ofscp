@@ -22,7 +22,7 @@
 
 use std::net::{IpAddr, SocketAddr};
 
-use ofscp_core::wire::{CallsCapabilities, SfuCaps, TopologyCaps};
+use ofscp_core::wire::{CallsCapabilities, TopologyCaps};
 
 use super::ice::coturn::TurnUrl;
 use crate::config::{ConfigError, Redacted};
@@ -146,10 +146,16 @@ impl CallsConfig {
 
     /// What `capabilities.calls` may advertise (§9.1) under this
     /// configuration: nothing unless the operator switched calls on
-    /// (`CALLS_ENABLED`); then `mesh` once an ICE provider is configured,
-    /// and `sfu` once the SFU's public address is too. `None` means the
-    /// provider hosts no calls. `directCalls`, `ringSeconds` and the SFU's
-    /// `simulcast` are not configuration and are left unset.
+    /// (`CALLS_ENABLED`); then `mesh` once an ICE provider is configured.
+    /// `None` means the provider hosts no calls. This one value gates both
+    /// discovery and hosting (`calls::host`), so the two always agree.
+    ///
+    /// Never `sfu`, even with the SFU configured: the forwarding unit is
+    /// not built yet, and §9.1 forbids advertising a topology no join can
+    /// use (0028, *Delivery*). [`SfuConfig`] is still read and validated,
+    /// so a deployment's settings are checked before the SFU ships.
+    /// `directCalls` and `ringSeconds` are not configuration and are left
+    /// unset.
     pub fn capabilities(&self) -> Option<CallsCapabilities> {
         if !self.enabled {
             return None;
@@ -157,11 +163,7 @@ impl CallsConfig {
         self.ice.as_ref()?;
         Some(CallsCapabilities {
             mesh: Some(MESH_CAPS),
-            sfu: self.sfu.public_addr.map(|_| SfuCaps {
-                max_participants: self.sfu.max_participants,
-                max_video_tracks: self.sfu.max_video_tracks,
-                simulcast: None,
-            }),
+            sfu: None,
             direct_calls: None,
             ring_seconds: None,
         })

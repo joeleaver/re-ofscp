@@ -1,4 +1,4 @@
-use ofscp_core::wire::{CallsCapabilities, SfuCaps};
+use ofscp_core::wire::CallsCapabilities;
 
 use super::*;
 
@@ -298,17 +298,11 @@ fn capabilities_follow_the_configured_infrastructure() {
     );
     let both: Vec<_> = COTURN.iter().chain(sfu.iter()).copied().collect();
     assert!(load(&both).unwrap().enabled, "`sfu` carries the switch");
-    let caps = load(&both).unwrap().capabilities().unwrap();
-    assert_eq!(caps.mesh, Some(MESH_CAPS));
-    assert_eq!(
-        caps.sfu,
-        Some(SfuCaps {
-            max_participants: 25,
-            max_video_tracks: 16,
-            simulcast: None,
-        })
-    );
-    // An SFU without an ICE provider advertises nothing: §9.4 lets `sfu`
-    // hand out empty `iceServers` only with ICE-TCP or TLS on 443.
+    // A configured SFU is read, but never advertised until the forwarding
+    // unit exists (0028, *Delivery*): the capabilities are mesh's alone.
+    let both = load(&both).unwrap();
+    assert!(both.sfu.public_addr.is_some(), "the SFU is configured");
+    assert_eq!(both.capabilities(), mesh_only);
+    // Nor does an SFU without an ICE provider advertise anything.
     assert_eq!(load(&sfu).unwrap().capabilities(), None);
 }
