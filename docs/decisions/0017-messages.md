@@ -235,6 +235,23 @@ writing also removes its own row.
   `expiresAt`). The media module will replace `NoUploads` through
   `AppStateBuilder::uploads`.
 
+### Scopes
+
+The log is not channel-specific. `messages::Scope` names the log a
+message belongs to: `Channel { group_id, channel_id }` or `Dm { dm_id }`.
+A DM log lives in the same tables, with `channel_id = dmId` and
+`group_id = ""` (`messages::DM_GROUP`), so no channel or group query
+meets it, and it is never closed. `messages::ScopedLog` (`scoped*.rs`) is
+the shared core: positions, the pending create and ordinals, edits,
+deletes and tombstones, reactions, paging and replay, and fan-out under
+the log's lock, all for already-authorized callers. The channel
+operations (`ops.rs`, `reactions.rs`, `timeline.rs`) keep the §11.3 and
+permission checks and call it. `Fanout::deliver` and `Fanout::answer`
+take the scope, and the reaction answers above are read and sent under
+the log's lock in a DM log as in a channel. The
+design, and what DMs add on top, is docs/decisions/0029 ("A conversation
+is a log scope").
+
 ### Anonymous readers
 
 The read routes (history, a single message, replies, reactions) accept

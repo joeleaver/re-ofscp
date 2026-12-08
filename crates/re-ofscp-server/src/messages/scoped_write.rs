@@ -1,0 +1,303 @@
+//! Creating, editing and deleting messages in a [`ScopedLog`] (§7.1), once
+//! the caller has authorized the write (`scoped.rs`).
+
+use ofscp_core::Actor;
+use ofscp_core::wire::MessageUpdate;
+use serde_json::Value;
+
+use super::error::MessageError;
+use super::fanout::{Live, Origin};
+use super::model::StoredMessage;
+use super::numbering::InlineBudget;
+use super::scoped::{Draft, NO_MESSAGE, Parent, ScopedLog};
+use super::store::{Counter, NewMessage, event_kind};
+use super::validate::{self, Invalid};
+use super::{edit_window, log, tally};
+use crate::db::DbError;
+use crate::db::doc::new_id;
+
+const NOT_AUTHOR: &str = "only the author may edit a message";
+const EDIT_CLOSED: &str = "the edit window of this message has closed";
+const EDITED_MEANWHILE: &str = "the message was edited meanwhile; fetch it and retry";
+const UNREADABLE: &str = "what is stored of the message cannot be read, so it cannot be edited";
+const MAY_NOT_DELETE: &str = "only the author or a moderator may delete a message";
+
+/// How a delete was answered.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Deleted {
+    /// The message is now a tombstone, and `message.deleted` fanned out.
+    Now,
+    /// It already was one; nothing changed and nothing fanned out.
+    Already(Box<StoredMessage>),
+}
+
+/// How a create was answered (§7.1).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Created {
+    /// A new message (`201`).
+    New(StoredMessage),
+    /// The message an earlier create with the same `clientMessageId`
+    /// made, as it now stands (`200`).
+    Existing(StoredMessage),
+}
+
+/// A create that found another create pending on the log just after
+/// settling it under the log's lock: only another process can have left
+/// it there. A transient conflict, so `503` with `Retry-After` (as every
+/// [`DbError::Contended`], `routes.rs`), never a guess at the ordinals.
+pub(super) fn foreign_pending(log_key: &str) -> MessageError {
+    MessageError::Db(DbError::Contended(format!(
+        "channel log {log_key}: another process's create is pending"
+    )))
+}
+
+pub(super) fn bad(e: serde_json::Error) -> MessageError {
+    MessageError::Invalid(Invalid(format!("the body does not match the schema: {e}")))
+}
+
+impl ScopedLog<'_> {
+    /// The `400` of a reply whose parent is not (or no longer) here.
+    fn not_here(&self) -> Invalid {
+        Invalid(match self.scope.as_channel() {
+            Some(_) => "reference.id is not a message in this channel".to_owned(),
+            None => "reference.id is not a message in this conversation".to_owned(),
+        })
+    }
+
+    /// Fan `live` out, when the scope has an event for it (`fanout.rs`).
+    async fn announce(&self, live: Option<Live>, origin: Option<&Origin>) {
+        if let Some(live) = live {
+            self.messages.fanout.deliver(self.scope, live, origin).await;
+        }
+    }
+
+    /// Write a checked new message and fan it out, under the log's lock.
+    ///
+    /// The create takes its timeline position and creation ordinal on the
+    /// log, where it stays pending (`log::take_create`), then its author's
+    /// ordinal and, for a reply, its position under the parent, then writes
+    /// the message. Whatever happens after the log
+    /// step, the create is settled: cleared once its message is written,
+    /// its ordinals given back if not, so the counts stay exact (§7.7). A
+    /// settle that itself fails leaves the create pending on the log, and
+    /// the next create, marker or count in the log settles it
+    /// (`ordinals.rs`).
+    ///
+    /// A create with a `clientMessageId` this author already used here is
+    /// answered with that message ([`Created::Existing`]); a caller that
+    /// must answer a duplicate before checking the body asks
+    /// [`ScopedLog::duplicate`] first.
+    pub async fn create(
+        &self,
+        draft: &Draft<'_>,
+        origin: Option<&Origin>,
+    ) -> Result<Created, MessageError> {
+        let key = self.scope.log_key();
+        let m = self.messages;
+        let _turn = m.locks.lock(key).await;
+        self.ensure_log().await?;
+        // A create meets one log: the whole budget is its own.
+        m.settle_counts(key, &InlineBudget::new()).await?;
+        let pending = log::Pending {
+            message_id: new_id("msg_")?,
+            author: draft.actor.to_string(),
+            parent: draft.parent.as_ref().map(|p| match p {
+                Parent::InLog(p) => p.id.as_str().to_owned(),
+            }),
+        };
+        let db = m.store.db();
+        let (seq, n) = match log::take_create(db, key, &pending).await? {
+            log::CreateTake::Taken { seq, n } => (seq, n),
+            log::CreateTake::Closed => return Err(self.gone()),
+            log::CreateTake::Unsettled => return Err(foreign_pending(key)),
+        };
+        let written = self.write_taken(draft, &pending, seq, n).await;
+        match &written {
+            Ok(Created::New(message)) => {
+                if let Err(e) = log::clear_pending(db, key, &pending.message_id).await {
+                    tracing::warn!(error = %e, channel = key, "settling a create failed");
+                }
+                self.announce(Live::created(message, Some(seq)), origin)
+                    .await;
+            }
+            // Not written, or taken back: give the ordinals back.
+            Ok(Created::Existing(_)) | Err(_) => {
+                if let Err(e) = m.settle_pending(key, &pending).await {
+                    tracing::warn!(error = %e, channel = key, "settling a create failed");
+                }
+            }
+        }
+        written
+    }
+
+    /// The rest of [`Self::create`], once the create holds position `seq`
+    /// and creation ordinal `n` and is `pending` on the log.
+    async fn write_taken(
+        &self,
+        draft: &Draft<'_>,
+        pending: &log::Pending,
+        seq: i64,
+        n: i64,
+    ) -> Result<Created, MessageError> {
+        let (actor, key, store) = (draft.actor, self.scope.log_key(), &self.messages.store);
+        let author_n = tally::take(store.db(), key, &pending.author).await?;
+        let reply = match &draft.parent {
+            Some(Parent::InLog(p)) => Some((
+                &p.id,
+                store
+                    .take_counter(&p.id, Counter::Replies)
+                    .await?
+                    .ok_or_else(|| self.not_here())?,
+            )),
+            None => None,
+        };
+        let now = self.messages.now();
+        let new = NewMessage {
+            id: &pending.message_id,
+            channel_id: key,
+            group_id: self.scope.group_key(),
+            seq,
+            n,
+            author_n,
+            client_message_id: draft.client_message_id,
+            author: actor,
+            kind: draft.kind,
+            reply,
+            doc: draft.doc,
+            now,
+            edit_until: edit_window(draft.kind).map(|w| now.saturating_add(w.as_secs() as i64)),
+        };
+        let message = match store.insert(&new).await {
+            Ok(m) => m,
+            // A concurrent create with the same key won (from another
+            // process: this one holds the log's lock), or an earlier one
+            // made it.
+            Err(DbError::Conflict(e)) => match draft.client_message_id {
+                Some(cmid) => {
+                    return match store.by_client_key(key, actor, cmid).await? {
+                        Some(m) => Ok(Created::Existing(m)),
+                        None => Err(DbError::Conflict(e).into()),
+                    };
+                }
+                None => return Err(DbError::Conflict(e).into()),
+            },
+            Err(e) => return Err(e.into()),
+        };
+        if !self.still_open().await? {
+            store.remove(&message.id).await?;
+            return Err(self.gone());
+        }
+        Ok(Created::New(message))
+    }
+
+    /// Edit message `message_id` as its author `actor`, with `body`, the
+    /// `MessageUpdate` as received (a JSON object). The edit is built from
+    /// the message as read under the log's lock, and written by a
+    /// compare-and-set on its revision, so no concurrent edit is lost: in
+    /// this process edits take turns, and one from another process that
+    /// landed first makes this one a `409`.
+    pub async fn edit(
+        &self,
+        actor: &Actor,
+        message_id: &str,
+        body: Value,
+        origin: Option<&Origin>,
+    ) -> Result<StoredMessage, MessageError> {
+        let m = self.messages;
+        let _turn = m.locks.lock(self.scope.log_key()).await;
+        let message = self.message(message_id).await?;
+        // A tombstone has nothing left to edit (decision 0017).
+        if message.is_deleted() {
+            return Err(MessageError::NotFound(NO_MESSAGE));
+        }
+        if message.author != *actor {
+            return Err(MessageError::Forbidden(NOT_AUTHOR));
+        }
+        if message.edit_until.is_some_and(|until| m.now() >= until) {
+            return Err(MessageError::Forbidden(EDIT_CLOSED));
+        }
+        // Built from the stored body, an edit would lose it (decision 0025).
+        if message.doc.unreadable {
+            return Err(MessageError::Conflict(UNREADABLE));
+        }
+        let edit: MessageUpdate = serde_json::from_value(body).map_err(bad)?;
+        validate::edit_shape(&message.kind, &edit)?;
+        let attachments = match &edit.attachments {
+            Some(list) => Some(
+                validate::attachments(m.uploads.as_ref(), actor, actor.is_local_to(&m.home), list)
+                    .await?,
+            ),
+            None => None,
+        };
+        let doc = validate::edited_doc(&message.kind, &message.doc, &edit, attachments)?;
+
+        let seq = self.take_position().await?;
+        let now = m.now();
+        let Some(edited) = m
+            .store
+            .update_doc(&message.id, message.revision, &doc, now)
+            .await?
+        else {
+            // Deleted, or edited by another process, since it was read.
+            return Err(match self.message(message_id).await? {
+                gone if gone.is_deleted() => MessageError::NotFound(NO_MESSAGE),
+                _ => MessageError::Conflict(EDITED_MEANWHILE),
+            });
+        };
+        self.record(seq, event_kind::UPDATED, &edited, now).await?;
+        self.announce(Live::updated(&edited, Some(seq)), origin)
+            .await;
+        Ok(edited)
+    }
+
+    /// Delete message `message_id` for `actor`: its author may, and so may
+    /// anyone when `may_moderate` (the caller's rule: a holder of the
+    /// group's `moderate`, for a channel). Deleting a tombstone again
+    /// changes nothing and fans out nothing.
+    pub async fn delete(
+        &self,
+        actor: &Actor,
+        message_id: &str,
+        may_moderate: bool,
+        origin: Option<&Origin>,
+    ) -> Result<Deleted, MessageError> {
+        let message = self.message(message_id).await?;
+        if message.author != *actor && !may_moderate {
+            return Err(MessageError::Forbidden(MAY_NOT_DELETE));
+        }
+        if message.is_deleted() {
+            return Ok(Deleted::Already(Box::new(message)));
+        }
+        let m = self.messages;
+        let _turn = m.locks.lock(self.scope.log_key()).await;
+        let seq = self.take_position().await?;
+        let now = m.now();
+        let Some(gone) = m.store.tombstone(&message.id, now).await? else {
+            // Deleted meanwhile, by another process: nothing more to do.
+            return Ok(Deleted::Already(Box::new(self.message(message_id).await?)));
+        };
+        self.record(seq, event_kind::DELETED, &gone, now).await?;
+        self.announce(Live::deleted(&gone, Some(seq)), origin).await;
+        Ok(Deleted::Now)
+    }
+
+    /// Record the edit or delete (`kind`) of `message` at position `seq`,
+    /// and take it back if the log was closed meanwhile (`404`).
+    async fn record(
+        &self,
+        seq: i64,
+        kind: &'static str,
+        message: &StoredMessage,
+        now: i64,
+    ) -> Result<(), MessageError> {
+        let (store, key) = (&self.messages.store, self.scope.log_key());
+        store
+            .insert_event(key, self.scope.group_key(), seq, kind, &message.id, now)
+            .await?;
+        if !self.still_open().await? {
+            store.remove_event(key, seq).await?;
+            return Err(self.gone());
+        }
+        Ok(())
+    }
+}
