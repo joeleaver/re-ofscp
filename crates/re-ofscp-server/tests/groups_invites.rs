@@ -190,7 +190,6 @@ async fn invite_terms_are_validated() {
         json!({"role": "owner"}),
         json!({"role": "wizard"}),
         json!({"channelId": "chn_missing"}),
-        json!({"grantsGuest": true}),
         json!({"maxUses": 0}),
         json!({"maxUses": 1001}),
         json!({"maxUses": -1}),
@@ -204,10 +203,13 @@ async fn invite_terms_are_validated() {
         let (s, p) = create_invite_http(&env, Some(&alice), &g, body.clone()).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{body}: {p}");
     }
-    let (_, p) = create_invite_http(&env, Some(&alice), &g, json!({"grantsGuest": true})).await;
-    assert!(
-        p["detail"].as_str().unwrap().contains("guest"),
-        "the problem says guests are unsupported: {p}"
+    // A guest invite is accepted and served as one (tests/guests.rs
+    // redeems them).
+    let (s, p) = create_invite_http(&env, Some(&alice), &g, json!({"grantsGuest": true})).await;
+    assert_eq!(
+        (s, &p["grantsGuest"]),
+        (StatusCode::CREATED, &json!(true)),
+        "{p}"
     );
     // A catalogued role, a channel of the group, and `grantsGuest: false`.
     let inv = create_invite(
@@ -624,21 +626,4 @@ async fn tokens_and_signatures_are_checked() {
             .iter()
             .any(|(u, _)| *u == bob.actor)
     );
-}
-
-#[tokio::test]
-async fn guest_redemption_is_unsupported() {
-    let env = env_with_remotes(&[]).await;
-    let alice = local(&env, "alice").await;
-    let g = group(&env, &alice, "private", "invite").await;
-    let t = token(&create_invite(&env, &alice, &g, json!({})).await);
-    let body = json!({"displayName": "Guest Ada", "public_key": "AAAA", "algorithm": "Ed25519"});
-    let path = format!("/api/invites/{t}/guest");
-    let (s, p) = call(&env, None, "POST", &path, Some(body.clone())).await;
-    assert_eq!(s, StatusCode::FORBIDDEN, "{p}");
-    assert!(p["detail"].as_str().unwrap().contains("guest"), "{p}");
-    let (s, _) = call(&env, Some(&alice), "POST", &path, Some(body)).await;
-    assert_eq!(s, StatusCode::FORBIDDEN);
-    let (s, _) = call(&env, None, "POST", "/api/invites/gi_unknown/guest", None).await;
-    assert_eq!(s, StatusCode::FORBIDDEN);
 }

@@ -149,9 +149,6 @@ async fn posts_without_a_body_ignore_an_undefined_one() {
         assert_eq!((s, &b["role"]), (StatusCode::OK, &json!("member")), "{b}");
         let (s, _) = redeem(&env, Some(&bob), &t).await;
         assert_eq!(s, StatusCode::CONFLICT, "its one use was spent");
-        let path = format!("/api/invites/{t}/guest");
-        let (s, b) = sent(&env, &bob, "POST", &path, body).await;
-        assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
     }
 }
 

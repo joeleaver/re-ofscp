@@ -40,7 +40,7 @@ pub const KEYS_CACHE_SECS: i64 = 300;
 /// Largest body accepted by the unauthenticated auth endpoints.
 pub const AUTH_BODY_LIMIT: usize = 16 * 1024;
 
-fn limited(l: Limited) -> Problem {
+pub(crate) fn limited(l: Limited) -> Problem {
     Problem::too_many_requests(l.retry_after)
 }
 
@@ -56,7 +56,7 @@ fn password_error(e: super::PasswordError) -> Problem {
     }
 }
 
-fn internal(e: impl std::fmt::Display) -> Problem {
+pub(crate) fn internal(e: impl std::fmt::Display) -> Problem {
     tracing::error!(error = %e, "account operation failed");
     Problem::internal()
 }
@@ -87,6 +87,32 @@ pub async fn register(
     })?;
     let token = issue_bootstrap(accounts, &user.handle, now)?;
     Ok((StatusCode::CREATED, Json(token)).into_response())
+}
+
+/// `400` unless a device key registration's fields are acceptable: the
+/// algorithm Ed25519 (the default), a base64 Ed25519 public key, and a
+/// device name within [`MAX_DEVICE_NAME_CHARS`] once trimmed, which is
+/// returned (§4.3; also a guest's first key, §5.6).
+pub(crate) fn check_device_key<'a>(
+    public_key: &str,
+    algorithm: Option<&KeyAlgorithm>,
+    device_name: &'a str,
+) -> Result<&'a str, Problem> {
+    if algorithm.map_or(ED25519, KeyAlgorithm::as_str) != ED25519 {
+        return Err(Problem::bad_request().with_detail("algorithm must be Ed25519 (§4.3.3)"));
+    }
+    if let Err(e) = decode_public_key(public_key) {
+        return Err(Problem::bad_request().with_detail(format!(
+            "public_key must be a base64 Ed25519 public key ({e})"
+        )));
+    }
+    let device_name = device_name.trim();
+    if device_name.chars().count() > MAX_DEVICE_NAME_CHARS {
+        return Err(Problem::bad_request().with_detail(format!(
+            "device_name is limited to {MAX_DEVICE_NAME_CHARS} characters"
+        )));
+    }
+    Ok(device_name)
 }
 
 fn issue_bootstrap(
@@ -148,7 +174,9 @@ pub async fn login(
     } else {
         None
     };
-    let active = user.filter(|u| u.is_active());
+    // A guest has no password (§4.8): it is answered exactly like an
+    // unknown handle, down the same dummy-hash path.
+    let active = user.filter(|u| u.is_active() && !u.is_guest());
     let ok = accounts
         .passwords
         .verify(
@@ -195,21 +223,7 @@ pub async fn register_device_key(
 
     // Validate the request before the token is consumed (it is consumed only
     // by a successful registration, §4.2).
-    let algorithm = req.algorithm.as_ref().map_or(ED25519, KeyAlgorithm::as_str);
-    if algorithm != ED25519 {
-        return Err(Problem::bad_request().with_detail("algorithm must be Ed25519 (§4.3.3)"));
-    }
-    if let Err(e) = decode_public_key(&req.public_key) {
-        return Err(Problem::bad_request().with_detail(format!(
-            "public_key must be a base64 Ed25519 public key ({e})"
-        )));
-    }
-    let device_name = req.device_name.trim();
-    if device_name.chars().count() > MAX_DEVICE_NAME_CHARS {
-        return Err(Problem::bad_request().with_detail(format!(
-            "device_name is limited to {MAX_DEVICE_NAME_CHARS} characters"
-        )));
-    }
+    let device_name = check_device_key(&req.public_key, req.algorithm.as_ref(), &req.device_name)?;
 
     let _serial = accounts.key_registration.lock().await;
     let user = accounts

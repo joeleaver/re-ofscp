@@ -107,6 +107,12 @@ async fn main() -> anyhow::Result<()> {
             .purge_expired_forever(std::sync::Arc::new(re_ofscp_server::signing::SystemClock)),
     );
     let sweep_groups = tokio::spawn(state.groups.clone().sweep_forever());
+    let sweep_guests = tokio::spawn(
+        state
+            .accounts
+            .clone()
+            .sweep_guests_forever(std::sync::Arc::new(re_ofscp_server::signing::SystemClock)),
+    );
     let sweep_messages = tokio::spawn(state.messages.clone().sweep_forever());
     // Channels from before message ordinals, numbered in the background
     // (docs/decisions/0022).
@@ -164,6 +170,7 @@ async fn main() -> anyhow::Result<()> {
     }
     purge_sessions.abort();
     sweep_groups.abort();
+    sweep_guests.abort();
     sweep_messages.abort();
     number_messages.abort();
     Ok(())

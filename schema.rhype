@@ -34,6 +34,17 @@ type User {
     pending: Bool
     invite_hash: String
     pending_key: String
+    // A guest account (§4.8; docs/decisions/0031): provisioned from a group
+    // invite (`POST /api/invites/{token}/guest`), with no password (its
+    // `password_hash` is empty and never verifies) and the handle
+    // `guest_…`. `guest_group` is the group it is bound to, for good: the
+    // binding outlives the membership. `guest_expires_at` is when it
+    // expires; the sweeper then disables it and revokes its keys. Full
+    // accounts, and every account created before guests existed, have none
+    // of the three (absent reads as a full account).
+    guest: Bool
+    guest_group: String
+    guest_expires_at: DateTime @indexed
 }
 
 // A device key (§4.3.2), owned by the account with `handle`. Keys are found
@@ -315,6 +326,10 @@ type GroupInvite {
     expires_at: DateTime @indexed
     created_by: String
     created_at: DateTime
+    // Whether it may be redeemed by provisioning a guest account (§4.8,
+    // §5.6; docs/decisions/0031). Absent on invites made before guests:
+    // false.
+    grants_guest: Bool
 }
 
 // One use of a limited group invite (docs/decisions/0019, 0012): `slot` is
