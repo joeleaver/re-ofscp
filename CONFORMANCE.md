@@ -33,9 +33,9 @@ re-ofscp means to implement the whole spec, optional parts included, so no item 
 |---|---|---|---|---|---|---|
 | Provider MUST | 75 | 55 | 20 | 0 | 0 | 0 |
 | Provider SHOULD | 4 | 2 | 2 | 0 | 0 | 0 |
-| Provider MAY (optional) | 18 | 6 | 12 | 0 | 0 | 0 |
+| Provider MAY (optional) | 20 | 6 | 14 | 0 | 0 | 0 |
 | Client MUST | 21 | 0 | 0 | 0 | 0 | 21 |
-| Client SHOULD | 11 | 0 | 0 | 0 | 0 | 11 |
+| Client SHOULD | 12 | 0 | 0 | 0 | 0 | 12 |
 
 ## Checklist
 
@@ -150,6 +150,8 @@ re-ofscp means to implement the whole spec, optional parts included, so no item 
 | Y16 | For call state: keep the §9.5 participant flags, refuse a… | In progress | Session `calls` | `6f03a29f797e` |
 | Y17 | For channel calls: carry the `call` summary on every `call`… | In progress | Session `calls` | `479519958238` |
 | Y18 | For direct calls (advertising `directCalls` and `ringSeconds`): host a call… | In progress | Session `calls` (needs DMs from session `dms-contacts`) | `fbbcf2462631` |
+| Y19 | Support blocking (§6.8): advertise `capabilities.blocking`; keep blocks at `GET /api/me/blocks`… | In progress | Session `dms-contacts` (contacts and blocks are PR #74) | `0ecb13c93690` |
+| Y20 | Support DM consent (§6.9): advertise `capabilities.dmConsent`; keep `GET`/`PUT /api/me/dm-settings` (full… | In progress | Session `dms-contacts` (DMs and consent come after PR #74) | `b6a2b20ccb69` |
 
 ### Client MUST
 
@@ -191,7 +193,8 @@ re-ofscp means to implement the whole spec, optional parts included, so no item 
 | CS8 | Record a membership pointer at the home provider after joining… | N/A | Client duty (see *Client items*) | `c285883a769e` |
 | CS9 | Refresh an expired or failing attachment `url` by re-reading its… | N/A | Client duty (see *Client items*) | `b6b33af9be58` |
 | CS10 | Re-subscribe to Web Push at start, and with the new… | N/A | Client duty (see *Client items*) | `3eadc2e17b24` |
-| CS11 | Resolve crossing direct calls by the §9.7 glare rule, and… | N/A | Client duty (see *Client items*) | `cdffa0aafc76` |
+| CS11 | Treat `dm_refused`, `dm_request_pending` and `contact_refused` as definitive answers, not retried… | N/A | Client duty (see *Client items*) | `811c028c27e0` |
+| CS12 | Resolve crossing direct calls by the §9.7 glare rule, and… | N/A | Client duty (see *Client items*) | `cdffa0aafc76` |
 
 ## Client items
 
