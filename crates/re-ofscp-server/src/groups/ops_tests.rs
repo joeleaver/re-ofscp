@@ -205,14 +205,20 @@ async fn only_so_many_joins_run_at_once() {
     }
     let joined = groups.add_member("grp_1", &bob, "member", 0).await;
     assert!(matches!(joined, Err(GroupError::Busy)), "{joined:?}");
-    let redeemed = groups.use_invite(&invite, &bob, By::Invite).await;
+    let redeemed = groups
+        .use_invite(&invite, &bob, By::Invite)
+        .await
+        .map_err(GroupError::from);
     assert!(matches!(redeemed, Err(GroupError::Busy)), "{redeemed:?}");
     // One ends: the next may run, one at a time.
     held.pop();
     for _ in 0..2 {
         let joined = groups.add_member("grp_1", &bob, "member", 0).await;
         assert!(matches!(joined, Err(GroupError::Unknown(_))), "{joined:?}");
-        let redeemed = groups.use_invite(&invite, &bob, By::Invite).await;
+        let redeemed = groups
+            .use_invite(&invite, &bob, By::Invite)
+            .await
+            .map_err(GroupError::from);
         assert!(
             matches!(redeemed, Err(GroupError::Unknown(_))),
             "{redeemed:?}"
@@ -263,7 +269,10 @@ async fn a_joiner_holds_only_its_share_of_the_join_permits() {
     assert!(matches!(joined, Err(GroupError::OverShare)), "{joined:?}");
     let seam = groups.add_member("grp_1", &bob, "member", 0).await;
     assert!(matches!(seam, Err(GroupError::Unknown(_))), "{seam:?}");
-    let redeemed = groups.use_invite(&invite, &bob, By::Invite).await;
+    let redeemed = groups
+        .use_invite(&invite, &bob, By::Invite)
+        .await
+        .map_err(GroupError::from);
     assert!(
         matches!(redeemed, Err(GroupError::OverShare)),
         "{redeemed:?}"

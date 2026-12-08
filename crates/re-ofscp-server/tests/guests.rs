@@ -15,10 +15,11 @@ use common::groups::{
 use common::guests::{call_at, guest_body, provision, provision_http};
 use common::harness::new_key;
 use common::invites::{create_invite, list_invites, redeem, token};
-use common::members::{group_with_policy, join_http, leave, roster, set_role};
+use common::members::{group_with_policy, join_http, leave, roster, set_role, write_active_row};
 use common::{assert_valid, schema};
 use re_ofscp_types::{Actor, Authority};
 use serde_json::{Value, json};
+use time::format_description::well_known::Rfc3339;
 
 async fn group(env: &Env, owner: &Party, tier: &str, policy: &str) -> String {
     id(&create_group(env, owner, group_with_policy(tier, policy, json!({}))).await)
@@ -30,6 +31,14 @@ async fn guest_token(env: &Env, by: &Party, g: &str, extra: Value) -> String {
         .unwrap()
         .extend(extra.as_object().unwrap().clone());
     token(&create_invite(env, by, g, body).await)
+}
+
+/// How many active guest accounts exist: every one the sweep would list
+/// far in the future (a revoked guest is no longer listed).
+async fn guest_accounts(env: &Env) -> usize {
+    let far = env.state.verifier.now() + 400 * 86_400;
+    let store = &env.state.accounts.store;
+    store.expired_guests(far, 100).await.unwrap().len()
 }
 
 fn handle(p: &Party) -> &str {
@@ -123,6 +132,7 @@ async fn provisioning_checks_the_body_then_the_invite() {
         .filter(|(_, r)| r == "guest")
         .collect();
     assert_eq!(guests.len(), 1, "{guests:?}");
+    assert_eq!(guest_accounts(&env).await, 1, "a refusal left an account");
 }
 
 #[tokio::test]
@@ -187,6 +197,43 @@ async fn an_approved_request_from_a_guest_admits_a_guest() {
 }
 
 #[tokio::test]
+async fn an_approval_refuses_an_expired_guest_unless_already_a_member() {
+    let env = env_with_remotes(&[]).await;
+    let alice = local(&env, "alice").await;
+    let g = group(&env, &alice, "public", "request").await;
+    let (out, _) = provision(&env, &guest_token(&env, &alice, &g, json!({})).await).await;
+    let (back, _) = provision(&env, &guest_token(&env, &alice, &g, json!({})).await).await;
+    // Both leave and ask to come back; `back` is a member again while its
+    // request waits (a race: a redemption or join would clear the request,
+    // so the membership row is written directly).
+    let mut asked = Vec::new();
+    for who in [&out, &back] {
+        assert_eq!(leave(&env, who, &g).await, StatusCode::NO_CONTENT);
+        let (s, r) = join_http(&env, who, &g, None).await;
+        assert_eq!(s, StatusCode::ACCEPTED, "{r}");
+        asked.push(format!("/api/groups/{g}/requests/{}/approve", id(&r)));
+    }
+    write_active_row(&env, &g, &back.id(), "guest", env.state.verifier.now()).await;
+
+    // Both expire, unrevoked.
+    let later = "2026-02-01T12:00:00Z";
+    env.clock
+        .set(time::OffsetDateTime::parse(later, &Rfc3339).unwrap());
+    // Not a member: refused, and its request kept.
+    let (s, p) = call_at(&env, &alice, "POST", &asked[0], None, later).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{p}");
+    let requests = format!("/api/groups/{g}/requests");
+    let (_, list) = call_at(&env, &alice, "GET", &requests, None, later).await;
+    assert_eq!(list["items"].as_array().unwrap().len(), 2, "{list}");
+    // A member: answered as it is, its request gone.
+    let (s, m) = call_at(&env, &alice, "POST", &asked[1], None, later).await;
+    assert_eq!((s, &m["role"]), (StatusCode::OK, &json!("guest")), "{m}");
+    assert_eq!(m["user"], json!(back.actor), "{m}");
+    let (_, list) = call_at(&env, &alice, "GET", &requests, None, later).await;
+    assert_eq!(list["items"].as_array().unwrap().len(), 1, "{list}");
+}
+
+#[tokio::test]
 async fn an_expired_guest_joins_nothing_and_is_revoked() {
     let env = env_with_remotes(&[]).await;
     let alice = local(&env, "alice").await;
@@ -199,9 +246,8 @@ async fn an_expired_guest_joins_nothing_and_is_revoked() {
     // Thirty-one days on: not yet swept, its key still signs, but it joins
     // nothing, not even its own group.
     let later = "2026-02-01T12:00:00Z";
-    env.clock.set(
-        time::OffsetDateTime::parse(later, &time::format_description::well_known::Rfc3339).unwrap(),
-    );
+    env.clock
+        .set(time::OffsetDateTime::parse(later, &Rfc3339).unwrap());
     let path = format!("/api/groups/{g}/join");
     let (s, p) = call_at(&env, &guest, "POST", &path, None, later).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{p}");
@@ -303,17 +349,6 @@ async fn two_guests_racing_for_the_last_use_get_one_account() {
         .filter(|(_, r)| r == "guest")
         .count();
     assert_eq!(guests, 1);
-    // The refused one left no account behind: none but the winner is a
-    // guest awaiting the sweep.
-    let far = env.state.verifier.now() + 400 * 86_400;
-    assert_eq!(
-        env.state
-            .accounts
-            .store
-            .expired_guests(far, 10)
-            .await
-            .unwrap()
-            .len(),
-        1
-    );
+    // The refused one left no account behind.
+    assert_eq!(guest_accounts(&env).await, 1);
 }

@@ -265,14 +265,15 @@ impl Groups {
     /// [`Self::spend_use`] in a task of its own: a request dropped meanwhile
     /// (the client went away) cannot leave a slot taken by a use that
     /// admitted no one, nor a use uncounted. A shutdown waits for it
-    /// ([`Groups::flush`]).
+    /// ([`Groups::flush`]). A failure says whether it is known to have
+    /// admitted no one ([`Unjoined::Out`]).
     pub(super) async fn use_invite(
         &self,
         invite: &StoredInvite,
         actor: &Actor,
         by: By,
-    ) -> Result<bool, GroupError> {
-        let permit = self.begin_join(Some(actor))?;
+    ) -> Result<bool, Unjoined> {
+        let permit = self.begin_join(Some(actor)).map_err(Unjoined::Out)?;
         let (this, invite, actor) = (self.clone(), invite.clone(), actor.clone());
         let task = self.tasks.spawn(async move {
             let used = this.spend_use(&invite, &actor, by).await;
@@ -280,8 +281,8 @@ impl Groups {
             used
         });
         task.await.unwrap_or_else(|e| {
-            Err(GroupError::Unknown(DbError::Query(format!(
-                "redeeming an invite failed: {e}"
+            Err(Unjoined::Unknown(GroupError::Unknown(DbError::Query(
+                format!("redeeming an invite failed: {e}"),
             ))))
         })
     }
@@ -294,14 +295,15 @@ impl Groups {
         invite: &StoredInvite,
         actor: &Actor,
         by: By,
-    ) -> Result<bool, GroupError> {
+    ) -> Result<bool, Unjoined> {
         let slot = match invite.max_uses {
             None => None,
             Some(_) => Some(
                 self.store
                     .take_slot(invite, actor, self.now())
-                    .await?
-                    .ok_or(GroupError::Conflict(EXHAUSTED))?,
+                    .await
+                    .map_err(|e| Unjoined::Out(e.into()))?
+                    .ok_or(Unjoined::Out(GroupError::Conflict(EXHAUSTED)))?,
             ),
         };
         let joined = self.join_by_invite(invite, actor, by).await;

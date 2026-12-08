@@ -15,16 +15,19 @@
 //! is treated like any other, whatever its provider calls it (§4.8).
 
 use re_ofscp_types::Actor;
+use re_ofscp_types::auth::ED25519;
 use re_ofscp_types::wire::InviteRedeemResponse;
 
 use super::Groups;
 use super::access::{self, actions, roles};
 use super::invite_store::StoredInvite;
 use super::invites::By;
+use super::join_flow::Unjoined;
 use super::model::StoredGroup;
 use super::ops::GroupError;
 use super::placing::Placed;
-use crate::accounts::{GuestBinding, StoreError};
+use crate::accounts::{GuestBinding, StoreError, User};
+use crate::db::DbError;
 
 pub(super) const NOT_BOUND_HERE: &str =
     "a guest account may join only the group it was created for, and only until it expires (§4.8)";
@@ -47,6 +50,40 @@ impl GuestInvite {
     }
 }
 
+/// A guest account to provision: what the request asked for, checked.
+#[derive(Debug, Clone)]
+pub struct NewGuest {
+    /// Its display name.
+    pub display_name: String,
+    /// Its first device key, base64 Ed25519.
+    pub public_key: String,
+    /// That key's device name.
+    pub device_name: String,
+    /// When it expires (unix seconds).
+    pub expires_at: i64,
+}
+
+/// A guest account provisioned and joined to its group.
+#[derive(Debug)]
+pub struct ProvisionedGuest {
+    /// The guest.
+    pub actor: Actor,
+    /// Its device key's id.
+    pub key_id: String,
+    /// Its join, as a redemption answers it.
+    pub joined: InviteRedeemResponse,
+}
+
+/// A store failure, as groups report one.
+fn store_error(e: StoreError) -> GroupError {
+    match e {
+        StoreError::Db(e) => e.into(),
+        StoreError::HandleTaken => GroupError::Unknown(DbError::Query(
+            "an account store answered `handle taken`".to_owned(),
+        )),
+    }
+}
+
 impl Groups {
     /// `actor`'s guest binding if it is a guest account this provider
     /// holds; `None` for every other actor, remote ones included.
@@ -57,13 +94,12 @@ impl Groups {
         if !actor.is_local_to(&self.home) {
             return Ok(None);
         }
-        match self.accounts.find_user(actor.handle()).await {
-            Ok(user) => Ok(user.and_then(|u| u.guest)),
-            Err(StoreError::Db(e)) => Err(e.into()),
-            Err(StoreError::HandleTaken) => Err(GroupError::Unknown(crate::db::DbError::Query(
-                "an account lookup answered `handle taken`".to_owned(),
-            ))),
-        }
+        let user = self
+            .accounts
+            .find_user(actor.handle())
+            .await
+            .map_err(store_error)?;
+        Ok(user.and_then(|u| u.guest))
     }
 
     /// Whether `actor` is a guest account this provider holds.
@@ -146,23 +182,87 @@ impl Groups {
         Ok(GuestInvite(invite))
     }
 
-    /// Join the guest account `guest`, just provisioned for `invite`, to its
-    /// group as `guest`, taking a use of the invite as a redemption does.
-    /// The answer's `role` is the guest's.
-    pub async fn join_new_guest(
+    /// Provision `new` from `invite`: the account, its device key, and its
+    /// join as `guest`, taking a use of the invite as a redemption does.
+    ///
+    /// It runs in a task of its own, so a client gone away midway cannot
+    /// leave an account that never joined; a shutdown waits for it
+    /// ([`Groups::flush`]). A failure known to have left no membership
+    /// deletes the account and its key, so a refusal leaves nothing behind
+    /// (§5.6 "Uses"). A failure that may have left one keeps the account:
+    /// a membership whose account is gone would count against the group's
+    /// cap for good, while a kept guest expires and the sweeper revokes it.
+    pub async fn provision_guest(
         &self,
         GuestInvite(invite): &GuestInvite,
-        guest: &Actor,
-    ) -> Result<InviteRedeemResponse, GroupError> {
-        let joined = self.use_invite(invite, guest, By::Guest).await?;
-        let group = self.live_group(&invite.group_id).await?;
-        let member = self
-            .member_of(&group, guest)
-            .await?
-            .ok_or(GroupError::Conflict(
-                "the membership changed meanwhile; retry",
-            ))?;
-        Ok(self.redeemed(invite, member.role, joined).await?.response)
+        new: NewGuest,
+    ) -> Result<ProvisionedGuest, GroupError> {
+        let (this, invite) = (self.clone(), invite.clone());
+        let task = self
+            .tasks
+            .spawn(async move { this.provision_in_task(&invite, &new).await });
+        task.await.unwrap_or_else(|e| {
+            Err(GroupError::Unknown(DbError::Query(format!(
+                "provisioning a guest failed: {e}"
+            ))))
+        })
+    }
+
+    async fn provision_in_task(
+        &self,
+        invite: &StoredInvite,
+        new: &NewGuest,
+    ) -> Result<ProvisionedGuest, GroupError> {
+        let now = self.now();
+        let user = self
+            .accounts
+            .create_guest(&new.display_name, &invite.group_id, new.expires_at, now)
+            .await
+            .map_err(store_error)?;
+        let provisioned = self.key_and_join(invite, &user, new, now).await;
+        if let Err(Unjoined::Out(_)) = &provisioned
+            && let Err(e) = self.accounts.delete_unjoined_guest(&user).await
+        {
+            // The account then expires and the sweeper revokes it.
+            tracing::warn!(error = %e, handle = %user.handle, "taking back an unjoined guest failed");
+        }
+        Ok(provisioned?)
+    }
+
+    /// The new guest `user`'s device key, then its join.
+    async fn key_and_join(
+        &self,
+        invite: &StoredInvite,
+        user: &User,
+        new: &NewGuest,
+        now: i64,
+    ) -> Result<ProvisionedGuest, Unjoined> {
+        let out = |e: StoreError| Unjoined::Out(store_error(e));
+        let key = self
+            .accounts
+            .add_device_key(user, &new.public_key, ED25519, &new.device_name, now)
+            .await
+            .map_err(out)?;
+        let actor = Actor::new(&user.handle, self.home.clone())
+            .map_err(|e| Unjoined::Out(GroupError::Unknown(DbError::Query(e.to_string()))))?;
+        let joined = self.use_invite(invite, &actor, By::Guest).await?;
+        // Joined: whatever fails from here, the membership stands.
+        let answer = async {
+            let group = self.live_group(&invite.group_id).await?;
+            let member = self
+                .member_of(&group, &actor)
+                .await?
+                .ok_or(GroupError::Conflict(
+                    "the membership changed meanwhile; retry",
+                ))?;
+            Ok::<_, GroupError>(self.redeemed(invite, member.role, joined).await?.response)
+        };
+        let joined = answer.await.map_err(Unjoined::Unknown)?;
+        Ok(ProvisionedGuest {
+            actor,
+            key_id: key.key_id,
+            joined,
+        })
     }
 
     /// `403` if `actor` is a guest account and `role` is not `guest`: what
