@@ -88,13 +88,26 @@ impl Profiles {
             display_name: Some(profile.display_name),
             avatar: profile.avatar,
             bio: profile.bio.filter(|_| with_bio),
-            // Guests (§4.8) are not implemented yet.
-            guest: None,
-            expires_at: None,
+            guest: profile.guest.as_ref().map(|_| true),
+            expires_at: profile
+                .guest
+                .as_ref()
+                .and_then(|g| g.expires_at)
+                .map(timestamp),
             updated_at: timestamp(profile.updated_at),
             metadata: profile.metadata,
             handle: profile.handle,
         }
+    }
+
+    /// The `UserProfile` of the active account `handle`, without its bio
+    /// (what anyone may see); `None` if there is no such account.
+    pub async fn profile_of(&self, handle: &str) -> Result<Option<UserProfile>, DbError> {
+        Ok(self
+            .store
+            .profile(handle)
+            .await?
+            .map(|p| self.render(p, false)))
     }
 
     /// What `viewer` sees of `profile` (§6.2): the `UserProfile` always,

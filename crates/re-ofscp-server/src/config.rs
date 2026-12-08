@@ -36,6 +36,10 @@ pub struct Config {
     /// `closed`. `open` is refused: this provider's accounts are created by
     /// admins and invitations only (docs/decisions/0004).
     pub registration: RegistrationMode,
+    /// How long a guest account lasts (`GUEST_LIFETIME_DAYS`, 1 to 365,
+    /// default 30): its `expiresAt` is this long after it is created, and
+    /// it is revoked once that has passed (§4.8, docs/decisions/0031).
+    pub guest_lifetime_secs: i64,
     /// Replay-store bounds (spec §4.5):
     /// * `REPLAY_LOCAL_TOTAL` / `REPLAY_REMOTE_TOTAL`: live nonces from local
     ///   and from remote signers (default 250 000 each; full → `503` for that
@@ -87,6 +91,12 @@ pub struct Config {
     /// Calls: the ICE provider and the SFU (`CALLS_*`, see
     /// [`CallsConfig`]; docs/decisions/0028).
     pub calls: CallsConfig,
+    /// Whether `GET /api/providers` shares the known-providers list
+    /// (`SHARE_KNOWN_PROVIDERS`: `true` or `false`, default `false`; §8.6,
+    /// docs/decisions/0034). Off, the endpoint answers `403`. Sharing
+    /// exposes part of the federation graph, so it is opt-in, and it is
+    /// advertised in discovery as `capabilities.discovery.sharesKnownProviders`.
+    pub share_known_providers: bool,
 }
 
 /// A secret configuration value: `Debug` never prints it.
@@ -101,6 +111,12 @@ impl<T> std::fmt::Debug for Redacted<T> {
 
 /// Shortest accepted `ADMIN_SETUP_TOKEN`.
 pub const MIN_SETUP_TOKEN_LEN: usize = 32;
+
+/// `GUEST_LIFETIME_DAYS` when unset.
+pub const DEFAULT_GUEST_LIFETIME_DAYS: i64 = 30;
+/// Longest accepted `GUEST_LIFETIME_DAYS`.
+pub const MAX_GUEST_LIFETIME_DAYS: i64 = 365;
+const SECS_PER_DAY: i64 = 24 * 60 * 60;
 
 /// A configuration error.
 #[derive(Debug, thiserror::Error)]
@@ -165,6 +181,19 @@ impl Config {
                 });
             }
         };
+        let guest_lifetime_secs = match get("GUEST_LIFETIME_DAYS").as_deref().map(str::trim) {
+            None => DEFAULT_GUEST_LIFETIME_DAYS,
+            Some(v) => v
+                .parse::<i64>()
+                .ok()
+                .filter(|d| (1..=MAX_GUEST_LIFETIME_DAYS).contains(d))
+                .ok_or(ConfigError::Invalid {
+                    name: "GUEST_LIFETIME_DAYS",
+                    reason: format!(
+                        "must be a whole number of days, 1 to {MAX_GUEST_LIFETIME_DAYS}"
+                    ),
+                })?,
+        } * SECS_PER_DAY;
         let admin_secret_key = match get("ADMIN_SECRET_KEY").map(|v| v.trim().to_owned()) {
             None => None,
             Some(v) => Some(Redacted(decode_key(&v).ok_or(ConfigError::Invalid {
@@ -195,6 +224,16 @@ impl Config {
             Some(other) => {
                 return Err(ConfigError::Invalid {
                     name: "ADMIN_LOOPBACK_HTTP",
+                    reason: format!("{other:?} is not \"true\" or \"false\""),
+                });
+            }
+        };
+        let share_known_providers = match get("SHARE_KNOWN_PROVIDERS").as_deref().map(str::trim) {
+            None | Some("false") => false,
+            Some("true") => true,
+            Some(other) => {
+                return Err(ConfigError::Invalid {
+                    name: "SHARE_KNOWN_PROVIDERS",
                     reason: format!("{other:?} is not \"true\" or \"false\""),
                 });
             }
@@ -263,7 +302,9 @@ impl Config {
             rhypedb_addr,
             client_ip_header,
             registration,
+            guest_lifetime_secs,
             replay,
+            share_known_providers,
         })
     }
 }
@@ -442,6 +483,26 @@ mod tests {
         assert_eq!(c.bind.to_string(), "0.0.0.0:8080");
         assert_eq!(c.rhypedb_addr, "127.0.0.1:4201");
         assert_eq!(c.registration, RegistrationMode::Invite);
+        assert_eq!(c.guest_lifetime_secs, 30 * SECS_PER_DAY);
+    }
+
+    #[test]
+    fn guest_lifetime_is_one_to_365_days() {
+        let life = |v: &str| {
+            Config::from_lookup(env(&[("DOMAIN", "a.example"), ("GUEST_LIFETIME_DAYS", v)]))
+                .map(|c| c.guest_lifetime_secs)
+        };
+        assert_eq!(life(" 1 ").unwrap(), SECS_PER_DAY);
+        assert_eq!(life("365").unwrap(), 365 * SECS_PER_DAY);
+        for bad in ["0", "366", "-1", "7d", ""] {
+            assert!(matches!(
+                life(bad),
+                Err(ConfigError::Invalid {
+                    name: "GUEST_LIFETIME_DAYS",
+                    ..
+                })
+            ));
+        }
     }
 
     #[test]
@@ -534,6 +595,27 @@ mod tests {
                 "{name}={value}"
             );
         }
+    }
+
+    #[test]
+    fn sharing_known_providers_is_opt_in() {
+        let lookup = |flag: Option<&str>| {
+            let mut pairs = vec![("DOMAIN", "a.example")];
+            if let Some(f) = flag {
+                pairs.push(("SHARE_KNOWN_PROVIDERS", f));
+            }
+            Config::from_lookup(env(&pairs)).map(|c| c.share_known_providers)
+        };
+        assert!(!lookup(None).unwrap());
+        assert!(!lookup(Some("false")).unwrap());
+        assert!(lookup(Some(" true ")).unwrap());
+        assert!(matches!(
+            lookup(Some("yes")),
+            Err(ConfigError::Invalid {
+                name: "SHARE_KNOWN_PROVIDERS",
+                ..
+            })
+        ));
     }
 
     #[test]
