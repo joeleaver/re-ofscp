@@ -9,9 +9,9 @@ use re_ofscp_types::{Health, OFSCP_VERSION};
 use crate::hosts::{self, Hosts};
 use crate::problem::{self, Problem, ProblemBase};
 use crate::{
-    AppState, accounts, admin, blocks, contacts, cors, discover, discovery, follows, groups, media,
-    messages, my_groups, notifications, peers, profiles, push, read_markers, signing, upgrade, web,
-    ws,
+    AppState, accounts, admin, blocks, calls, contacts, cors, discover, discovery, follows, groups,
+    media, messages, my_groups, notifications, peers, profiles, push, read_markers, signing,
+    upgrade, web, ws,
 };
 
 /// Build the HTTP router.
@@ -172,6 +172,7 @@ pub fn router(state: AppState) -> Router {
         .route(discovery::PATH, get(discovery::get))
         .route("/problems/{code}", get(problem::describe))
         .merge(push::routes::router(state.push.as_ref()))
+        .merge(calls::routes::router(state.calls.as_ref()))
         .merge(messages::routes::router())
         // Inside the signature layer: on our own authority a signed request
         // to a media route is verified like any other (§5.8 *Serving

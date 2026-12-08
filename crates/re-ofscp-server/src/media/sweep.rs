@@ -90,6 +90,10 @@ impl Media {
     ///
     /// [`MediaRows::defer_removal`]: super::rows::MediaRows::defer_removal
     pub async fn sweep_visiting(&self, now: i64, limit: usize) -> Result<Swept, SweepError> {
+        // Never before rows from before `claims` are made whole
+        // (`backfill.rs`): they would stop the pass, or lose their
+        // reactions' images.
+        self.ready().await?;
         let mut swept = Swept::default();
         for due in self.rows.due(now, limit).await? {
             // Read afresh: a claim, a release or a removal may have

@@ -345,7 +345,7 @@ impl Groups {
             .await?
             .iter()
             .filter(|c| access::can_read_channel(&g.standing, &policy, &c.policy()))
-            .map(StoredChannel::to_wire)
+            .map(|c| self.channel_wire(c))
             .collect())
     }
 
@@ -361,7 +361,7 @@ impl Groups {
         // just before this call.
         let started = Instant::now();
         self.group_for(actor, group_id, actions::MANAGE).await?;
-        let (kind, fields) = model::new_channel(req)?;
+        let (kind, fields) = model::new_channel(req, self.hosts_calls())?;
         if self.channel_count(group_id).await? >= MAX_CHANNELS_PER_GROUP {
             return Err(GroupError::Forbidden(CHANNEL_LIMIT));
         }
@@ -378,7 +378,7 @@ impl Groups {
             return Err(GroupError::Forbidden(CHANNEL_LIMIT));
         }
         self.confirm_channel(group_id, &channel.id, started).await?;
-        Ok(channel.to_wire())
+        Ok(self.channel_wire(&channel))
     }
 
     /// Make a channel just written `pending` visible, once its group is
@@ -421,11 +421,8 @@ impl Groups {
         group_id: &str,
         channel_id: &str,
     ) -> Result<Channel, GroupError> {
-        Ok(self
-            .read_channel(caller, group_id, channel_id)
-            .await?
-            .1
-            .to_wire())
+        let (_, channel) = self.read_channel(caller, group_id, channel_id).await?;
+        Ok(self.channel_wire(&channel))
     }
 
     /// `PATCH /api/groups/{groupId}/channels/{channelId}`: needs `manage`.
@@ -443,8 +440,8 @@ impl Groups {
             if channel.doc.unreadable {
                 return Err(GroupError::Conflict(UNREADABLE));
             }
-            let Some(fields) = model::patch_channel(&channel, patch)? else {
-                return Ok(channel.to_wire());
+            let Some(fields) = model::patch_channel(&channel, patch, self.hosts_calls())? else {
+                return Ok(self.channel_wire(&channel));
             };
             let next = claims::channel_key(&channel.id, channel.revision.saturating_add(1));
             // The lease runs from the clock at claiming, not from the
@@ -459,7 +456,8 @@ impl Groups {
             let written = self.store.update_channel(&channel, &fields, now).await;
             guard.settle(&written, Option::is_none);
             if let Some(updated) = written? {
-                return Ok(updated.to_wire());
+                self.call_limit_changed(&channel, &updated);
+                return Ok(self.channel_wire(&updated));
             }
             self.store.release(&next, claimed_at).await?;
         }

@@ -57,6 +57,20 @@ pub mod actions {
     /// Set another member's nickname (§5.7). No default grant: only the
     /// owner holds it unless the group lists other roles.
     pub const SET_NICKNAME: &str = "members.set-nickname";
+
+    /// Call channel action: join its call (§9.6). Defaults to read access.
+    pub const CALL_JOIN: &str = "call:join";
+    /// Call channel action: server-mute a participant (§9.6).
+    pub const CALL_MUTE: &str = "call:mute";
+    /// Call channel action: server-deafen a participant (§9.6).
+    pub const CALL_DEAFEN: &str = "call:deafen";
+    /// Call channel action: remove a participant from the call (§9.6).
+    pub const CALL_REMOVE: &str = "call:remove";
+    /// Call channel action: move a participant to another call channel,
+    /// and join past `callLimit` (§9.6).
+    pub const CALL_MOVE: &str = "call:move";
+    /// Call channel action: end the call for everyone (§9.6).
+    pub const CALL_END: &str = "call:end";
 }
 
 /// The defaults the provider MUST use for a missing canonical action (§5.2).
@@ -254,6 +268,27 @@ pub fn may_react(standing: &Standing, group: &GroupPolicy, channel: &ChannelPoli
     match channel_entry(channel, actions::REACT) {
         Some(listed) => granted(standing, group, Some(listed)),
         None => true,
+    }
+}
+
+/// Whether the caller holds call action `action` (one of
+/// [`actions::CALL_JOIN`] … [`actions::CALL_END`]) in the channel (§5.2.1,
+/// §9.6): the channel's entry when it lists one, else the group's entry,
+/// else the default: read access for `call:join`, the group's `moderate`
+/// for the rest. It answers only the grant; read access is checked first.
+pub fn may_call_action(
+    standing: &Standing,
+    group: &GroupPolicy,
+    channel: &ChannelPolicy,
+    action: &str,
+) -> bool {
+    if let Some(listed) = channel_entry(channel, action).or(group.permissions.get(action)) {
+        return granted(standing, group, Some(listed));
+    }
+    if action == actions::CALL_JOIN {
+        can_read_channel(standing, group, channel)
+    } else {
+        may(standing, group, actions::MODERATE)
     }
 }
 
