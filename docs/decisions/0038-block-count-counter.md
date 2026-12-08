@@ -75,12 +75,15 @@ One `BlockCount` row per account (`owner` `@unique`, `count`, `rev`),
   up before a row is added, down after one is removed. A crash or a lost
   answer in between therefore leaves the count **over** the rows, which
   refuses early, never under.
-- **Accounts that predate the count:** the first block or unblock (or a
-  merge touching the account) makes it from an exact count of the rows
+- **Accounts that predate the count:** the first block, the first
+  unblock that finds a block (or a merge touching the account) makes it
+  from an exact count of the rows
   (`BlockStore::list_all`). No row of that owner is added or removed
   while it has no count, since every such write makes the count first,
   so the rows counted are what it must start from; concurrent makers
-  race on `owner` `@unique` and the losers read the winner's.
+  race on `owner` `@unique` and the losers read the winner's. An unblock
+  that finds no block writes nothing, so it returns without making the
+  count: a no-op unblock never lists the owner's rows.
 - **Guest upgrade** (0032): the `Block` step also covers `BlockCount`.
   The target's count is made first; each batch of the guest's own blocks
   raises it by the batch before the rows move and lowers it by those
