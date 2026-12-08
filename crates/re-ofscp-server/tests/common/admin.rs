@@ -181,6 +181,7 @@ pub async fn sign_in(env: &Env, username: &str, password: &str, secret: Option<V
 pub async fn enroll(env: &Env, admin: &mut Admin) {
     let res = call(env, Method::POST, "/api/admin/totp/enroll", None, admin).await;
     assert_eq!(res.status, StatusCode::OK, "{}", res.json);
+    assert_eq!(res.headers["cache-control"], "no-store", "the secret");
     let secret = data_encoding::BASE32_NOPAD
         .decode(res.json["secret"].as_str().unwrap().as_bytes())
         .unwrap();

@@ -100,6 +100,7 @@ async fn invites_are_issued_listed_used_and_revoked() {
     )
     .await;
     assert_eq!(res.status, StatusCode::CREATED, "{}", res.json);
+    assert_eq!(res.headers["cache-control"], "no-store", "the token");
     let token = res.json["token"].as_str().unwrap().to_owned();
     let used_id = res.json["id"].as_str().unwrap().to_owned();
     assert_eq!(
@@ -456,4 +457,27 @@ async fn the_audit_log_names_the_admin_and_filters() {
     )
     .await;
     assert_eq!(res.status, StatusCode::BAD_REQUEST);
+}
+
+/// Every admin response is `no-store`, a refusal and a plain read
+/// included, not only those carrying a secret.
+#[tokio::test]
+async fn every_admin_response_is_no_store() {
+    let env = env().await;
+    let root = owner(&env).await;
+    let viewer = admin_with_role(&env, &root, "viewer", "read_only").await;
+    let refused = call(
+        &env,
+        Method::POST,
+        "/api/admin/invites",
+        Some(json!({})),
+        &viewer,
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.json);
+    let read = call(&env, Method::GET, "/api/admin/accounts", None, &viewer).await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.json);
+    for res in [refused, read] {
+        assert_eq!(res.headers["cache-control"], "no-store");
+    }
 }
