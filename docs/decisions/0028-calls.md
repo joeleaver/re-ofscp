@@ -19,18 +19,26 @@ re-ofscp hosts calls in both topologies. A call is **live state held in memory**
 calls/
   config.rs     CallsConfig from the environment; what discovery advertises
   state.rs      the pure machine: Calls, Call, Participation, the §9.3 join order,
-                one-call-per-actor, suspend/resume, video caps, moderation  (no I/O, no clock)
+  join*.rs,     one-call-per-actor, suspend/resume, video caps, moderation  (no I/O, no clock)
+  session.rs, moderation.rs, direct.rs, signal.rs, policy.rs
   events.rs     the machine's output: Emit { audience, event } values
-  hub.rs        async shell: one Mutex<State>, applies output to the ws Registry, timers
+  live.rs       CallBook: the one Mutex<Calls>, shared with the groups layer (summary, callLimit)
+  hub.rs        async shell: applies output to the ws Registry, timers, ICE credentials
+  fanout.rs     the ordered worker delivering channel-call events to non-participant subscribers
+  follow.rs     re-checks participants on access changes; channel deletion
+  host.rs       turns calls on when an ICE provider is configured
+  limits.rs     the per-actor bucket and the call.signal limits
   commands.rs   the call.* WebSocket commands -> machine
   routes.rs     REST: snapshot reads, moderation
   ice/          the IceProvider seam: Cloudflare Realtime TURN, coturn shared secret
-  sfu/          str0m forwarding unit: socket loop, per-participant Rtc, router, simulcast
+  sfu/          str0m forwarding unit (not built yet; see Delivery)
 ```
 
 **Ordering.** §9.3 requires `call.participant joined` to reach the other participants before any `call.signal` from the new session. Both go through each connection's single outbound queue (`ConnShared::deliver`). The join's events are queued while the state lock is held, before the `call.joined` ack is sent to the joiner. A connection's commands are handled one at a time, in order, so any signal from the new session is handled after its join has finished queueing those events. That holds whether the signal goes to a peer or to `sfu`, and whether or not the client waited for the ack (a channel call's id is already public in the channel's summary). So at every peer, every signal the joiner sends is queued after the event.
 
 **Audience** (§9.8). Channel-call events go to the channel's subscribers (registry topic `channel:{id}`) plus every participant's connection, de-duplicated per connection. Direct-call events go to every authenticated connection of either participant (`send_to_actor`). `call.signal` goes to the one bound connection of `to`.
+
+As built, a channel event reaches each participant's connection directly, under the lock, and the other subscribers through one ordered fan-out worker (`fanout.rs`). The worker reads the channel's readers afresh (`Hub::channel_readers`, failing closed on a database error), so an event never reaches a subscriber whose access a just-committed change revoked. It then skips every connection that is a participant at that moment. Events keep their order, because there is one worker and it takes jobs in the order the lock produced them.
 
 **Timers.** These are the suspend grace (15 s, inside the spec's 30 s cap) and the ring timeout (`ringSeconds`). Each is a tokio task holding `(call id, session, generation)`. When it fires, it asks the machine to end the participation only if that generation still holds, so a resumed or replaced participation is never ended by a stale timer. The machine takes `now` as an argument, like everything else (decision 0011's rule, though this code is in the server).
 
@@ -119,8 +127,12 @@ The platform caps UDP egress per receiver IP (1 MiB/s, about 8 Mbps, counted on 
 - **Joins, updates and declines:** a per-actor bucket of burst 10 and 1/s.
 - **Rings:** per caller (burst 5, 1 per 10 s) and per caller–callee pair (one ringing at a time).
 - Every bucket is keyed on the authenticated actor or the participant session. Source addresses are meaningless behind the SNAT (*Infrastructure*).
+- As built, the signal bucket belongs to the connection. A connection holds at most one participation, so it is per participant, and it survives a `switched` swap on the same connection. When calls are hosted, the transport reads messages up to 256 KiB, so an oversized signal can be answered with `payload_too_large` rather than closed. Any other command over the configured message limit is still closed with `1009`. The per-actor bucket is taken after the command decodes and before the machine runs. For a join, it is taken in the machine's last check, after the §9.3 checks.
+- `call_full` and `video_limit` (§7.3, both `409`) are in the error registry of `ofscp-core` and of the server.
 
 ## Delivery
+
+As built so far: stages 1 to 3, mesh only. Discovery advertises `mesh` once an ICE provider is configured, and never `sfu`, even when the SFU is configured. Direct calls answer `not_found`, and `GET /api/dms/{dmId}/call` answers `404` to a signed caller.
 
 1. **Gate:** the refusals above, the `call` summary on call channels (always `inactive`), and the §9.6 `CallSummary` and `CallsCapabilities` in ofscp-core. Production conforms from here on.
 2. **Core:** the machine, hub, call commands, events, snapshot routes, a live `call` summary, suspend/resume, access loss, the mesh relay, and the ICE provider (Cloudflare and coturn). `mesh` is advertised once a provider is configured.
