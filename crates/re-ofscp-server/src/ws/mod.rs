@@ -15,6 +15,9 @@
 //! * [`channels`]: channel access from the groups module, and its access
 //!   changes fed into the re-checks.
 //! * [`members`]: emitting `member.updated`.
+//! * [`presence`]: real-time presence (§7.5): the `presence.update`
+//!   fan-out and snapshots, and connection-derived online/offline; its
+//!   commands are in `presence_commands`.
 //!
 //! Other subsystems talk to connections through [`Hub`]: they publish
 //! events to a topic or an actor, report access changes, and force-close.
@@ -28,6 +31,8 @@ pub mod lease;
 pub mod live;
 pub mod members;
 mod message_commands;
+pub mod presence;
+mod presence_commands;
 pub mod protocol;
 pub mod registry;
 pub mod seams;
@@ -48,6 +53,7 @@ use serde_json::Value;
 pub use self::channels::GroupTopics;
 pub(crate) use self::channels::follow_groups;
 pub(crate) use self::members::HubMemberEvents;
+pub use self::presence::HubPresence;
 use self::protocol::{Close, close};
 pub use self::registry::{AccessChange, Admitted, ConnId, Limits, Refused, Registry};
 pub use self::seams::{
@@ -121,6 +127,7 @@ impl Default for WsConfig {
                 per_actor: 16,
                 per_remote_group: 1_000,
                 max_subscriptions: 500,
+                max_presence_subscriptions: 1_000,
                 outbound_queue: 256,
                 held_max: 1_024,
             },
@@ -163,6 +170,7 @@ pub struct Hub {
     registry: Registry,
     seams: Seams,
     epoch: AtomicU64,
+    presence: presence::PresenceState,
 }
 
 impl std::fmt::Debug for Hub {
@@ -192,6 +200,7 @@ impl Hub {
             local,
             seams,
             epoch: AtomicU64::new(0),
+            presence: presence::PresenceState::default(),
         }
     }
 

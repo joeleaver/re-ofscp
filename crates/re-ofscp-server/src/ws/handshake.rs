@@ -13,7 +13,10 @@
 //! resolved fails the handshake (`federation_denied`, `4001`) rather than
 //! acknowledging a connection about to be closed. A local revocation that
 //! lands meanwhile is caught by the hub's access epoch: if it moved, the
-//! new connection re-checks its key before it is acknowledged.
+//! new connection re-checks its key before it is acknowledged. The
+//! connection is registered (reachable by revocations and caps) before
+//! these checks, but only [`super::registry::Registry::confirm`], with the
+//! `authenticated` it sends, makes its actor online (§7.5).
 
 use std::sync::Arc;
 
@@ -122,19 +125,24 @@ impl Handshake<'_> {
         };
         match self.verify(&nonce, &data).await {
             Ok(verified) => {
-                self.shared.deliver(
-                    protocol::event(
-                        "authenticated",
-                        Some(&cmd.id),
-                        Authenticated {
-                            actor: verified.actor.to_string(),
-                        }
-                        .to_value(),
-                        hub.now(),
-                    )
-                    .into(),
+                let ack = protocol::event(
+                    "authenticated",
+                    Some(&cmd.id),
+                    Authenticated {
+                        actor: verified.actor.to_string(),
+                    }
+                    .to_value(),
+                    hub.now(),
                 );
+                // Only now is the actor online (§7.5): a handshake that
+                // failed after registering never counted as live.
+                if !hub.registry.confirm(self.id, ack.into()) {
+                    return None;
+                }
                 tracing::info!(conn = %self.id, actor = %verified.actor, key = %verified.key_id, "WebSocket authenticated");
+                // A local actor is online from now on (§7.5: an explicit
+                // away or dnd is kept); a remote one has no presence here.
+                hub.presence_changed(&verified.actor);
                 Some(verified)
             }
             Err(Failure::Error(e, then)) => {
