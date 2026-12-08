@@ -166,7 +166,6 @@ mod tests {
                     "PROVIDER_SIGNING_KEY" => {
                         Some("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=".to_owned())
                     }
-                    "DB_QUERY_BUDGET_MS" => Some("30000".to_owned()),
                     _ => None,
                 },
                 |(_, v)| Some((*v).to_owned()),

@@ -102,7 +102,6 @@ fn config(
             "SHARE_KNOWN_PROVIDERS" if share_known_providers => Some("true".into()),
             "DOMAIN" => Some("providera.com".into()),
             "PROVIDER_SIGNING_KEY" => Some(super::PROVIDER_SIGNING_KEY.into()),
-            "DB_QUERY_BUDGET_MS" => Some(super::DB_QUERY_BUDGET_MS.into()),
             "RHYPEDB_ADDR" => Some(addr.clone()),
             // Tests choose their own source address per request.
             "CLIENT_IP_HEADER" => Some("x-test-ip".into()),

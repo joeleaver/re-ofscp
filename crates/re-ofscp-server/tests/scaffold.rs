@@ -22,8 +22,6 @@ async fn health_reports_degraded_without_a_database() {
         "DOMAIN" => Some("test.example".into()),
         // Any valid seed (bytes 32..64).
         "PROVIDER_SIGNING_KEY" => Some("ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=".into()),
-        // rhypedb's default query budget.
-        "DB_QUERY_BUDGET_MS" => Some("30000".into()),
         // Nothing listens here, so the database probe must fail fast.
         "RHYPEDB_ADDR" => Some("127.0.0.1:9".into()),
         _ => None,

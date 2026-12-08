@@ -799,6 +799,13 @@ type UpgradedGuest {
     // The account it became or was merged into.
     target: String
     finished_at: DateTime
+    // The watch (upgrade/watch.rs): when the guest's next registry pass is
+    // due, and the interval it was due after, in seconds. Doubled after
+    // each pass up to a week, and reset to the first interval whenever the
+    // fence sees a write naming the guest; never stopped. Absent on rows
+    // written before the watch, which are given one at startup.
+    watch_due: DateTime @indexed
+    watch_every: i64
 }
 
 // ---- Media (spec §5.8; docs/decisions/0029) ----

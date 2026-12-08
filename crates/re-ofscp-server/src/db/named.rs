@@ -15,9 +15,10 @@
 //! The notes live in memory. Notes taken are handed out as a [`Taken`],
 //! which puts back whatever was not handled when it is dropped, so a fence
 //! stopped part-way (at shutdown) loses none of them; the shutdown then
-//! drains the fence once more. What a crash loses is covered by the
-//! upgrade's settling record, which the fence leaves behind for one more
-//! sweeper pass (docs/decisions/0032).
+//! drains the fence once more. What a crash loses, and a write applied
+//! after its round trip failed (noted before it lands), is covered by the
+//! upgrade's watch, which re-keys every upgraded guest at growing
+//! intervals for good (`upgrade/watch.rs`, docs/decisions/0032).
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};

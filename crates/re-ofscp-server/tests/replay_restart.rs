@@ -23,7 +23,6 @@ fn config(rhypedb_addr: String) -> Config {
     Config::from_lookup(move |k| match k {
         "DOMAIN" => Some("providera.com".into()),
         "PROVIDER_SIGNING_KEY" => Some(common::PROVIDER_SIGNING_KEY.into()),
-        "DB_QUERY_BUDGET_MS" => Some(common::DB_QUERY_BUDGET_MS.into()),
         "RHYPEDB_ADDR" => Some(rhypedb_addr.clone()),
         _ => None,
     })

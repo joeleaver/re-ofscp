@@ -10,7 +10,6 @@
 #   jkbase project create re-ofscp
 #   jkbase secret set DOMAIN=<public host>   # MUST equal the host clients use (OFSCP §4.4.2)
 #   jkbase secret set PROVIDER_SIGNING_KEY=$(openssl rand -base64 32)   # provider key (§8.1)
-#   jkbase secret set DB_QUERY_BUDGET_MS=30000   # required: the database's RHYPEDB_MAX_QUERY_MS (0 = none is refused; at most 50000)
 #   jkbase secret set VAPID_PRIVATE_KEY=$(openssl rand -base64 32)   # Web Push (§10.3); optional, off without it
 #   Media (§5.8; docs/decisions/0029), off without these: a bucket and a key
 #   for it from `jkbase access-key issue`, then
@@ -31,7 +30,7 @@
 #   jkbase deploy
 #
 # The runtime clears the environment: every env var the server reads
-# (see crates/re-ofscp-server/src/config.rs) is supplied as a secret.
+# (see crates/re-ofscp-server/src/config/mod.rs) is supplied as a secret.
 
 [project]
 name = "re-ofscp"

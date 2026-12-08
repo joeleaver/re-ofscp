@@ -3,10 +3,11 @@
 //!
 //! Debug builds hold every write to these fields to its declarations
 //! ([`crate::db::declared`]). The tests below keep this list true to
-//! `schema.rhype` and to [`super::rekey::registry`]: every covered table
-//! has its actor fields here, and every field named here exists. Adding a
-//! table to the registry, or an actor field to a covered table, adds it
-//! here.
+//! `schema.rhype` and to [`super::rekey::registry`]: every text field of a
+//! covered table is either an actor field here or in [`NOT_ACTORS`], with
+//! what it holds instead, and every field named here exists. Adding a
+//! table to the registry, or a text field to a covered table, means
+//! choosing which.
 
 use crate::db::declared::Holds::{List, Whole, Words};
 use crate::db::declared::{ActorField, Holds};
@@ -88,12 +89,130 @@ pub fn all() -> &'static [ActorField] {
     FIELDS
 }
 
+/// The other text fields of the covered tables, per table: none holds an
+/// actor or a local handle, whole or in part. Ids, keys made of ids,
+/// enumerations, the stored JSON documents (`doc`: a message's content, a
+/// group's description and roles, an upload's attachment), what a user
+/// wrote (a reaction's key, a join request's message, a nickname, presence
+/// metadata) and revisions.
+#[cfg(test)]
+const NOT_ACTORS: &[(&str, &[&str])] = &[
+    ("Block", &["rev"]),
+    // "{channel_id}" (or a `dmId`), and a create's message ids.
+    (
+        "ChannelLog",
+        &[
+            "channel_id",
+            "group_id",
+            "state",
+            "pending_id",
+            "pending_parent",
+        ],
+    ),
+    ("ContactPair", &["state", "rev"]),
+    (
+        "DeviceKey",
+        &["key_id", "public_key", "algorithm", "device_name"],
+    ),
+    // Enumerations ("sharedGroups", "requests", ...).
+    ("DmPreferences", &["allow", "others"]),
+    ("Follow", &["channel"]),
+    (
+        "Group",
+        &[
+            "group_id",
+            "name",
+            "tier",
+            "join_policy",
+            "status",
+            "doc",
+            "owner_display_name",
+            "transfer_id",
+        ],
+    ),
+    (
+        "GroupInvite",
+        &["invite_id", "token_hash", "group_id", "channel_id", "role"],
+    ),
+    // `slot`: "{invite_id} {n}".
+    ("GroupInviteUse", &["slot", "invite_id", "group_id"]),
+    ("GroupPointer", &["group", "role"]),
+    ("JoinRequest", &["request_id", "group_id", "message"]),
+    (
+        "Membership",
+        &[
+            "group_id",
+            "role",
+            "status",
+            "display_name_override",
+            "transfer_id",
+            "join_id",
+        ],
+    ),
+    // `pos`: "{channel_id}:{seq}"; `reply_pos`: "{parent_id}:{n}" or
+    // "m {message_id}".
+    (
+        "Message",
+        &[
+            "message_id",
+            "channel_id",
+            "group_id",
+            "pos",
+            "kind",
+            "parent_id",
+            "reply_pos",
+            "doc",
+        ],
+    ),
+    ("MessageTally", &["channel_id"]),
+    (
+        "Notification",
+        &["id", "kind", "message_id", "channel_id", "group_id"],
+    ),
+    ("NotificationSetting", &["scope_type", "scope_id", "mode"]),
+    ("Presence", &["availability", "status", "metadata"]),
+    (
+        "PrivacySettings",
+        &[
+            "presence_visibility",
+            "profile_visibility",
+            "membership_visibility",
+            "metadata",
+        ],
+    ),
+    // `key`: the endpoint's key, not its owner.
+    (
+        "PushSubscription",
+        &[
+            "key", "id", "endpoint", "p256dh", "auth", "vapid", "key_id", "rev",
+        ],
+    ),
+    // `rpos`: "{message_id}:{n}"; `rkey`, `unicode`, `image`: the reaction.
+    (
+        "Reaction",
+        &[
+            "rpos",
+            "reaction_id",
+            "message_id",
+            "channel_id",
+            "group_id",
+            "rkey",
+            "unicode",
+            "image",
+        ],
+    ),
+    ("ReadMarker", &["scope_id", "message_id"]),
+    // `target`: an authority, not an actor.
+    ("Upload", &["upload_id", "target", "doc", "state"]),
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::upgrade::rekey::covered_tables;
 
-    /// The `String` fields of type `table` in `schema.rhype`.
+    /// The fields of type `table` in `schema.rhype` that can hold text
+    /// (`String` or `Json`).
     fn string_fields(schema: &str, table: &str) -> Vec<String> {
         let head = format!("type {table} {{");
         schema
@@ -101,13 +220,21 @@ mod tests {
             .skip_while(|l| l.trim_end() != head)
             .skip(1)
             .take_while(|l| !l.starts_with('}'))
+            .filter(|l| !l.trim_start().starts_with("//"))
             .filter_map(|l| {
                 let (name, ty) = l.trim().split_once(':')?;
-                ty.trim()
-                    .starts_with("String")
-                    .then(|| name.trim().to_owned())
+                let ty = ty.trim();
+                (ty.starts_with("String") || ty.starts_with("Json")).then(|| name.trim().to_owned())
             })
             .collect()
+    }
+
+    /// The fields [`NOT_ACTORS`] lists for `table`.
+    fn not_actors(table: &str) -> &'static [&'static str] {
+        NOT_ACTORS
+            .iter()
+            .find(|(t, _)| *t == table)
+            .map_or(&[], |(_, fields)| fields)
     }
 
     #[test]
@@ -125,11 +252,36 @@ mod tests {
 
     #[test]
     fn every_covered_table_has_its_actor_fields() {
+        let schema = include_str!("../../../../schema.rhype");
         for table in covered_tables() {
             assert!(
                 all().iter().any(|f| f.table == table),
                 "covered table {table} lists no actor field"
             );
+            for name in string_fields(schema, table) {
+                let actor = all().iter().any(|f| f.table == table && f.field == name);
+                let other = not_actors(table).contains(&name.as_str());
+                assert!(
+                    actor != other,
+                    "{table}.{name}: list it as an actor field or in NOT_ACTORS, once"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_field_not_an_actor_is_a_text_field_of_a_covered_table() {
+        let schema = include_str!("../../../../schema.rhype");
+        let covered = covered_tables();
+        for (table, fields) in NOT_ACTORS {
+            assert!(covered.contains(table), "{table}: not a covered table");
+            let text = string_fields(schema, table);
+            for f in *fields {
+                assert!(
+                    text.iter().any(|n| n == f),
+                    "{table}.{f}: no such text field in schema.rhype"
+                );
+            }
         }
     }
 

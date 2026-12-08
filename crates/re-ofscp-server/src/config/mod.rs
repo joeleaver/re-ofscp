@@ -3,11 +3,8 @@
 //! On jkbase the runtime clears the environment, so every variable here is
 //! supplied as a project secret (`jkbase secret set KEY=value`).
 
-pub mod db_budget;
-
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
 
 use re_ofscp_types::Authority;
 use re_ofscp_types::auth::RegistrationMode;
@@ -31,12 +28,6 @@ pub struct Config {
     /// rhypedb binary-protocol address (`RHYPEDB_ADDR`, default `127.0.0.1:4201`,
     /// where jkbase's managed `[database]` listens inside the app VM).
     pub rhypedb_addr: String,
-    /// The database's per-query wall-clock budget (`DB_QUERY_BUDGET_MS`,
-    /// required: the managed rhypedb's `RHYPEDB_MAX_QUERY_MS`, 30000 by
-    /// default), which rhypedb cannot report. At most
-    /// [`crate::upgrade::MAX_DB_QUERY_BUDGET`], so a write applied late
-    /// still lands before a guest upgrade's final pass ([`db_budget`]).
-    pub db_query_budget: Duration,
     /// A request header carrying the client's address, set by a trusted
     /// reverse proxy (`CLIENT_IP_HEADER`, e.g. `x-forwarded-for`; its
     /// **last** entry, the one the proxy appended, is used). Unset: the TCP
@@ -158,7 +149,6 @@ impl Config {
                 reason: e.to_string(),
             })?;
         let rhypedb_addr = get("RHYPEDB_ADDR").unwrap_or_else(|| "127.0.0.1:4201".to_owned());
-        let db_query_budget = db_budget::from_lookup(&get)?;
         let replay = ReplayLimits {
             local_total: positive(&get, "REPLAY_LOCAL_TOTAL", 250_000)?,
             remote_total: positive(&get, "REPLAY_REMOTE_TOTAL", 250_000)?,
@@ -303,7 +293,6 @@ impl Config {
             admin_origin,
             bind,
             rhypedb_addr,
-            db_query_budget,
             client_ip_header,
             registration,
             guest_lifetime_secs,

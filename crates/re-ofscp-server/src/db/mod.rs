@@ -177,7 +177,8 @@ pub fn had_no_effect(e: &DbError) -> bool {
 
 /// The bound on each query round trip by default ([`DbConfig::new`]).
 /// A write that runs past it fails on the client, but the server may still
-/// apply it (`upgrade::RESUME_AFTER_SECS` is longer for that reason).
+/// apply it, at any later time (the guest upgrade's watch is there for
+/// that: `upgrade/watch.rs`).
 pub const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Connection settings.

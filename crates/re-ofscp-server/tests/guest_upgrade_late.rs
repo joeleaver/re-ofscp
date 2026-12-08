@@ -4,7 +4,8 @@
 //! a crash loses the in-memory notes. The fence leaves the settling record
 //! behind, so the sweeper's final pass, once the record is idle, re-keys
 //! what landed after it, in this process or the next; and a shutdown
-//! fences what the flushed queues noted.
+//! fences what the flushed queues noted. A write applied after all of
+//! these is the watch's (tests/guest_upgrade_watch.rs).
 
 mod common;
 

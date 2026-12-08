@@ -5,8 +5,7 @@ use super::*;
 /// A test seed (bytes 0..32), base64.
 const SEED: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
 
-/// `pairs`, plus a valid `PROVIDER_SIGNING_KEY` and `DB_QUERY_BUDGET_MS`
-/// unless `pairs` sets them.
+/// `pairs`, plus a valid `PROVIDER_SIGNING_KEY` unless `pairs` sets it.
 fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
     let pairs: Vec<(String, String)> = pairs
         .iter()
@@ -15,7 +14,6 @@ fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
     move |k| match pairs.iter().find(|(pk, _)| pk == k) {
         Some((_, v)) => Some(v.clone()),
         None if k == "PROVIDER_SIGNING_KEY" => Some(SEED.to_owned()),
-        None if k == db_budget::NAME => Some("30000".to_owned()),
         None => None,
     }
 }
@@ -24,7 +22,6 @@ fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
 fn provider_signing_key_is_required_and_validated() {
     let only_domain = |k: &str| match k {
         "DOMAIN" => Some("a.example".to_owned()),
-        db_budget::NAME => Some("30000".to_owned()),
         _ => None,
     };
     assert!(matches!(
@@ -122,29 +119,6 @@ fn defaults_and_normalisation() {
     assert_eq!(c.rhypedb_addr, "127.0.0.1:4201");
     assert_eq!(c.registration, RegistrationMode::Invite);
     assert_eq!(c.guest_lifetime_secs, 30 * SECS_PER_DAY);
-    assert_eq!(c.db_query_budget, std::time::Duration::from_secs(30));
-}
-
-#[test]
-fn the_database_query_budget_is_required_and_bounded() {
-    let without = |k: &str| match k {
-        "DOMAIN" => Some("a.example".to_owned()),
-        "PROVIDER_SIGNING_KEY" => Some(SEED.to_owned()),
-        _ => None,
-    };
-    assert!(matches!(
-        Config::from_lookup(without),
-        Err(ConfigError::Missing(db_budget::NAME))
-    ));
-    for refused in ["0", "50001"] {
-        assert!(matches!(
-            Config::from_lookup(env(&[("DOMAIN", "a.example"), (db_budget::NAME, refused)])),
-            Err(ConfigError::Invalid {
-                name: db_budget::NAME,
-                ..
-            })
-        ));
-    }
 }
 
 #[test]

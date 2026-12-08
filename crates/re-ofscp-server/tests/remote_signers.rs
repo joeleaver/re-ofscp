@@ -26,7 +26,6 @@ fn app(peer: &RemotePeer) -> Router {
     let config = Config::from_lookup(|k| match k {
         "DOMAIN" => Some("providera.com".into()),
         "PROVIDER_SIGNING_KEY" => Some(common::PROVIDER_SIGNING_KEY.into()),
-        "DB_QUERY_BUDGET_MS" => Some(common::DB_QUERY_BUDGET_MS.into()),
         // No database: remote signers never touch the account store.
         "RHYPEDB_ADDR" => Some("127.0.0.1:9".into()),
         "OUTBOUND_ALLOW_HOSTS" => Some(allow.clone()),
