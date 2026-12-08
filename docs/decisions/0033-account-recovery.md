@@ -29,11 +29,11 @@ the console instead.
   by one spends nothing from the other.
 - `POST /api/auth/recover/confirm` `{token, newPassword}`: `204` on
   success. A body that fails the schema (an empty token, a password under
-  8 characters) is `400 bad_request`. The new password is checked against the registration rules
-  first, without spending the token (`400 bad_request`). An unknown,
-  expired, used or superseded token, or one for an account that is no
-  longer active, is `400 recovery_token_invalid`. This is an extension
-  code, listed in `problem::EXTENSIONS`.
+  8 characters) is `400 bad_request`. The new password is checked against
+  the registration rules first, without spending the token (`400
+  bad_request`). An unknown, expired, used or superseded token, or one for
+  an account that is no longer active, is `400 recovery_token_invalid`, a
+  §7.3 registry code (`problem::RECOVERY_TOKEN_INVALID`).
 - Discovery carries `recovery_endpoint`
   (`https://{DOMAIN}/api/auth/recover`) only when a transport is
   configured and was built at startup (`discovery::Published::new`).

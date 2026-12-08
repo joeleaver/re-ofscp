@@ -10,32 +10,14 @@ use super::accounts::{Env, EnvOptions, env_with, post_json};
 use super::harness::send;
 use super::mail::FakeSender;
 
-/// The request schemas of lost-conn/ofscp#71 (head 3703320), not yet on
-/// the spec's `main`; their `$ref`s resolve against the spec checkout.
+/// The spec's `auth-recover-request.json`.
 pub fn recover_schema() -> jsonschema::Validator {
-    super::schema_value(json!({
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "$id": "https://example.invalid/ofscp/schemas/v0.1/auth-recover-request.json",
-        "type": "object",
-        "properties": {"handle": {"$ref": "./defs/common.json#/$defs/Handle"}},
-        "required": ["handle"],
-        "additionalProperties": true
-    }))
+    super::schema("auth-recover-request.json")
 }
 
-/// See [`recover_schema`].
+/// The spec's `auth-recover-confirm-request.json`.
 pub fn confirm_schema() -> jsonschema::Validator {
-    super::schema_value(json!({
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "$id": "https://example.invalid/ofscp/schemas/v0.1/auth-recover-confirm-request.json",
-        "type": "object",
-        "properties": {
-            "token": {"type": "string", "minLength": 1},
-            "newPassword": {"type": "string", "minLength": 8}
-        },
-        "required": ["token", "newPassword"],
-        "additionalProperties": true
-    }))
+    super::schema("auth-recover-confirm-request.json")
 }
 
 /// A provider with open registration whose recovery mail goes to the

@@ -61,8 +61,9 @@ pub fn document(
             authentication: Authentication {
                 login_endpoint: format!("{base}/api/auth/login"),
                 registration_endpoint,
-                registration: Some(config.registration.clone()),
+                // Only when recovery mail can be sent (§4.1.3).
                 recovery_endpoint: recovery.then(|| format!("{base}{}", RECOVER_PATH)),
+                registration: Some(config.registration.clone()),
             },
             public_keys: config.provider_key.public_entries(),
         },
