@@ -2230,13 +2230,14 @@ dependencies = [
 
 [[package]]
 name = "rhypedb-client"
-version = "0.2.1"
-source = "git+https://github.com/joeleaver/rhypedb?rev=b33eed5be9709b44402e87c4275872e9efe08811#b33eed5be9709b44402e87c4275872e9efe08811"
+version = "0.3.1"
+source = "git+https://github.com/joeleaver/rhypedb?rev=b7679c9a43fbc42ae06f3dc01149acc2011e33e6#b7679c9a43fbc42ae06f3dc01149acc2011e33e6"
 dependencies = [
  "rhypedb-subscribe",
  "rhypedb-wire",
  "serde",
  "serde_json",
+ "socket2",
  "thiserror",
  "tokio",
  "tokio-stream",
@@ -2244,16 +2245,16 @@ dependencies = [
 
 [[package]]
 name = "rhypedb-schema"
-version = "0.2.1"
-source = "git+https://github.com/joeleaver/rhypedb?rev=b33eed5be9709b44402e87c4275872e9efe08811#b33eed5be9709b44402e87c4275872e9efe08811"
+version = "0.3.1"
+source = "git+https://github.com/joeleaver/rhypedb?rev=b7679c9a43fbc42ae06f3dc01149acc2011e33e6#b7679c9a43fbc42ae06f3dc01149acc2011e33e6"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "rhypedb-subscribe"
-version = "0.2.1"
-source = "git+https://github.com/joeleaver/rhypedb?rev=b33eed5be9709b44402e87c4275872e9efe08811#b33eed5be9709b44402e87c4275872e9efe08811"
+version = "0.3.1"
+source = "git+https://github.com/joeleaver/rhypedb?rev=b7679c9a43fbc42ae06f3dc01149acc2011e33e6#b7679c9a43fbc42ae06f3dc01149acc2011e33e6"
 dependencies = [
  "parking_lot",
  "serde",
@@ -2262,8 +2263,8 @@ dependencies = [
 
 [[package]]
 name = "rhypedb-wire"
-version = "0.2.1"
-source = "git+https://github.com/joeleaver/rhypedb?rev=b33eed5be9709b44402e87c4275872e9efe08811#b33eed5be9709b44402e87c4275872e9efe08811"
+version = "0.3.1"
+source = "git+https://github.com/joeleaver/rhypedb?rev=b7679c9a43fbc42ae06f3dc01149acc2011e33e6#b7679c9a43fbc42ae06f3dc01149acc2011e33e6"
 dependencies = [
  "base64 0.22.1",
  "bytes",

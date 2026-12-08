@@ -295,6 +295,10 @@ impl Db {
             connect_timeout: Some(self.config.connect_timeout),
             read_timeout: Some(self.config.query_timeout),
             write_timeout: Some(self.config.query_timeout),
+            // The OS default (off), as before rhypedb 0.3 added the knob.
+            keepalive: None,
+            // The server opens no rhypedb subscriptions on this pool.
+            subscription_heartbeat: None,
         };
         match AsyncClient::connect_with(self.config.addr.as_str(), &cfg).await {
             Ok(client) => {
