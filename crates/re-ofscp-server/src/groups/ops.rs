@@ -16,6 +16,7 @@ use super::access::{self, Standing, actions, roles};
 use super::claims;
 use super::deletion::Begun;
 use super::detached::News;
+use super::guests::GUESTS_CREATE_NO_GROUPS;
 use super::model::{self, StoredChannel, StoredGroup};
 use super::placing::{GROUP_KEPT_CHANGING, Placed};
 use super::validate::Invalid;
@@ -233,6 +234,10 @@ impl Groups {
         req: GroupCreateRequest,
         now: i64,
     ) -> Result<Group, GroupError> {
+        // §5.5: a guest account is refused, whatever the body (§4.8).
+        if self.is_local_guest(owner).await? {
+            return Err(GroupError::Forbidden(GUESTS_CREATE_NO_GROUPS));
+        }
         let fields = model::new_group(req)?;
         let cap = MAX_GROUPS_PER_OWNER;
         if self.store.owned_count(owner, cap + 1).await? >= cap {

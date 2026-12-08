@@ -10,6 +10,7 @@ use re_ofscp_types::Actor;
 use super::Groups;
 use super::access::{self, Standing, actions, roles};
 use super::detached::News;
+use super::guests::GUESTS_STAY_GUESTS;
 use super::member_ops::{NO_MEMBER, Updated, owner_member, row_member};
 use super::model::StoredGroup;
 use super::ops::{GroupError, NOT_MANAGER};
@@ -152,6 +153,9 @@ impl Groups {
                 .transfer_ownership(actor, &standing, &group, target)
                 .await;
         }
+        // Read before the edit, answered at step 2: a guest account stays
+        // a guest for good, so the answer cannot go stale meanwhile.
+        let target_is_guest = self.is_local_guest(target).await?;
         let edit = Edit {
             group_id,
             target,
@@ -181,8 +185,13 @@ impl Groups {
                 if !access::may_act_on(standing, &member.role, &policy) {
                     return Err(GroupError::Forbidden(OUTRANKED));
                 }
-                // Step 3 (step 2 is for guest accounts, which are not
-                // offered): the role exists. Step 4: the subset rule
+                // Step 2: a guest account's role is always `guest`
+                // (§4.8). No guest owns a group here (`guests.rs`), so
+                // the guest-owner refusals cannot arise.
+                if target_is_guest && role != roles::GUEST {
+                    return Err(GroupError::Forbidden(GUESTS_STAY_GUESTS));
+                }
+                // Step 3: the role exists. Step 4: the subset rule
                 // against it.
                 if !policy.knows_role(role) {
                     return Err(GroupError::Invalid(Invalid(format!(
