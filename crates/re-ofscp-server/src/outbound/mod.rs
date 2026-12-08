@@ -19,10 +19,15 @@
 //!   denial made meanwhile still stops the request.
 //!
 //! Hosts in `OUTBOUND_ALLOW_HOSTS` skip only the address rule.
+//!
+//! Requests to one fixed service the operator configured (not a peer, so
+//! outside the federation policy) go through [`service::ServiceClient`],
+//! under the same transport rules.
 
 pub mod addr;
 pub mod dns;
 pub mod post;
+pub mod service;
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -330,36 +335,42 @@ impl OutboundClient {
             .acquire()
             .await
             .map_err(|_| OutboundError::Network("client shut down".to_owned()))?;
-        let mut res = client
+        let res = client
             .get(url)
             .header(header::ACCEPT, "application/json")
             .send()
             .await
             .map_err(classify)?;
-        let status = res.status();
-        if status.is_redirection() {
-            return Err(OutboundError::Redirect(status.as_u16()));
-        }
-        if res
-            .content_length()
-            .is_some_and(|n| n > self.max_body as u64)
-        {
-            return Err(OutboundError::TooLarge(self.max_body));
-        }
-        let headers = std::mem::take(res.headers_mut());
-        let mut body = Vec::new();
-        while let Some(chunk) = res.chunk().await.map_err(classify)? {
-            if body.len() + chunk.len() > self.max_body {
-                return Err(OutboundError::TooLarge(self.max_body));
-            }
-            body.extend_from_slice(&chunk);
-        }
-        Ok(OutboundResponse {
-            status,
-            headers,
-            body,
-        })
+        read_capped(res, self.max_body).await
     }
+}
+
+/// The whole of `res`, refusing a redirect and a body over `max_body`
+/// bytes (checked against `Content-Length` first, then while reading).
+async fn read_capped(
+    mut res: reqwest::Response,
+    max_body: usize,
+) -> Result<OutboundResponse, OutboundError> {
+    let status = res.status();
+    if status.is_redirection() {
+        return Err(OutboundError::Redirect(status.as_u16()));
+    }
+    if res.content_length().is_some_and(|n| n > max_body as u64) {
+        return Err(OutboundError::TooLarge(max_body));
+    }
+    let headers = std::mem::take(res.headers_mut());
+    let mut body = Vec::new();
+    while let Some(chunk) = res.chunk().await.map_err(classify)? {
+        if body.len() + chunk.len() > max_body {
+            return Err(OutboundError::TooLarge(max_body));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(OutboundResponse {
+        status,
+        headers,
+        body,
+    })
 }
 
 /// A policy refusal from the resolver, a timeout, or a network error.

@@ -9,6 +9,7 @@ use std::sync::Arc;
 use re_ofscp_types::Authority;
 use re_ofscp_types::auth::RegistrationMode;
 
+use crate::calls::config::CallsConfig;
 use crate::provider_key::ProviderKey;
 use crate::push::vapid::VapidKey;
 use crate::replay::ReplayLimits;
@@ -83,6 +84,9 @@ pub struct Config {
     /// Unset: Web Push is off (docs/decisions/0024). Keep it: browsers'
     /// subscriptions are bound to it, so changing it ends every one.
     pub vapid: Option<Arc<VapidKey>>,
+    /// Calls: the ICE provider and the SFU (`CALLS_*`, see
+    /// [`CallsConfig`]; docs/decisions/0028).
+    pub calls: CallsConfig,
 }
 
 /// A secret configuration value: `Debug` never prints it.
@@ -244,9 +248,11 @@ impl Config {
                     })?,
             )),
         };
+        let calls = CallsConfig::from_lookup(&get)?;
         Ok(Self {
             domain,
             vapid,
+            calls,
             provider_key,
             contact,
             outbound_allow_hosts,
