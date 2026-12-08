@@ -29,6 +29,38 @@ async fn a_valid_list_is_used() {
 }
 
 #[tokio::test]
+async fn an_unusable_entry_is_ignored_and_the_rest_are_used() {
+    // §4.3.2, §4.3.3: a key of another algorithm, or one that is not 32
+    // bytes, is skipped on its own. It counts as absent, so a lookup for it
+    // is a miss (which re-fetches on the fresh path, §4.6), and the
+    // document's Ed25519 key still verifies.
+    let s = Setup::new().await;
+    let k = new_key().verifying_key();
+    let mut doc = keys_doc(
+        &s.actor_id("alice"),
+        &[("dk_1", k)],
+        &rfc3339(s.now() + 600),
+    );
+    let keys = doc["keys"].as_array_mut().unwrap();
+    for (id, algorithm, public_key) in [
+        ("dk_pq", "ML-DSA-65", "AAAA"),
+        ("dk_short", "Ed25519", "c2hvcnQ="),
+    ] {
+        keys.insert(
+            0,
+            json!({ "key_id": id, "algorithm": algorithm, "public_key": public_key, "created_at": "2026-01-01T00:00:00Z" }),
+        );
+    }
+    common::assert_valid(&common::schema("user-keys-response.json"), &doc);
+    s.peer.set(&keys_path("alice"), Reply::json(200, &doc));
+    let alice = s.actor("alice");
+    assert_eq!(s.resolve(&alice, "dk_1", false).await, fetched(Some(k)));
+    assert_eq!(s.resolve(&alice, "dk_pq", false).await, cached(None));
+    assert_eq!(s.resolve(&alice, "dk_short", false).await, cached(None));
+    assert_eq!(s.hits("alice"), 1);
+}
+
+#[tokio::test]
 async fn an_empty_list_and_a_404_mean_no_key() {
     let s = Setup::new().await;
     s.serve_keys("alice", &[], 600);

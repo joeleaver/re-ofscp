@@ -73,13 +73,16 @@ pub fn user_keys(body: &[u8], requested: &Actor) -> Result<(KeySet, i64), Invali
     Ok((key_set(raw.keys)?, cache_until))
 }
 
-/// The keys of `entries`, validated as the schemas require (§4.6: a
-/// response is valid only if it matches the schema): every entry has a
-/// non-empty `key_id`, `algorithm` `"Ed25519"` (the schemas' only value: any
-/// other is invalid, not skipped), a 32-byte base64 key and an RFC 3339
-/// `created_at`. A repeated
-/// `key_id` makes the whole document invalid too, since we could not tell
-/// which key it means.
+/// The usable keys of `entries`. The document must match the schema (§4.6):
+/// every entry has a non-empty `key_id` and an RFC 3339 `created_at`, or
+/// the whole document is invalid. A repeated `key_id` makes it invalid too,
+/// since we could not tell which key it means, even when one of the two
+/// would be ignored.
+///
+/// The schema constrains `algorithm` and `public_key` only to strings, so an
+/// entry whose algorithm is not `"Ed25519"` (§4.3.3), or whose key does not
+/// decode to 32 bytes (§4.3.2), is ignored on its own: it counts as absent
+/// from the list, and the document's other keys stay usable.
 fn key_set(entries: Vec<Object<RawKey>>) -> Result<KeySet, Invalid> {
     let mut seen = std::collections::HashSet::new();
     let mut keys = KeySet::new();
@@ -90,21 +93,18 @@ fn key_set(entries: Vec<Object<RawKey>>) -> Result<KeySet, Invalid> {
         if !seen.insert(entry.key_id.clone()) {
             return Err(invalid(format!("key_id {:?} appears twice", entry.key_id)));
         }
-        if entry.algorithm != ED25519 {
-            return Err(invalid(format!(
-                "key {:?} has algorithm {:?}, not {ED25519}",
-                entry.key_id, entry.algorithm
-            )));
-        }
         if OffsetDateTime::parse(&entry.created_at, &Rfc3339).is_err() {
             return Err(invalid(format!(
                 "key {:?} created_at is not RFC 3339",
                 entry.key_id
             )));
         }
-        let key = decode_public_key(&entry.public_key)
-            .map_err(|e| invalid(format!("key {:?}: {e}", entry.key_id)))?;
-        keys.insert(entry.key_id, key);
+        if entry.algorithm != ED25519 {
+            continue;
+        }
+        if let Ok(key) = decode_public_key(&entry.public_key) {
+            keys.insert(entry.key_id, key);
+        }
     }
     Ok(keys)
 }
@@ -218,14 +218,16 @@ mod tests {
     #[test]
     fn malformed_entries_invalidate_the_document() {
         let bad = [
-            json!([{ "key_id": "", "algorithm": "Ed25519", "public_key": KEY }]),
-            json!([{ "key_id": "dk_1", "algorithm": "Ed25519", "public_key": "c2hvcnQ=" }]),
-            json!([{ "key_id": "dk_1", "algorithm": "Ed25519", "public_key": "not base64!" }]),
+            json!([{ "key_id": "", "algorithm": "Ed25519", "public_key": KEY, "created_at": "2026-01-01T00:00:00Z" }]),
             json!([{ "key_id": "dk_1", "algorithm": "Ed25519" }]),
             json!([{ "algorithm": "Ed25519", "public_key": KEY }]),
             json!([{ "key_id": 7, "algorithm": "Ed25519", "public_key": KEY }]),
             json!([entry("dk_1"), entry("dk_1")]),
-            json!([entry("dk_1"), { "key_id": "dk_1", "algorithm": "X448", "public_key": "?" }]),
+            // Repeated, even when the repeat is an entry that would be ignored.
+            json!([entry("dk_1"), { "key_id": "dk_1", "algorithm": "X448", "public_key": "?", "created_at": "2026-01-01T00:00:00Z" }]),
+            // Not strings: the schema still requires that much.
+            json!([{ "key_id": "dk_1", "algorithm": 1, "public_key": KEY, "created_at": "2026-01-01T00:00:00Z" }]),
+            json!([{ "key_id": "dk_1", "algorithm": "Ed25519", "public_key": null, "created_at": "2026-01-01T00:00:00Z" }]),
             // `created_at` is required here, and must be RFC 3339.
             json!([{ "key_id": "dk_1", "algorithm": "Ed25519", "public_key": KEY }]),
             json!([{ "key_id": "dk_1", "algorithm": "Ed25519", "public_key": KEY, "created_at": "yesterday" }]),
@@ -260,16 +262,30 @@ mod tests {
     }
 
     #[test]
-    fn any_other_algorithm_invalidates_the_document() {
-        // The schemas allow only "Ed25519": a document with anything else
-        // does not match them, so it is invalid as a whole (§4.6).
-        for algorithm in ["ML-DSA-65", "ed25519", "Ed448", ""] {
-            let other = json!({ "key_id": "dk_2", "algorithm": algorithm, "public_key": KEY, "created_at": "2026-01-01T00:00:00Z" });
-            let keys = json!([entry("dk_1"), other]);
-            assert!(
-                user_keys(&keys_doc("alice@remote.example", keys), &alice()).is_err(),
-                "{algorithm}"
-            );
+    fn an_unusable_entry_is_ignored_on_its_own() {
+        // §4.3.2, §4.3.3: an unsupported algorithm or a key that is not 32
+        // bytes drops that entry only; the document and its other keys stay.
+        let unusable = [
+            ("ML-DSA-65", KEY),
+            ("ed25519", KEY),
+            ("Ed448", KEY),
+            ("", KEY),
+            ("Ed25519", "c2hvcnQ="),
+            ("Ed25519", "not base64!"),
+            ("Ed25519", ""),
+        ];
+        for (algorithm, public_key) in unusable {
+            let other = json!({ "key_id": "dk_2", "algorithm": algorithm, "public_key": public_key, "created_at": "2026-01-01T00:00:00Z" });
+            let doc = keys_doc("alice@remote.example", json!([other, entry("dk_1")]));
+            let (keys, _) =
+                user_keys(&doc, &alice()).unwrap_or_else(|e| panic!("{algorithm}: {e}"));
+            assert_eq!(keys.len(), 1, "{algorithm} {public_key}");
+            assert!(keys.contains_key("dk_1"));
+            assert!(!keys.contains_key("dk_2"));
+            // Alone, it leaves a valid document with no usable key.
+            let doc = keys_doc("alice@remote.example", json!([other]));
+            let (keys, _) = user_keys(&doc, &alice()).unwrap();
+            assert!(keys.is_empty());
         }
     }
 

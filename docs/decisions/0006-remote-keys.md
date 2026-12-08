@@ -139,10 +139,13 @@ Replaces `NoRemoteKeys` behind `ProviderKeys`' `remote` slot.
   `publicKeys` must be present and non-empty (the schema's `minItems: 1`).
   A value that does not canonicalize is invalid. (Only the domain part of an
   actor is converted; a handle is never lowercased, §2.2.1, so
-  `Alice@remote.example` is invalid.) Every entry needs a non-empty `key_id`,
-  `algorithm` exactly `"Ed25519"` (the schemas' only value: any other
-  algorithm makes the document invalid) and a valid 32-byte base64
-  `public_key`. User-key entries also need `created_at` (RFC 3339);
+  `Alice@remote.example` is invalid.) Every entry needs a non-empty `key_id`
+  and string `algorithm` and `public_key`. An entry whose `algorithm` is
+  not exactly `"Ed25519"` (§4.3.3), or whose `public_key` does not decode
+  to 32 bytes (§4.3.2), is ignored on its own: it counts as absent from the
+  list, and the document and its other keys stay valid (spec 682e3a1 §4.6;
+  this replaced an earlier reading that rejected the whole document).
+  User-key entries also need `created_at` (RFC 3339);
   discovery entries may omit it, but when present it must be an RFC 3339
   string (`null` is not "absent": it is invalid). A
   `key_id` that appears twice makes the whole document invalid. Anything
