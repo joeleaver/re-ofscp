@@ -10,18 +10,20 @@
 #
 # 1. No crate of the server's build graph may depend on `bindgen` or
 #    `clang-sys` (which load libclang, whatever PATH says).
-# 2. aws-lc-sys, with the features the workspace gives it, must build
+# 2. The workspace must pass `cargo check --release` (what jkbase builds,
+#    with the features it gets, and every build script of its graph run)
 #    with `clang`, `clang++` and `bindgen` on PATH replaced by commands that
-#    fail. It builds into a fresh target dir outside `target/`, so a cached
-#    build script cannot skip the check.
+#    fail and no libclang to find. It runs in fresh target and build dirs,
+#    and fails unless aws-lc-sys's build script is seen choosing its `cc`
+#    builder, so a cached build script cannot make it pass unchecked.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-graph=$(cargo tree --locked -p re-ofscp-server -e normal,build --prefix none --format '{p}')
+graph=$(cargo tree --locked --workspace -e normal,build --prefix none --format '{p}')
 offenders=$(grep -E '^(bindgen|clang-sys) ' <<<"$graph" | sort -u || true)
 if [ -n "$offenders" ]; then
-    echo "error: the server's build graph needs libclang, which jkbase's image lacks:" >&2
+    echo "error: the build graph needs libclang, which jkbase's image lacks:" >&2
     echo "$offenders" >&2
     exit 1
 fi
@@ -35,10 +37,19 @@ for tool in clang clang++ bindgen; do
     chmod +x "$work/bin/$tool"
 done
 
-# `-p aws-lc-sys` builds it with the features the workspace resolves for
-# it, the server's.
-echo "building aws-lc-sys without clang or bindgen"
-PATH="$work/bin:$PATH" CC=gcc CXX=g++ LIBCLANG_PATH="$work/no-libclang" \
-    cargo build --locked -vv -p aws-lc-sys --target-dir "$work/target" 2>&1 \
-    | tee "$work/build.log" | grep -E '^(error|warning: unused)|Finished' || true
-grep -q 'Finished' "$work/build.log" || { tail -40 "$work/build.log" >&2; exit 1; }
+echo "checking the workspace (release) without clang, libclang or bindgen"
+status=0
+PATH="$work/bin:$PATH" LIBCLANG_PATH="$work/no-libclang" \
+    CARGO_TARGET_DIR="$work/target" CARGO_BUILD_BUILD_DIR="$work/build" \
+    cargo check --locked --release --workspace -vv >"$work/build.log" 2>&1 || status=$?
+if [ "$status" -ne 0 ]; then
+    grep -E "^error|failed to run|not available in the jkbase" "$work/build.log" | head -40 >&2
+    tail -20 "$work/build.log" >&2
+    exit "$status"
+fi
+if ! grep -q 'aws-lc-sys .*Building with: CC' "$work/build.log"; then
+    echo "error: aws-lc-sys's build script did not run with its cc builder:" >&2
+    grep -E 'aws-lc-sys' "$work/build.log" | grep -iE 'building with|fresh|cmake' | head >&2
+    exit 1
+fi
+echo "ok: aws-lc-sys built with its cc builder; nothing needed clang or bindgen"
