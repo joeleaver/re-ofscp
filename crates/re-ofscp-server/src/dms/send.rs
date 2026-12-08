@@ -299,7 +299,8 @@ impl Dms {
 
     /// A retried send found its message already stored: record the
     /// delivery if recording it failed the first time (the recipient's
-    /// entry has neither it nor a later message). Not when the recipient
+    /// entry has neither it nor a later message), and offer the push the
+    /// first attempt could not. Not when the recipient
     /// refuses the author now (blocked, or declined, since the first
     /// delivery): the message stays readable, but the conversation is not
     /// listed or announced for an author the recipient refuses.
@@ -324,8 +325,15 @@ impl Dms {
                 return;
             }
         };
-        if let Err(e) = self.delivered(author, recipient, dm_id, consent, m).await {
-            tracing::warn!(dm_id = %dm_id, error = %e, "recording a DM delivery failed");
+        match self.delivered(author, recipient, dm_id, consent, m).await {
+            // The first attempt recorded nothing, so it pushed nothing:
+            // push now, under the same rules as a first delivery
+            // ([`Delivery`]).
+            Ok(()) if consent == Consent::Accepted => self.offer_push(recipient, dm_id, m),
+            Ok(()) => {}
+            Err(e) => {
+                tracing::warn!(dm_id = %dm_id, error = %e, "recording a DM delivery failed");
+            }
         }
     }
 
