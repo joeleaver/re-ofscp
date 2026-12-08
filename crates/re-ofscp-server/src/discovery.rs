@@ -52,8 +52,8 @@ pub fn document(config: &Config, max_upload_bytes: Option<u64>) -> DiscoveryDocu
             authentication: Authentication {
                 login_endpoint: format!("{base}/api/auth/login"),
                 registration_endpoint,
-                // Not advertised until account recovery ships (decision
-                // 0033): §4.1.3 lists it only when mail can be delivered.
+                // Not advertised until this provider can deliver recovery
+                // mail: §4.1.3 lists it only when mail can be delivered.
                 recovery_endpoint: None,
                 registration: Some(config.registration.clone()),
             },
