@@ -4,7 +4,7 @@
 //!
 //! Each subscription remembers the presence it last sent, so a fan-out
 //! that finds a viewer's view unchanged sends that viewer nothing
-//! (docs/decisions/0028). What each viewer sees is computed outside the
+//! (docs/decisions/0037). What each viewer sees is computed outside the
 //! lock (it may read the database); delivery, and the comparison with what
 //! was last sent, happen under it.
 

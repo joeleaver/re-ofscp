@@ -1,4 +1,4 @@
-# 0028: Real-time presence over the WebSocket
+# 0037: Real-time presence over the WebSocket
 
 - **Status:** accepted
 - **Date:** 2026-12-07

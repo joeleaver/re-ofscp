@@ -1,5 +1,5 @@
 //! The presence commands of an authenticated connection (spec §7.5), run
-//! in order on its command worker (docs/decisions/0028).
+//! in order on its command worker (docs/decisions/0037).
 //!
 //! * `presence.subscribe`: the users this provider serves are subscribed
 //!   and acknowledged with `presence.subscribed`, each then sent a

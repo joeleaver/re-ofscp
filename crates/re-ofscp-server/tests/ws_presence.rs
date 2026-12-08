@@ -1,5 +1,5 @@
 //! Real-time presence over the WebSocket, on a real rhypedb-server (spec
-//! §7.5, §6.4; docs/decisions/0028): `presence.subscribe` and its
+//! §7.5, §6.4; docs/decisions/0037): `presence.subscribe` and its
 //! refusals, `presence.unsubscribe`, `presence.set` and `PUT
 //! /api/me/presence` fanning out, connection-derived online/offline with
 //! `lastSeen`, and the presence subscription cap. Visibility filtering is

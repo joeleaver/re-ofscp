@@ -123,7 +123,7 @@ pub struct Limits {
     /// Presence subscriptions (§7.5) on one connection. Only users the
     /// provider accepts count, all or none, as for channels; a
     /// `presence.subscribe` naming more distinct users than the whole cap
-    /// is refused before any is looked up (docs/decisions/0028).
+    /// is refused before any is looked up (docs/decisions/0037).
     pub max_presence_subscriptions: usize,
     /// Events queued for one connection.
     pub outbound_queue: usize,

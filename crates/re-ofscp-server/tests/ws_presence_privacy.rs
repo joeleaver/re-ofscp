@@ -1,5 +1,5 @@
 //! Real-time presence filtered per viewer (spec §7.5 *Privacy-filtered
-//! fan-out*, §6.1; docs/decisions/0028), on a real rhypedb-server: every
+//! fan-out*, §6.1; docs/decisions/0037), on a real rhypedb-server: every
 //! `presence.update` follows the subject's presence visibility, its allow
 //! and deny lists, and shared groups, as the REST presence endpoint does
 //! for the same viewer; a privacy or membership change re-sends what each

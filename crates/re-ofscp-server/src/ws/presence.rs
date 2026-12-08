@@ -1,6 +1,6 @@
 //! Real-time presence (spec §7.5): the `presence.update` fan-out, the
 //! snapshot after `presence.subscribe`, and the connection-derived
-//! online/offline (docs/decisions/0028).
+//! online/offline (docs/decisions/0037).
 //!
 //! What a viewer sees is always computed by [`Profiles::presence_view`]
 //! and [`Profiles::shown_to`], the code the REST presence endpoint (§6.4)

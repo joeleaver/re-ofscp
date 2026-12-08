@@ -148,7 +148,7 @@ So a viewer cannot tell refusal from absence.
   `Liveness` seam, which the WebSocket hub implements (decision 0010).
   `lastSeen` is stored when a user's last connection ends, and the
   WebSocket pushes `presence.update` through the same code path
-  (decision 0028).
+  (decision 0037).
 
 ### Seams, not stubs
 

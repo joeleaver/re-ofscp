@@ -1,6 +1,6 @@
 //! Presence (spec §6.4, §7.5): what a viewer sees of a subject's presence,
 //! setting your own, and telling the real-time layer when what a subject
-//! shows may have changed (docs/decisions/0009, 0028).
+//! shows may have changed (docs/decisions/0009, 0037).
 //!
 //! The REST endpoints and the WebSocket fan-out both go through
 //! [`Profiles::presence_view`] and [`Profiles::shown_to`], so the two
