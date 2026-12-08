@@ -7,6 +7,8 @@
 //! registers a device key with it; every request after that is signed.
 
 pub mod bootstrap;
+pub mod guest_sweep;
+pub mod guests;
 pub mod invites;
 pub mod keys;
 pub mod limits;
@@ -26,6 +28,7 @@ use tokio::sync::Mutex;
 use crate::person_name::{self, NameError};
 
 pub use bootstrap::{BOOTSTRAP_TTL_SECS, BootstrapTokens, IssueError};
+pub use guests::GuestBinding;
 pub use invites::{InviteStore, InviteSummary, IssuedInvite, Revoked};
 pub use keys::ProviderKeys;
 pub use limits::{AuthLimits, Charge};

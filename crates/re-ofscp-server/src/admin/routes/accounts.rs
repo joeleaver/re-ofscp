@@ -5,8 +5,8 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use re_ofscp_types::admin::{
-    AccountList, AccountView, AdminRole, AuditList, CreateAccount, CreateInvite, InviteCreated,
-    InviteList, InviteView,
+    AccountList, AccountView, AdminRole, AuditList, CreateAccount, CreateInvite, GuestView,
+    InviteCreated, InviteList, InviteView,
 };
 use serde::Deserialize;
 
@@ -31,6 +31,10 @@ pub use re_ofscp_types::admin::{
 
 fn view(a: AccountSummary) -> AccountView {
     AccountView {
+        guest: a.guest.map(|g| GuestView {
+            group_id: g.group_id,
+            expires_at: g.expires_at.map(rfc3339),
+        }),
         handle: a.handle,
         display_name: a.display_name,
         status: a.status,
@@ -138,6 +142,7 @@ pub async fn create_account(
                 display_name: user.display_name,
                 status: user.status,
                 created_at: rfc3339(ctx.now),
+                guest: None,
             };
             Ok((StatusCode::CREATED, Json(created)).into_response())
         }

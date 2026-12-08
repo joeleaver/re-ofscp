@@ -313,6 +313,7 @@ impl AccountStore {
                         display_name: row.data.display_name,
                         password_hash: row.data.password_hash,
                         status: row.data.status,
+                        guest: None,
                     });
                 }
                 // A concurrent finisher's write: nothing of ours written.

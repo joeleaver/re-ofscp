@@ -42,14 +42,17 @@ Here these states cannot arise, so there is nothing to demote or settle:
   join or approval gives `member`. A row that claimed it anyway would hold
   no permission (`access.rs`, `a_membership_claiming_the_owner_role_holds_nothing`).
   So there are no extra owners.
-- **There are no guest accounts** (§4.8 is not offered: guest redemption
-  is `403`), so Q97's classification gives `admin` to everyone. That is
+- **No guest account ever holds role `owner`** (amended by 0031, which
+  adds guest accounts): a guest cannot create a group, a transfer to a
+  guest is refused, and no role change gives a guest a role other than
+  `guest`. Nor has this provider held guests from before that rule. So
+  Q97's classification still gives `admin` to everyone. That is
   the role the former owner already takes in a transfer
   (`transfer.rs`, `former_owner_role`), which now cites Q97.
 
-If guest accounts or another way to give a membership the role `owner`
-are ever added, this decision must be revisited: the demotion and the
-disputed-ownership refusals of §5.7 would then apply.
+If another way to give a membership the role `owner`, or a guest
+ownership, is ever added, this decision must be revisited: the demotion
+and the disputed-ownership refusals of §5.7 would then apply.
 
 ### Pointer removal signals (Q91, Q92)
 
