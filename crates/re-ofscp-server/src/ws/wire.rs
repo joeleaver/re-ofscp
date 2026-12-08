@@ -66,6 +66,11 @@ pub const STANDARD_COMMANDS: &[&str] = &[
     "presence.set",
     "ping",
     "pong",
+    "call.join",
+    "call.leave",
+    "call.update",
+    "call.signal",
+    "call.decline",
 ];
 
 /// Longest client `id` a provider accepts (and echoes as `correlationId`).
