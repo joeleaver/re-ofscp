@@ -264,10 +264,7 @@ fn a_contact_event_without_to_is_refused() {
 fn an_unknown_contact_action_is_refused_by_the_schema() {
     let text = read("contact-event.unknown-action.invalid.json");
     let event: ContactEvent = serde_json::from_str(&text).unwrap();
-    assert!(!matches!(
-        event.action,
-        ContactAction::Request | ContactAction::Accept | ContactAction::Remove
-    ));
+    assert_eq!(event.action, ContactAction::Other("block".to_owned()));
     let instance: Value = serde_json::from_str(&text).unwrap();
     assert!(!schema_errors("contact-event.json", &instance).is_empty());
 }
