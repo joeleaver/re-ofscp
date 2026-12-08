@@ -27,17 +27,15 @@ use re_ofscp_types::{Actor, Authority};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
+use super::PeerSink;
 use super::canonical::{self, CanonicalRequest};
 use super::keys::{KeyError, KeyResolver, Requester, Resolved};
+use super::parse::{parse_headers, request_host, request_target};
 use crate::federation::{Decision, FederationPolicy, UNKNOWN_RETRY_SECS};
 use crate::problem::Problem;
 use crate::replay::{
     LedgerError, NonceLedger, NonceUse, ReplayError, ReplayStore, SignerKind, StoredNonce,
 };
-
-mod parse;
-
-use parse::{parse_headers, request_host, request_target};
 
 /// Header names (§4.4.1, §8.1), defined by the protocol core.
 pub use ofscp_core::signing::headers;
@@ -201,6 +199,8 @@ pub struct Verifier {
     pub(super) keys: Arc<dyn KeyResolver>,
     pub(super) policy: Arc<FederationPolicy>,
     pub(super) clock: Arc<dyn Clock>,
+    /// Told of every remote provider whose actor's signature verified.
+    peers: Option<Arc<dyn PeerSink>>,
 }
 
 /// The parts of an HTTP request the verifier reads.
@@ -285,6 +285,25 @@ impl Verifier {
             keys,
             policy,
             clock,
+            peers: None,
+        }
+    }
+
+    /// Tell `peers` the provider of every remote actor whose signature
+    /// verifies from now on (the known-providers list, §8.6).
+    #[must_use]
+    pub fn with_peers(mut self, peers: Arc<dyn PeerSink>) -> Self {
+        self.peers = Some(peers);
+        self
+    }
+
+    /// A remote actor of `provider` was verified: tell the peer sink. This
+    /// provider is never its own peer.
+    pub(super) fn note_peer(&self, provider: &Authority) {
+        if let Some(peers) = &self.peers
+            && *provider != self.authority
+        {
+            peers.verified(provider);
         }
     }
 
@@ -536,6 +555,7 @@ impl Verifier {
             }
         }
 
+        self.note_peer(actor.domain());
         Ok(Verified {
             actor,
             key_id: pre.key_id,

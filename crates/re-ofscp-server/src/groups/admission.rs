@@ -34,6 +34,9 @@ pub(super) enum Admission {
     /// grants its role, which the group still has. How many uses it has
     /// left is not asked again: this join holds one of them.
     Invite(Box<StoredInvite>),
+    /// This invite, redeemed by a guest account as `guest` (§4.8): it is
+    /// neither revoked nor expired, and its creator still holds `manage`.
+    GuestInvite(Box<StoredInvite>),
 }
 
 impl Groups {
@@ -55,6 +58,7 @@ impl Groups {
                 Err(GroupError::Conflict(NO_LONGER_REQUESTS))
             }
             (Admission::Invite(invite), _) => self.still_redeems(invite, group).await,
+            (Admission::GuestInvite(invite), _) => self.still_redeems_as_guest(invite, group).await,
         }
     }
 

@@ -89,8 +89,9 @@ async fn invite_tokens_never_reach_the_logs() {
     )
     .await;
     assert!(s.is_client_error(), "{s}");
+    // A guest body without its device key.
     let (s, _, _, _) = send(&env.app, request(None, "POST", &guest, Some(&json!({})))).await;
-    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert_eq!(s, StatusCode::BAD_REQUEST);
 
     // Paths that only resemble the route.
     for path in [

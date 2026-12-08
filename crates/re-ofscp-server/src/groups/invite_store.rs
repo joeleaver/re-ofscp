@@ -40,6 +40,8 @@ struct InviteRow {
     expires_at: Option<String>,
     created_by: String,
     created_at: String,
+    #[serde(default)]
+    grants_guest: Option<bool>,
 }
 
 impl InviteRow {
@@ -63,6 +65,7 @@ impl InviteRow {
             group_id: self.group_id,
             channel_id: self.channel_id,
             role: self.role,
+            grants_guest: self.grants_guest == Some(true),
         })
     }
 }
@@ -90,6 +93,8 @@ pub struct StoredInvite {
     pub created_by: Actor,
     /// When (unix seconds).
     pub created_at: i64,
+    /// Whether it may provision a guest account (§4.8).
+    pub grants_guest: bool,
 }
 
 impl StoredInvite {
@@ -110,6 +115,8 @@ pub struct InviteTerms {
     pub max_uses: Option<u32>,
     /// When it expires (unix seconds); `None` is never.
     pub expires_at: Option<i64>,
+    /// Whether it may provision a guest account (§4.8).
+    pub grants_guest: bool,
 }
 
 #[derive(Deserialize)]
@@ -158,6 +165,8 @@ impl GroupStore {
                 .str(group_id)
                 .raw(", role: ")
                 .str(&terms.role)
+                .raw(", grants_guest: ")
+                .bool(terms.grants_guest)
                 .raw(", uses: 0, created_by: ")
                 .str(&creator.to_string())
                 .raw(", created_at: ")
@@ -183,6 +192,7 @@ impl GroupStore {
                         expires_at: terms.expires_at,
                         created_by: creator.clone(),
                         created_at: now,
+                        grants_guest: terms.grants_guest,
                     });
                 }
                 Err(DbError::Conflict(_) | DbError::Contended(_)) => {}
