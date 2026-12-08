@@ -18,6 +18,13 @@
 //! check acts only on the generation it checked, so a slow re-check of a
 //! subscription the client has since dropped and made again cannot
 //! release or end the new one.
+//!
+//! Generations also order subscriptions against events that have no
+//! cursor: [`Registry::mark`] takes the next generation as a [`SubMark`],
+//! and a subscription made at or after a mark is newer than whatever the
+//! mark was taken for. A publisher that delivers late (the call fan-out,
+//! `calls/fanout.rs`) passes the mark it took when its event happened, so
+//! the event never reaches a subscription made after it.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -196,6 +203,12 @@ pub enum Ended {
     /// An acknowledged subscription ended.
     Active,
 }
+
+/// A point in the order subscriptions are made ([`Registry::mark`]): a
+/// subscription is *before* a mark when it was made (held) before the
+/// mark was taken, whether or not it has been acknowledged yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SubMark(u64);
 
 #[derive(Debug)]
 struct Sub {

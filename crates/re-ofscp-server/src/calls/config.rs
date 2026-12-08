@@ -1,0 +1,333 @@
+//! Calls configuration (docs/decisions/0028 *ICE servers and TURN*,
+//! *Infrastructure*, *Egress*). Every variable is a jkbase secret, since
+//! the runtime clears the environment.
+//!
+//! * **ICE provider** (§9.4 `iceServers`): Cloudflare Realtime TURN when
+//!   `CALLS_TURN_CLOUDFLARE_KEY_ID` and `CALLS_TURN_CLOUDFLARE_API_TOKEN`
+//!   are set; otherwise a coturn-compatible server when
+//!   `CALLS_TURN_COTURN_SECRET` and `CALLS_TURN_COTURN_URLS` are; otherwise
+//!   none. Half of a pair is an error. `CALLS_TURN_TTL` bounds every
+//!   credential's life (§9.9).
+//! * **SFU**: `CALLS_SFU_PUBLIC_IP` and `CALLS_SFU_PUBLIC_PORT` (both or
+//!   neither), its caps, its egress rate and its monthly egress ceiling.
+//! * **The switch**: `CALLS_ENABLED` (`true` or `false`, default `false`).
+//!   Calls are hosted only when the operator turns them on *and* an ICE
+//!   provider is configured (0028, *Capability gate*). §9.1 makes a
+//!   provider that hosts calls host direct calls too, which are not built
+//!   yet, so having the TURN secrets set must not by itself make a deploy
+//!   advertise calls.
+//!
+//! What this configuration lets the provider advertise in
+//! `capabilities.calls` (§9.1) is [`CallsConfig::capabilities`].
+
+use std::net::{IpAddr, SocketAddr};
+
+use ofscp_core::wire::{CallsCapabilities, TopologyCaps};
+
+use super::ice::coturn::TurnUrl;
+use crate::config::{ConfigError, Redacted};
+
+/// Default `CALLS_TURN_TTL`: 4 hours.
+pub const DEFAULT_TURN_TTL_SECS: u32 = 4 * 60 * 60;
+/// Accepted `CALLS_TURN_TTL` range: 10 minutes to 24 hours. A credential
+/// must outlive a call (an allocation re-authenticates on every refresh),
+/// and should not outlive it by much (§9.9).
+pub const TURN_TTL_SECS: std::ops::RangeInclusive<u32> = 600..=86_400;
+/// Default `CALLS_SFU_MAX_PARTICIPANTS`.
+pub const DEFAULT_SFU_MAX_PARTICIPANTS: u32 = 25;
+/// Default `CALLS_SFU_MAX_VIDEO_TRACKS`.
+pub const DEFAULT_SFU_MAX_VIDEO_TRACKS: u32 = 16;
+/// Default `CALLS_SFU_EGRESS_BPS`: 24 MiB per second, in bytes per second.
+pub const DEFAULT_SFU_EGRESS_BYTES_PER_SEC: u64 = 24 * 1024 * 1024;
+/// Default `CALLS_SFU_MONTHLY_BYTES`: 60 GiB, in bytes. It keeps SFU
+/// egress well inside the project's 100 GiB monthly quota.
+pub const DEFAULT_SFU_MONTHLY_BYTES: u64 = 60 * 1024 * 1024 * 1024;
+/// Largest accepted SFU participant and video-track cap.
+pub const MAX_SFU_CAP: u32 = 1_000;
+/// Shortest accepted `CALLS_TURN_COTURN_SECRET`: anyone holding it can
+/// mint TURN credentials, so it must not be guessable.
+pub const MIN_COTURN_SECRET_LEN: usize = 16;
+/// The caps `mesh` is advertised with: the §9.1 ceiling, since every
+/// participant uploads every track once per peer.
+pub const MESH_CAPS: TopologyCaps = TopologyCaps {
+    max_participants: 8,
+    max_video_tracks: 4,
+};
+
+/// The calls configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallsConfig {
+    /// The operator's switch (`CALLS_ENABLED`, default `false`): without
+    /// it no calls are hosted, whatever else is configured.
+    pub enabled: bool,
+    /// Where `iceServers` come from; `None` when no provider is configured.
+    pub ice: Option<IceConfig>,
+    /// How long a minted TURN credential lives, in seconds
+    /// (`CALLS_TURN_TTL`, default [`DEFAULT_TURN_TTL_SECS`], within
+    /// [`TURN_TTL_SECS`]).
+    pub turn_ttl_secs: u32,
+    /// The forwarding unit.
+    pub sfu: SfuConfig,
+}
+
+/// An ICE provider and its secrets. `Debug` never prints a secret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IceConfig {
+    /// Cloudflare Realtime TURN.
+    Cloudflare {
+        /// The TURN key's id (`CALLS_TURN_CLOUDFLARE_KEY_ID`).
+        key_id: String,
+        /// The TURN key's API token (`CALLS_TURN_CLOUDFLARE_API_TOKEN`).
+        api_token: Redacted<String>,
+    },
+    /// A coturn-compatible server with a TURN REST shared secret.
+    Coturn {
+        /// The shared secret (`CALLS_TURN_COTURN_SECRET`, at least
+        /// [`MIN_COTURN_SECRET_LEN`] characters).
+        secret: Redacted<String>,
+        /// The server's `turn:`/`turns:` URLs (`CALLS_TURN_COTURN_URLS`,
+        /// comma-separated), handed to clients as given.
+        urls: Vec<TurnUrl>,
+    },
+}
+
+/// The forwarding unit's address, caps and budgets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SfuConfig {
+    /// The public address clients reach it at (`CALLS_SFU_PUBLIC_IP` and
+    /// `CALLS_SFU_PUBLIC_PORT`); nothing inside the VM can learn it.
+    /// `None`: no SFU.
+    pub public_addr: Option<SocketAddr>,
+    /// The most participants in an `sfu` call
+    /// (`CALLS_SFU_MAX_PARTICIPANTS`, 2 to [`MAX_SFU_CAP`]).
+    pub max_participants: u32,
+    /// The most video tracks sent at once in an `sfu` call
+    /// (`CALLS_SFU_MAX_VIDEO_TRACKS`, 1 to [`MAX_SFU_CAP`]).
+    pub max_video_tracks: u32,
+    /// The provider-wide egress budget, in **bytes** per second
+    /// (`CALLS_SFU_EGRESS_BPS`, default 24 MiB/s).
+    pub egress_bytes_per_sec: u64,
+    /// The SFU's monthly egress ceiling, in bytes
+    /// (`CALLS_SFU_MONTHLY_BYTES`, default [`DEFAULT_SFU_MONTHLY_BYTES`],
+    /// positive). Once a month's SFU egress reaches it, new `sfu` joins
+    /// are refused, so calls can never use up the project's quota and
+    /// hibernate the provider.
+    pub monthly_bytes: u64,
+}
+
+impl CallsConfig {
+    /// Read the calls configuration through `get`.
+    pub fn from_lookup(get: &impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
+        Ok(Self {
+            enabled: switch(get, "CALLS_ENABLED")?,
+            ice: ice_config(get)?,
+            turn_ttl_secs: bounded(get, "CALLS_TURN_TTL", DEFAULT_TURN_TTL_SECS, TURN_TTL_SECS)?,
+            sfu: SfuConfig {
+                public_addr: sfu_addr(get)?,
+                max_participants: bounded(
+                    get,
+                    "CALLS_SFU_MAX_PARTICIPANTS",
+                    DEFAULT_SFU_MAX_PARTICIPANTS,
+                    2..=MAX_SFU_CAP,
+                )?,
+                max_video_tracks: bounded(
+                    get,
+                    "CALLS_SFU_MAX_VIDEO_TRACKS",
+                    DEFAULT_SFU_MAX_VIDEO_TRACKS,
+                    1..=MAX_SFU_CAP,
+                )?,
+                egress_bytes_per_sec: positive(get, "CALLS_SFU_EGRESS_BPS")?
+                    .unwrap_or(DEFAULT_SFU_EGRESS_BYTES_PER_SEC),
+                monthly_bytes: positive(get, "CALLS_SFU_MONTHLY_BYTES")?
+                    .unwrap_or(DEFAULT_SFU_MONTHLY_BYTES),
+            },
+        })
+    }
+
+    /// What `capabilities.calls` may advertise (§9.1) under this
+    /// configuration: nothing unless the operator switched calls on
+    /// (`CALLS_ENABLED`); then `mesh` once an ICE provider is configured.
+    /// `None` means the provider hosts no calls. This one value gates both
+    /// discovery and hosting (`calls::host`), so the two always agree.
+    ///
+    /// Never `sfu`, even with the SFU configured: the forwarding unit is
+    /// not built yet, and §9.1 forbids advertising a topology no join can
+    /// use (0028, *Delivery*). [`SfuConfig`] is still read and validated,
+    /// so a deployment's settings are checked before the SFU ships.
+    /// `directCalls` and `ringSeconds` are not configuration and are left
+    /// unset.
+    pub fn capabilities(&self) -> Option<CallsCapabilities> {
+        if !self.enabled {
+            return None;
+        }
+        self.ice.as_ref()?;
+        Some(CallsCapabilities {
+            mesh: Some(MESH_CAPS),
+            sfu: None,
+            direct_calls: None,
+            ring_seconds: None,
+        })
+    }
+}
+
+/// A set variable's trimmed value; set but blank is an error.
+fn value(
+    get: &impl Fn(&str) -> Option<String>,
+    name: &'static str,
+) -> Result<Option<String>, ConfigError> {
+    match get(name) {
+        None => Ok(None),
+        Some(v) if v.trim().is_empty() => Err(invalid(name, "must not be empty")),
+        Some(v) => Ok(Some(v.trim().to_owned())),
+    }
+}
+
+fn invalid(name: &'static str, reason: &str) -> ConfigError {
+    ConfigError::Invalid {
+        name,
+        reason: reason.to_owned(),
+    }
+}
+
+/// Both variables of a pair, or neither; one alone is an error naming the
+/// other as missing.
+fn pair(
+    get: &impl Fn(&str) -> Option<String>,
+    a: &'static str,
+    b: &'static str,
+) -> Result<Option<(String, String)>, ConfigError> {
+    match (value(get, a)?, value(get, b)?) {
+        (Some(x), Some(y)) => Ok(Some((x, y))),
+        (None, None) => Ok(None),
+        (Some(_), None) => Err(ConfigError::Missing(b)),
+        (None, Some(_)) => Err(ConfigError::Missing(a)),
+    }
+}
+
+/// The ICE provider: Cloudflare first, then coturn. Both pairs are
+/// validated even when Cloudflare wins, so a broken coturn setting is
+/// never silently ignored.
+fn ice_config(get: &impl Fn(&str) -> Option<String>) -> Result<Option<IceConfig>, ConfigError> {
+    let cloudflare = pair(
+        get,
+        "CALLS_TURN_CLOUDFLARE_KEY_ID",
+        "CALLS_TURN_CLOUDFLARE_API_TOKEN",
+    )?;
+    let coturn = pair(get, "CALLS_TURN_COTURN_SECRET", "CALLS_TURN_COTURN_URLS")?;
+    let coturn = match coturn {
+        None => None,
+        Some((secret, urls)) => Some(coturn_config(secret, &urls)?),
+    };
+    match cloudflare {
+        Some((key_id, api_token)) => {
+            // The key id goes into a URL path, the token into a header.
+            if !key_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            {
+                return Err(invalid(
+                    "CALLS_TURN_CLOUDFLARE_KEY_ID",
+                    "must be letters, digits, '-' and '_' only",
+                ));
+            }
+            if !api_token.bytes().all(|b| b.is_ascii_graphic()) {
+                return Err(invalid(
+                    "CALLS_TURN_CLOUDFLARE_API_TOKEN",
+                    "must be printable ASCII without spaces",
+                ));
+            }
+            Ok(Some(IceConfig::Cloudflare {
+                key_id,
+                api_token: Redacted(api_token),
+            }))
+        }
+        None => Ok(coturn),
+    }
+}
+
+fn coturn_config(secret: String, urls: &str) -> Result<IceConfig, ConfigError> {
+    if secret.chars().count() < MIN_COTURN_SECRET_LEN {
+        return Err(invalid(
+            "CALLS_TURN_COTURN_SECRET",
+            &format!("must be at least {MIN_COTURN_SECRET_LEN} characters"),
+        ));
+    }
+    let urls = urls
+        .split(',')
+        .map(|u| {
+            TurnUrl::parse(u.trim()).map_err(|e| invalid("CALLS_TURN_COTURN_URLS", &e.to_string()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(IceConfig::Coturn {
+        secret: Redacted(secret),
+        urls,
+    })
+}
+
+fn sfu_addr(get: &impl Fn(&str) -> Option<String>) -> Result<Option<SocketAddr>, ConfigError> {
+    let Some((ip, port)) = pair(get, "CALLS_SFU_PUBLIC_IP", "CALLS_SFU_PUBLIC_PORT")? else {
+        return Ok(None);
+    };
+    let ip: IpAddr = ip
+        .parse()
+        .map_err(|_| invalid("CALLS_SFU_PUBLIC_IP", "must be an IPv4 or IPv6 address"))?;
+    let port = port
+        .parse::<u16>()
+        .ok()
+        .filter(|p| *p != 0)
+        .ok_or_else(|| invalid("CALLS_SFU_PUBLIC_PORT", "must be a port from 1 to 65535"))?;
+    Ok(Some(SocketAddr::new(ip, port)))
+}
+
+/// A `true`/`false` switch, `false` when unset; anything else is an error.
+fn switch(get: &impl Fn(&str) -> Option<String>, name: &'static str) -> Result<bool, ConfigError> {
+    match value(get, name)?.as_deref() {
+        None | Some("false") => Ok(false),
+        Some("true") => Ok(true),
+        Some(_) => Err(invalid(name, "must be `true` or `false`")),
+    }
+}
+
+/// A whole number in `range`, or `default` when unset.
+fn bounded(
+    get: &impl Fn(&str) -> Option<String>,
+    name: &'static str,
+    default: u32,
+    range: std::ops::RangeInclusive<u32>,
+) -> Result<u32, ConfigError> {
+    let Some(v) = value(get, name)? else {
+        return Ok(default);
+    };
+    v.parse::<u32>()
+        .ok()
+        .filter(|n| range.contains(n))
+        .ok_or_else(|| {
+            invalid(
+                name,
+                &format!(
+                    "must be a whole number from {} to {}",
+                    range.start(),
+                    range.end()
+                ),
+            )
+        })
+}
+
+/// A positive whole number, if set.
+fn positive(
+    get: &impl Fn(&str) -> Option<String>,
+    name: &'static str,
+) -> Result<Option<u64>, ConfigError> {
+    value(get, name)?
+        .map(|v| {
+            v.parse::<u64>()
+                .ok()
+                .filter(|n| *n > 0)
+                .ok_or_else(|| invalid(name, "must be a positive whole number"))
+        })
+        .transpose()
+}
+
+#[cfg(test)]
+#[path = "config_tests.rs"]
+mod tests;

@@ -350,3 +350,61 @@ fn removing_a_grant_shrinks_the_set_without_hierarchy() {
     assert!(!may_act_on(&member("admin"), "member", &g));
     assert!(may_act_on(&member("member"), "member", &g));
 }
+
+#[test]
+fn call_actions_fall_back_from_channel_to_group_to_their_default() {
+    use actions::{CALL_END, CALL_JOIN, CALL_MOVE};
+    let open = group(Tier::Public);
+    let plain = channel(Tier::Public, None);
+    // Defaults (§9.6): `call:join` is read access, the rest `moderate`.
+    assert!(may_call_action(
+        &Standing::Outsider,
+        &open,
+        &plain,
+        CALL_JOIN
+    ));
+    assert!(!may_call_action(&member("member"), &open, &plain, CALL_END));
+    assert!(may_call_action(&member("admin"), &open, &plain, CALL_END));
+    assert!(may_call_action(&Standing::Owner, &open, &plain, CALL_MOVE));
+    // The group's entry replaces the default.
+    let mut listed = open.clone();
+    listed
+        .permissions
+        .insert(CALL_JOIN.to_owned(), vec!["admin".to_owned()]);
+    listed
+        .permissions
+        .insert(CALL_MOVE.to_owned(), vec!["member".to_owned()]);
+    assert!(!may_call_action(
+        &member("member"),
+        &listed,
+        &plain,
+        CALL_JOIN
+    ));
+    assert!(may_call_action(
+        &member("member"),
+        &listed,
+        &plain,
+        CALL_MOVE
+    ));
+    assert!(!may_call_action(
+        &member("admin"),
+        &listed,
+        &plain,
+        CALL_MOVE
+    ));
+    // The channel's entry replaces the group's.
+    let own = ChannelPolicy {
+        tier: Tier::Public,
+        permissions: Some(PermissionMap::from([(
+            CALL_JOIN.to_owned(),
+            vec!["member".to_owned()],
+        )])),
+    };
+    assert!(may_call_action(&member("member"), &listed, &own, CALL_JOIN));
+    assert!(!may_call_action(
+        &Standing::Outsider,
+        &listed,
+        &own,
+        CALL_JOIN
+    ));
+}

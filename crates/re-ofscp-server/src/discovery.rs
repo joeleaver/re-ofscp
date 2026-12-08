@@ -108,9 +108,11 @@ pub fn document(
                 shares_known_providers: Some(config.share_known_providers),
                 discover_feed: Some(true),
             }),
-            // No calls are hosted yet (docs/decisions/0028): the §9.1
-            // refusals apply.
-            calls: None,
+            // Calls are hosted once the operator switches them on and an ICE
+            // provider is configured (§9.1; `calls::host`), and then only
+            // `mesh` (`CallsConfig::capabilities`; decision 0028,
+            // *Delivery*). Otherwise the §9.1 refusals apply.
+            calls: config.calls.capabilities(),
             // §6.8 blocking is served (docs/decisions/0030): the block
             // routes, the contact refusals at each §6.7 *Blocks* step, the
             // privacy and notification effects. §6.9 DM consent follows

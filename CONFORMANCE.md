@@ -31,7 +31,7 @@ re-ofscp means to implement the whole spec, optional parts included, so no item 
 
 | Section | Items | Done | In progress | Partial | Missing | N/A |
 |---|---|---|---|---|---|---|
-| Provider MUST | 75 | 59 | 16 | 0 | 0 | 0 |
+| Provider MUST | 75 | 60 | 15 | 0 | 0 | 0 |
 | Provider SHOULD | 4 | 4 | 0 | 0 | 0 | 0 |
 | Provider MAY (optional) | 20 | 6 | 14 | 0 | 0 | 0 |
 | Client MUST | 21 | 0 | 0 | 0 | 0 | 21 |
@@ -61,7 +61,7 @@ re-ofscp means to implement the whole spec, optional parts included, so no item 
 | M16 | Reject a keys response whose `actor` is not the requested… | Done | `src/remote_keys/document.rs`; `tests/remote_signers.rs` | `1e2b6ba891d5` |
 | M17 | Support group and channel management (create/read/update/delete) with the permission model… | Done | `src/groups/ops.rs`, `src/groups/routes.rs`; `tests/groups.rs`; decision 0014 | `c26abcf866f2` |
 | M18 | Answer `GET /api/groups/{groupId}/channels` as `GET /api/groups/{groupId}` answers the same caller:… | Done | `list_channels` goes through `read_group` in `src/groups/ops.rs`; `tests/groups_access.rs` | `745cb20b326f` |
-| M19 | Refuse with `400`, changing nothing, a channel `PATCH` whose body… | In progress | Interim while no calls are hosted: every `callLimit` is refused with `400`, so every text-channel case holds (`src/groups/`; `tests/calls_gate.rs::a_call_limit_is_refused`; decision 0028). The `call`-channel half comes when calls are hosted (session `calls`) | `70778dde1e63` |
+| M19 | Refuse with `400`, changing nothing, a channel `PATCH` whose body… | Done | Calls hosted: a `call` channel takes a positive integer or `null` and refuses anything else, and a `text` channel refuses any `callLimit`, `null` included, each refusal changing nothing (`src/groups/model.rs`; `tests/calls_sessions.rs::call_limit_caps_the_call`, `src/groups/model_tests.rs`). Calls not hosted: every `callLimit` is refused (`tests/calls_gate.rs::a_call_limit_is_refused`). Decision 0028 | `70778dde1e63` |
 | M20 | Support group membership: join/leave, member listing, roles, per-group nicknames, `member.updated`,… | Done | `src/groups/member_routes.rs`, `src/groups/joining.rs`; `tests/groups_membership.rs`, `tests/groups_member_edits.rs`; decision 0020 | `8e000e6a6a33` |
 | M21 | List the owner among the members with role `owner` when… | Done | `src/groups/roster.rs`, `src/groups/paging.rs`; `tests/groups_membership.rs`; decision 0026 | `d58e27d8d79c` |
 | M22 | Treat an optional request body as absent only when it… | Done | `src/optional_body.rs`; `tests/optional_bodies.rs`, `tests/undefined_bodies.rs` | `1a779a9062ab` |
