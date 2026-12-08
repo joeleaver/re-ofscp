@@ -24,9 +24,8 @@ calls/
   hub.rs        async shell: one Mutex<State>, applies output to the ws Registry, timers
   commands.rs   the call.* WebSocket commands -> machine
   routes.rs     REST: snapshot reads, moderation
-  ice.rs        iceServers for a session (STUN, TURN with per-session credentials)
+  ice/          the IceProvider seam: Cloudflare Realtime TURN, coturn shared secret
   sfu/          str0m forwarding unit: socket loop, per-participant Rtc, router, simulcast
-  turn/         embedded TURN server
 ```
 
 **Ordering.** §9.3 requires `call.participant joined` to reach the other participants before any `call.signal` from the new session. Both go through each connection's single outbound queue (`ConnShared::deliver`). The join's events are queued while the state lock is held, before the `call.joined` ack is sent to the joiner. A connection's commands are handled one at a time, in order, so any signal from the new session is handled after its join has finished queueing those events. That holds whether the signal goes to a peer or to `sfu`, and whether or not the client waited for the ack (a channel call's id is already public in the channel's summary). So at every peer, every signal the joiner sends is queued after the event.
