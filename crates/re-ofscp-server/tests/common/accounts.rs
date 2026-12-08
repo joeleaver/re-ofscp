@@ -16,6 +16,7 @@ use re_ofscp_server::privacy::{GroupMemberships, Liveness};
 use re_ofscp_server::push::Pace;
 use re_ofscp_server::push::queue::Limits;
 use re_ofscp_server::signing::{KeyResolver, StaticKeys};
+use re_ofscp_server::ws::WsConfig;
 use re_ofscp_server::{AppState, Config, router};
 use re_ofscp_types::Authority;
 use serde_json::{Value, json};
@@ -65,6 +66,8 @@ pub struct EnvOptions {
     pub push_bounds: Option<(Pace, Limits)>,
     /// `AppStateBuilder::push_allow_hosts`.
     pub push_allow_hosts: Vec<Authority>,
+    /// The WebSocket timings and limits, if not the defaults.
+    pub ws_config: Option<WsConfig>,
     /// `AppStateBuilder::media_store` (media is off without one).
     pub media_store: Option<Arc<dyn ObjectStore>>,
     /// More configuration variables.
@@ -154,6 +157,9 @@ pub async fn env_with(opts: EnvOptions) -> Env {
     }
     if let Some(n) = opts.group_list_backlog {
         b = b.group_list_backlog(n);
+    }
+    if let Some(c) = opts.ws_config {
+        b = b.ws_config(c);
     }
     let state = b.build().unwrap();
     state.restore_replay().await.unwrap();
