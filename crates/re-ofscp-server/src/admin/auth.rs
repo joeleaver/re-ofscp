@@ -16,7 +16,6 @@
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, Method};
-use re_ofscp_types::Authority;
 use re_ofscp_types::admin::AdminRole;
 use subtle::ConstantTimeEq;
 
@@ -53,13 +52,14 @@ pub struct ConsoleOrigins {
 }
 
 impl ConsoleOrigins {
-    /// `https://{domain}`, plus `http://{domain}` when `loopback_http` is
-    /// set. Configuration only allows that for a loopback `domain`
+    /// `https://{authority}`, the console's host (`ADMIN_BASE_URL`, else
+    /// `DOMAIN`), plus `http://{authority}` when `loopback_http` is set.
+    /// Configuration only allows that for a loopback host
     /// (`ADMIN_LOOPBACK_HTTP`, docs/decisions/0005).
-    pub fn new(domain: &Authority, loopback_http: bool) -> Self {
+    pub fn new(authority: &str, loopback_http: bool) -> Self {
         Self {
-            https: format!("https://{domain}"),
-            loopback_http: loopback_http.then(|| format!("http://{domain}")),
+            https: format!("https://{authority}"),
+            loopback_http: loopback_http.then(|| format!("http://{authority}")),
         }
     }
 
@@ -298,10 +298,7 @@ mod tests {
 
     #[test]
     fn only_same_origin_mutations_pass() {
-        let d = ConsoleOrigins::new(
-            &Authority::parse_canonical("social.example").unwrap(),
-            false,
-        );
+        let d = ConsoleOrigins::new("social.example", false);
         assert!(check_origin(&h(&[]), &d).is_ok());
         assert!(check_origin(&h(&[("origin", "https://social.example")]), &d).is_ok());
         assert!(check_origin(&h(&[("sec-fetch-site", "same-origin")]), &d).is_ok());
@@ -322,9 +319,8 @@ mod tests {
 
     #[test]
     fn loopback_http_adds_exactly_the_http_origin() {
-        let local = Authority::parse_canonical("localhost:8090").unwrap();
-        let strict = ConsoleOrigins::new(&local, false);
-        let dev = ConsoleOrigins::new(&local, true);
+        let strict = ConsoleOrigins::new("localhost:8090", false);
+        let dev = ConsoleOrigins::new("localhost:8090", true);
         let http = h(&[("origin", "http://localhost:8090")]);
         assert!(check_origin(&http, &strict).is_err());
         assert!(check_origin(&http, &dev).is_ok());

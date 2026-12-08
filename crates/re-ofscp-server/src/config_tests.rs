@@ -208,6 +208,7 @@ fn admin_secrets_are_validated_and_never_printed() {
         ("DOMAIN", "a.example"),
         ("ADMIN_SECRET_KEY", key),
         ("ADMIN_SETUP_TOKEN", &"t".repeat(32)),
+        ("ADMIN_BASE_URL", "https://admin.a.example"),
     ]))
     .unwrap();
     let k = c.admin_secret_key.clone().unwrap().0;
@@ -252,34 +253,26 @@ fn sharing_known_providers_is_opt_in() {
 }
 
 #[test]
-fn loopback_http_is_off_by_default_and_only_for_localhost() {
-    let lookup = |domain: &str, flag: Option<&str>| {
-        let mut pairs = vec![("DOMAIN", domain)];
-        if let Some(f) = flag {
-            pairs.push(("ADMIN_LOOPBACK_HTTP", f));
-        }
-        Config::from_lookup(env(&pairs)).map(|c| c.admin_loopback_http)
+fn the_console_and_attachments_never_share_a_host() {
+    let read = |admin: &str, media: &str| {
+        Config::from_lookup(env(&[
+            ("DOMAIN", "a.example"),
+            ("ADMIN_BASE_URL", admin),
+            ("MEDIA_BASE_URL", media),
+        ]))
     };
-    assert!(!lookup("localhost:8090", None).unwrap());
-    assert!(!lookup("localhost:8090", Some("false")).unwrap());
-    assert!(lookup("localhost:8090", Some("true")).unwrap());
-    assert!(lookup("admin.localhost", Some(" true ")).unwrap());
-    for (domain, flag) in [
-        ("social.example", "true"),
-        ("localhost.example", "true"),
-        ("notlocalhost:8090", "true"),
-        ("localhost:8090", "yes"),
-        ("localhost:8090", "1"),
-    ] {
+    assert!(read("https://admin.a.example", "https://files.a.example").is_ok());
+    assert!(read("https://a.example", "https://a.example").is_ok());
+    for files in ["https://Admin.a.example/", "https://admin.a.example:8443"] {
         assert!(
             matches!(
-                lookup(domain, Some(flag)),
+                read("https://admin.a.example", files),
                 Err(ConfigError::Invalid {
-                    name: "ADMIN_LOOPBACK_HTTP",
+                    name: "MEDIA_BASE_URL",
                     ..
                 })
             ),
-            "{domain} {flag}"
+            "{files}"
         );
     }
 }

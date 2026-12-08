@@ -4,7 +4,7 @@
 #   - [servers.app]   the OFSCP provider (Rust; built by jkbase's Rust buildpack)
 #   - [database]      managed rhypedb, reachable from the app on 127.0.0.1:4201
 #   - [sites.admin]   the rinch admin UI (wasm; built by jkbase's trunk buildpack),
-#                     served under /admin
+#                     served at / on its own host (docs/decisions/0029 "Hosts")
 #
 # First deploy (from the repo root):
 #   jkbase project create re-ofscp
@@ -18,7 +18,15 @@
 #   jkbase secret set MEDIA_S3_ACCESS_KEY_ID=<id>
 #   jkbase secret set MEDIA_S3_SECRET_ACCESS_KEY=<secret>
 #   jkbase secret set MEDIA_BASE_URL=https://<media host>   # optional: a second host, routed
-#     to this app, that then serves attachments only (§5.8 SHOULD)
+#     to this app, that then serves attachments only (§5.8 SHOULD); e.g. after
+#     `jkbase domain add re-ofscp-media`, https://re-ofscp-media.jkbase.app
+#   Admin console (docs/decisions/0005, 0029 "Hosts"): its own host, the
+#   `domain` of [sites.admin] below, which serves the console at / and routes
+#   /api/admin to the app:
+#   jkbase secret set ADMIN_SECRET_KEY=$(openssl rand -base64 32)
+#   jkbase secret set ADMIN_SETUP_TOKEN=$(openssl rand -hex 24)   # remove once an admin exists
+#   jkbase secret set ADMIN_BASE_URL=https://re-ofscp-admin.jkbase.app   # required with
+#     ADMIN_SECRET_KEY; must be that domain
 #   Account recovery by mail (§4.1.3; docs/decisions/0033), off without these:
 #   jkbase secret set MAIL_TRANSPORT=smtp
 #   jkbase secret set MAIL_FROM=<sender address>
@@ -55,11 +63,16 @@ source = "admin-web"
 # Build from the repo root so admin-web can path-depend on crates/re-ofscp-types.
 context = "."
 build = "trunk"
-prefix = "/admin"
 spa = true
+# The console has a host of its own (docs/decisions/0029 "Hosts"): there
+# jkbase serves it at /, [routes] below still send /api/* to the app, and the
+# app answers only /api/admin on it. ADMIN_BASE_URL must name this host.
+domain = "re-ofscp-admin"
 
 [routes]
 "/api/*" = { service = "server", name = "app" }
 "/.well-known/*" = { service = "server", name = "app" }
 # Attachment URLs (docs/decisions/0029): served by the app from the object store.
 "/media/*" = { service = "server", name = "app" }
+# Where the console used to be: the app answers 301 to the console's host.
+"/admin" = { service = "server", name = "app" }

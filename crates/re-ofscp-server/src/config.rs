@@ -9,8 +9,10 @@ use std::sync::Arc;
 use re_ofscp_types::Authority;
 use re_ofscp_types::auth::RegistrationMode;
 
+use crate::admin::origin::AdminOrigin;
 use crate::mail::MailConfig;
 use crate::media::config::MediaConfig;
+use crate::origin::same_host;
 use crate::provider_key::ProviderKey;
 use crate::push::vapid::VapidKey;
 use crate::replay::ReplayLimits;
@@ -58,13 +60,10 @@ pub struct Config {
     /// One-time token for creating the first admin (`ADMIN_SETUP_TOKEN`, at
     /// least 32 characters). Useless once an admin exists; remove it then.
     pub admin_setup_token: Option<Redacted<String>>,
-    /// Local development only (`ADMIN_LOOPBACK_HTTP=true`, default off):
-    /// the admin console also accepts requests from `http://{DOMAIN}`, so
-    /// it can be served without TLS on a developer's machine. Refused
-    /// unless `DOMAIN` is `localhost` or a `*.localhost` name, which
-    /// always resolve to loopback (RFC 6761 §6.3), so a public deployment
-    /// cannot turn it on (docs/decisions/0005).
-    pub admin_loopback_http: bool,
+    /// Where the admin console is served from (`ADMIN_BASE_URL`, required
+    /// with `ADMIN_SECRET_KEY`, else `https://{DOMAIN}`), and whether it also accepts plain http on a
+    /// loopback host (`ADMIN_LOOPBACK_HTTP`; docs/decisions/0005, 0029).
+    pub admin_origin: AdminOrigin,
     /// Peers the outbound-request address rule does not apply to
     /// (`OUTBOUND_ALLOW_HOSTS`: comma-separated authorities, e.g.
     /// `peer.internal,localhost:8443`; default none). Every other outbound
@@ -216,23 +215,7 @@ impl Config {
                 });
             }
         };
-        let admin_loopback_http = match get("ADMIN_LOOPBACK_HTTP").as_deref().map(str::trim) {
-            None | Some("false") => false,
-            Some("true") if is_loopback_name(&domain) => true,
-            Some("true") => {
-                return Err(ConfigError::Invalid {
-                    name: "ADMIN_LOOPBACK_HTTP",
-                    reason: "only allowed when DOMAIN is localhost or a *.localhost name"
-                        .to_owned(),
-                });
-            }
-            Some(other) => {
-                return Err(ConfigError::Invalid {
-                    name: "ADMIN_LOOPBACK_HTTP",
-                    reason: format!("{other:?} is not \"true\" or \"false\""),
-                });
-            }
-        };
+        let admin_origin = AdminOrigin::from_lookup(&get, &domain, admin_secret_key.is_some())?;
         let share_known_providers = match get("SHARE_KNOWN_PROVIDERS").as_deref().map(str::trim) {
             None | Some("false") => false,
             Some("true") => true,
@@ -294,6 +277,16 @@ impl Config {
         };
         let mail = MailConfig::from_lookup(&get)?;
         let media = MediaConfig::from_lookup(&get, &domain)?;
+        if let (Some(admin), Some(files)) = (&admin_origin.separate_host, &media.separate_host)
+            && same_host(admin, files)
+        {
+            // §5.8: attachments come from an origin that serves no web
+            // client; the console is one (and cookies ignore ports).
+            return Err(ConfigError::Invalid {
+                name: "MEDIA_BASE_URL",
+                reason: "must not name the admin console's host (ADMIN_BASE_URL)".to_owned(),
+            });
+        }
         Ok(Self {
             mail,
             domain,
@@ -304,7 +297,7 @@ impl Config {
             outbound_allow_hosts,
             admin_secret_key,
             admin_setup_token,
-            admin_loopback_http,
+            admin_origin,
             bind,
             rhypedb_addr,
             client_ip_header,
@@ -314,13 +307,6 @@ impl Config {
             share_known_providers,
         })
     }
-}
-
-/// Whether `domain`'s host is `localhost` or a `*.localhost` name, which
-/// resolvers must answer with loopback addresses (RFC 6761 §6.3).
-fn is_loopback_name(domain: &Authority) -> bool {
-    let host = host_of(domain);
-    host == "localhost" || host.ends_with(".localhost")
 }
 
 /// A `mailto:` or `https:` URI (scheme in any case, RFC 3986 §3.1) with

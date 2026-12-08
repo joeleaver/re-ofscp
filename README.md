@@ -5,7 +5,7 @@ An enterprise-grade server for the [Open Federated Social Communications Protoco
 - **Server:** Rust (axum + tokio), one binary: `re-ofscp`.
 - **Database:** [rhypedb](https://github.com/joeleaver/rhypedb), an object database with first-class relationships. The schema is in [`schema.rhype`](schema.rhype).
 - **Admin console:** a [rinch](https://github.com/joeleaver/rinch) web app for user management, compiled to WebAssembly with browser-native DOM.
-- **Hosting:** [jkbase](https://github.com/joeleaver/jkbase). [`jkbase.toml`](jkbase.toml) deploys the server, a managed rhypedb, and the admin UI under `/admin`.
+- **Hosting:** [jkbase](https://github.com/joeleaver/jkbase). [`jkbase.toml`](jkbase.toml) deploys the server, a managed rhypedb, and the admin UI on its own host (`ADMIN_BASE_URL`; docs/decisions/0029 *Hosts*).
 
 > **Status:** scaffold. The server answers `GET /api/health`. The protocol and the admin console are not built yet.
 
