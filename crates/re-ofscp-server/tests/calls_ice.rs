@@ -291,26 +291,39 @@ async fn a_rate_limited_join_mints_nothing() {
     let call_id = ack["data"]["call"]["id"].clone();
     assert_eq!(peer.hits(MINT), 1, "one mint, for the one join");
 
-    // Spend the rest of mia's bucket on updates, which mint nothing.
-    let mut spent = false;
-    for i in 0..12 {
-        let id = mia
-            .command("call.update", json!({"call": call_id, "muted": i % 2 == 0}))
-            .await;
-        let e = mia.next_of_any(&["call.updated", "error"]).await;
-        assert_eq!(e["correlationId"], id);
-        if e["type"] == "error" {
-            assert_eq!(e["data"]["code"], "too_many_requests", "{e}");
-            spent = true;
+    // Spend mia's bucket on updates, which mint nothing, then join. The
+    // bucket refills on the real clock, so a slow runner may let the join
+    // through; then spend it again. What matters is that a join refused as
+    // rate-limited never minted.
+    let mut mints = peer.hits(MINT);
+    for attempt in 0.. {
+        assert!(attempt < 5, "a join was never rate-limited");
+        let mut spent = false;
+        for i in 0..12 {
+            let id = mia
+                .command("call.update", json!({"call": call_id, "muted": i % 2 == 0}))
+                .await;
+            let e = mia.next_of_any(&["call.updated", "error"]).await;
+            assert_eq!(e["correlationId"], id);
+            if e["type"] == "error" {
+                assert_eq!(e["data"]["code"], "too_many_requests", "{e}");
+                spent = true;
+                break;
+            }
+        }
+        assert!(spent, "the bucket ran out");
+
+        let id = mia.command("call.join", w.join_data(json!({}))).await;
+        let reply = mia.next_of_any(&["call.joined", "error"]).await;
+        assert_eq!(reply["correlationId"], id);
+        if reply["type"] == "error" {
+            assert_eq!(reply["data"]["code"], "too_many_requests", "{reply}");
+            assert_eq!(peer.hits(MINT), mints, "the refused join minted");
             break;
         }
+        // A refilled token let the join through: it minted once.
+        mints = peer.hits(MINT);
     }
-    assert!(spent, "the bucket ran out");
-
-    let id = mia.command("call.join", w.join_data(json!({}))).await;
-    let e = error_for(&mut mia, &id).await;
-    assert_eq!(e["data"]["code"], "too_many_requests", "{e}");
-    assert_eq!(peer.hits(MINT), 1, "the refused join minted");
 }
 
 #[tokio::test]
