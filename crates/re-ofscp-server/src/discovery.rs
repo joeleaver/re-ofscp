@@ -13,7 +13,7 @@ use re_ofscp_types::OFSCP_VERSION;
 use re_ofscp_types::auth::RegistrationMode;
 use re_ofscp_types::discovery::{
     Authentication, Capabilities, DiscoveryCapabilities, DiscoveryDocument, FederationCapabilities,
-    ProviderInfo, RealtimeDelivery, Software,
+    Limits, ProviderInfo, RealtimeDelivery, Software,
 };
 use re_ofscp_types::groups::Tier;
 use re_ofscp_types::wire::MessageType;
@@ -34,10 +34,15 @@ pub const RECOVER_PATH: &str = "/api/auth/recover";
 /// Implementation name in `provider.software`.
 pub const SOFTWARE_NAME: &str = "re-ofscp";
 
-/// The document for `config`; `recovery` says whether recovery mail can be
-/// sent, which alone puts `recovery_endpoint` in it (§4.1.3,
-/// lost-conn/ofscp#71; docs/decisions/0033).
-pub fn document(config: &Config, recovery: bool) -> DiscoveryDocument {
+/// The document for `config`. `recovery` says whether recovery mail can
+/// be sent, which alone puts `recovery_endpoint` in it (§4.1.3,
+/// lost-conn/ofscp#71; docs/decisions/0033), and `max_upload_bytes` (§3.1)
+/// is advertised when the provider stores uploads.
+pub fn document(
+    config: &Config,
+    recovery: bool,
+    max_upload_bytes: Option<u64>,
+) -> DiscoveryDocument {
     let base = format!("https://{}", config.domain);
     // A closed provider SHOULD omit the endpoint (§4.1.1). The
     // configuration only ever holds a known mode.
@@ -79,7 +84,9 @@ pub fn document(config: &Config, recovery: bool) -> DiscoveryDocument {
                     .collect(),
             ),
             metadata_schemas: None,
-            limits: None,
+            limits: max_upload_bytes.map(|max| Limits {
+                max_upload_bytes: Some(max),
+            }),
             // Remote actors connect to our own `/api/ws` (§8.5).
             federation: Some(FederationCapabilities {
                 realtime_delivery: Some(RealtimeDelivery::DirectWs),
@@ -94,6 +101,12 @@ pub fn document(config: &Config, recovery: bool) -> DiscoveryDocument {
             // No calls are hosted yet (docs/decisions/0028): the §9.1
             // refusals apply.
             calls: None,
+            // Neither §6.8 blocking nor §6.9 DM consent is advertised: the
+            // block and DM-settings bodies served here (docs/decisions/0030)
+            // carry no `metadata`, and message requests (`consent`,
+            // accept/decline) are not served, so neither meets the spec yet.
+            blocking: None,
+            dm_consent: None,
         },
         endpoints: None,
     }
@@ -116,9 +129,13 @@ pub struct Published {
 }
 
 impl Published {
-    /// Serialize `config`'s document, advertising recovery if `recovery`.
-    pub fn new(config: &Config, recovery: bool) -> Result<Self, PublishError> {
-        let body = serde_json::to_vec(&document(config, recovery))?;
+    /// Serialize `config`'s document (see [`document`]).
+    pub fn new(
+        config: &Config,
+        recovery: bool,
+        max_upload_bytes: Option<u64>,
+    ) -> Result<Self, PublishError> {
+        let body = serde_json::to_vec(&document(config, recovery, max_upload_bytes))?;
         let etag = etag::strong(&body)?;
         Ok(Self {
             body: body.into(),
@@ -171,7 +188,7 @@ mod tests {
     #[test]
     fn invite_provider_advertises_endpoint_mode_and_key() {
         let c = config(&[]);
-        let doc = document(&c, false);
+        let doc = document(&c, false, None);
         assert_eq!(doc.provider.domain.as_str(), "social.example:8443");
         let auth = &doc.provider.authentication;
         assert_eq!(
@@ -187,8 +204,16 @@ mod tests {
     }
 
     #[test]
+    fn the_upload_limit_is_advertised_only_when_uploads_are_stored() {
+        let c = config(&[]);
+        assert_eq!(document(&c, false, None).capabilities.limits, None);
+        let limits = document(&c, false, Some(1234)).capabilities.limits;
+        assert_eq!(limits.and_then(|l| l.max_upload_bytes), Some(1234));
+    }
+
+    #[test]
     fn open_provider_advertises_the_endpoint_and_mode() {
-        let doc = document(&config(&[("REGISTRATION", "open")]), false);
+        let doc = document(&config(&[("REGISTRATION", "open")]), false, None);
         let auth = &doc.provider.authentication;
         assert_eq!(
             auth.registration_endpoint.as_deref(),
@@ -201,7 +226,7 @@ mod tests {
 
     #[test]
     fn closed_provider_omits_the_registration_endpoint() {
-        let doc = document(&config(&[("REGISTRATION", "closed")]), false);
+        let doc = document(&config(&[("REGISTRATION", "closed")]), false, None);
         let auth = &doc.provider.authentication;
         assert_eq!(auth.registration_endpoint, None);
         assert_eq!(auth.registration, Some(RegistrationMode::Closed));
@@ -218,20 +243,20 @@ mod tests {
     fn recovery_is_advertised_only_when_mail_can_be_sent() {
         let c = config(&[]);
         assert_eq!(
-            document(&c, false)
+            document(&c, false, None)
                 .provider
                 .authentication
                 .recovery_endpoint,
             None
         );
-        let json = serde_json::to_value(document(&c, false)).unwrap();
+        let json = serde_json::to_value(document(&c, false, None)).unwrap();
         assert!(
             json["provider"]["authentication"]
                 .get("recovery_endpoint")
                 .is_none()
         );
         assert_eq!(
-            document(&c, true)
+            document(&c, true, None)
                 .provider
                 .authentication
                 .recovery_endpoint
@@ -243,7 +268,7 @@ mod tests {
     #[test]
     fn discovery_capabilities_follow_the_configuration() {
         let caps = |pairs| {
-            document(&config(pairs), false)
+            document(&config(pairs), false, None)
                 .capabilities
                 .discovery
                 .unwrap()

@@ -18,6 +18,7 @@ pub mod known_run;
 pub mod legacy;
 pub mod lost;
 pub mod mail;
+pub mod media;
 pub mod members;
 pub mod messages;
 pub mod my_groups;

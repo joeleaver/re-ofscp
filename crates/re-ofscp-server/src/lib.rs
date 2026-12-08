@@ -22,6 +22,7 @@ pub mod inflight;
 pub mod json_text;
 pub mod logpath;
 pub mod mail;
+pub mod media;
 pub mod messages;
 pub mod my_groups;
 pub mod notifications;
@@ -137,6 +138,8 @@ pub struct AppState {
     pub push: Option<Arc<push::Push>>,
     /// The WebSocket layer (§7.1): live connections, fan-out, force-close.
     pub ws: Arc<Hub>,
+    /// Uploads and attachments (§5.8), if an object store is configured.
+    pub media: Option<Arc<media::Media>>,
     /// The known-providers list (§8.6): learned from verified remote
     /// signers, curated by admins.
     pub peers: peers::KnownProviders,
@@ -157,6 +160,8 @@ pub enum BuildError {
     /// follower), so it must be built inside a Tokio runtime.
     #[error("the state must be built inside a Tokio runtime")]
     NoRuntime,
+    #[error("setting up the media object store: {0}")]
+    Media(#[from] media::s3::S3BuildError),
 }
 
 /// Builds an [`AppState`]. Defaults: the wall clock, local keys from the
@@ -181,6 +186,7 @@ pub struct AppStateBuilder {
     ws_config: WsConfig,
     ws_seams: Option<Seams>,
     uploads: Option<Arc<dyn Uploads>>,
+    media_store: Option<Arc<dyn media::store::ObjectStore>>,
     group_list_backlog: usize,
     push_pace: push::Pace,
     push_limits: push::queue::Limits,
@@ -276,6 +282,14 @@ impl AppStateBuilder {
         self
     }
 
+    /// Keep upload bytes in `store` instead of the `MEDIA_S3_*` object
+    /// store, turning media on whatever the configuration says (tests).
+    #[must_use]
+    pub fn media_store(mut self, store: Arc<dyn media::store::ObjectStore>) -> Self {
+        self.media_store = Some(store);
+        self
+    }
+
     /// Hold at most `max` distinct hosted-membership changes waiting to
     /// become `groups.updated` (default [`my_groups::events::PENDING_MAX`]).
     /// A change that does not fit closes its member's connections (`1013`,
@@ -324,6 +338,15 @@ impl AppStateBuilder {
     pub fn build(self) -> Result<AppState, BuildError> {
         let runtime = tokio::runtime::Handle::try_current().map_err(|_| BuildError::NoRuntime)?;
         let config = self.config;
+        let media_store: Option<Arc<dyn media::store::ObjectStore>> =
+            match (self.media_store, &config.media.s3) {
+                (Some(store), _) => Some(store),
+                (None, Some(s3)) => Some(Arc::new(media::s3::S3Store::new(s3)?)),
+                (None, None) => None,
+            };
+        let upload_limit = media_store
+            .as_ref()
+            .map(|_| config.media.max_upload_bytes as u64);
         let outbound = match self.outbound {
             Some(client) => client,
             None => Arc::new(OutboundClient::new(&OutboundConfig::new(
@@ -371,7 +394,11 @@ impl AppStateBuilder {
             mail_sender,
             self.clock.clone(),
         ));
-        let discovery = Arc::new(discovery::Published::new(&config, recovery.enabled())?);
+        let discovery = Arc::new(discovery::Published::new(
+            &config,
+            recovery.enabled(),
+            upload_limit,
+        )?);
         let admins = Arc::new(Admins::new(
             config.domain.clone(),
             ConsoleOrigins::new(&config.domain, config.admin_loopback_http),
@@ -413,6 +440,15 @@ impl AppStateBuilder {
         let keys: Arc<dyn KeyResolver> = self.keys.unwrap_or_else(|| accounts.keys.clone());
         let clock = self.clock.clone();
         let push_clock = self.clock.clone();
+        let media = media_store.map(|store| {
+            Arc::new(media::Media::new(
+                config.domain.clone(),
+                &config.media,
+                store,
+                db.clone(),
+                self.clock.clone(),
+            ))
+        });
         // Every remote signer that verifies teaches the list its provider.
         let known = peers::KnownProviders::new(
             db.clone(),
@@ -547,6 +583,7 @@ impl AppStateBuilder {
             notifications,
             push,
             ws,
+            media,
             peers: known,
             discover,
         })
@@ -570,6 +607,7 @@ impl AppState {
             ws_config: WsConfig::default(),
             ws_seams: None,
             uploads: None,
+            media_store: None,
             group_list_backlog: my_groups::events::PENDING_MAX,
             push_pace: push::Pace::default(),
             push_limits: push::queue::Limits::default(),

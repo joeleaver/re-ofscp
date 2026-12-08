@@ -476,6 +476,12 @@ type Presence {
 // resume replay is a set of exact lookups (no ordered scan is needed), and
 // a REST cursor and a live event's cursor are the same kind of value.
 // A position whose write failed is simply a gap.
+//
+// A direct conversation's messages (docs/decisions/0029) are a log in the
+// same tables: in every type below, `channel_id` holds a channel id or a
+// dmId ("dm_" + 64 hex), and `group_id` is the channel's group, or "" for
+// a DM. A dmId is never a channel id and no group has an empty id, so no
+// channel or group query meets a DM's rows. DM logs are never closed.
 
 // The next free position of a channel's timeline. Created with the
 // channel's first message; advanced by a compare-and-set on `last_seq`
@@ -500,6 +506,7 @@ type Presence {
 // more, catching a write that took its position before the close, and
 // deletes the log (docs/decisions/0017).
 type ChannelLog {
+    // A channel id or a dmId; `group_id` is "" for a DM.
     channel_id: String @unique
     group_id: String @indexed
     last_seq: i64
@@ -529,6 +536,7 @@ type ChannelLog {
 // `deleted_at` is set and `doc` is emptied (§7.1).
 type Message {
     message_id: String @unique
+    // A channel id or a dmId; `group_id` is "" for a DM.
     channel_id: String @indexed
     group_id: String @indexed
     // Creation position: "{channel_id}:{seq}".
@@ -583,6 +591,7 @@ type Message {
 // failed. Purged with the channel's messages.
 type MessageTally {
     key: String @unique
+    // A channel id or a dmId.
     channel_id: String @indexed
     count: i64
 }
@@ -592,6 +601,7 @@ type MessageTally {
 // the message as it now stands.
 type TimelineEvent {
     pos: String @unique
+    // A channel id or a dmId; `group_id` is "" for a DM.
     channel_id: String @indexed
     group_id: String @indexed
     seq: i64
@@ -610,6 +620,7 @@ type Reaction {
     rpos: String @unique
     reaction_id: String @unique
     message_id: String @indexed
+    // A channel id or a dmId; `group_id` is "" for a DM.
     channel_id: String @indexed
     group_id: String @indexed
     author: String
@@ -728,6 +739,47 @@ type PushSubscription {
     failures: i64
     skip_until: i64
     updated_at: i64
+}
+
+// An upload (§5.8, docs/decisions/0029). `doc` is the hosted `Attachment`
+// JSON. `target` is the canonical authority the upload is for; `local` is
+// whether that is this provider. `state` is "storing" (bytes being
+// written), "live" or "removing". `bytes` is what it charges to its
+// uploader's `MediaUsage`. A local upload nothing has referenced may be
+// swept after `sweep_at` (unix seconds; 0 never).
+type Upload {
+    upload_id: String @unique
+    uploader: String @indexed
+    target: String
+    local: Bool
+    doc: String
+    state: String
+    bytes: i64
+    sweep_at: i64 @indexed
+    created_at: i64
+}
+
+// A servable object of an upload: its file ("file") or thumbnail ("thumb").
+// `token` is the capability in its URL; `name` the URL's last segment. The
+// row exists only while the object may be served.
+type MediaObject {
+    token: String @unique
+    upload_id: String @indexed
+    role: String
+    object_key: String
+    mime: String
+    size: i64
+    filename: String
+    name: String
+    hash: String
+}
+
+// Bytes an account's uploads hold (docs/decisions/0029), updated
+// compare-and-set on `bytes`. Charged before an upload's bytes are written
+// and credited after they are deleted, so it never under-counts.
+type MediaUsage {
+    owner: String @unique
+    bytes: i64
 }
 
 // A contact relationship (§6.7, docs/decisions/0030), one row per pair of

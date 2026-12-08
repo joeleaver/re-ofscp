@@ -1,0 +1,273 @@
+# 0029: Media uploads and attachments
+
+- **Status:** accepted
+- **Date:** 2026-12-07
+- **Spec:** §5.8 *Media & Attachments* (all of it), §6.3 *Setting an avatar*,
+  §3.4 *Scope* (attachment URLs), §3.1 `capabilities.limits.maxUploadBytes`,
+  §7.1 *Reactions* (`image`), §8 *Outbound requests*
+- **Security requirements:** 1 (uploads are local-account only), 3
+  (outbound requests), 8 (remote media URLs are untrusted)
+- **Replaces:** `messages::uploads::NoUploads` (decision 0017
+  *Attachments*), "Avatars wait for media" (decision 0009), "Media and
+  uploads (future)" (decision 0007)
+
+## Where the bytes live: the platform's S3 object store
+
+jkbase gives every project an S3-compatible object store
+(`https://storage.<domain>`, SigV4, path-style, region `us-east-1`, quota
+16 GiB / 1 M objects by default) and per-project access keys
+(`jkbase access-key issue`). The alternatives were worse:
+
+- **Blobs in rhypedb.** The database is sized for rows (4 GiB here), is
+  backed up and restored as one unit, and has no streaming reads. Media would
+  crowd out the data it exists to hold.
+- **The app VM's disk.** A deploy replaces the VM, and one server instance
+  would own the files.
+
+So the bytes go to the object store and **every row about them goes to
+rhypedb**. The store holds only opaque objects under `media/{uploadId}/file`
+and `media/{uploadId}/thumb`; nothing in it is listed or served directly.
+
+**The client.** [`rusty-s3`](https://crates.io/crates/rusty-s3), a sans-IO
+SigV4 signer, with our existing `reqwest` + rustls/ring stack sending the
+requests. `object_store` was the obvious first pick, but its S3 support
+forces `aws-lc-rs`, a C build next to the workspace's deliberate
+ring-only TLS. The full AWS SDK is far heavier still. rusty-s3 signs short
+presigned requests (60 s) for `PUT`, `GET` (with `Range`), `HEAD` and
+`DELETE`; the payload is sent over TLS as `UNSIGNED-PAYLOAD`. A test checks
+our signatures with jkbase's own verifier (`jkbase-sigv4`, a dev-dependency
+pinned by commit), so the platform will accept them.
+
+The object store is a host the operator configured, not one named by a
+caller, so the §8 outbound rules for caller-named hosts do not apply to it.
+It still gets timeouts.
+
+**Configuration** (all `jkbase secret`s, since the runtime clears the
+environment):
+
+| Variable | Meaning |
+| --- | --- |
+| `MEDIA_S3_ENDPOINT` | e.g. `https://storage.jkbase.app` |
+| `MEDIA_S3_BUCKET` | a bucket created once by the operator |
+| `MEDIA_S3_ACCESS_KEY_ID`, `MEDIA_S3_SECRET_ACCESS_KEY` | from `jkbase access-key issue --label re-ofscp-media` |
+| `MEDIA_S3_REGION` | default `us-east-1` |
+| `MEDIA_BASE_URL` | the origin attachment URLs use (`{origin}/media/…`); default `https://{DOMAIN}` |
+| `MEDIA_MAX_UPLOAD_BYTES` | per file, default 25 MiB (26 214 400) |
+| `MEDIA_USER_QUOTA_BYTES` | stored bytes per account, default 1 GiB |
+| `MEDIA_BUFFER_BYTES` | upload bytes held in memory at once, default 256 MiB |
+
+Tests plug an in-memory store in through `AppStateBuilder::media_store`;
+the binary has no switch for it, so production can only store in the
+object store.
+
+**With none of the `MEDIA_S3_*` secrets set, media is off:** the server
+starts and warns once, `POST /api/media` answers `503`, and discovery
+leaves out `maxUploadBytes`. That is a labelled, short-lived state for a
+deployment whose secrets are not set yet, not a supported configuration:
+`POST /api/media` is required of every provider. Setting only some of them
+refuses to start, naming what is missing.
+
+## Uploading: `POST /api/media`
+
+- **Who.** A signed local-account request. Remote actors get `403`
+  (§5.8 allows it): their home provider answers for their quota and abuse.
+- **The signer is verified first, then the body is buffered.** The
+  signature covers the whole multipart body (§4.4), so the body must be
+  buffered before any handler runs. For this route alone the signature
+  layer checks the signer *before* reading it:
+  - It runs §4.5 steps 1–4.
+  - It refuses anyone but a local account with `403`, without resolving a
+    key.
+  - It verifies the signature (which covers the declared
+    `X-OFSCP-Content-Digest`) and records the nonce.
+  - Only then does it read the body and compare its digest (`400` on a
+    mismatch).
+
+  So nobody without a local account's key can make the provider buffer an
+  upload. The changes from §4.5's order: a request failing both the
+  digest and the signature gets the digest's answer last, and a body that
+  does not match its digest has already used its (verified) nonce.
+- **Body size, memory and time.**
+  - The limit is two files plus 64 KiB of form overhead, instead of
+    1 MiB.
+  - The bytes are charged, as they arrive, to a provider-wide memory budget
+    (`MEDIA_BUFFER_BYTES`). Each byte is charged three times: the buffered
+    body, the multipart parser's copy, and the parts it hands out.
+  - A request that would overdraw the budget is answered `503` with
+    `Retry-After` at once rather than waiting, so a crowd of slow uploads
+    cannot deadlock it. The budget is held until the response is made, or
+    until the upload task finishes if the client has gone.
+  - Each account may have two bodies in flight at once (`429` beyond), so
+    one account cannot hold the whole budget.
+  - A body must keep arriving: `408` after 30 s without a byte, or once it
+    averages below 64 KiB/s (beyond a 30 s allowance), so a 25 MiB file
+    has about 7 minutes.
+  - A body over the route limit is `413`.
+  - Without storage configured, the route answers `503` before the
+    signature layer, so no body is read.
+- **An upload runs to completion** in its own task, even if the client
+  goes away, so a dropped connection cannot leave a charge or a `storing`
+  row behind.
+- **Parts.** `file` (required), `thumbnail`, `target`, `width`, `height`,
+  `durationMs`. Any other part, or a repeated one, is `400`. A `file` or
+  `thumbnail` over `MEDIA_MAX_UPLOAD_BYTES` is `413`.
+- **`target`** is parsed as an authority and stored canonical; omitted or
+  equal to our own domain, the upload is a *local upload*.
+- **`mime`.** A type clients show inline (`image/*` but not
+  `image/svg+xml`, `video/*`, `audio/*`) is recorded only when the bytes
+  confirm it: we sniff the file's signature and record the sniffed type
+  when it is an inline family, whatever the part declared. Otherwise we
+  record the declared type when it is a well-formed, non-inline media type
+  (parameters dropped, lower-cased), and `application/octet-stream` when it
+  is absent, malformed, or an inline type the bytes do not confirm.
+- **`size` and `hash`** come from the stored bytes; `hash` is
+  `sha-256:<base64>` (standard alphabet, padded).
+- **Dimensions.** Images get `width`/`height` from their header
+  (`imagesize`). A supplied `width`, `height` or `durationMs` part is
+  copied only for a value we did not determine; one that is not a
+  non-negative decimal integer is `400`.
+- **Thumbnails.** A `thumbnail` part must sniff as a raster image (PNG,
+  JPEG, GIF, WebP, AVIF): anything else is `400`. It is stored beside the
+  file and returned as `thumbnail`, with its own id, URL, size, hash and
+  dimensions. It is part of its parent: it cannot be posted as an attachment
+  on its own, and it goes when the parent goes.
+- **Quota.** Each account's stored bytes (file plus thumbnail) are counted
+  in a `MediaUsage` row, charged by compare-and-set before the bytes are
+  written and credited after they are deleted, so a crash can only make it
+  over-count (the safe side); the sweeper recomputes it from the `Upload`
+  rows. Over quota is `413`
+  (`payload_too_large`, whose registry meaning covers "the provider's size
+  limit").
+- **Order of writes.** (1) Charge the quota; (2) create the `Upload` row in
+  state `storing`, which names the objects; (3) write the objects; (4)
+  create a `MediaObject` row per object, from when it is served; (5) mark
+  the upload `live`, from when it can be used. A failure undoes what was
+  done, in reverse. If undoing fails too, or the process dies, the
+  `storing` row stays and the sweeper finishes the removal, so no object is
+  ever left without a row naming it.
+
+## Serving: capability URLs on our own server
+
+Every URL is `{MEDIA_BASE_URL}/media/{token}/{name}`: `token` is 192 bits from
+the OS CSPRNG (base64url, 32 characters), independent of the upload id, the
+content and the time; `name` is the filename made URL-safe, or `file`. The
+server answers `GET`/`HEAD /media/{token}/{name}` itself, streaming from the
+object store, because only that way can every response carry the headers
+§5.8 asks for. (Object-store URLs, pre-signed or public, cannot send
+`nosniff` or CSP.)
+
+- **No credentials.** Clients never sign an attachment `GET` (§5.8). The
+  route sits inside the signature layer all the same: on our own authority
+  §4.5 applies unchanged to a request that carries `X-OFSCP-*` headers, so
+  such a request must verify (a provider-signed one gets `403`/`401`, as
+  everywhere). A request to `/media/` addressed to any other host (a second
+  media host routed to this server) is served as unsigned whatever headers
+  it carries, as §5.8 requires of a host that is not the provider's
+  authority. Its CORS is §3.4's attachment form: `Access-Control-Allow-
+  Origin: *`, never `Allow-Credentials`; a preflight is answered for
+  `GET`/`HEAD` with `range` allowed, and the range, length, disposition and
+  entity-tag headers are exposed.
+- **Headers on every attachment response:**
+  - `Content-Type`: the recorded `mime`;
+  - `Content-Disposition: attachment` for every type that is not `image/*`,
+    `video/*` or `audio/*`, and for `image/svg+xml`; `inline` otherwise;
+    both with the filename (RFC 6266 `filename*`);
+  - `Content-Security-Policy: sandbox; default-src 'none'; img-src 'self';
+    media-src 'self'; style-src 'unsafe-inline'` on **every** response, as
+    defence in depth: a file opened directly runs, if at all, in an opaque
+    origin with no network access, while an image or a player opened
+    directly still shows itself;
+  - `X-Content-Type-Options: nosniff`;
+  - `Cache-Control: private, max-age=31536000, immutable` (the bytes at a
+    URL never change; we cannot know whether every message using it is
+    public, so never `public`);
+  - `Cross-Origin-Resource-Policy: cross-origin` (other providers' web
+    clients embed our files), `Referrer-Policy: no-referrer`;
+  - `ETag` from the hash, `Accept-Ranges: bytes`, and single-range
+    `Range` requests (`206`/`416`), which `<video>` and `<audio>` need.
+- **Unknown token** (never issued, or removed): `404`. **No listing**:
+  nothing enumerates tokens, and the paths are redacted in logs like
+  invite tokens are.
+- **Origin.** §5.8 says a provider SHOULD serve attachments from an
+  origin that serves no web client. Our only web client is the admin
+  console at `/admin`. With the default `MEDIA_BASE_URL` they share an
+  origin; the admin cookie is `SameSite=Strict` and path-scoped, and every
+  attachment response is sandboxed by CSP, so a file cannot act with that
+  origin. Pointing `MEDIA_BASE_URL` at a second host that routes to the same
+  server (a jkbase domain) meets the SHOULD outright, and production does
+  so. The server then splits by Host: the media host serves `/media/…` and
+  nothing else (`404`), and `DOMAIN` serves no attachments, so a file never
+  shares an origin with the API or the admin console. `MEDIA_BASE_URL` is
+  an origin only, because `/media/` is the one path the server routes
+  attachments on.
+- **All URLs are stable**: no short-lived URLs and no `expiresAt`. Avatars,
+  reaction images and remote uploads must be stable anyway, and serving
+  from our own server makes stable URLs cheap. Revocation is by removal
+  (below).
+
+## Attachments in messages, avatars, reactions
+
+- **Messages.** `media::HostedUploads` replaces `NoUploads`. A hosted
+  attachment is one whose `id` names an `Upload` row (not a thumbnail's
+  id). The existing checks then apply unchanged (uploader is the author,
+  local target, `mime`/`size`/`hash` equal, our record stored).
+- **Avatars** (§6.3). `PATCH /api/me/profile` accepts an `avatar` that is
+  one of our attachment URLs, of an upload by the caller, local, with an
+  `image/*` `mime`. Everything else is `400`, including every URL we do not
+  host: we follow the SHOULD and never fetch a remote avatar.
+- **Reaction `image`.** Still any `https` URL (§7.1). When it is one of our
+  uploads by the reaction's author, the reaction references it.
+- **We never fetch a remote media URL.** §5.8 says a provider SHOULD NOT
+  fetch attachments on a client's behalf, and §6.3 lets us refuse remote
+  avatars. So no code path here fetches one, and the §8 outbound rules
+  have nothing to cover; a future fetch must go through `outbound`.
+
+## Revocation: references and the sweeper
+
+- **A reference is a row.** `UploadUse { key: "{uploadId} {holder}" }`
+  where `holder` is `m {messageId}`, `a {handle}` or `r {reactionId}`. It
+  is created *before* the message, profile or reaction that holds it is
+  written, and deleted after that holder drops it (an edit that leaves the
+  attachment out, a delete or reap, a new avatar, a removed reaction).
+- **Claiming an upload is compare-and-set.** After creating its use row, a
+  writer bumps `Upload.claims` guarded on the upload still being live
+  (rhypedb guarded writes are compare-and-set per object, decision 0012).
+  The sweeper removes an upload only by a write guarded on the `claims`
+  value it read before counting uses. So either the writer's bump lands
+  first and the sweep's guard fails, or the sweep lands first and the
+  writer's bump fails and its write is refused as an unknown upload. A
+  message can never be stored naming an upload the sweeper removed.
+- **The sweeper** (a background task, like the replay janitor) visits
+  uploads whose `sweep_at` has passed: a new local upload gets `sweep_at` =
+  stored + 24 h (the pending period §5.8 asks us to keep), and every
+  dropped use sets it to now. For each it checks every use row against its
+  holder (does the message's current version still carry the attachment?
+  is it still the user's avatar? does the reaction still exist with that
+  image?) and deletes stale ones older than ten minutes, which also clears
+  rows left by a writer that crashed between its use row and its write.
+  With no use left, a local upload is removed: rows first (so its URLs
+  answer `404` at once), then the objects, then the quota is given back.
+  Removal happens within minutes of the last reference ending, well inside
+  §5.8's recommended 24 hours.
+- **Remote uploads** never get a `sweep_at`: their uses are on providers we
+  cannot see. They are kept as long as the account is (accounts are
+  disabled, never deleted, decision 0004).
+- **No upload predates targets** here, so the one-time decision for
+  untargeted uploads never arises.
+
+## Discovery
+
+`capabilities.limits.maxUploadBytes` is `MEDIA_MAX_UPLOAD_BYTES` when media
+is on.
+
+## Later PRs in this series
+
+The first PR stores, serves and advertises uploads. Messages still refuse
+every attachment from a local author until the next one lands.
+
+- References and the sweeper: hosted attachments in messages, avatars and
+  reaction images, the use rows, removal, and the quota recount.
+- Generated thumbnails and video/audio dimensions and durations (both MAY
+  / SHOULD-when-able), in their own PR.
+- Pre-signed two-step uploads (`POST /api/media/uploads`, OPTIONAL).
+- Group avatars and a provider icon: the provider has neither field yet.

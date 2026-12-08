@@ -157,6 +157,14 @@ pub const UNSUPPORTED_MEDIA_TYPE: ErrorCode = ErrorCode {
     description: "The request body's Content-Type is not accepted by this endpoint (usually application/json is required).",
 };
 
+/// Extension code: a `Range` request names no byte of the representation.
+pub const RANGE_NOT_SATISFIABLE: ErrorCode = ErrorCode {
+    code: "range_not_satisfiable",
+    status: 416,
+    title: "Range Not Satisfiable",
+    description: "The requested byte range lies outside the resource; Content-Range gives its length.",
+};
+
 /// Extension code: the resource existed and is gone for good.
 pub const GONE: ErrorCode = ErrorCode {
     code: "gone",
@@ -235,6 +243,7 @@ pub const EXTENSIONS: &[ErrorCode] = &[
     REQUEST_TIMEOUT,
     GONE,
     UNSUPPORTED_MEDIA_TYPE,
+    RANGE_NOT_SATISFIABLE,
     NOT_IMPLEMENTED,
     BAD_GATEWAY,
     GATEWAY_TIMEOUT,
@@ -342,6 +351,11 @@ impl Problem {
     /// 415 `unsupported_media_type` (extension code).
     pub fn unsupported_media_type() -> Self {
         Self::new(&UNSUPPORTED_MEDIA_TYPE)
+    }
+    /// 416 `range_not_satisfiable` (extension code). Add the
+    /// `Content-Range: bytes */{length}` header.
+    pub fn range_not_satisfiable() -> Self {
+        Self::new(&RANGE_NOT_SATISFIABLE)
     }
     /// 409 `conflict`.
     pub fn conflict() -> Self {
@@ -501,6 +515,7 @@ fn from_status(status: StatusCode) -> Problem {
         410 => Problem::new(&GONE),
         413 => Problem::payload_too_large(),
         415 => Problem::unsupported_media_type(),
+        416 => Problem::range_not_satisfiable(),
         // Rate limits and unavailability without a known wait: a short one.
         429 => Problem::too_many_requests(1),
         501 => Problem::new(&NOT_IMPLEMENTED),
@@ -565,6 +580,7 @@ mod tests {
             Problem::method_not_allowed(),
             Problem::request_timeout(),
             Problem::unsupported_media_type(),
+            Problem::range_not_satisfiable(),
             Problem::conflict(),
             Problem::payload_too_large(),
             Problem::too_many_requests(1),
