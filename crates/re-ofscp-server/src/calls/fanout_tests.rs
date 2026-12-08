@@ -24,6 +24,7 @@ fn job_at(n: usize, mark: SubMark) -> FanOut {
         text: Arc::from(n.to_string()),
         skip: Vec::new(),
         mark,
+        step: n as u64,
     }
 }
 
@@ -160,12 +161,24 @@ fn a_queued_event_never_reaches_a_subscription_made_after_it() {
     let mut fresh = Client::new(&r, "ann@a.example", None);
     let joined = rx.try_recv().unwrap();
     let readers = HashSet::from([old.id, fresh.id]);
-    finish(&r, &calls, &joined, Some(&readers));
+    finish(
+        &r,
+        &calls,
+        &mut Snapshots::default(),
+        &joined,
+        Some(&readers),
+    );
     assert!(fresh.received().is_empty(), "older than the subscription");
     assert_eq!(old.received(), ["1"], "the old subscription was before it");
 
     // An event after the new subscription reaches it.
-    finish(&r, &calls, &job_at(3, r.mark()), Some(&readers));
+    finish(
+        &r,
+        &calls,
+        &mut Snapshots::default(),
+        &job_at(3, r.mark()),
+        Some(&readers),
+    );
     assert_eq!(fresh.received(), ["3"]);
 }
 
@@ -187,7 +200,7 @@ fn an_event_whose_access_read_failed_closes_its_subscribers() {
     ended.skip = vec![skipped.id];
     ended.call = Some(LocalId::new("call_1").unwrap());
     let later = Client::new(&r, "bob@a.example", None);
-    finish(&r, &harness.calls, &ended, None);
+    finish(&r, &harness.calls, &mut Snapshots::default(), &ended, None);
 
     assert!(watcher.received().is_empty(), "delivered to no one");
     assert_eq!(watcher.closed(), Some(close::TRY_AGAIN));
@@ -211,9 +224,41 @@ fn an_event_goes_to_its_readers_less_the_participants() {
     let mut event = job_at(7, r.mark());
     event.call = Some(LocalId::new("call_1").unwrap());
     let readers = HashSet::from([reader.id, bound.id]);
-    finish(&r, &harness.calls, &event, Some(&readers));
+    finish(
+        &r,
+        &harness.calls,
+        &mut Snapshots::default(),
+        &event,
+        Some(&readers),
+    );
     assert_eq!(reader.received(), ["7"]);
     assert!(outsider.received().is_empty(), "cannot read the channel");
     assert!(bound.received().is_empty(), "a participant");
     assert_eq!(outsider.closed(), None);
+}
+
+/// Blocker: a subscriber that was sent the call's snapshot after an event,
+/// and has left the call again by the time the worker gets to the event,
+/// does not get it: the snapshot already holds it, the events after it
+/// came while the subscriber was a participant and are skipped for it, so
+/// the late one would rewind its view ("mia left" after "mia rejoined").
+#[test]
+fn an_event_a_later_snapshot_covers_skips_a_former_participant() {
+    let r = Registry::new(limits(), local());
+    let calls = Harness::new().calls;
+    let mut x = Client::new(&r, "ann@a.example", None);
+    let mut snapshots = Snapshots::default();
+    let channel = LocalId::new(CHANNEL).unwrap();
+    let mut left = job_at(0, r.mark()); // mia left, queued
+    left.step = snapshots.step();
+    snapshots.sent(x.id, &channel); // x joins, then leaves the call
+    let mut after = job_at(1, r.mark()); // a later event
+    after.step = snapshots.step();
+    let readers = HashSet::from([x.id]);
+
+    finish(&r, &calls, &mut snapshots, &left, Some(&readers));
+    assert!(x.received().is_empty(), "its snapshot already held it");
+    finish(&r, &calls, &mut snapshots, &after, Some(&readers));
+    assert_eq!(x.received(), ["1"], "a later event still reaches it");
+    assert_eq!(x.closed(), None);
 }

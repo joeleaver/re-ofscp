@@ -33,11 +33,18 @@
 //!
 //! A connection that is a participant of the call when the worker delivers
 //! is skipped too: its `call.joined` acknowledgement carried a snapshot at
-//! least as new as the event.
+//! least as new as the event. So is one that was sent a snapshot of the
+//! channel's call after the event and has since left it again
+//! ([`Snapshots`]): the event is in that snapshot, and the events it got as
+//! a participant are skipped for it, so the late one would rewind it.
 //!
 //! The queue holds at most [`FANOUT_QUEUE`] events. The worker awaits a
 //! database read for each, so a slow database must not grow it without
 //! bound. Queueing never waits (it runs under the call lock).
+//!
+//! The one exception to "never silently missed" is an event queued after
+//! the worker has gone, which happens only while the hub is dropped, as
+//! the process shuts down and its connections go with it.
 
 use std::collections::HashSet;
 use std::sync::{Arc, Weak};
@@ -47,6 +54,7 @@ use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 
 use super::hub::CallHub;
+use super::snapshots::Snapshots;
 use super::state::Calls;
 use crate::ws::protocol::{Close, close};
 use crate::ws::{ConnId, Registry, SubMark};
@@ -130,6 +138,9 @@ pub struct FanOut {
     /// When it happened, among subscriptions: taken under the call lock
     /// with the step that caused it ([`Registry::mark`]).
     pub mark: SubMark,
+    /// When it happened, among the channel events and the snapshots sent
+    /// to connections ([`Snapshots::step`]).
+    pub step: u64,
 }
 
 impl FanOut {
@@ -176,18 +187,35 @@ async fn deliver(hub: &CallHub, job: FanOut) {
     // Held across the delivery, so no join can slip between reading the
     // participants and delivering (lock order: book, then registry).
     let calls = hub.book().lock();
-    finish(ws.registry(), &calls, &job, readers.as_ref());
+    let mut snapshots = hub.snapshots();
+    finish(
+        ws.registry(),
+        &calls,
+        &mut snapshots,
+        &job,
+        readers.as_ref(),
+    );
+    drop(snapshots);
     drop(calls);
 }
 
 /// Deliver `job` to the subscribers among `readers` that are not
-/// participants of its call in `calls`, or, when who may read the channel
-/// is unknown (`None`), close every connection it would have reached.
-fn finish(registry: &Registry, calls: &Calls, job: &FanOut, readers: Option<&HashSet<ConnId>>) {
+/// participants of its call in `calls` and whose snapshot in `snapshots`
+/// does not cover it, or, when who may read the channel is unknown
+/// (`None`), close every connection it would have reached.
+fn finish(
+    registry: &Registry,
+    calls: &Calls,
+    snapshots: &mut Snapshots,
+    job: &FanOut,
+    readers: Option<&HashSet<ConnId>>,
+) {
     let mut skip: HashSet<ConnId> = job.skip.iter().copied().collect();
     if let Some(call) = &job.call {
         skip.extend(calls.bound_conns(call));
     }
+    skip.extend(snapshots.covering(&job.channel_id, job.step));
+    snapshots.delivered(job.step);
     match readers {
         Some(readers) => registry.publish_marked(
             job.channel_id.as_str(),

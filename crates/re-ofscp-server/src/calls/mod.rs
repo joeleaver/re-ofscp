@@ -33,6 +33,7 @@ mod policy;
 pub mod routes;
 mod session;
 mod signal;
+mod snapshots;
 mod state;
 
 pub use self::call_limit::CallLimitAt;

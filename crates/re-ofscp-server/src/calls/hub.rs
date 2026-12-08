@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 use ofscp_core::LocalId;
-use ofscp_core::wire::{IceServer, SessionId, Timestamp};
+use ofscp_core::wire::{CallScope, IceServer, SessionId, Timestamp};
 use ofscp_core::ws::{Body as _, Event, ParticipantChange};
 use tokio::runtime::Handle;
 
@@ -36,6 +36,7 @@ use super::fanout::{self, FanOut, FanOutQueue};
 use super::ice::IceProvider;
 use super::limits::{ACTOR_BURST, ACTOR_RATE, ActorBuckets};
 use super::live::CallBook;
+use super::snapshots::Snapshots;
 use super::{Audience, CallError, Effect};
 use crate::groups::Groups;
 use crate::signing::Clock;
@@ -64,6 +65,10 @@ pub struct CallHub {
     /// sees it move between its access read and its commit may have read
     /// access a change has since revoked, and asks for a re-check.
     access_epoch: AtomicU64,
+    /// The channel events' step numbers and the snapshots that cover them
+    /// (`snapshots.rs`). Locked only with the book's lock held, and never
+    /// while taking the registry's.
+    snapshots: Mutex<Snapshots>,
 }
 
 impl std::fmt::Debug for CallHub {
@@ -98,6 +103,7 @@ impl CallHub {
                 runtime,
                 me: me.clone(),
                 access_epoch: AtomicU64::new(0),
+                snapshots: Mutex::new(Snapshots::default()),
             }
         })
     }
@@ -183,6 +189,21 @@ impl CallHub {
         });
     }
 
+    /// The snapshot record. Take the book's lock first.
+    pub(super) fn snapshots(&self) -> std::sync::MutexGuard<'_, Snapshots> {
+        self.snapshots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// `conn` was sent `call`'s snapshot, with the book's lock held: no
+    /// event about its channel queued before now may reach it late.
+    pub(super) fn snapshot_sent(&self, conn: ConnId, call: &ofscp_core::wire::Call) {
+        if let CallScope::Channel { channel_id, .. } = &call.scope {
+            self.snapshots().sent(conn, channel_id);
+        }
+    }
+
     fn sessions_lock(&self) -> std::sync::MutexGuard<'_, HashMap<SessionId, Vec<IceServer>>> {
         self.sessions.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -193,6 +214,7 @@ impl CallHub {
         let mut calls = self.book.lock();
         let effects = calls.disconnect(conn);
         self.apply(effects, &HashMap::new());
+        self.snapshots().forget(conn);
         drop(calls);
     }
 
@@ -239,6 +261,7 @@ impl CallHub {
                 } => {
                     let ice_servers = moved.get(&session).cloned().unwrap_or_default();
                     self.keep_servers(session.clone(), ice_servers.clone());
+                    self.snapshot_sent(conn, &call);
                     let event = Event::CallMoved(ofscp_core::wire::CallSession {
                         call: *call,
                         session,
@@ -299,6 +322,7 @@ impl CallHub {
                     // Under the lock, with the step: a subscription made
                     // after this never receives the event (`fanout.rs`).
                     mark: ws.registry().mark(),
+                    step: self.snapshots().step(),
                 };
                 // Never waits (this runs under the lock). An event the full
                 // queue refuses closes the subscribers it would have reached,
