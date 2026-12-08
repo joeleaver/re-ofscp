@@ -6,6 +6,11 @@
 //! `/.well-known/ofscp…` path therefore allows any origin, without
 //! credentials.
 //!
+//! Attachment URLs this server serves (`/media/…`, §5.8) are open to any
+//! origin too, with the header lists §3.4 gives them: what an unsigned
+//! `GET`, `HEAD` or ranged read needs, and the response headers a player
+//! or a hash check reads.
+//!
 //! The admin API (`/api/admin/…`) and the admin console (`/admin`) are the
 //! exception: they authenticate with a `SameSite=Strict` session cookie
 //! plus CSRF protection and stay same-origin (docs/decisions/0005), so they
@@ -42,28 +47,50 @@ pub const EXPOSE_HEADERS: &str = "content-type, accept, authorization, x-ofscp-a
 /// `Access-Control-Max-Age`, in seconds (§3.4 RECOMMENDED).
 pub const MAX_AGE_SECS: &str = "600";
 
-/// Whether `path` is one the spec opens to cross-origin callers: every
-/// `/api/…` and `/.well-known/ofscp…` path except the admin API.
-pub fn applies(path: &str) -> bool {
+/// `Access-Control-Allow-Methods` of attachment URLs.
+pub const MEDIA_ALLOW_METHODS: &str = "GET, HEAD, OPTIONS";
+/// `Access-Control-Allow-Headers` of attachment URLs: `range`, for seeking
+/// (and for browsers that do not treat every range as safelisted).
+pub const MEDIA_ALLOW_HEADERS: &str = "range";
+/// `Access-Control-Expose-Headers` of attachment URLs.
+pub const MEDIA_EXPOSE_HEADERS: &str =
+    "content-length, content-range, accept-ranges, content-disposition, etag, retry-after";
+
+/// The CORS rules a path follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    /// An OFSCP endpoint (§3.4).
+    Api,
+    /// An attachment URL (§3.4, §5.8).
+    Media,
+}
+
+/// Which CORS rules `path` follows, if any: every `/api/…` and
+/// `/.well-known/ofscp…` path except the admin API, and attachment URLs.
+pub fn scope(path: &str) -> Option<Scope> {
+    if path.starts_with(crate::media::serve::PREFIX) {
+        return Some(Scope::Media);
+    }
     if path.starts_with("/.well-known/ofscp") {
-        return true;
+        return Some(Scope::Api);
     }
-    match path.strip_prefix("/api/") {
-        Some(rest) => {
-            let first = rest.split('/').next().unwrap_or_default();
-            first != "admin"
-        }
-        None => false,
-    }
+    let rest = path.strip_prefix("/api/")?;
+    let first = rest.split('/').next().unwrap_or_default();
+    (first != "admin").then_some(Scope::Api)
+}
+
+/// Whether `path` is one the spec opens to cross-origin callers.
+pub fn applies(path: &str) -> bool {
+    scope(path).is_some()
 }
 
 /// The CORS middleware. Install it outside problem rendering, so error
 /// responses carry the headers too, and outside signature verification, so
 /// a preflight (which carries no signature) is answered before it.
 pub async fn layer(req: Request, next: Next) -> Response {
-    if !applies(req.uri().path()) {
+    let Some(scope) = scope(req.uri().path()) else {
         return next.run(req).await;
-    }
+    };
     if !req.headers().contains_key(ORIGIN) {
         // Still vary on Origin: a shared cache must not hand this
         // header-less response to a browser that sends one.
@@ -74,26 +101,30 @@ pub async fn layer(req: Request, next: Next) -> Response {
     }
     if req.method() == Method::OPTIONS && req.headers().contains_key(ACCESS_CONTROL_REQUEST_METHOD)
     {
-        return preflight();
+        return preflight(scope);
     }
     let mut resp = next.run(req).await;
-    add_response_headers(resp.headers_mut());
+    add_response_headers(resp.headers_mut(), scope);
     resp
 }
 
 /// `204` with the allow lists (§3.4). The requested method and headers are
 /// not checked here: the browser compares them against the lists.
-fn preflight() -> Response {
+fn preflight(scope: Scope) -> Response {
     let mut resp = StatusCode::NO_CONTENT.into_response();
     let h = resp.headers_mut();
-    add_response_headers(h);
+    add_response_headers(h, scope);
+    let (methods, headers) = match scope {
+        Scope::Api => (ALLOW_METHODS, ALLOW_HEADERS),
+        Scope::Media => (MEDIA_ALLOW_METHODS, MEDIA_ALLOW_HEADERS),
+    };
     h.insert(
         ACCESS_CONTROL_ALLOW_METHODS,
-        HeaderValue::from_static(ALLOW_METHODS),
+        HeaderValue::from_static(methods),
     );
     h.insert(
         ACCESS_CONTROL_ALLOW_HEADERS,
-        HeaderValue::from_static(ALLOW_HEADERS),
+        HeaderValue::from_static(headers),
     );
     h.insert(
         ACCESS_CONTROL_MAX_AGE,
@@ -104,11 +135,15 @@ fn preflight() -> Response {
 
 /// The headers every response to a request with `Origin` carries. Never
 /// `Access-Control-Allow-Credentials` (§3.4 MUST NOT).
-fn add_response_headers(h: &mut HeaderMap) {
+fn add_response_headers(h: &mut HeaderMap, scope: Scope) {
+    let expose = match scope {
+        Scope::Api => EXPOSE_HEADERS,
+        Scope::Media => MEDIA_EXPOSE_HEADERS,
+    };
     h.insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
     h.insert(
         ACCESS_CONTROL_EXPOSE_HEADERS,
-        HeaderValue::from_static(EXPOSE_HEADERS),
+        HeaderValue::from_static(expose),
     );
     h.append(VARY, HeaderValue::from_static("Origin"));
 }
@@ -127,8 +162,9 @@ mod tests {
             "/.well-known/ofscp-provider",
             "/.well-known/ofscp/users/alice/keys",
         ] {
-            assert!(applies(open), "{open}");
+            assert_eq!(scope(open), Some(Scope::Api), "{open}");
         }
+        assert_eq!(scope("/media/tok/a.png"), Some(Scope::Media));
         for closed in [
             "/api/admin",
             "/api/admin/",
@@ -138,6 +174,8 @@ mod tests {
             "/api",
             "/problems/not_found",
             "/.well-known/other",
+            "/media",
+            "/mediax/a",
             "/",
         ] {
             assert!(!applies(closed), "{closed}");
