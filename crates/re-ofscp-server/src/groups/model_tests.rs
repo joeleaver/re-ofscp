@@ -14,6 +14,7 @@ fn stored() -> StoredGroup {
         id: "grp_x".into(),
         owner: Actor::parse_canonical("alice@providera.com").unwrap(),
         name: f.name,
+        avatar: f.avatar,
         tier: f.tier,
         join_policy: f.join_policy,
         revision: 0,
@@ -211,4 +212,59 @@ fn a_provider_that_hosts_calls_creates_and_limits_call_channels() {
     };
     let refused = Err(Invalid(TEXT_CALL_LIMIT.to_owned()));
     assert_eq!(new_channel(text, true), refused);
+}
+
+#[test]
+fn a_group_avatar_is_https_and_returned_only_if_https() {
+    let bad = GroupCreateRequest {
+        name: "g".into(),
+        avatar: Some("http://a.example/x.png".into()),
+        ..Default::default()
+    };
+    assert!(new_group(bad).is_err());
+    let mut g = stored();
+    g.avatar = Some("http://old.example/x.png".into());
+    assert_eq!(g.to_wire().avatar, None);
+    // An unrelated edit clears the stored non-`https` value (§5.5 SHOULD).
+    let rename = GroupUpdateRequest {
+        name: Some("New".into()),
+        ..Default::default()
+    };
+    let f = patch_group(&g, &rename).unwrap().unwrap();
+    assert_eq!(f.avatar, None);
+    assert!(f.changes_avatar(&g));
+    assert_eq!(f.new_avatar(Some(&g)), None);
+    g.avatar = Some("https://a.example/x.png".into());
+    assert_eq!(
+        g.to_wire().avatar.as_deref(),
+        Some("https://a.example/x.png")
+    );
+}
+
+#[test]
+fn a_group_avatar_sent_back_unchanged_is_no_change() {
+    let mut g = stored();
+    g.avatar = Some("https://a.example/x.png".into());
+    let same = GroupUpdateRequest {
+        avatar: Patch::Set("https://a.example/x.png".into()),
+        ..Default::default()
+    };
+    assert_eq!(patch_group(&g, &same).unwrap(), None);
+    let other = GroupUpdateRequest {
+        avatar: Patch::Set("https://a.example/y.png".into()),
+        ..Default::default()
+    };
+    let f = patch_group(&g, &other).unwrap().unwrap();
+    assert_eq!(f.new_avatar(Some(&g)), Some("https://a.example/y.png"));
+    let clear = GroupUpdateRequest {
+        avatar: Patch::Clear,
+        ..Default::default()
+    };
+    let f = patch_group(&g, &clear).unwrap().unwrap();
+    assert_eq!((f.avatar.as_deref(), f.new_avatar(Some(&g))), (None, None));
+    let plain = GroupUpdateRequest {
+        avatar: Patch::Set("ftp://a.example/y.png".into()),
+        ..Default::default()
+    };
+    assert!(patch_group(&g, &plain).is_err());
 }

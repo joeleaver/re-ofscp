@@ -44,6 +44,11 @@ fn invalid(msg: impl Into<String>) -> Invalid {
     Invalid(msg.into())
 }
 
+/// Whether `s` is an absolute `https` URL with a host.
+pub fn is_https_url(s: &str) -> bool {
+    url::Url::parse(s).is_ok_and(|u| u.scheme() == "https" && u.host_str().is_some())
+}
+
 fn chars(s: &str) -> usize {
     s.chars().count()
 }

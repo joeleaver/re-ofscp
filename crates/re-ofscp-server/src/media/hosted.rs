@@ -61,6 +61,12 @@ impl Media {
             .filter(|h| h.attachment.url == url))
     }
 
+    /// Whether `url` is on this provider's media origin and path: one it
+    /// would have issued, whether or not it names an upload's file.
+    pub fn serves(&self, url: &str) -> bool {
+        url.starts_with(self.base_url.as_str())
+    }
+
     /// The id of the upload whose file this provider serves at `url`, if
     /// any, read from its `MediaObject` alone (no `Upload` row). The
     /// caller still checks that the upload's own record names `url`.

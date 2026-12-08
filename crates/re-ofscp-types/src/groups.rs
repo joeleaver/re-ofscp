@@ -158,6 +158,10 @@ pub struct Group {
     /// Description, when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// The group's image: an `https` URL, when set (§5.5 *Setting a
+    /// group's avatar*).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<String>,
     /// The owner, as a canonical actor.
     pub owner: String,
     /// The stored join policy. A `private` group is invite-only whatever
@@ -239,6 +243,10 @@ pub struct GroupCreateRequest {
     /// Description.
     #[serde(default, deserialize_with = "present")]
     pub description: Option<String>,
+    /// The group's image (§5.5 *Setting a group's avatar*); omitted, the
+    /// group has none.
+    #[serde(default, deserialize_with = "present")]
+    pub avatar: Option<String>,
     /// Tier (default `private`).
     #[serde(default, deserialize_with = "present")]
     pub tier: Option<Tier>,
@@ -267,6 +275,9 @@ pub struct GroupUpdateRequest {
     /// New description.
     #[serde(default, deserialize_with = "present")]
     pub description: Option<String>,
+    /// New image: a URL sets it, `null` removes it (§5.5).
+    #[serde(default, skip_serializing_if = "Patch::is_keep")]
+    pub avatar: Patch<String>,
     /// New tier.
     #[serde(default, deserialize_with = "present")]
     pub tier: Option<Tier>,

@@ -45,6 +45,8 @@ pub enum Holder<'a> {
     Reaction { id: &'a str, scope: &'a str },
     /// The avatar of the local user `handle`.
     Avatar { handle: &'a str },
+    /// The avatar of group `group_id`, hosted here (§5.5).
+    GroupAvatar { group_id: &'a str },
 }
 
 impl Holder<'_> {
@@ -54,6 +56,7 @@ impl Holder<'_> {
             Holder::Message { id, .. } => format!("m {id}"),
             Holder::Reaction { id, .. } => format!("r {id}"),
             Holder::Avatar { handle } => format!("a {handle}"),
+            Holder::GroupAvatar { group_id } => format!("g {group_id}"),
         }
     }
 
@@ -61,7 +64,7 @@ impl Holder<'_> {
     pub fn scope(&self) -> &str {
         match self {
             Holder::Message { scope, .. } | Holder::Reaction { scope, .. } => scope,
-            Holder::Avatar { .. } => "",
+            Holder::Avatar { .. } | Holder::GroupAvatar { .. } => "",
         }
     }
 
@@ -70,7 +73,7 @@ impl Holder<'_> {
     pub fn names(&self) -> Option<&str> {
         match self {
             Holder::Avatar { handle } => Some(handle),
-            Holder::Message { .. } | Holder::Reaction { .. } => None,
+            Holder::Message { .. } | Holder::Reaction { .. } | Holder::GroupAvatar { .. } => None,
         }
     }
 }
@@ -408,6 +411,11 @@ mod tests {
         assert_eq!((r.key().as_str(), r.scope()), ("r rct_1", "chn_1"));
         let a = Holder::Avatar { handle: "alice" };
         assert_eq!((a.key().as_str(), a.scope()), ("a alice", ""));
+        let g = Holder::GroupAvatar { group_id: "grp_1" };
+        assert_eq!(
+            (g.key().as_str(), g.scope(), g.names()),
+            ("g grp_1", "", None)
+        );
         assert_eq!(use_key("att_1", "m msg_1"), "att_1 m msg_1");
     }
 
