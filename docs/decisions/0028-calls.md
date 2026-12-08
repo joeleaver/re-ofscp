@@ -4,7 +4,7 @@
 
 ## Decision in one paragraph
 
-re-ofscp hosts calls in both topologies. A call is **live state held in memory** by the `re-ofscp` process: no schema, no rows. A pure state machine (`calls::state`) decides every join, leave, update and moderation step and returns the events it causes. A thin async shell applies the machine's output to the WebSocket registry, runs its timers, and owns the media plane. The **SFU runs in the same process**: a [str0m](https://github.com/algesten/str0m) forwarding unit driven over one UDP socket. **TURN is embedded too**, and its credentials are checked against the live participation, so they die with it. Each topology is advertised in `capabilities.calls` only when its infrastructure is configured. With neither configured, the provider advertises no calls and gives the §9.1 refusals. That's the state production is in until the UDP ingress exists.
+re-ofscp hosts calls in both topologies. A call is **live state held in memory** by the `re-ofscp` process: no schema, no rows. A pure state machine (`calls::state`) decides every join, leave, update and moderation step and returns the events it causes. A thin async shell applies the machine's output to the WebSocket registry, runs its timers, and owns the media plane. The **SFU runs in the same process**: a [str0m](https://github.com/algesten/str0m) forwarding unit driven over one UDP socket. **TURN is not ours**: `iceServers` comes from a pluggable ICE provider, Cloudflare Realtime TURN by default or any coturn-compatible server with a shared secret, and no TURN server runs in our binary. Each topology is advertised in `capabilities.calls` only when its infrastructure is configured. With neither configured, the provider advertises no calls and gives the §9.1 refusals. That's the state production is in until the UDP ingress exists.
 
 ## Why in memory, and why one process
 
@@ -46,6 +46,8 @@ calls/
 - A present optional member must hold a value; a `null` is refused, never read as absent.
 - `sdp` and a track's `mid` must not be empty.
 - `to` beside a channel target is allowed, as `ws/call-join.json` leaves it unconstrained, and ignored (§9.7 gives it a meaning only for a direct call).
+- The received `call.signal` event shares the command's signal members, so it is strict too: decision 0016 reads received events leniently, but a signal with a `null` part or an empty `sdp` can't be relayed or applied, so refusing it loses nothing.
+- An ICE candidate's optional members (`sdpMid`, `sdpMLineIndex`, `usernameFragment`) still accept `null`, as the schema does (W3C `RTCIceCandidateInit` allows it).
 - Ids (`call`, `groupId`, `channelId`) are typed `LocalId`, the crate's strict identifier rule (decision 0011). An id that cannot be one (`a.b`) is `bad_request` rather than `not_found`. Either way the client learns nothing about what exists.
 
 `call` channels created before this gate existed stay readable and editable, and carry `call: { "state": "inactive" }` as `channel.json` requires. They have no call because nothing can join one.
@@ -75,47 +77,62 @@ calls/
 - The media loop runs on its own tokio task and socket, so a burst of media doesn't stall HTTP. If one process ever can't carry the media load, the `sfu` module's boundary (commands in, signals and stats out) is where it would split.
 
 **How it forwards.**
-- Each participant has one `Rtc` in ICE-lite mode with a host candidate at the public address (`CALLS_SFU_PUBLIC_ADDR`). The client offers to `"sfu"`, and the host answers.
+- Each participant has one `Rtc` in ICE-lite mode with a host candidate at the public address, from configuration (`CALLS_SFU_PUBLIC_IP`, `CALLS_SFU_PUBLIC_PORT`): nothing inside the VM can learn it. The client offers to `"sfu"`, and the host answers.
 - When the set of forwarded tracks for a client changes, the host sends its own `offer`. The host is impolite and the client polite (§9.4).
 - Each forwarded media section is labelled with its source `session` in the host's `tracks`.
 - The router drops audio from a participant who is muted, server-muted or server-deafened. It sends no audio to a server-deafened participant. It drops a camera or screen track whose flag is false (§9.5).
-- **Simulcast** is advertised when enabled. The router forwards one layer per receiver: the highest that fits under the receiver's bandwidth estimate. It switches only at a keyframe, asking for one with PLI when it switches. A receiver can't yet pick a layer itself; the spec leaves that to future work (§13).
+- **Simulcast** is advertised when enabled. The router forwards one layer per sender to each receiver, choosing the set that fits the smaller of the receiver's media budget (see *Egress*) and its measured bandwidth (str0m's TWCC estimate). It switches only at a keyframe, asking for one with PLI when it switches. A receiver can't yet pick a layer itself; the spec leaves that to future work (§13).
 
 ### ICE servers and TURN
 
-**What `iceServers` holds.** Every session gets `iceServers` (§9.4): STUN, plus TURN with credentials scoped to `(participant session, call)`.
+**What `iceServers` holds.** Every session gets `iceServers` (§9.4): STUN, plus TURN with short-lived credentials minted for that session. No TURN server runs in our binary. A relay reaches the SFU at its public address like any other client.
 
-**Embedded rather than coturn.** The credentials are checked against the **live participation**: the username names the session, and the embedded server's auth handler asks the call machine whether that session is still a participant (active, or suspended within its grace). They stop working when the participation ends, which is the §9.9 SHOULD met exactly. coturn's time-limited REST credentials can only be given a fixed lifetime, so a long call would need a long TTL. Embedding also keeps one binary.
+**A pluggable provider.** `calls::ice::IceProvider` mints a session's list. Two implementations:
+- **Cloudflare Realtime TURN** (the production default). The server calls `POST https://rtc.live.cloudflare.com/v1/turn/keys/{key id}/credentials/generate-ice-servers` with `Authorization: Bearer {token}` and `{"ttl": …}`, and hands the returned list to the client. It offers TURN over UDP and TCP on 3478 and TLS on 443, which covers networks that block UDP (§9.4's TCP/TLS SHOULD). Its STUN (`stun.cloudflare.com`) is free.
+  - Secrets: `CALLS_TURN_CLOUDFLARE_KEY_ID`, `CALLS_TURN_CLOUDFLARE_API_TOKEN`.
+  - The token never leaves the server, and neither it nor any minted credential is logged (`IceServer`'s `Debug` already redacts the credential).
+  - The call goes through the outbound HTTP client with a fixed host, a timeout and a response-size cap. A failure answers the join with `service_unavailable` (503) rather than handing out a list without TURN.
+- **coturn-compatible shared secret** (self-hosters and tests): the TURN REST scheme, username `<expiry>:<session>` and credential `base64(HMAC-SHA1(secret, username))`, with `CALLS_TURN_COTURN_SECRET` and `CALLS_TURN_COTURN_URLS`.
 
-**Wire format.** The username and password follow the TURN REST convention (`expiry:session`, HMAC with `CALLS_TURN_SECRET`), so an external TURN server can stand in when it's configured instead.
+**Lifetime.** A TURN allocation re-authenticates on every refresh, so its credential has to outlive the call, and neither provider can tie it to the live participation. The ttl is configuration (`CALLS_TURN_TTL`, default 4 h), and credentials are minted per session, so one leaked list names one session for a bounded time. That's the §9.9 SHOULD met as far as either provider allows. Revoking at participation end, where the provider supports it, is checked when the provider is built.
 
-**TCP/TLS on 443** (§9.4 SHOULD). This needs a TCP L4 listener, which jkbase does not have yet. Until it does, a client on a network that blocks UDP can't reach media, and we say so in `CONFORMANCE.md`. It's raised to the master as a platform ask.
+**ICE-TCP straight to the SFU** is a follow-up for when jkbase has a TCP L4 listener. TURN over TLS already covers those clients.
 
 ## Infrastructure (jkbase)
 
-- **UDP:** `jkbase l4` forwards one public UDP port per `[l4.<name>]` stanza to `127.0.0.1:<guest_port>` in the VM. Clients appear to come from one alias address, one source port per flow. That's fine for ICE-lite: str0m keys peers by ICE credentials, and the STUN-mapped address echoed back is the alias, which the client ignores in favour of our host candidate.
-- **Egress:** the L4 plane clamps egress to 1–3× ingress per flow. An SFU sends each receiver up to N−1 streams, so it needs the admin-granted per-port egress ceiling that the L4 design describes. That needs Joe.
-- **Ports:** one port for the SFU. One port for TURN, plus a relay range (one relayed address per allocation). Pinned with `jkbase l4 pin`.
-- **Config:** each of these is configuration. Production advertises a topology only once its ports are live, so every merge conforms.
+- **UDP:** `[l4.sfu] proto = "udp"`, `guest_port = 24000`, `idle_timeout = 60` in `jkbase.toml`, with the external port pinned to 24000 by the jkbase admin after the first deploy that carries it. The public address is 54.39.17.150, IPv4 only. TURN is Cloudflare's, so there is no TURN port and no relay range.
+- **Clients are SNATed.** A userspace relay delivers every client's datagrams from **10.254.254.1**, one distinct, stable source port per flow. ICE-lite still works: str0m keys peers by ICE credentials, and the host maps the alias back. But the SFU never sees a real client address, so **every limit keys on the authenticated actor or session, never on the source IP.** Peer-reflexive and XOR-MAPPED addresses show the alias.
+- **Wake:** inbound UDP wakes a hibernated VM, and live flows keep it warm. A new flow is evicted after 5 s of silence until it has exchanged 1 KiB or 3 packets, which ICE does at once.
+- **Config:** the SFU is advertised only when `CALLS_SFU_PUBLIC_IP` and `CALLS_SFU_PUBLIC_PORT` are set, and `mesh` only when an ICE provider is. Production advertises a topology only once it works, so every merge conforms.
+
+### Egress
+
+The platform caps UDP egress per receiver IP (1 MiB/s, about 8 Mbps, counted on the real client IP before the SNAT), per destination /24 (8 MiB/s), per project (24 MiB/s, granted for the SFU) and platform-wide (64 MiB/s). There is no per-source ingress byte cap.
+- **Per receiver:** the router keeps each receiver's media under 6 Mbps, leaving room for RTCP, RTX and padding. The worst case advertised (25 participants, 16 video) is 24 audio streams (≈1 Mbps), 15 cameras at the lowest layer (≈2.25 Mbps) and one screen (≈2.5 Mbps): ≈5.7 Mbps.
+- **Measured bandwidth decides, not only the budget.** Clients behind one public NAT (an office, carrier-grade NAT) share one 1 MiB/s bucket at the edge, and the SFU can't see that, since every client is the same alias. So layer choice follows each receiver's TWCC estimate and degrades cleanly when it is far below the budget: lower layers first, then video paused before audio.
+- **Provider-wide:** a configured budget (`CALLS_SFU_EGRESS_BPS`, default 24 MiB/s). When even audio plus the lowest layers won't fit another receiver, the join is refused with `service_unavailable` (503, "temporarily unavailable" in the §2.6 registry). It isn't `call_full`, which the registry reserves for the participant limit. Under pressure, layers degrade first.
+- **Monthly quota:** UDP counts toward the project's bandwidth quota, and exceeding it hibernates the provider. The SFU meters its bytes per calendar month against `CALLS_SFU_MONTHLY_BYTES` and refuses new sfu joins before the quota is reached, again with `service_unavailable`, so a call never takes messaging offline.
+- **Where these refusals sit:** §9.3 fixes the join order as `bad_request`, `not_found`, `forbidden`, `call_full`, `too_many_requests`, and has no capacity step. The 503s come last, after every check the spec orders, and change nothing, like any refusal.
 
 ## Limits and abuse (§9.9)
 
 - **`call.signal`:** a per-participant token bucket of burst 100 and 50/s. That allows 50 in any one second and well over 20/s sustained. A signal is capped at 128 KiB (the floor is 64 KiB). Signals bypass the connection's general command bucket, which is sized for chat traffic, not ICE trickle bursts.
 - **Joins, updates and declines:** a per-actor bucket of burst 10 and 1/s.
 - **Rings:** per caller (burst 5, 1 per 10 s) and per caller–callee pair (one ringing at a time).
+- Every bucket is keyed on the authenticated actor or the participant session. Source addresses are meaningless behind the SNAT (*Infrastructure*).
 
 ## Delivery
 
 1. **Gate:** the refusals above, the `call` summary on call channels (always `inactive`), and the §9.6 `CallSummary` and `CallsCapabilities` in ofscp-core. Production conforms from here on.
-2. **Core:** the machine, hub, call commands, events, snapshot routes, a live `call` summary, suspend/resume, access loss and the mesh relay. `iceServers` comes from configuration. Calls stay unadvertised until ICE is configured.
+2. **Core:** the machine, hub, call commands, events, snapshot routes, a live `call` summary, suspend/resume, access loss, the mesh relay, and the ICE provider (Cloudflare and coturn). `mesh` is advertised once a provider is configured.
 3. **Moderation:** `call:*` actions, the participant routes (mute, deafen, remove, move), and `call/end`.
 4. **SFU:** str0m forwarding, enforcement and simulcast. Tests use real str0m peers over loopback UDP.
-5. **TURN:** embedded, with participation-scoped credentials.
-6. **Direct calls** (§9.7): after the DM model lands (docs/decisions/0036-direct-messages.md; contacts, blocks and consent in 0030). Ringing, `call.ring` on authenticate, and ring, missed and ring-ended pushes.
+5. **Direct calls** (§9.7): after the DM model lands (docs/decisions/0036-direct-messages.md; contacts, blocks and consent in 0030). Ringing, `call.ring` on authenticate, and ring, missed and ring-ended pushes.
 
 ## Testing
 
 - The machine is unit-tested exhaustively: join order, one call per actor, swap and resume, video caps, every end reason.
 - The hub and commands are tested over real WebSockets against a real rhypedb, as the existing ws tests are.
-- The SFU is tested with str0m client peers over loopback UDP that send RTP. The tests check forwarding, mute and flag enforcement, renegotiation on join and leave, and simulcast layer choice.
+- The SFU is tested with str0m client peers over loopback UDP that send RTP. The tests check forwarding, mute and flag enforcement, renegotiation on join and leave, and simulcast layer choice, including a receiver whose measured bandwidth is far below its budget (the shared-NAT case), which must step down cleanly.
+- The ICE providers are tested against a local HTTP stand-in for Cloudflare's API (request shape, the token never logged, a failure answers `service_unavailable`) and the coturn scheme against RFC-style vectors.
 - Responses and events are validated against the spec's JSON Schemas (`call.json`, `call-session.json`, `ws/call-*.json`).
