@@ -723,8 +723,9 @@ type PushSubscription {
 // records one idempotent step at a time, and this row, `@unique` on the
 // guest's handle, is what makes a crash midway recoverable: a retry or the
 // upgrade sweeper resumes it from `stage`. One upgrade per guest at a time.
-// Deleted once the upgrade has settled or its refusal is undone; a fence
-// pass for a late write (`UpgradedGuest`) makes it again for that pass.
+// Deleted once the upgrade has settled or its refusal is undone. A fence
+// pass for a late write (`UpgradedGuest`) makes it again, settling, and
+// leaves it for one more sweeper pass once idle (docs/decisions/0032).
 type GuestUpgrade {
     // The guest's handle.
     guest: String @unique
@@ -741,6 +742,10 @@ type GuestUpgrade {
     password_hash: String
     display_name: String
     invite_hash: String
+    // Replaced whenever the fence owes a settling upgrade one more pass
+    // ("" until then): the sweeper deletes the row only if it is unchanged
+    // since its final pass began (upgrade/record.rs).
+    rev: String
     started_at: DateTime
     // Touched at every stage; the sweeper resumes rows left untouched for
     // `upgrade::RESUME_AFTER_SECS`.

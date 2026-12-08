@@ -161,6 +161,11 @@ pub fn had_no_effect(e: &DbError) -> bool {
     }
 }
 
+/// The bound on each query round trip by default ([`DbConfig::new`]).
+/// A write that runs past it fails on the client, but the server may still
+/// apply it (`upgrade::RESUME_AFTER_SECS` is longer for that reason).
+pub const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Connection settings.
 #[derive(Debug, Clone)]
 pub struct DbConfig {
@@ -186,7 +191,7 @@ impl DbConfig {
             addr: addr.into(),
             pool_size: 4,
             connect_timeout: Duration::from_secs(2),
-            query_timeout: Duration::from_secs(10),
+            query_timeout: QUERY_TIMEOUT,
             liveness_after: Duration::from_secs(5),
         }
     }

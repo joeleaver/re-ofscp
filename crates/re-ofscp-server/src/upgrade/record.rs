@@ -10,7 +10,8 @@
 
 use serde::Deserialize;
 
-use crate::db::{Db, DbError, Ql};
+use crate::db::{Db, DbError, Ql, doc};
+use crate::timefmt;
 
 /// Which upgrade (§4.8.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,7 +205,7 @@ pub async fn create(db: &Db, r: &Record, now: i64) -> Result<Created, DbError> {
         .str(r.display_name.as_deref().unwrap_or(""))
         .raw(", invite_hash: ")
         .str(r.invite_hash.as_deref().unwrap_or(""))
-        .raw(", started_at: ")
+        .raw(", rev: \"\", started_at: ")
         .unix_seconds(now)
         .raw(", updated_at: ")
         .unix_seconds(now)
@@ -265,10 +266,70 @@ pub async fn touch(db: &Db, guest: &str, now: i64) -> Result<(), DbError> {
     db.write_one_object(&q).await.map(drop)
 }
 
-/// Delete `guest`'s record: its upgrade settled, or its refusal was
-/// undone.
+/// Delete `guest`'s record: its refusal was undone.
 pub async fn delete(db: &Db, guest: &str) -> Result<(), DbError> {
     db.execute(&by_guest(guest).raw(").delete()")).await
+}
+
+/// When a settling record was last worked on, and its revision: what the
+/// sweeper's final pass reads before it begins (`run::settle`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Freshness {
+    /// Replaced whenever the fence owes the record another pass
+    /// ([`owe_pass`]); empty until then.
+    pub rev: String,
+    /// Unix seconds.
+    pub updated_at: i64,
+}
+
+#[derive(Deserialize)]
+struct FreshnessRow {
+    #[serde(default)]
+    rev: Option<String>,
+    updated_at: String,
+}
+
+/// `guest`'s record's [`Freshness`], if it has one.
+pub async fn freshness(db: &Db, guest: &str) -> Result<Option<Freshness>, DbError> {
+    let Some(row) = db
+        .fetch::<FreshnessRow>(&by_guest(guest).raw(")"))
+        .await?
+        .into_iter()
+        .next()
+    else {
+        return Ok(None);
+    };
+    let updated_at = timefmt::unix(&row.data.updated_at).ok_or_else(|| {
+        DbError::Decode(format!("guest upgrade of {guest}: bad updated_at"))
+    })?;
+    Ok(Some(Freshness {
+        rev: row.data.rev.unwrap_or_default(),
+        updated_at,
+    }))
+}
+
+/// Record at `now` that `guest`'s settling record is owed one more pass
+/// once idle: a fresh revision, so a final pass that began before this
+/// leaves the record for the next ([`delete_settled`]). `false` if the
+/// record is gone.
+pub async fn owe_pass(db: &Db, guest: &str, now: i64) -> Result<bool, DbError> {
+    let q = by_guest(guest)
+        .raw(").update({ rev: ")
+        .str(&doc::new_id("rev_")?)
+        .raw(", updated_at: ")
+        .unix_seconds(now)
+        .raw(" })");
+    Ok(!db.write_one_object(&q).await?.into_objects().is_empty())
+}
+
+/// Delete `guest`'s settled record, unless the fence has owed it another
+/// pass since `rev` was read ([`owe_pass`]).
+pub async fn delete_settled(db: &Db, guest: &str, rev: &str) -> Result<(), DbError> {
+    let q = by_guest(guest)
+        .raw(" && .rev == ")
+        .str(rev)
+        .raw(").delete()");
+    db.execute(&q).await
 }
 
 /// Which records [`stale`] reads.

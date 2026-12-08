@@ -49,8 +49,9 @@ fn local_guests(state: &AppState, names: &[String]) -> Vec<String> {
 impl Upgrades {
     /// Fence every guest noted so far: each one with an upgrade in flight
     /// or a tombstone gets a registry pass after the write that named it.
-    /// Returns how many guests were re-keyed. On a failure, what was not
-    /// handled is put back for the next round.
+    /// Returns how many guests were re-keyed. On a failure, or if this is
+    /// dropped part-way, what was not handled is put back for the next
+    /// round ([`crate::db::named::Taken`]).
     pub async fn fence_pending(state: &AppState) -> Result<usize, UpgradeError> {
         let named = state.db.named().clone();
         let mut fenced = 0;
@@ -59,14 +60,9 @@ impl Upgrades {
             if batch.is_empty() {
                 return Ok(fenced);
             }
-            let guests = local_guests(state, &batch);
-            let found = match upgraded(state, &guests).await {
-                Ok(found) => found,
-                Err(e) => {
-                    named.put_back(batch);
-                    return Err(e.into());
-                }
-            };
+            let guests = local_guests(state, batch.names());
+            // A failed look-up drops `batch`, which puts it back.
+            let found = upgraded(state, &guests).await?;
             let mut failed = Vec::new();
             let mut error = None;
             for guest in found {
@@ -79,14 +75,16 @@ impl Upgrades {
                 }
             }
             if let Some(e) = error {
-                named.put_back(failed);
+                batch.unhandled(failed);
                 return Err(e);
             }
+            batch.handled();
         }
     }
 
     /// Run [`Self::fence_pending`] whenever a guest is noted, until the
-    /// task is dropped.
+    /// task is dropped. Dropped part-way, it puts back what it had taken,
+    /// for the shutdown's last round ([`Self::fence_at_shutdown`]).
     pub async fn fence_forever(state: AppState) {
         let named = state.db.named().clone();
         loop {
@@ -98,6 +96,21 @@ impl Upgrades {
                     tracing::warn!(error = %e, "fencing late writes of upgraded guests failed");
                     tokio::time::sleep(RETRY_AFTER).await;
                 }
+            }
+        }
+    }
+
+    /// The shutdown's last round, once the queues that write rows naming
+    /// guests have been flushed (`main.rs`): fence what they noted. The
+    /// caller bounds it; what it does not reach is covered by the settling
+    /// records the fence leaves behind, which the sweeper of the next
+    /// process runs once idle.
+    pub async fn fence_at_shutdown(state: &AppState) {
+        match Self::fence_pending(state).await {
+            Ok(0) => {}
+            Ok(n) => tracing::info!(guests = n, "re-keyed late writes of upgraded guests"),
+            Err(e) => {
+                tracing::warn!(error = %e, "fencing late writes of upgraded guests at shutdown failed");
             }
         }
     }
@@ -122,43 +135,66 @@ async fn upgraded(state: &AppState, guests: &[String]) -> Result<Vec<String>, Db
     Ok(found.into_iter().collect())
 }
 
+/// How often [`resettle`] reads the guest's record again when another
+/// process created or deleted it under it.
+const ATTEMPTS: usize = 4;
+
 /// Re-key `guest` once more, under its turn, so after any write that named
-/// it before now. An upgrade in flight is driven on (its passes come after
-/// the write); a settling one is settled now; a finished one is given a
-/// settling record first, so a crash mid-pass leaves it to the sweeper.
+/// it before now.
+///
+/// - An upgrade in flight is driven on: its passes come after the write.
+/// - A settling one is owed one more sweeper pass first
+///   ([`record::owe_pass`]), then gets a pass now.
+/// - A finished one gets a settling record first, then a pass now.
+///
+/// The record is left behind settling in both cases, so the sweeper runs
+/// a final pass once it has been idle for [`super::RESUME_AFTER_SECS`]: a
+/// write noted because its round trip failed may still be applied after
+/// this pass, and a crash after it loses the in-memory notes but not the
+/// record.
 async fn resettle(state: &AppState, guest: &str) -> Result<(), UpgradeError> {
     let _turn = state.upgrades.turn(guest).await;
     let db = &state.db;
-    let mut rec = match record::get(db, guest).await? {
-        Some(rec) => rec,
-        None => {
-            // Refused and undone meanwhile: the guest is a guest again,
-            // and the write names it rightly.
-            let Some(t) = tombstone::find(db, guest).await? else {
-                return Ok(());
-            };
-            let fresh = Record {
-                guest: t.guest,
-                kind: t.kind,
-                target: t.target,
-                stage: Stage::Settling,
-                password_hash: String::new(),
-                display_name: None,
-                invite_hash: None,
-            };
-            match record::create(db, &fresh, state.verifier.now()).await? {
-                Created::New => fresh,
-                Created::Existing(e) => e,
+    for _ in 0..ATTEMPTS {
+        match record::get(db, guest).await? {
+            Some(rec) if rec.stage == Stage::Settling => {
+                // Deleted by another process's sweeper meanwhile: again.
+                if record::owe_pass(db, guest, state.verifier.now()).await? {
+                    return run::settle_pass(state, &rec).await;
+                }
+            }
+            Some(mut rec) => {
+                return match run::drive(state, &mut rec).await {
+                    Err(UpgradeError::Internal(m)) => Err(UpgradeError::Internal(m)),
+                    // Finished (settling: its passes ran after the write,
+                    // and its final one is the sweeper's), or refused and
+                    // undone.
+                    _ => Ok(()),
+                };
+            }
+            None => {
+                // Refused and undone meanwhile: the guest is a guest
+                // again, and the write names it rightly.
+                let Some(t) = tombstone::find(db, guest).await? else {
+                    return Ok(());
+                };
+                let fresh = Record {
+                    guest: t.guest,
+                    kind: t.kind,
+                    target: t.target,
+                    stage: Stage::Settling,
+                    password_hash: String::new(),
+                    display_name: None,
+                    invite_hash: None,
+                };
+                // Made by another process meanwhile: again.
+                if let Created::New = record::create(db, &fresh, state.verifier.now()).await? {
+                    return run::settle_pass(state, &fresh).await;
+                }
             }
         }
-    };
-    if rec.stage == Stage::Settling {
-        return run::settle(state, &rec).await;
     }
-    match run::drive(state, &mut rec).await {
-        Err(UpgradeError::Internal(m)) => Err(UpgradeError::Internal(m)),
-        // Finished (settling: its passes ran after the write), or refused
-        // and undone.
-        _ => Ok(()),
-    }
+    Err(UpgradeError::Internal(format!(
+        "the upgrade record of {guest} kept changing under the fence"
+    )))
 }

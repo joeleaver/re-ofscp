@@ -41,10 +41,34 @@ use crate::AppState;
 use crate::messages::locks::ChannelLocks;
 use crate::ratelimit::RateLimiter;
 
-/// How long an upgrade may go unworked before the sweeper resumes it: far
-/// longer than one step of a live run, which touches its record before
-/// each step.
+/// How long an upgrade may go unworked before the sweeper resumes it, or
+/// runs a settling one's final pass.
+///
+/// - Far longer than one step of a live run, which touches its record
+///   before each step.
+/// - Longer than a write can be applied after its caller gave up on it.
+///   A write whose round trip failed is noted for the fence then
+///   ([`crate::db::named`]), but the database may still apply it: the
+///   client gives up after [`crate::db::QUERY_TIMEOUT`], and rhypedb's
+///   query governor ends a query that runs past [`SERVER_QUERY_BUDGET`].
+///   The fence's pass may come before that apply, so it leaves the record
+///   settling and touched, and the final pass waits this long after it.
+///   The bound is checked below with a margin for a query that waited in
+///   the server's queue before it began.
 pub const RESUME_AFTER_SECS: i64 = 120;
+
+/// rhypedb's default wall-clock budget for one query (`max_duration` of
+/// its query governor, `RHYPEDB_MAX_QUERY_*` on the managed platform):
+/// past it a query fails rather than applies.
+pub const SERVER_QUERY_BUDGET: Duration = Duration::from_secs(30);
+
+// A write applied late lands at most the client's timeout plus the
+// server's budget after it was sent: the final pass waits at least twice
+// that.
+const _: () = assert!(
+    RESUME_AFTER_SECS as u64
+        >= 2 * (crate::db::QUERY_TIMEOUT.as_secs() + SERVER_QUERY_BUDGET.as_secs())
+);
 
 /// How often the sweeper looks for upgrades to resume.
 pub const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
@@ -164,7 +188,7 @@ impl Upgrades {
         for which in [record::Pending::Unfinished, record::Pending::Settling] {
             for stale in record::stale(&state.db, which, cutoff, SWEEP_BATCH).await? {
                 if seen.insert(stale.guest.clone())
-                    && Self::resume_one(state, &stale.guest, now).await
+                    && Self::resume_one(state, &stale.guest, now, cutoff).await
                 {
                     ended += 1;
                 }
@@ -173,9 +197,9 @@ impl Upgrades {
         Ok(ended)
     }
 
-    /// Resume `guest`'s upgrade, as [`Self::resume_stale`] does: whether
-    /// it ended.
-    async fn resume_one(state: &AppState, guest: &str, now: i64) -> bool {
+    /// Resume `guest`'s upgrade, as [`Self::resume_stale`] does (one that
+    /// nobody has worked on since `cutoff`): whether it ended.
+    async fn resume_one(state: &AppState, guest: &str, now: i64, cutoff: i64) -> bool {
         let _turn = state.upgrades.turn(guest).await;
         // Read again under the turn: a run here may have just ended it.
         let mut rec = match record::get(&state.db, guest).await {
@@ -186,18 +210,20 @@ impl Upgrades {
                 return false;
             }
         };
-        if let Err(e) = record::touch(&state.db, guest, now).await {
-            tracing::warn!(error = %e, guest, "touching a guest upgrade failed");
-            return false;
-        }
         if rec.stage == record::Stage::Settling {
-            return match run::settle(state, &rec).await {
-                Ok(()) => true,
+            // Its idleness is checked again before the pass, which touches
+            // the record as it goes (`run::settle`).
+            return match run::settle(state, &rec, cutoff).await {
+                Ok(ended) => ended,
                 Err(e) => {
                     tracing::warn!(error = %e, guest, "settling a guest upgrade failed");
                     false
                 }
             };
+        }
+        if let Err(e) = record::touch(&state.db, guest, now).await {
+            tracing::warn!(error = %e, guest, "touching a guest upgrade failed");
+            return false;
         }
         match run::drive(state, &mut rec).await {
             Ok(()) => true,
