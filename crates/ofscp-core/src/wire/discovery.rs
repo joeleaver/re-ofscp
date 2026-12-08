@@ -42,6 +42,22 @@ pub struct ProviderInfo {
     pub authentication: Authentication,
     /// The provider's own signing keys (§8.1).
     pub public_keys: Vec<ProviderPublicKey>,
+    /// An image representing the provider, set by its operator out of band
+    /// (§3.1). Kept as sent, so a document round-trips; read it through
+    /// [`ProviderInfo::https_icon`], which ignores a non-`https` one as a
+    /// reader must.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+}
+
+impl ProviderInfo {
+    /// The `icon`, if it is an `https` URL. A reader ignores any other
+    /// `icon`, and does not reject the document for it (§3.1).
+    pub fn https_icon(&self) -> Option<&str> {
+        self.icon
+            .as_deref()
+            .filter(|icon| url::Url::parse(icon).is_ok_and(|u| u.scheme() == "https"))
+    }
 }
 
 /// Server software name and version.
