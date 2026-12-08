@@ -1,14 +1,17 @@
-//! Provider-to-client events (spec §7.1, §7.4, §7.5, §5.7, §7.7, §10.1).
+//! Provider-to-client events (spec §7.1, §7.4, §7.5, §5.7, §7.7, §9, §10.1).
 
 use serde::{Deserialize, Serialize};
 
 use crate::wire::{
-    DmConversation, ErrorCode, GroupPointer, Member, Message, Notification, Presence, Reaction,
-    ReadMarker, Timestamp, open_enum,
+    CallSession, DmConversation, ErrorCode, GroupPointer, Member, Message, Notification, Presence,
+    Reaction, ReadMarker, Timestamp, open_enum,
 };
 use crate::{Actor, DmId, LocalId, ObjectUri};
 
-use super::{Empty, ws_body};
+use super::{
+    CallEnded, CallEvent, CallParticipantEvent, CallRef, CallSignalEvent, CallUpdated, Empty,
+    ws_body,
+};
 
 ws_body! {
     /// An event a provider sends.
@@ -57,6 +60,26 @@ ws_body! {
         NotificationCreated(NotificationCreated) = "notification.created",
         /// Your read markers moved on another device.
         ReadUpdated(ReadUpdated) = "read.updated",
+        /// A call was created (§9.8).
+        CallStarted(CallEvent) = "call.started",
+        /// A call ended.
+        CallEnded(CallEnded) = "call.ended",
+        /// A participant joined, changed its state, or left.
+        CallParticipant(CallParticipantEvent) = "call.participant",
+        /// The answer to `call.join`: the call session (§9.3).
+        CallJoined(CallSession) = "call.joined",
+        /// The answer to `call.leave`.
+        CallLeft(CallRef) = "call.left",
+        /// The answer to `call.update`: your state as it now stands.
+        CallUpdated(CallUpdated) = "call.updated",
+        /// The answer to `call.decline` (§9.7).
+        CallDeclined(CallRef) = "call.declined",
+        /// A signal for this connection alone (§9.4).
+        CallSignal(CallSignalEvent) = "call.signal",
+        /// A moderator moved this connection's participation (§9.6).
+        CallMoved(CallSession) = "call.moved",
+        /// A direct call is ringing you (§9.7).
+        CallRing(CallEvent) = "call.ring",
         /// Are you there? Answer `pong`.
         Ping(Empty) = "ping",
         /// The answer to your `ping`.
