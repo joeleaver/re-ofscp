@@ -11,13 +11,13 @@
 # Then pushes it with `git push origin <sha>:refs/heads/main`, never forced.
 # GitHub enforces the same on its side: `main` requires `landing` and refuses
 # anything but a fast-forward, admins included. This script only refuses
-# early, with a clearer reason, and keeps PR heads (which never reached
-# `develop`) out of `main`.
+# early, with a clearer reason, and it alone keeps out a commit that is not
+# on `develop` but carries `landing` anyway (see CLAUDE.md, "Protections").
 #
 # Promotion is not a deploy: deploying stays with the master session.
 set -euo pipefail
 
-repo=joeleaver/re-ofscp
+repo=$(gh repo view --json nameWithOwner --jq .nameWithOwner)
 remote=origin
 
 git fetch --quiet "$remote" develop main
@@ -28,11 +28,14 @@ if ! git merge-base --is-ancestor "$sha" "$remote/develop"; then
   exit 1
 fi
 
-# Statuses come newest first; the first `landing` one is the current one.
-read -r state creator < <(
-  gh api "repos/$repo/commits/$sha/statuses?per_page=100" \
-    --jq '[.[] | select(.context == "landing")][0] | "\(.state // "none") \(.creator.login // "none")"'
-) || { state=none; creator=none; }
+# Statuses come newest first, across every page; the first `landing` one is
+# the current one. None at all reads as "none none".
+latest=$(
+  gh api --paginate "repos/$repo/commits/$sha/statuses?per_page=100" \
+    --jq '.[] | select(.context == "landing") | "\(.state) \(.creator.login)"'
+)
+latest=${latest%%$'\n'*}
+read -r state creator <<< "${latest:-none none}"
 if [ "$state" != success ] || [ "$creator" != "github-actions[bot]" ]; then
   echo "refused: $sha has landing=$state (from $creator); promote only a commit whose landing run passed" >&2
   exit 1

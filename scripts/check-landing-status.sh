@@ -8,6 +8,11 @@
 # named `landing` (a job without `name:` is named by its id). And no other
 # workflow may post a status of that name.
 #
+# This guards against accidents, not intent: a pull request runs its own
+# copy of the workflows, this script included, so a PR that sets out to post
+# `landing` can. Review of workflow changes is what stops that (CLAUDE.md,
+# "Protections").
+#
 # Needs yq (mikefarah, v4): preinstalled on GitHub's Ubuntu runners.
 set -euo pipefail
 
@@ -28,7 +33,7 @@ for wf in .github/workflows/*.yml .github/workflows/*.yaml; do
   done < <(yq -r '.jobs | to_entries | .[] | (.value.name // .key)' "$wf")
 
   # Only ci.yml posts the `landing` status.
-  if [ "$wf" != ".github/workflows/ci.yml" ] && grep -q 'LANDING_CONTEXT\|context=landing\|"landing"' "$wf"; then
+  if [ "$wf" != ".github/workflows/ci.yml" ] && grep -qiE "context[[:space:]]*[=:][[:space:]]*['\"]?landing\b|['\"]landing['\"]" "$wf"; then
     echo "::error file=$wf::posts a 'landing' status: only the landing gate in ci.yml may" >&2
     status=1
   fi
