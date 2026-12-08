@@ -303,6 +303,31 @@ request is never authenticated or read):
   `400`, including every URL we do not host: we follow the SHOULD and never
   fetch a remote avatar. Without media configured every avatar URL is
   `400`; `null` (remove) is always accepted.
+- **Group avatars** (§5.5 *Setting a group's avatar*; `groups/avatar.rs`).
+  `POST /api/groups` and `PATCH /api/groups/{groupId}` (`manage`, checked
+  first, so a non-manager gets `403` before any avatar check) take an
+  `avatar`, stored in its own `Group.avatar` column. `null` clears it. A
+  value equal to the avatar the group returns is no change and is not
+  checked, so a manager who sends back the group as read, with another
+  edit, is not refused for another manager's avatar. Any other value must
+  be `https` (`400` otherwise), then: a URL on our media origin must be
+  the file URL of a live local upload by the caller with an `image/*`
+  `mime` (the user-avatar rule, `Media::avatar_upload`), which a remote
+  caller never has, so the MUST on another actor's upload refuses it; a
+  URL we do not host is refused from a local caller (whose client uploads
+  here) and accepted from a remote manager (the spec's MAY), stored as
+  given and never fetched. Without media configured, a local caller's
+  avatar is always refused and a remote manager's is accepted as above. A
+  refusal fails the whole request, changing nothing. A hosted upload is
+  claimed as holder `g {groupId}` before the write (a new group's id is
+  chosen before its row is written, so the claim can name it), the write
+  checks the claim is under `CLAIM_WRITE_SECS` old (`503`, `Retry-After:
+  1`, otherwise), and the group's former uploads are released before and
+  after the write, as for a profile. Deleting a group releases them once
+  its rows are purged (by the request, or by the groups sweeper). A
+  group being deleted holds nothing. A stored non-`https` avatar is never
+  returned and is cleared by the group's next write. We hold no copies of
+  remote groups, so there is nothing to filter on the receiving side.
 - **Reaction `image`.** Still any `https` URL (§7.1). When it is the URL of
   a live local upload by the reaction's author, the reaction references
   it; anyone else's upload is only a string, and does not keep it. A
@@ -322,9 +347,9 @@ request is never authenticated or read):
 ## Revocation: references and the sweeper
 
 - **A reference is a row.** `UploadUse { key: "{uploadId} {holder}",
-  claimed_at }` where `holder` is `m {messageId}`, `a {handle}` or
-  `r {reactionId}`, and `scope` is the channel log of a message or
-  reaction (empty for an avatar). It is created (or its `claimed_at`
+  claimed_at }` where `holder` is `m {messageId}`, `a {handle}`,
+  `g {groupId}` (a group's avatar) or `r {reactionId}`, and `scope` is the
+  channel log of a message or reaction (empty for an avatar). It is created (or its `claimed_at`
   refreshed) *before* the message, profile or reaction that holds it is
   written. It is deleted only by the sweeper, once its holder no longer
   holds the upload.
@@ -359,7 +384,7 @@ request is never authenticated or read):
   (the pending period §5.8 asks us to keep), and every release lowers it.
   For a live local upload it checks each use row against its holder (does
   the message exist, undeleted, with the attachment in its current
-  version? is it still the user's avatar? does the reaction still exist,
+  version? is it still the user's or the active group's avatar? does the reaction still exist,
   by the uploader, with that image?). A held upload gets `sweep_at` = 0
   (no visit until the next release). Fresh rows put the visit off until
   they are stale. Stale rows whose holder no longer holds the upload are
@@ -508,4 +533,8 @@ attachments, avatars, reaction images, references and the sweeper.
 - Generated thumbnails and video/audio dimensions and durations (both MAY
   / SHOULD-when-able), in their own PR.
 - Pre-signed two-step uploads (`POST /api/media/uploads`, OPTIONAL).
-- Group avatars and a provider icon: the provider has neither field yet.
+- A provider icon: the provider has no such field yet.
+- Fetching and caching a remote manager's group avatar that we do not
+  host (§5.5 MAY), so viewers are not sent to its home provider. The
+  fetch must go through `outbound` (§8); until then it is stored as given
+  and never fetched.

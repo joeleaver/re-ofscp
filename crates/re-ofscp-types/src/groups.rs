@@ -433,6 +433,7 @@ mod tests {
             id: "grp_1".into(),
             name: "n".into(),
             description: None,
+            avatar: None,
             owner: "a@b.c".into(),
             join_policy: JoinPolicy::Invite,
             tier: Tier::Private,
