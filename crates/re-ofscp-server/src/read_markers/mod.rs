@@ -385,6 +385,7 @@ mod tests {
             tier: Tier::Public,
             revision: 0,
             doc: ChannelDoc::default(),
+            call_limit: None,
             created_at: String::new(),
             updated_at: String::new(),
         }

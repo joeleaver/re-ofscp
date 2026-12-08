@@ -32,6 +32,7 @@ use super::protocol::{self, ACCESS_REVOKED, Command, ErrorEvent as _, MAX_ID_LEN
 use super::registry::{ConnId, ConnShared, Ended, OverCap};
 use super::seams::TopicAccess;
 use super::typing::Typing;
+use crate::calls::{CALL_COMMANDS, Sender};
 
 /// An authenticated connection, as its commands see it.
 pub struct Session {
@@ -72,6 +73,16 @@ pub async fn run(session: Session, mut commands: mpsc::Receiver<Command>) {
             kind if PRESENCE_COMMANDS.contains(&kind) => session.presence_command(&cmd).await,
             kind if MESSAGE_COMMANDS.contains(&kind) => {
                 session.message_command(&cmd, typing.as_mut()).await;
+            }
+            // §9.3: the reader admits `call.*` only when calls are hosted.
+            kind if CALL_COMMANDS.contains(&kind) => {
+                if let Some(calls) = session.hub.calls() {
+                    let from = Sender {
+                        actor: &session.actor,
+                        conn: session.id,
+                    };
+                    calls.command(from, &cmd).await;
+                }
             }
             _ => {}
         }
