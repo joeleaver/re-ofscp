@@ -6,6 +6,7 @@
 //! presence fan-out (§7.5) must call, so the REST and real-time surfaces
 //! filter identically, as §7.5 requires.
 
+pub mod avatar;
 pub mod memberships;
 pub mod routes;
 pub mod store;

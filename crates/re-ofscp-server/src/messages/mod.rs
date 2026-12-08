@@ -157,7 +157,8 @@ impl Messages {
 
     /// One sweeper pass at `now` (unix seconds): purge the rows of deleted
     /// channels (their logs closed), authors' tallies, readers' markers and
-    /// notification entries and settings included, and a [`PURGE_GRACE`]
+    /// notification entries and settings included, telling the media
+    /// sweeper to recheck the uploads they held, and a [`PURGE_GRACE`]
     /// later purge them again and drop the log. Returns how many logs it
     /// handled.
     pub async fn sweep(&self, now: i64) -> Result<usize, DbError> {
@@ -169,6 +170,10 @@ impl Messages {
             let full = batch.len() == SWEEP_BATCH;
             for closed in batch {
                 self.store.purge_channel(&closed.channel_id).await?;
+                // The uploads its messages and reactions held are rechecked
+                // (§5.8 *Revocation*: reaping ends their references); the
+                // second purge tells the sweeper again.
+                self.uploads.release_scope(&closed.channel_id, now).await?;
                 // Readers' markers there go too (decision 0022); a marker
                 // write racing the first purge is caught by the second.
                 crate::read_markers::store::MarkerStore::purge_scope(db, &closed.channel_id)

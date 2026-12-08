@@ -8,7 +8,10 @@ use ofscp_core::wire::{Attachment, Content, MessageCreate, MessageType, MessageU
 use serde_json::{Value, json};
 
 use super::*;
-use crate::messages::uploads::{HostedFuture, HostedUpload, NoUploads, Uploads};
+use crate::media::refs::Holder;
+use crate::messages::uploads::{
+    ClaimFuture, DoneFuture, HostedFuture, HostedUpload, ImageFuture, NoUploads, Uploads,
+};
 
 fn alice() -> Actor {
     Actor::parse_canonical("alice@a.example").unwrap()
@@ -193,6 +196,29 @@ impl Uploads for Fixed {
     fn hosted<'a>(&'a self, id: &'a str) -> HostedFuture<'a> {
         let found = self.0.lock().unwrap().get(id).cloned();
         Box::pin(async move { Ok(found) })
+    }
+
+    // The checks under test use only `hosted`; the references are
+    // NoUploads'.
+    fn reaction_image<'a>(&'a self, author: &'a Actor, url: &'a str) -> ImageFuture<'a> {
+        NoUploads.reaction_image(author, url)
+    }
+
+    fn claim<'a>(&'a self, ids: &'a [String], holder: Holder<'a>) -> ClaimFuture<'a> {
+        NoUploads.claim(ids, holder)
+    }
+
+    fn release_holder<'a>(
+        &'a self,
+        holder: Holder<'a>,
+        keep: &'a [String],
+        at: i64,
+    ) -> DoneFuture<'a> {
+        NoUploads.release_holder(holder, keep, at)
+    }
+
+    fn release_scope<'a>(&'a self, scope: &'a str, at: i64) -> DoneFuture<'a> {
+        NoUploads.release_scope(scope, at)
     }
 }
 
