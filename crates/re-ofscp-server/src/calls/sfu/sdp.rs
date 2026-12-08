@@ -57,14 +57,23 @@ pub fn local_ufrag(answer: &SdpAnswer) -> Option<String> {
         .map(|c| c.ufrag)
 }
 
-/// The mids of the offer's `a=group:BUNDLE` line, read from its text:
-/// str0m keeps its own reading of the group private.
+/// The mids of the offer's BUNDLE group, read from its text the way str0m
+/// reads it (str0m keeps its own reading private): the first session-level
+/// `a=group:` line whose type is exactly `BUNDLE`, split on single spaces
+/// only. A mid may hold any other character, tabs included, so splitting
+/// on all whitespace would miss sections str0m bundles.
 fn bundle_mids(sdp: &str) -> Vec<Mid> {
     sdp.lines()
-        .filter_map(|line| line.trim_end().strip_prefix("a=group:BUNDLE"))
-        .flat_map(str::split_whitespace)
-        .map(Mid::from)
-        .collect()
+        .take_while(|line| !line.starts_with("m="))
+        .filter_map(|line| {
+            line.strip_suffix('\r')
+                .unwrap_or(line)
+                .strip_prefix("a=group:")
+        })
+        .map(|group| group.split(' ').filter(|t| !t.is_empty()))
+        .find_map(|mut tokens| (tokens.next() == Some("BUNDLE")).then_some(tokens))
+        .map(|mids| mids.map(Mid::from).collect())
+        .unwrap_or_default()
 }
 
 /// The sections `offer` sends media on. A section with port 0 is rejected
@@ -84,6 +93,11 @@ mod tests {
     use super::*;
 
     fn offer(sections: &[&str], session: u64) -> String {
+        offer_with_mids(sections, session, "")
+    }
+
+    /// An offer whose section `i` has mid `{mid_prefix}{i}`.
+    fn offer_with_mids(sections: &[&str], session: u64, mid_prefix: &str) -> String {
         let mut sdp = format!(
             "v=0\r\no=- {session} 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n\
              a=group:BUNDLE {}\r\n\
@@ -91,7 +105,7 @@ mod tests {
              AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA\r\n\
              a=ice-ufrag:abcd\r\na=ice-pwd:abcdefghijklmnopqrstuv\r\n",
             (0..sections.len())
-                .map(|i| i.to_string())
+                .map(|i| format!("{mid_prefix}{i}"))
                 .collect::<Vec<_>>()
                 .join(" ")
         );
@@ -103,7 +117,7 @@ mod tests {
             };
             sdp.push_str(&format!(
                 "m=audio {port} UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 0.0.0.0\r\n\
-                 a=mid:{i}\r\na={direction}\r\na=rtcp-mux\r\na=setup:actpass\r\n\
+                 a=mid:{mid_prefix}{i}\r\na={direction}\r\na=rtcp-mux\r\na=setup:actpass\r\n\
                  a=rtpmap:111 opus/48000/2\r\n"
             ));
         }
@@ -141,6 +155,24 @@ mod tests {
             check_offer(&offer(&mixed, 7)).err(),
             Some(OfferRefused::TooManySections)
         );
+        // str0m splits the group on spaces only, so a mid may hold a tab,
+        // a vertical tab or a no-break space and still be one mid.
+        for prefix in ["m\t", "m\u{b}", "m\u{a0}"] {
+            assert_eq!(
+                check_offer(&offer_with_mids(&bundle_only, 7, prefix)).err(),
+                Some(OfferRefused::TooManySections),
+                "mid prefix {prefix:?}"
+            );
+        }
+    }
+
+    /// Only the first session-level BUNDLE group is read, as str0m reads it.
+    #[test]
+    fn bundle_mids_mirror_str0m() {
+        let sdp = "v=0\r\na=group:LS 0 1\r\na=group:BUNDLE a\tb  c\r\n\
+                   a=group:BUNDLE d\r\nm=audio 9 x\r\na=group:BUNDLE e\r\n";
+        assert_eq!(bundle_mids(sdp), vec![Mid::from("a\tb"), Mid::from("c")]);
+        assert!(bundle_mids("a=group:BUNDLEX 0\r\n").is_empty());
     }
 
     #[test]
