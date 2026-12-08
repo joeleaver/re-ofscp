@@ -276,12 +276,24 @@ impl CallHub {
                     self.send(&ws, conn, &event, None);
                 }
             }
-            // No `sfu` call exists until the media plane lands (0028,
-            // *Delivery*, step 4): the policy offers `mesh` only, so the
-            // machine never routes here. Answered as for no such peer.
-            SignalRoute::Sfu { .. } => {
-                return Err(WsError::not_found("this call has no forwarding unit"));
-            }
+            // To the forwarding unit, under the lock: the sender enters its
+            // roster with its state as it stands, before any later step
+            // can change it (0028, *How it forwards*). The policy offers
+            // `sfu` only when there is a forwarding unit, so `None` is a
+            // call no unit serves: answered as for no such peer.
+            SignalRoute::Sfu { from } => match self.sfu() {
+                Some(sfu) => sfu
+                    .signal(&signal.call, &from, signal.signal)
+                    .map_err(|_| {
+                        ws_error(
+                            CallError::ServiceUnavailable {
+                                retry_after_secs: UNAVAILABLE_RETRY_SECS,
+                            },
+                            "the forwarding unit is busy; send it again",
+                        )
+                    })?,
+                None => return Err(WsError::not_found("this call has no forwarding unit")),
+            },
             // The addressee is suspended: dropped (§9.4).
             SignalRoute::Dropped => {}
         }

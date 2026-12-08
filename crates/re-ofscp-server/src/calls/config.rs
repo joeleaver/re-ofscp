@@ -33,6 +33,9 @@ pub const DEFAULT_TURN_TTL_SECS: u32 = 4 * 60 * 60;
 /// must outlive a call (an allocation re-authenticates on every refresh),
 /// and should not outlive it by much (§9.9).
 pub const TURN_TTL_SECS: std::ops::RangeInclusive<u32> = 600..=86_400;
+/// Default `CALLS_SFU_GUEST_PORT`: the loopback port jkbase's `[l4.sfu]`
+/// forwards to (0028, *Infrastructure*).
+pub const DEFAULT_SFU_GUEST_PORT: u16 = 24_000;
 /// Default `CALLS_SFU_MAX_PARTICIPANTS`.
 pub const DEFAULT_SFU_MAX_PARTICIPANTS: u32 = 25;
 /// Default `CALLS_SFU_MAX_VIDEO_TRACKS`.
@@ -98,6 +101,9 @@ pub struct SfuConfig {
     /// `CALLS_SFU_PUBLIC_PORT`); nothing inside the VM can learn it.
     /// `None`: no SFU.
     pub public_addr: Option<SocketAddr>,
+    /// The loopback port its media socket binds (`CALLS_SFU_GUEST_PORT`,
+    /// default 24000): where the platform forwards the public port.
+    pub guest_port: u16,
     /// The most participants in an `sfu` call
     /// (`CALLS_SFU_MAX_PARTICIPANTS`, 2 to [`MAX_SFU_CAP`]).
     pub max_participants: u32,
@@ -124,6 +130,7 @@ impl CallsConfig {
             turn_ttl_secs: bounded(get, "CALLS_TURN_TTL", DEFAULT_TURN_TTL_SECS, TURN_TTL_SECS)?,
             sfu: SfuConfig {
                 public_addr: sfu_addr(get)?,
+                guest_port: port(get, "CALLS_SFU_GUEST_PORT")?.unwrap_or(DEFAULT_SFU_GUEST_PORT),
                 max_participants: bounded(
                     get,
                     "CALLS_SFU_MAX_PARTICIPANTS",
@@ -271,12 +278,24 @@ fn sfu_addr(get: &impl Fn(&str) -> Option<String>) -> Result<Option<SocketAddr>,
     let ip: IpAddr = ip
         .parse()
         .map_err(|_| invalid("CALLS_SFU_PUBLIC_IP", "must be an IPv4 or IPv6 address"))?;
-    let port = port
-        .parse::<u16>()
+    let port = parse_port(&port, "CALLS_SFU_PUBLIC_PORT")?;
+    Ok(Some(SocketAddr::new(ip, port)))
+}
+
+/// The port `name` holds, if it is set.
+fn port(
+    get: &impl Fn(&str) -> Option<String>,
+    name: &'static str,
+) -> Result<Option<u16>, ConfigError> {
+    value(get, name)?.map(|v| parse_port(&v, name)).transpose()
+}
+
+/// `v` as a port from 1 to 65535.
+fn parse_port(v: &str, name: &'static str) -> Result<u16, ConfigError> {
+    v.parse::<u16>()
         .ok()
         .filter(|p| *p != 0)
-        .ok_or_else(|| invalid("CALLS_SFU_PUBLIC_PORT", "must be a port from 1 to 65535"))?;
-    Ok(Some(SocketAddr::new(ip, port)))
+        .ok_or_else(|| invalid(name, "must be a port from 1 to 65535"))
 }
 
 /// A `true`/`false` switch, `false` when unset; anything else is an error.

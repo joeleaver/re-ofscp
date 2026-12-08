@@ -48,6 +48,7 @@ fn nothing_set_means_no_provider_and_the_defaults() {
     assert_eq!(c.ice, None);
     assert_eq!(c.turn_ttl_secs, 14_400);
     assert_eq!(c.sfu.public_addr, None);
+    assert_eq!(c.sfu.guest_port, 24_000);
     assert_eq!(c.sfu.max_participants, 25);
     assert_eq!(c.sfu.max_video_tracks, 16);
     assert_eq!(c.sfu.egress_bytes_per_sec, 25_165_824);
@@ -202,6 +203,16 @@ fn the_sfu_address_takes_ipv4_and_ipv6() {
     ] {
         let r = load(&[("CALLS_SFU_PUBLIC_IP", ip), ("CALLS_SFU_PUBLIC_PORT", port)]);
         assert_eq!(invalid_name(r), name);
+    }
+}
+
+#[test]
+fn the_sfu_guest_port_is_read_and_bounded() {
+    let c = load(&[("CALLS_SFU_GUEST_PORT", "24100")]).unwrap();
+    assert_eq!(c.sfu.guest_port, 24_100);
+    for bad in ["0", "65536", "udp"] {
+        let r = load(&[("CALLS_SFU_GUEST_PORT", bad)]);
+        assert_eq!(invalid_name(r), "CALLS_SFU_GUEST_PORT");
     }
 }
 

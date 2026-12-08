@@ -32,6 +32,7 @@ mod moderation;
 mod policy;
 pub mod routes;
 mod session;
+pub mod sfu;
 mod signal;
 mod snapshots;
 mod state;
