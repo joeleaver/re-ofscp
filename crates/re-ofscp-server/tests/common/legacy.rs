@@ -120,7 +120,7 @@ pub async fn commit(
         .raw(").update({ owner: ")
         .str(&to.to_string())
         .raw(", transfer_from: ")
-        .str(&group.owner.to_string())
+        .actor(&group.owner.to_string())
         .raw(", transfer_id: ")
         .str(transfer_id)
         .raw(", owner_joined_at: ")

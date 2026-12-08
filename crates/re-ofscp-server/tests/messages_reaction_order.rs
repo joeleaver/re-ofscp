@@ -9,6 +9,10 @@
 //! recording fan-out whose delivery a test can hold: a delivery runs with
 //! the channel's lock held, so while one is held no other operation on the
 //! channel can read or answer.
+//!
+//! An add also checks for the tombstone under that lock (decision 0017),
+//! so an add racing a delete never stores a reaction, nor answers one,
+//! after the delete's `message.deleted`.
 
 mod common;
 
@@ -24,7 +28,7 @@ use re_ofscp_server::messages::fanout::FanoutFuture;
 use re_ofscp_server::messages::model::StoredMessage;
 use re_ofscp_server::messages::uploads::NoUploads;
 use re_ofscp_server::messages::{
-    Added, Fanout, Live, Messages, Notify, NotifyFuture, Origin, Scope,
+    Added, Deleted, Fanout, Live, MessageError, Messages, Notify, NotifyFuture, Origin, Scope,
 };
 use re_ofscp_server::ws::ConnId;
 use re_ofscp_types::Actor;
@@ -173,6 +177,37 @@ impl World {
         })
     }
 
+    /// mia adds reaction `key` in a task of its own, which may be refused.
+    fn try_add(
+        &self,
+        key: &'static str,
+        origin: Option<Origin>,
+    ) -> tokio::task::JoinHandle<Result<Added, MessageError>> {
+        let (messages, mia) = (self.messages.clone(), self.mia.id());
+        let (g, c, m) = (
+            self.chan.g.clone(),
+            self.chan.c.clone(),
+            self.message.clone(),
+        );
+        tokio::spawn(async move {
+            let put = Default::default();
+            messages
+                .add_reaction(&mia, &g, &c, &m, key, Ok(&put), origin.as_ref())
+                .await
+        })
+    }
+
+    /// mia, its author, deletes the message in a task of its own.
+    fn delete(&self) -> tokio::task::JoinHandle<Deleted> {
+        let (messages, mia) = (self.messages.clone(), self.mia.id());
+        let (g, c, m) = (
+            self.chan.g.clone(),
+            self.chan.c.clone(),
+            self.message.clone(),
+        );
+        tokio::spawn(async move { messages.delete(&mia, &g, &c, &m, None).await.unwrap() })
+    }
+
     /// mia removes reaction `key` in a task of its own.
     fn remove(&self, key: &'static str, origin: Option<Origin>) -> tokio::task::JoinHandle<bool> {
         let (messages, mia) = (self.messages.clone(), self.mia.id());
@@ -253,4 +288,30 @@ async fn a_remove_of_nothing_is_answered_in_turn_with_the_channels_changes() {
     );
     assert!(!w.remove("heart", None).await.unwrap());
     assert_eq!(w.rec.log().len(), 2);
+}
+
+#[tokio::test]
+async fn an_add_that_read_the_message_before_its_delete_is_refused() {
+    let w = World::new(false).await;
+    // A change in flight holds the channel's lock. The delete, then the
+    // add, read the live message and wait for the lock in that order
+    // (tokio's mutex is fair), so the delete tombstones the message first.
+    let (release, change) = w.change_in_flight().await;
+    let delete = w.delete();
+    tokio::time::sleep(QUIET).await;
+    let add = w.try_add("heart", Some(World::origin("c3")));
+    tokio::time::sleep(QUIET).await;
+    assert!(!delete.is_finished() && !add.is_finished());
+    release.send(()).unwrap();
+    change.await.unwrap();
+    assert!(matches!(delete.await.unwrap(), Deleted::Now));
+    let refused = add.await.unwrap();
+    assert!(
+        matches!(refused, Err(MessageError::NotFound(_))),
+        "an add after the delete took a reaction: {refused:?}"
+    );
+    assert_eq!(
+        w.rec.log(),
+        ["deliver reaction.added star", "deliver message.deleted "]
+    );
 }

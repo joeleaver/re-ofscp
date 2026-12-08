@@ -29,6 +29,13 @@ impl ScopedLog<'_> {
         origin: Option<&Origin>,
     ) -> Result<Added, MessageError> {
         let m = self.messages;
+        // Every check runs under the log's lock. A delete tombstones the
+        // message under it, so an add that read the message before a
+        // delete landed cannot store a reaction, or answer one, after the
+        // `message.deleted` that delete fans out. The existing reaction is
+        // looked for under it too, so that its answer is ordered as a
+        // change found then (§7.1, Q104).
+        let _turn = m.locks.lock(self.scope.log_key()).await;
         let message = self.message(message_id).await?;
         // A tombstone takes no new reactions (decision 0017).
         if message.is_deleted() {
@@ -37,9 +44,6 @@ impl ScopedLog<'_> {
         check_new_key(key)?;
         let put = put?;
         check_put(put)?;
-        // The existing reaction is looked for under the lock, so that its
-        // answer is ordered as a change found then (§7.1, Q104).
-        let _turn = m.locks.lock(self.scope.log_key()).await;
         if let Some(r) = m.store.reaction(&message.id, actor, key).await? {
             return Ok(self.existing_reaction(r, origin));
         }

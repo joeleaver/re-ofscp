@@ -35,7 +35,7 @@ use crate::privacy::RelError;
 use crate::privacy::seams::{Blocks, Contacts, RelFuture};
 use crate::ratelimit::{Limited, RateLimiter};
 use crate::timefmt;
-use decide::{Action, Step, View, decide};
+use decide::{Action, Counterparty, Step, View, decide};
 use store::{Created, PairStore, StoredPair};
 
 /// Most rows (pending or accepted, both directions) one actor may have on
@@ -51,6 +51,24 @@ pub const MAX_INCOMING_PENDING: usize = 1_000;
 /// How often an operation decides again when the row changed under it,
 /// before answering `409`.
 const ATTEMPTS: usize = 8;
+
+/// Whether a new request's own row is among the rows a limit counts:
+/// `Without` before it is written, `With` after.
+#[derive(Clone, Copy)]
+enum Counted {
+    Without,
+    With,
+}
+
+impl Counted {
+    /// The rows still to add to a count for it to include the new request.
+    fn pending(self) -> usize {
+        match self {
+            Counted::Without => 1,
+            Counted::With => 0,
+        }
+    }
+}
 
 /// Requests (and accepts) one actor may make at once, and per minute.
 const PER_ACTOR_BURST: u32 = 30;
@@ -224,6 +242,15 @@ impl ContactBook {
             .is_some_and(|u| u.is_active() && !(remote_other && u.is_guest())))
     }
 
+    /// Whether `actor` is a local guest and `other` remote: to `other`,
+    /// `actor` is no user of this provider at all (§4.8).
+    async fn hidden_guest(&self, actor: &Actor, other: &Actor) -> Result<bool, ContactError> {
+        if other.is_local_to(&self.home) {
+            return Ok(false);
+        }
+        Ok(self.accounts.is_local_guest(actor, &self.home).await?)
+    }
+
     /// Whether this provider may take up a relationship with `other`
     /// (§8 *Authorization*): local users always; a remote one only while
     /// federation with their provider is permitted.
@@ -265,32 +292,46 @@ impl ContactBook {
         self.apply(caller, user, action, now).await
     }
 
-    /// `POST /api/federation/contacts` from `signer`: `event` as decision
-    /// 0030 *Federation route* steps 2–6 answer it (spec Q108–Q111). Step
-    /// 1, the body, is the route's. The pair's row afterwards, or `None`
-    /// after a removal.
+    /// `POST /api/federation/contacts` from `signer`: `event` as the §6.7
+    /// order of checks answers it, from step 3 (steps 1 and 2,
+    /// authentication and the body, are the route's). The pair's row
+    /// afterwards and whether this created it, or `None` after a removal.
     pub async fn federated(
         &self,
         signer: &Actor,
         event: &request::Event,
         now: i64,
-    ) -> Result<Option<StoredPair>, ContactError> {
+    ) -> Result<Option<(StoredPair, bool)>, ContactError> {
         // §6.7 MUST: the signer is `from`.
         if *signer != event.from {
             return Err(ContactError::Forbidden(
                 "the request must be signed by `from`",
             ));
         }
-        // `to` must be an active local user; a local guest is not one to a
-        // remote `from` (§4.8: guests are never federated).
-        if !self.reachable(&event.to, &event.from).await? {
-            return Err(ContactError::NotFound(
-                "`to` is not a user of this provider",
-            ));
-        }
+        // §6.7 order of checks: the pair (step 4), then the recipient
+        // (step 5).
         if event.from == event.to {
             return Err(ContactError::Invalid(
                 "`from` and `to` must be different users".to_owned(),
+            ));
+        }
+        // `to` must be an active local user; a local guest is not one to a
+        // remote `from` (§4.8: guests are never federated), so every
+        // action naming one is refused as for a user hosted elsewhere,
+        // changing nothing. A `remove` naming any other local handle is
+        // applied first, whatever the account's state (step 5): a user can
+        // always end a relationship, and a disabled account's entry would
+        // otherwise come back when it is re-enabled. The answer is the
+        // same `404` in every case, so it does not tell which applies.
+        if event.action == Action::Remove
+            && event.to.is_local_to(&self.home)
+            && !self.hidden_guest(&event.to, &event.from).await?
+        {
+            self.store.delete(&event.from, &event.to).await?;
+        }
+        if !self.reachable(&event.to, &event.from).await? {
+            return Err(ContactError::NotFound(
+                "`to` is not a user of this provider",
             ));
         }
         // The signer's provider passed the policy at the signature layer;
@@ -299,13 +340,12 @@ impl ContactBook {
         let change = match event.action {
             Action::Request => Change::Request,
             Action::Accept => Change::Accept,
-            Action::Remove => {
-                self.store.delete(&event.from, &event.to).await?;
-                return Ok(None);
-            }
+            // Deleted above: `to` is local, since it is reachable.
+            Action::Remove => return Ok(None),
         };
-        let (row, _) = self.apply(&event.from, &event.to, change, now).await?;
-        Ok(Some(row))
+        self.apply(&event.from, &event.to, change, now)
+            .await
+            .map(Some)
     }
 
     /// `DELETE /api/me/contacts/{userRef}` by `caller`: whatever the row
@@ -330,30 +370,42 @@ impl ContactBook {
             Change::Request => Action::Request,
             Change::Accept => Action::Accept,
         };
-        // An accept is refused for a block as a request is. It needs no
-        // later check: the row it accepts was created either before the
-        // blocker's delete (which follows the block, so it removes the
-        // row, accepted or not, or leaves nothing to accept), or after the
-        // block, by a request whose own later check then sees the block
-        // and deletes the row, accepted or not (`settle_new`).
-        self.check_blocks(actor, other).await?;
+        // Only a new request meets the *Blocks* step (§6.7 step 6, §6.8
+        // item 1). A crossed or repeated request and an accept skip it: a
+        // block deleted the pair's row, so while it lasts every request is
+        // new and an accept finds nothing (`404`), as without a block. A
+        // row they meet in a race is one the blocker deletes: the blocker
+        // writes the block before deleting the row, so a row created
+        // before that delete is removed by it (accepted or not, and again
+        // on every repeated `PUT`), and one created after it is created
+        // here, by a request whose own later check sees the block and
+        // deletes it (`settle_new`). An accept or a repeated request
+        // creates no row.
         let me = actor.to_string();
+        let counterparty = if other.is_local_to(&self.home) {
+            Counterparty::Hosted
+        } else {
+            Counterparty::Remote
+        };
         for _ in 0..ATTEMPTS {
             let row = self.store.get(actor, other).await?;
             let view = row.as_ref().and_then(|p| p.view(&me));
-            match (decide(action, view), row) {
-                (Step::Create, _) => match self.store.create(actor, other, now).await? {
-                    Created::Written(row) => {
-                        return Ok(match self.settle_new(&row, actor, other).await? {
-                            None => (row, true),
-                            // Taken back too late: the other party had
-                            // already accepted it (a crossed request).
-                            Some(accepted) => (accepted, false),
-                        });
+            match (decide(action, view, counterparty), row) {
+                (Step::Create, _) => {
+                    self.refuse_new(actor, other, Counted::Without).await?;
+                    match self.store.create(actor, other, now).await? {
+                        Created::Written(row) => {
+                            return Ok(match self.settle_new(&row, actor, other).await? {
+                                None => (*row, true),
+                                // Taken back too late: the other party had
+                                // already accepted it (a crossed request).
+                                Some(accepted) => (accepted, false),
+                            });
+                        }
+                        // Another request made the row first: decide again.
+                        Created::Taken => {}
                     }
-                    // Another request made the row first: decide again.
-                    Created::Taken => {}
-                },
+                }
                 (Step::Keep, Some(row)) => return Ok((row, false)),
                 (Step::Accept, Some(row)) => {
                     if let Some(row) = self.store.accept(&row, now).await? {
@@ -362,7 +414,7 @@ impl ContactBook {
                     // The row changed meanwhile: decide again.
                 }
                 (Step::NotFound, _) => {
-                    return Err(ContactError::NotFound("no incoming request to accept"));
+                    return Err(ContactError::NotFound("no request to accept"));
                 }
                 // `Keep` and `Accept` are decided only about a row, and
                 // `Delete` only for a removal, which is no `Change`.
@@ -374,16 +426,36 @@ impl ContactBook {
         Err(ContactError::Contended)
     }
 
-    /// Refuse a request (or an accept) between two parties one of whom
-    /// blocked the other: `contact_refused` when the other party (`asked`)
-    /// blocked the acting one (`asker`), `409` when the acting party
-    /// blocked the other (no row may exist while either blocks the other).
-    async fn check_blocks(&self, asker: &Actor, asked: &Actor) -> Result<(), ContactError> {
-        if self.blocks.blocked(asked, asker).await? {
-            return Err(ContactError::Refused);
-        }
+    /// What refuses a new request from `asker` to `asked`, in the order
+    /// that keeps a block unobservable (§6.8 *What the blocked actor can
+    /// observe*):
+    ///
+    /// 1. `409` when `asker` blocks `asked` (§6.7 step 6);
+    /// 2. `409` when `asker` is over their own limits (`own_limit`);
+    /// 3. `403 contact_refused` when `asked` blocks `asker`.
+    ///
+    /// Everything that answers `asker` for their own state comes before
+    /// the refusal they must not tell apart: were their own limit counted
+    /// after the block, an asker at that limit would get `403` only when
+    /// blocked and `409` otherwise. The step's other refusal, `asked`'s
+    /// incoming-request limit, is counted after the row is written
+    /// (`their_limit`), and answered exactly as a block is. Only local
+    /// users hold blocks here, so a remote `asked` never refuses: their
+    /// own provider applies their blocks.
+    async fn refuse_new(
+        &self,
+        asker: &Actor,
+        asked: &Actor,
+        counted: Counted,
+    ) -> Result<(), ContactError> {
         if self.blocks.blocked(asker, asked).await? {
             return Err(ContactError::Blocking);
+        }
+        if let Some(e) = self.own_limit(asker, counted).await? {
+            return Err(e);
+        }
+        if self.blocks.blocked(asked, asker).await? {
+            return Err(ContactError::Refused);
         }
         Ok(())
     }
@@ -408,18 +480,34 @@ impl ContactBook {
         asker: &Actor,
         asked: &Actor,
     ) -> Result<Option<StoredPair>, ContactError> {
-        match self.check_blocks(asker, asked).await {
+        match self.refuse_new(asker, asked, Counted::With).await {
             // No row may stand while a block does, whatever it holds by
             // now (accepted meanwhile, too): delete it as the blocker
-            // does.
+            // does. Only this request's own row: a later row of the pair,
+            // made after the blocker deleted this one and then unblocked,
+            // is not this request's to remove.
             Err(e @ (ContactError::Refused | ContactError::Blocking)) => {
-                self.store.delete(asker, asked).await?;
+                self.store.delete_instance(row).await?;
                 return Err(e);
+            }
+            // The asker's own limit is answered before `asked`'s block,
+            // but that block still forbids the row: delete it as above
+            // rather than leave an acceptance standing.
+            // If the block can't be read, the row is still taken back.
+            Err(e @ ContactError::Limit(_)) => {
+                return match self.blocks.blocked(asked, asker).await {
+                    Ok(true) => {
+                        self.store.delete_instance(row).await?;
+                        Err(e)
+                    }
+                    Ok(false) => self.take_back(row, e).await.map(Some),
+                    Err(db) => self.take_back(row, db.into()).await.map(Some),
+                };
             }
             Err(e) => return self.take_back(row, e).await.map(Some),
             Ok(()) => {}
         }
-        match self.over_limit(asker, asked).await {
+        match self.their_limit(asked).await {
             Ok(None) => Ok(None),
             Ok(Some(e)) | Err(e) => self.take_back(row, e).await.map(Some),
         }
@@ -431,8 +519,9 @@ impl ContactBook {
     /// crossed request or accept), the acceptance stands and is the
     /// answer: they were told it is accepted, so it must be. That holds
     /// for a limit too, even though the kept row may leave `MAX_CONTACTS`
-    /// one over (decision 0030, "Enforcing the caps"). Only an `e` that leaves the outcome unknown (the database
-    /// failed) is still returned, with the accepted row left in place.
+    /// one over (decision 0030, "Enforcing the caps"). Only an `e` that
+    /// leaves the outcome unknown (the database failed) is still
+    /// returned, with the accepted row left in place.
     async fn take_back(
         &self,
         row: &StoredPair,
@@ -448,26 +537,35 @@ impl ContactBook {
         }
     }
 
-    /// The limit a new request from `asker` to `asked` exceeds, counting
-    /// it, if any. The asked party's limits apply only when they are a
-    /// local user: a remote provider enforces its own users' limits, and
-    /// counting a remote user's rows here would let local users lock each
-    /// other out of asking them.
-    async fn over_limit(
+    /// The asker's own limit a new request from `asker` exceeds, if any
+    /// (`409`): `counted` says whether that request's row is already
+    /// written, and so among the rows counted.
+    async fn own_limit(
         &self,
         asker: &Actor,
-        asked: &Actor,
+        counted: Counted,
     ) -> Result<Option<ContactError>, ContactError> {
-        if self.store.of(asker, MAX_CONTACTS + 1).await?.len() > MAX_CONTACTS {
+        let new = counted.pending();
+        if self.store.of(asker, MAX_CONTACTS + 1).await?.len() + new > MAX_CONTACTS {
             return Ok(Some(ContactError::Limit(
                 "you hold the most contacts and requests this provider allows",
             )));
         }
-        if self.store.outgoing(asker, MAX_OUTGOING_PENDING + 1).await? > MAX_OUTGOING_PENDING {
+        if self.store.outgoing(asker, MAX_OUTGOING_PENDING + 1).await? + new > MAX_OUTGOING_PENDING
+        {
             return Ok(Some(ContactError::Limit(
                 "you have the most outstanding contact requests this provider allows",
             )));
         }
+        Ok(None)
+    }
+
+    /// The asked party's limit a new request to `asked` exceeds, counting
+    /// it, if any (`403 contact_refused`, as a block). It applies only
+    /// when `asked` is a local user: a remote provider enforces its own
+    /// users' limits, and counting a remote user's rows here would let
+    /// local users lock each other out of asking them.
+    async fn their_limit(&self, asked: &Actor) -> Result<Option<ContactError>, ContactError> {
         if !asked.is_local_to(&self.home) {
             return Ok(None);
         }

@@ -4,6 +4,7 @@
 
 use axum::http::StatusCode;
 use futures_util::{StreamExt, stream};
+use re_ofscp_server::blocks::store::{BlockStore, Created as BlockCreated};
 use re_ofscp_server::contacts::store::{Created, PairStore};
 use re_ofscp_types::Actor;
 use serde_json::{Value, json};
@@ -81,7 +82,7 @@ pub async fn event(
 ) -> (StatusCode, Value) {
     let body = json!({ "action": action, "from": from, "to": to });
     let (s, b) = call(env, Some(by), "POST", FEDERATION, Some(body)).await;
-    if s == StatusCode::OK {
+    if s == StatusCode::OK || s == StatusCode::CREATED {
         assert_valid(&schema("contact.json"), &b);
     }
     (s, b)
@@ -117,10 +118,29 @@ pub fn entry(user: &str, state: &str, direction: &str) -> (String, String, Strin
     (user.to_owned(), state.to_owned(), direction.to_owned())
 }
 
-/// `PUT /api/me/blocks/{user}` as `by`.
+/// `PUT /api/me/blocks/{user}` as `by`; a `Block` answer is checked
+/// against the schema.
 pub async fn block(env: &Env, by: &Party, user: &str) -> (StatusCode, Value) {
     let path = format!("/api/me/blocks/{}", segment(user));
-    call(env, Some(by), "PUT", &path, None).await
+    let (s, b) = call(env, Some(by), "PUT", &path, None).await;
+    if s.is_success() {
+        assert_valid(&schema("block.json"), &b);
+    }
+    (s, b)
+}
+
+/// Seed `n` blocks by `owner` straight into the store, `blocked(i)` giving
+/// the actor of block `i`.
+pub async fn seed_blocks(env: &Env, owner: &Actor, n: usize, blocked: impl Fn(usize) -> Actor) {
+    let store = BlockStore::new(env.state.db.clone());
+    let now = SIGNED_AT.unix_timestamp();
+    let store = &store;
+    stream::iter((0..n).map(blocked))
+        .for_each_concurrent(32, |actor| async move {
+            let made = store.create(owner, &actor, now).await.unwrap();
+            assert!(matches!(made, BlockCreated::Written(_)));
+        })
+        .await;
 }
 
 /// `DELETE /api/me/blocks/{user}` as `by`; the status.
@@ -133,6 +153,7 @@ pub async fn unblock(env: &Env, by: &Party, user: &str) -> StatusCode {
 pub async fn blocks(env: &Env, by: &Party) -> Vec<String> {
     let (s, body) = call(env, Some(by), "GET", "/api/me/blocks", None).await;
     assert_eq!(s, StatusCode::OK, "{body}");
+    assert_valid(&schema("blocks-response.json"), &body);
     assert_eq!(body["metadata"], json!([]));
     body["blocks"]
         .as_array()

@@ -38,6 +38,7 @@ mod detached;
 pub mod discoverable;
 mod ending;
 mod entries;
+mod guest_upgrade;
 pub mod guests;
 pub mod invite_model;
 pub mod invite_routes;
@@ -72,7 +73,6 @@ pub mod validate;
 
 pub use detached::MemberEvents;
 pub use member_ops::Updated;
-pub use members::StoredMember;
 pub use roster_view::{Listing, MembershipPrivacy};
 
 use std::sync::{Arc, PoisonError, RwLock};
@@ -320,14 +320,6 @@ impl Groups {
             actor: actor.clone(),
         });
         self.tell_listeners(group_id, actor);
-    }
-
-    /// Announce that a guest upgrade (§4.8.1) moved `from`'s membership of
-    /// `group_id` to `to`, or dropped it for `to`'s own: `from`'s ended and
-    /// `to`'s may have begun.
-    pub(crate) fn membership_moved(&self, group_id: &str, from: &Actor, to: &Actor) {
-        self.member_changed(group_id, from);
-        self.member_changed(group_id, to);
     }
 
     /// One sweeper pass at `now` (unix seconds): finish the group

@@ -11,10 +11,11 @@ use common::groups::{Env, Party, call, join};
 use common::harness::SIGNED_AT;
 use common::members::members;
 use common::upgrade::{PASSWORD, account, account_invite, claim, guest_of, merge, setup};
+use ofscp_core::wire::{SetDmAllow, SetDmOthers};
 use re_ofscp_server::blocks::store::BlockStore;
 use re_ofscp_server::contacts::store::{Created, PairStore, StoredPair, state};
 use re_ofscp_server::db::Ql;
-use re_ofscp_server::privacy::dm_prefs::{DmAllow, DmOthers, DmPreferences};
+use re_ofscp_server::privacy::dm_prefs::DmPreferences;
 use re_ofscp_types::Actor;
 use serde::Deserialize;
 use serde_json::json;
@@ -177,7 +178,7 @@ async fn a_merge_moves_contacts_without_ever_making_one_of_a_request() {
     );
 }
 
-fn prefs(allow: DmAllow, others: DmOthers) -> DmPreferences {
+fn prefs(allow: SetDmAllow, others: SetDmOthers) -> DmPreferences {
     DmPreferences { allow, others }
 }
 
@@ -186,8 +187,8 @@ async fn dm_preferences_are_the_targets_on_a_merge_and_renamed_on_a_claim() {
     let (env, alice, _chan, guest) = setup().await;
     let settings = &env.state.dm_settings;
     let bob = account(&env, "bob").await;
-    let mine = prefs(DmAllow::Contacts, DmOthers::Refuse);
-    let theirs = prefs(DmAllow::Nobody, DmOthers::Requests);
+    let mine = prefs(SetDmAllow::Contacts, SetDmOthers::Refuse);
+    let theirs = prefs(SetDmAllow::Nobody, SetDmOthers::Requests);
     settings.put(&id(&guest), mine, now()).await.unwrap();
     settings.put(&id(&bob), theirs, now()).await.unwrap();
     let (s, p) = merge(&env, &guest, "bob", PASSWORD).await;
