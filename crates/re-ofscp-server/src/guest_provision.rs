@@ -15,8 +15,10 @@
 //!    false, or its creator no longer manages the group.
 //! 5. The account, with a fresh `guest_…` handle and an `expiresAt` one
 //!    guest lifetime ahead, then its key, then its join as `guest`, taking
-//!    a use of the invite. A join that fails takes the account and its key
-//!    back, so no guest is left bound to a group it never joined.
+//!    a use of the invite, all in a task of its own
+//!    ([`crate::groups::Groups::provision_guest`]). A join known to have
+//!    left no membership takes the account and its key back, so a refusal
+//!    leaves nothing behind.
 //!
 //! The answer is `201` with the actor, the key id, the guest's profile, the
 //! group and the role (`guest`).
@@ -26,14 +28,13 @@ use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use re_ofscp_types::Actor;
-use re_ofscp_types::auth::ED25519;
 use re_ofscp_types::wire::{GuestCreateRequest, GuestCreateResponse};
 
 use crate::AppState;
+use crate::accounts::MAX_DISPLAY_NAME_CHARS;
 use crate::accounts::routes::{check_device_key, internal, limited};
-use crate::accounts::{MAX_DISPLAY_NAME_CHARS, User};
 use crate::client::{Peer, client_key};
+use crate::groups::guests::NewGuest;
 use crate::object_body::Object;
 use crate::person_name::{self, NameError};
 use crate::problem::Problem;
@@ -61,42 +62,27 @@ pub async fn provision(
     let display_name = guest_name(req.display_name.as_deref())?;
 
     let invite = state.groups.guest_invite(&token).await?;
-    let expires_at = now.saturating_add(state.config.guest_lifetime_secs);
-    let user = accounts
-        .store
-        .create_guest(display_name, invite.group_id(), expires_at, now)
-        .await
-        .map_err(internal)?;
-    let joined = async {
-        let key = accounts
-            .store
-            .add_device_key(&user, &req.public_key, ED25519, device_name, now)
-            .await
-            .map_err(internal)?;
-        let actor = Actor::new(&user.handle, accounts.domain.clone()).map_err(internal)?;
-        let response = state.groups.join_new_guest(&invite, &actor).await?;
-        Ok::<_, Problem>((actor, key.key_id, response))
-    }
-    .await;
-    let (actor, key_id, response) = match joined {
-        Ok(done) => done,
-        Err(problem) => {
-            take_back(&state, &user).await;
-            return Err(problem);
-        }
+    let new = NewGuest {
+        display_name: display_name.to_owned(),
+        public_key: req.public_key.clone(),
+        device_name: device_name.to_owned(),
+        expires_at: now.saturating_add(state.config.guest_lifetime_secs),
     };
+    let guest = state.groups.provision_guest(&invite, new).await?;
+    // The guest exists and has joined: a profile read failing now answers
+    // `500` and leaves it so, to expire unused if the client retries.
     let profile = state
         .profiles
-        .profile_of(&user.handle)
+        .profile_of(guest.actor.handle())
         .await
         .map_err(internal)?
         .ok_or_else(|| internal("a provisioned guest has no profile"))?;
     let created = GuestCreateResponse {
-        actor,
-        key_id,
+        actor: guest.actor,
+        key_id: guest.key_id,
         profile,
-        group_id: response.group_id,
-        role: response.role,
+        group_id: guest.joined.group_id,
+        role: guest.joined.role,
     };
     Ok((StatusCode::CREATED, Json(created)).into_response())
 }
@@ -116,15 +102,6 @@ fn guest_name(raw: Option<&str>) -> Result<&str, Problem> {
             NameError::ControlChar => "displayName must not contain control characters".to_owned(),
         })
     })
-}
-
-/// Undo a provisioning whose join failed: delete the guest and its key. A
-/// failure here leaves an account bound to a group it never joined, which
-/// expires with its lifetime and is then revoked by the sweeper.
-async fn take_back(state: &AppState, user: &User) {
-    if let Err(e) = state.accounts.store.delete_unjoined_guest(user).await {
-        tracing::warn!(error = %e, handle = %user.handle, "taking back an unjoined guest failed");
-    }
 }
 
 #[cfg(test)]

@@ -201,12 +201,12 @@ impl Groups {
     /// requester becomes a `member` (default 5 of docs/decisions/0020: no
     /// subset rule, and always that role), or a `guest` if a guest account
     /// (§4.8). A guest account not bound to the group, or expired, is
-    /// refused (`403`) and its request kept, unless it is already a member. Someone already a member is
-    /// answered as they are. A group that is joined by invitation only now
-    /// (it became private, or its policy `invite`) admits no one this way,
-    /// even when it became so while this ran ([`Admission`]): `409`, the
-    /// request kept (security requirement 6; §5.7,
-    /// lost-conn/ofscp#39). Under `open` it still admits.
+    /// refused (`403`) and its request kept, unless it is already a member.
+    /// Someone already a member is answered as they are. A group that is
+    /// joined by invitation only now (it became private, or its policy
+    /// `invite`) admits no one this way, even when it became so while this
+    /// ran ([`Admission`]): `409`, the request kept (security requirement 6;
+    /// §5.7, lost-conn/ofscp#39). Under `open` it still admits.
     pub async fn approve_request(
         &self,
         actor: &Actor,
