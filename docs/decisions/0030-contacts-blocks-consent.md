@@ -92,6 +92,11 @@ forms, as on the profile routes.
   `409`. The same caps count a remote asker's rows here. Like the
   incoming limit, these apply only to a new request: a crossed or
   repeated one adds no row.
+  They are checked before the asked party's block: an asker at their own
+  limit gets `409` whether or not they are blocked. Checked after it, a
+  `403` at that limit would mean exactly "blocked" (§6.8 *What the
+  blocked actor can observe*). Only the asker's own block (`409`) comes
+  first, which tells them nothing they don't know.
 - Requests (`POST`, `accept`, and the federation route) are rate-limited
   per actor, and the federation route also per remote provider
   (`ratelimit.rs`). Past either, `429` with `Retry-After`.
@@ -371,8 +376,14 @@ of them. Where the rewrite clashes:
 - A merged guest's contact row yields to the target's existing row for
   the same other party (the target's is kept, the guest's deleted).
 - A row that would pair the target with itself is dropped.
-- A guest's block of someone the target already blocks is dropped; the
-  target's `DmPreferences` row, if any, wins over the guest's.
+- Where a user is left holding two blocks of the same actor, the older
+  `createdAt` is kept; a block that would make a user block themselves
+  is dropped (§6.8 *Guest accounts*). The target's `DmPreferences` row,
+  if any, wins over the guest's.
+- Blocks win over contacts: when the re-keyed blocks leave a pair where
+  either blocks the other, every contact row of that pair is deleted,
+  whichever row the rules above would keep (§6.8 *Guest accounts*). No
+  row may stand while a block does.
 
 ## Errors
 

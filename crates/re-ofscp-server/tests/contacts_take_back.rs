@@ -3,6 +3,10 @@
 //! asker's contact book reads the database through a proxy that holds the
 //! take-back's delete, so the crossed acceptance lands between the count
 //! and the take-back: the interleaving is forced, not raced.
+//!
+//! The asker's own caps are checked before the row is written too, so a
+//! request goes over them only when another row of theirs lands between
+//! that check and the create: the proxy holds the create while one does.
 
 mod common;
 
@@ -23,6 +27,10 @@ use tokio::task::JoinHandle;
 
 /// The take-back's delete: the only delete a request sends.
 const TAKE_BACK: &str = ".delete()";
+/// A request's create of its row.
+const CREATE: &str = "ContactPair.create(";
+
+type Asking = JoinHandle<Result<(StoredPair, bool), ContactError>>;
 
 /// The provider's contact book, reading the database through `gated`.
 fn book(env: &Env, gated: &Gated) -> Arc<ContactBook> {
@@ -36,22 +44,41 @@ fn book(env: &Env, gated: &Gated) -> Arc<ContactBook> {
 }
 
 /// `asker` asks `asked` through `book`, in the background.
-fn request(
-    book: Arc<ContactBook>,
-    asker: &Party,
-    asked: &Party,
-) -> JoinHandle<Result<(StoredPair, bool), ContactError>> {
+fn request(book: Arc<ContactBook>, asker: &Party, asked: &Party) -> Asking {
     let (asker, asked) = (asker.id(), asked.id());
     let now = SIGNED_AT.unix_timestamp();
     tokio::spawn(async move { book.local(&asker, &asked, Change::Request, now).await })
 }
 
-/// Alice's request goes over a cap and is being taken back when bob's
-/// crossed request accepts it. Bob is told `accepted`, so alice's request
-/// is answered with the accepted row too, and the row stands.
-async fn accepted_while_taken_back(env: &Env, alice: &Party, bob: &Party) {
-    let mut gated = Gated::new(env, TAKE_BACK).await;
+/// Alice asks bob from one under her outgoing cap, and another request of
+/// hers lands after her check and before her create, so her own row puts
+/// her over it. Returns with the take-back that follows held.
+async fn over_her_own_cap(env: &Env, alice: &Party, bob: &Party) -> (Gated, Asking) {
+    let me = actor("alice@providera.com");
+    seed(env, MAX_OUTGOING_PENDING - 1, |i| {
+        (me.clone(), actor(&format!("user{i}@b.example")))
+    })
+    .await;
+    let mut gated = Gated::new(env, CREATE).await;
     let asking = request(book(env, &gated), alice, bob);
+    let create = gated.held().await;
+    seed(env, 1, |_| (me.clone(), actor("raced@b.example"))).await;
+    gated.hold(Some(TAKE_BACK));
+    drop(create);
+    (gated, asking)
+}
+
+/// Alice's request (`asking`) went over a cap and is being taken back,
+/// its delete held by `gated`, when bob's crossed request accepts it.
+/// Bob is told `accepted`, so alice's request is answered with the
+/// accepted row too, and the row stands.
+async fn accepted_while_taken_back(
+    env: &Env,
+    alice: &Party,
+    bob: &Party,
+    mut gated: Gated,
+    asking: Asking,
+) {
     let take_back = gated.held().await;
     let (s, b) = ask(env, bob, "alice@providera.com").await;
     assert_eq!(s, StatusCode::OK, "{b}");
@@ -70,12 +97,8 @@ async fn accepted_while_taken_back(env: &Env, alice: &Party, bob: &Party) {
 async fn over_the_askers_cap_and_accepted_meanwhile() {
     let env = env_with_remotes(&[]).await;
     let (alice, bob) = (local(&env, "alice").await, local(&env, "bob").await);
-    let me = actor("alice@providera.com");
-    seed(&env, MAX_OUTGOING_PENDING, |i| {
-        (me.clone(), actor(&format!("user{i}@b.example")))
-    })
-    .await;
-    accepted_while_taken_back(&env, &alice, &bob).await;
+    let (gated, asking) = over_her_own_cap(&env, &alice, &bob).await;
+    accepted_while_taken_back(&env, &alice, &bob, gated, asking).await;
 }
 
 #[tokio::test]
@@ -87,7 +110,9 @@ async fn to_a_full_user_and_accepted_meanwhile() {
         (actor(&format!("user{i}@b.example")), them.clone())
     })
     .await;
-    accepted_while_taken_back(&env, &alice, &bob).await;
+    let gated = Gated::new(&env, TAKE_BACK).await;
+    let asking = request(book(&env, &gated), &alice, &bob);
+    accepted_while_taken_back(&env, &alice, &bob, gated, asking).await;
 }
 
 /// Declined rather than accepted meanwhile: the refusal stands, and no
@@ -96,13 +121,7 @@ async fn to_a_full_user_and_accepted_meanwhile() {
 async fn over_a_cap_and_declined_meanwhile() {
     let env = env_with_remotes(&[]).await;
     let (alice, bob) = (local(&env, "alice").await, local(&env, "bob").await);
-    let me = actor("alice@providera.com");
-    seed(&env, MAX_OUTGOING_PENDING, |i| {
-        (me.clone(), actor(&format!("user{i}@b.example")))
-    })
-    .await;
-    let mut gated = Gated::new(&env, TAKE_BACK).await;
-    let asking = request(book(&env, &gated), &alice, &bob);
+    let (mut gated, asking) = over_her_own_cap(&env, &alice, &bob).await;
     let take_back = gated.held().await;
     assert_eq!(remove(&env, &bob, "alice").await, StatusCode::NO_CONTENT);
     gated.hold(None);

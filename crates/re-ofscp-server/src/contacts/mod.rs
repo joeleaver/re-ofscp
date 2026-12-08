@@ -52,6 +52,24 @@ pub const MAX_INCOMING_PENDING: usize = 1_000;
 /// before answering `409`.
 const ATTEMPTS: usize = 8;
 
+/// Whether a new request's own row is among the rows a limit counts:
+/// `Without` before it is written, `With` after.
+#[derive(Clone, Copy)]
+enum Counted {
+    Without,
+    With,
+}
+
+impl Counted {
+    /// The rows still to add to a count for it to include the new request.
+    fn pending(self) -> usize {
+        match self {
+            Counted::Without => 1,
+            Counted::With => 0,
+        }
+    }
+}
+
 /// Requests (and accepts) one actor may make at once, and per minute.
 const PER_ACTOR_BURST: u32 = 30;
 const PER_ACTOR_PER_MINUTE: u32 = 60;
@@ -356,7 +374,7 @@ impl ContactBook {
             let view = row.as_ref().and_then(|p| p.view(&me));
             match (decide(action, view), row) {
                 (Step::Create, _) => {
-                    self.check_blocks(actor, other).await?;
+                    self.refuse_new(actor, other, Counted::Without).await?;
                     match self.store.create(actor, other, now).await? {
                         Created::Written(row) => {
                             return Ok(match self.settle_new(&row, actor, other).await? {
@@ -390,17 +408,33 @@ impl ContactBook {
         Err(ContactError::Contended)
     }
 
-    /// The *Blocks* step for a new request (§6.7 step 6): `409` when the
-    /// acting party (`asker`) blocks the other (`asked`), then `403`
-    /// `contact_refused` when `asked` blocks `asker`. No row may exist
-    /// while either blocks the other. Only local users hold blocks here,
-    /// so a remote `asked` never refuses: their own provider applies
-    /// their blocks. The step's other refusal, the incoming-request limit,
-    /// is counted after the row is written (`over_limit`), and answered
-    /// exactly as a block is.
-    async fn check_blocks(&self, asker: &Actor, asked: &Actor) -> Result<(), ContactError> {
+    /// What refuses a new request from `asker` to `asked`, in the order
+    /// that keeps a block unobservable (§6.8 *What the blocked actor can
+    /// observe*):
+    ///
+    /// 1. `409` when `asker` blocks `asked` (§6.7 step 6);
+    /// 2. `409` when `asker` is over their own limits (`own_limit`);
+    /// 3. `403 contact_refused` when `asked` blocks `asker`.
+    ///
+    /// Everything that answers `asker` for their own state comes before
+    /// the refusal they must not tell apart: were their own limit counted
+    /// after the block, an asker at that limit would get `403` only when
+    /// blocked and `409` otherwise. The step's other refusal, `asked`'s
+    /// incoming-request limit, is counted after the row is written
+    /// (`their_limit`), and answered exactly as a block is. Only local
+    /// users hold blocks here, so a remote `asked` never refuses: their
+    /// own provider applies their blocks.
+    async fn refuse_new(
+        &self,
+        asker: &Actor,
+        asked: &Actor,
+        counted: Counted,
+    ) -> Result<(), ContactError> {
         if self.blocks.blocked(asker, asked).await? {
             return Err(ContactError::Blocking);
+        }
+        if let Some(e) = self.own_limit(asker, counted).await? {
+            return Err(e);
         }
         if self.blocks.blocked(asked, asker).await? {
             return Err(ContactError::Refused);
@@ -428,7 +462,7 @@ impl ContactBook {
         asker: &Actor,
         asked: &Actor,
     ) -> Result<Option<StoredPair>, ContactError> {
-        match self.check_blocks(asker, asked).await {
+        match self.refuse_new(asker, asked, Counted::With).await {
             // No row may stand while a block does, whatever it holds by
             // now (accepted meanwhile, too): delete it as the blocker
             // does.
@@ -436,10 +470,20 @@ impl ContactBook {
                 self.store.delete(asker, asked).await?;
                 return Err(e);
             }
+            // The asker's own limit is answered before `asked`'s block,
+            // but that block still forbids the row: delete it as above
+            // rather than leave an acceptance standing.
+            Err(e @ ContactError::Limit(_)) => {
+                if self.blocks.blocked(asked, asker).await? {
+                    self.store.delete(asker, asked).await?;
+                    return Err(e);
+                }
+                return self.take_back(row, e).await.map(Some);
+            }
             Err(e) => return self.take_back(row, e).await.map(Some),
             Ok(()) => {}
         }
-        match self.over_limit(asker, asked).await {
+        match self.their_limit(asked).await {
             Ok(None) => Ok(None),
             Ok(Some(e)) | Err(e) => self.take_back(row, e).await.map(Some),
         }
@@ -468,26 +512,35 @@ impl ContactBook {
         }
     }
 
-    /// The limit a new request from `asker` to `asked` exceeds, counting
-    /// it, if any. The asked party's limits apply only when they are a
-    /// local user: a remote provider enforces its own users' limits, and
-    /// counting a remote user's rows here would let local users lock each
-    /// other out of asking them.
-    async fn over_limit(
+    /// The asker's own limit a new request from `asker` exceeds, if any
+    /// (`409`): `counted` says whether that request's row is already
+    /// written, and so among the rows counted.
+    async fn own_limit(
         &self,
         asker: &Actor,
-        asked: &Actor,
+        counted: Counted,
     ) -> Result<Option<ContactError>, ContactError> {
-        if self.store.of(asker, MAX_CONTACTS + 1).await?.len() > MAX_CONTACTS {
+        let new = counted.pending();
+        if self.store.of(asker, MAX_CONTACTS + 1).await?.len() + new > MAX_CONTACTS {
             return Ok(Some(ContactError::Limit(
                 "you hold the most contacts and requests this provider allows",
             )));
         }
-        if self.store.outgoing(asker, MAX_OUTGOING_PENDING + 1).await? > MAX_OUTGOING_PENDING {
+        if self.store.outgoing(asker, MAX_OUTGOING_PENDING + 1).await? + new > MAX_OUTGOING_PENDING
+        {
             return Ok(Some(ContactError::Limit(
                 "you have the most outstanding contact requests this provider allows",
             )));
         }
+        Ok(None)
+    }
+
+    /// The asked party's limit a new request to `asked` exceeds, counting
+    /// it, if any (`403 contact_refused`, as a block). It applies only
+    /// when `asked` is a local user: a remote provider enforces its own
+    /// users' limits, and counting a remote user's rows here would let
+    /// local users lock each other out of asking them.
+    async fn their_limit(&self, asked: &Actor) -> Result<Option<ContactError>, ContactError> {
         if !asked.is_local_to(&self.home) {
             return Ok(None);
         }
