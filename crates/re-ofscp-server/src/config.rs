@@ -55,8 +55,8 @@ pub struct Config {
     /// One-time token for creating the first admin (`ADMIN_SETUP_TOKEN`, at
     /// least 32 characters). Useless once an admin exists; remove it then.
     pub admin_setup_token: Option<Redacted<String>>,
-    /// Where the admin console is served from (`ADMIN_BASE_URL`, default
-    /// `https://{DOMAIN}`), and whether it also accepts plain http on a
+    /// Where the admin console is served from (`ADMIN_BASE_URL`, required
+    /// with `ADMIN_SECRET_KEY`, else `https://{DOMAIN}`), and whether it also accepts plain http on a
     /// loopback host (`ADMIN_LOOPBACK_HTTP`; docs/decisions/0005, 0029).
     pub admin_origin: AdminOrigin,
     /// Peers the outbound-request address rule does not apply to
