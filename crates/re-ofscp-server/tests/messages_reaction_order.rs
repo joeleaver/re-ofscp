@@ -23,7 +23,9 @@ use common::messages::{Chan, call};
 use re_ofscp_server::messages::fanout::FanoutFuture;
 use re_ofscp_server::messages::model::StoredMessage;
 use re_ofscp_server::messages::uploads::NoUploads;
-use re_ofscp_server::messages::{Added, Fanout, Live, Messages, Notify, NotifyFuture, Origin};
+use re_ofscp_server::messages::{
+    Added, Fanout, Live, Messages, Notify, NotifyFuture, Origin, Scope,
+};
 use re_ofscp_server::ws::ConnId;
 use re_ofscp_types::Actor;
 use serde_json::json;
@@ -66,8 +68,7 @@ fn entry(how: &str, live: &Live) -> String {
 impl Fanout for Recorder {
     fn deliver<'a>(
         &'a self,
-        _group_id: &'a str,
-        _channel_id: &'a str,
+        _scope: &'a Scope,
         live: Live,
         _origin: Option<&'a Origin>,
     ) -> FanoutFuture<'a> {
@@ -81,7 +82,7 @@ impl Fanout for Recorder {
         })
     }
 
-    fn answer(&self, _channel_id: &str, live: Live, origin: &Origin) {
+    fn answer(&self, _scope: &Scope, live: Live, origin: &Origin) {
         self.log.lock().unwrap().push(format!(
             "{} to {}",
             entry("answer", &live),
