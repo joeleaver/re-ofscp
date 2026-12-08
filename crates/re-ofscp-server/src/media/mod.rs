@@ -74,7 +74,7 @@ pub struct Media {
     /// Whether [`Media::backfill`] has run in this process (`ready.rs`).
     readiness: Readiness,
     /// Bounds the probes and thumbnails running at once (`probe.rs`).
-    probing: tokio::sync::Semaphore,
+    probing: Arc<tokio::sync::Semaphore>,
 }
 
 impl std::fmt::Debug for Media {
@@ -107,7 +107,7 @@ impl Media {
             clock,
             recount: Recount::default(),
             readiness: Readiness::default(),
-            probing: tokio::sync::Semaphore::new(probe::PROBES_AT_ONCE),
+            probing: Arc::new(tokio::sync::Semaphore::new(probe::PROBES_AT_ONCE)),
         }
     }
 

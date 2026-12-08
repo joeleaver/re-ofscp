@@ -8,6 +8,8 @@
 //! with a bound on how many run at once ([`Media::probe`]); a panic in one
 //! costs the upload its metadata, never the request.
 
+use std::sync::Arc;
+
 use bytes::Bytes;
 use symphonia::core::codecs::CodecParameters;
 use symphonia::core::formats::FormatOptions;
@@ -15,6 +17,7 @@ use symphonia::core::formats::probe::Hint;
 use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::units::{Duration, TimeBase};
+use tokio::sync::Semaphore;
 
 use super::{Media, sniff, thumbnail};
 
@@ -69,8 +72,7 @@ struct AudioVideo {
 
 /// Read the container in `bytes` (headers only: nothing is decoded) for
 /// its first video track's size, and its duration: the whole media's,
-/// where the container states one (Matroska), or else its longest
-/// track's.
+/// where the container states one, or else its longest track's.
 fn audio_video(mime: &str, bytes: &Bytes) -> Option<AudioVideo> {
     let source = std::io::Cursor::new(bytes.clone());
     let stream = MediaSourceStream::new(Box::new(source), MediaSourceStreamOptions::default());
@@ -120,17 +122,36 @@ impl Media {
     /// [`probe`] on a blocking thread, at most [`PROBES_AT_ONCE`] at a
     /// time. Nothing, should the probe panic.
     pub(super) async fn probe(&self, mime: &str, bytes: &Bytes, want_thumbnail: bool) -> Probed {
-        // The semaphore lives as long as `self` and is never closed.
-        let Ok(_permit) = self.probing.acquire().await else {
-            return Probed::default();
-        };
         let (mime, bytes) = (mime.to_owned(), bytes.clone());
-        match tokio::task::spawn_blocking(move || probe(&mime, &bytes, want_thumbnail)).await {
-            Ok(probed) => probed,
-            Err(e) => {
-                tracing::warn!(error = %e, "probing an upload failed");
-                Probed::default()
-            }
+        bounded(&self.probing, move || probe(&mime, &bytes, want_thumbnail))
+            .await
+            .unwrap_or_default()
+    }
+}
+
+/// `work` on a blocking thread once `slots` has room for it; `None` if it
+/// panics.
+///
+/// The slot goes with the work, not with this future: should the caller
+/// be dropped (a client resetting its stream), the work still runs to its
+/// end on its thread, and still holds its slot until then.
+async fn bounded<T, W>(slots: &Arc<Semaphore>, work: W) -> Option<T>
+where
+    T: Send + 'static,
+    W: FnOnce() -> T + Send + 'static,
+{
+    // The semaphore lives as long as its `Media` and is never closed.
+    let slot = slots.clone().acquire_owned().await.ok()?;
+    let work = move || {
+        let out = work();
+        drop(slot);
+        out
+    };
+    match tokio::task::spawn_blocking(work).await {
+        Ok(out) => Some(out),
+        Err(e) => {
+            tracing::warn!(error = %e, "probing an upload failed");
+            None
         }
     }
 }

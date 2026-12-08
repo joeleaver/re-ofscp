@@ -507,19 +507,21 @@ after the upload is read and before anything is stored.
   only (MP4/M4A, Matroska/WebM, Ogg, MP3, FLAC, WAV, ADTS AAC): it reads
   headers and decodes no sample. A video gets its first video track's
   `width`/`height`; audio never gets a size. `durationMs` is the
-  container's own duration where it states one (Matroska), else the
-  longest track's. A container it cannot read gives nothing, and the
+  container's own duration where it states one, else the longest
+  track's. A container it cannot read gives nothing, and the
   supplied values stand.
 - **Thumbnails** are made with `image` (PNG, JPEG, GIF, WebP) only for an
   image whose larger side is over 480 pixels and that the uploader sent no
   `thumbnail` for. It is scaled to fit 480×480, keeping its shape, and
-  encoded as JPEG (quality 82), or PNG when it has transparency. It is
+  turned upright by its EXIF orientation, and encoded as JPEG (quality
+  82), or PNG when a pixel is not opaque. It is
   dropped when it would not be smaller than the original. It counts
   against the uploader's quota like a sent thumbnail.
 - **Limits.** Decoding is bounded: the image's declared size must be at
   most 50 megapixels, the decoder refuses to go past that declared size or
-  to allocate over 512 MiB, and at most two probes run at once,
-  each on a blocking thread. A probe that fails or panics gives nothing;
+  to allocate over 256 MiB, and at most two probes run at once,
+  each on a blocking thread, holding their place until they end even if
+  the request is dropped. A probe that fails or panics gives nothing;
   the upload still succeeds.
 - **No poster frames yet.** A video gets no generated thumbnail: that needs
   a video decoder, which `symphonia` is not. The uploader's `thumbnail`

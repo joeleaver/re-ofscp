@@ -71,8 +71,7 @@ fn bytes_that_are_not_media_show_nothing() {
     }
     // A truncated container: its header is cut off part way.
     let cut = fixture!("clip.mp4").slice(..200);
-    let p = probe("video/mp4", &cut, true);
-    assert_eq!(p.thumbnail, None);
+    assert_eq!(probe("video/mp4", &cut, true), Probed::default());
 }
 
 fn encoded(image: DynamicImage, format: ImageFormat) -> Bytes {
@@ -140,4 +139,59 @@ fn an_image_past_the_pixel_cap_gets_no_thumbnail() {
     let (w, h) = (10_000, 5_001);
     assert!(u64::from(w) * u64::from(h) > thumbnail::MAX_PIXELS);
     assert_eq!(thumbnail::generate("image/png", b"irrelevant", w, h), None);
+}
+
+#[test]
+fn an_opaque_image_with_an_alpha_channel_gets_a_jpeg_thumbnail() {
+    let rgba = RgbaImage::from_fn(1200, 600, |x, y| {
+        let v = (x.wrapping_mul(31) ^ y.wrapping_mul(17)) as u8;
+        image::Rgba([v, v.wrapping_mul(3), v.wrapping_add(x as u8), u8::MAX])
+    });
+    let png = encoded(DynamicImage::ImageRgba8(rgba), ImageFormat::Png);
+    let made = probe("image/png", &png, true).thumbnail.unwrap();
+    assert_eq!(made.mime, "image/jpeg");
+}
+
+#[test]
+fn a_photo_stored_on_its_side_gets_an_upright_thumbnail() {
+    // 960×480 as stored, EXIF orientation 6: shown 480×960.
+    let jpeg = fixture!("sideways.jpg");
+    let made = probe("image/jpeg", &jpeg, true).thumbnail.unwrap();
+    let made = image::load_from_memory(&made.bytes).unwrap();
+    assert_eq!((made.width(), made.height()), (EDGE / 2, EDGE));
+}
+
+#[tokio::test]
+async fn a_dropped_caller_leaves_its_work_holding_its_slot() {
+    let slots = Arc::new(Semaphore::new(1));
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let caller = tokio::spawn({
+        let slots = slots.clone();
+        async move {
+            bounded(&slots, move || {
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            })
+            .await
+        }
+    });
+    tokio::task::spawn_blocking(move || started_rx.recv().unwrap())
+        .await
+        .unwrap();
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+    // The work still runs, so its slot is still taken.
+    assert_eq!(slots.available_permits(), 0);
+    release_tx.send(()).unwrap();
+    let back = tokio::time::timeout(std::time::Duration::from_secs(10), slots.acquire()).await;
+    assert!(back.is_ok(), "the slot came back once the work ended");
+}
+
+#[tokio::test]
+async fn work_that_panics_gives_nothing_and_its_slot_back() {
+    let slots = Arc::new(Semaphore::new(1));
+    let out: Option<()> = bounded(&slots, || panic!("a hostile file")).await;
+    assert_eq!(out, None);
+    assert_eq!(slots.available_permits(), 1);
 }

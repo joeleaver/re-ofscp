@@ -12,7 +12,7 @@ use std::io::Cursor;
 
 use bytes::Bytes;
 use image::codecs::jpeg::JpegEncoder;
-use image::{ImageFormat, ImageReader, Limits};
+use image::{DynamicImage, ImageDecoder as _, ImageFormat, ImageReader, Limits};
 
 /// The longest side of a generated thumbnail, in pixels.
 pub const EDGE: u32 = 480;
@@ -21,7 +21,7 @@ pub const EDGE: u32 = 480;
 pub const MAX_PIXELS: u64 = 50_000_000;
 
 /// The most memory one decode may allocate.
-pub const MAX_ALLOC: u64 = 512 * 1024 * 1024;
+pub const MAX_ALLOC: u64 = 256 * 1024 * 1024;
 
 /// The JPEG quality of an opaque thumbnail.
 const JPEG_QUALITY: u8 = 82;
@@ -29,7 +29,8 @@ const JPEG_QUALITY: u8 = 82;
 /// A thumbnail made from an upload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Generated {
-    /// `image/jpeg`, or `image/png` for an image with transparency.
+    /// `image/jpeg`, or `image/png` for an image with a pixel that is not
+    /// opaque.
     pub mime: &'static str,
     pub bytes: Bytes,
 }
@@ -57,11 +58,21 @@ pub fn generate(mime: &str, bytes: &[u8], width: u32, height: u32) -> Option<Gen
     limits.max_alloc = Some(MAX_ALLOC);
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
     reader.limits(limits);
+    let mut decoder = reader.into_decoder().ok()?;
+    // The decoded image itself must fit the cap too (`ImageReader::decode`
+    // checks this; `into_decoder` leaves it to the caller).
+    if decoder.total_bytes() > MAX_ALLOC {
+        return None;
+    }
+    // A photo stored on its side with an EXIF orientation is shown upright
+    // by browsers, so its thumbnail is turned the same way.
+    let orientation = decoder.orientation().ok()?;
     // An animated GIF or WebP decodes to its first frame.
-    let image = reader.decode().ok()?;
+    let mut image = DynamicImage::from_decoder(decoder).ok()?;
+    image.apply_orientation(orientation);
     let small = image.thumbnail(EDGE, EDGE);
     let mut out = Vec::new();
-    let mime = if small.color().has_alpha() {
+    let mime = if transparent(&small) {
         small
             .write_to(&mut Cursor::new(&mut out), ImageFormat::Png)
             .ok()?;
@@ -80,4 +91,10 @@ pub fn generate(mime: &str, bytes: &[u8], width: u32, height: u32) -> Option<Gen
         mime,
         bytes: Bytes::from(out),
     })
+}
+
+/// Whether any pixel of `image` is not fully opaque: an opaque image with
+/// an alpha channel (a common screenshot) still makes a JPEG.
+fn transparent(image: &DynamicImage) -> bool {
+    image.color().has_alpha() && image.to_rgba8().pixels().any(|p| p.0[3] != u8::MAX)
 }
