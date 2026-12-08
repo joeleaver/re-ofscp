@@ -841,10 +841,14 @@ type MediaObject {
 
 // Bytes an account's uploads hold (docs/decisions/0029), updated
 // compare-and-set on `bytes`. Charged before an upload's bytes are written
-// and credited after they are deleted, so it never under-counts.
+// and credited after they are deleted, so drift is towards over-counting.
+// The recount (media/recount.rs) corrects lasting drift either way from the
+// `Upload` rows (a step stalled past its grace can leave it briefly low);
+// `recounted_at` (unix seconds; 0 never) is when it last looked.
 type MediaUsage {
     owner: String @unique
     bytes: i64
+    recounted_at: i64 @indexed
 }
 
 // ---- Contacts, blocks and DM preferences (spec §6.7; docs/decisions/0030) ----
