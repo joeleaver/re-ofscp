@@ -19,10 +19,7 @@ use std::sync::Arc;
 
 use ofscp_core::LocalId;
 use ofscp_core::wire::ReactionPut;
-use ofscp_core::ws::{
-    ChannelMessageDelete, ReactionAdd, ReactionAdded, ReactionRemove, ReactionRemoved,
-    Typing as TypingCommand,
-};
+use ofscp_core::ws::{ChannelMessageDelete, ReactionAdd, ReactionRemove, Typing as TypingCommand};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
@@ -30,8 +27,8 @@ use super::commands::Session;
 use super::protocol::{self, Command, WsError};
 use super::typing::Typing;
 use crate::messages::{
-    Added, Created, DbOutcome, Deleted, Live, MessageError, Messages, Origin, channel_message,
-    db_outcome, message_deleted,
+    Created, DbOutcome, Deleted, Live, MessageError, Messages, Origin, channel_message, db_outcome,
+    message_deleted,
 };
 
 /// The commands this module runs.
@@ -233,7 +230,9 @@ impl Session {
             unicode: r.unicode,
             image: r.image,
         };
-        let added = messages
+        // A repeated add is answered by `add_reaction` itself, under the
+        // channel's lock (§7.1, Q104), like a first one.
+        messages
             .add_reaction(
                 &self.actor,
                 r.group_id.as_str(),
@@ -245,14 +244,6 @@ impl Session {
             )
             .await
             .map_err(ws_error)?;
-        if let Added::Existing(reaction) = added {
-            let live = Live::ReactionAdded(ReactionAdded {
-                group_id: r.group_id,
-                channel_id: r.channel_id,
-                reaction: reaction.to_wire(),
-            });
-            self.answer(cmd, &live);
-        }
         Ok(())
     }
 
@@ -263,7 +254,9 @@ impl Session {
         origin: &Origin,
     ) -> Result<(), WsError> {
         let r: ReactionRemove = parse(cmd)?;
-        let removed = messages
+        // A remove that removes nothing is answered by `remove_reaction`
+        // itself, under the channel's lock (§7.1, Q104).
+        messages
             .remove_reaction(
                 &self.actor,
                 r.group_id.as_str(),
@@ -274,16 +267,6 @@ impl Session {
             )
             .await
             .map_err(ws_error)?;
-        if !removed {
-            let live = Live::ReactionRemoved(ReactionRemoved {
-                group_id: r.group_id,
-                channel_id: r.channel_id,
-                message_id: r.message_id,
-                key: r.key,
-                author: self.actor.clone(),
-            });
-            self.answer(cmd, &live);
-        }
         Ok(())
     }
 
