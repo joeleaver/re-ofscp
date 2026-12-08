@@ -42,7 +42,11 @@ impl Dms {
     /// `accepted` when the two are contacts, and a `declined` one when
     /// they became contacts after it was declined (a decline in the same
     /// second as the acceptance, whose order the contact's time in
-    /// seconds cannot tell, stands). The entry as it is then.
+    /// seconds cannot tell, stands). A `declined` whose time is not known
+    /// (`consent_at` = 0: an entry written before the time was kept)
+    /// stands too, since the contact cannot be shown to be later. A guest
+    /// merge times the states it decides (`rekey.rs`), so a contact the
+    /// merge brought along cannot undo them. The entry as it is then.
     pub(crate) async fn settle_contact(&self, entry: Entry) -> Result<Entry, DmError> {
         if entry.consent == Consent::Accepted || !entry.derives() {
             return Ok(entry);
@@ -57,7 +61,7 @@ impl Dms {
         };
         let overrides = |e: &Entry| match e.consent {
             Consent::Request => true,
-            Consent::Declined => since.saturating_mul(1_000_000) > e.consent_at,
+            Consent::Declined => e.consent_at > 0 && since.saturating_mul(1_000_000) > e.consent_at,
             Consent::Accepted => false,
         };
         if !overrides(&entry) {
@@ -74,7 +78,7 @@ impl Dms {
     /// `when` holds of it, compare-and-set; `dm.conversation` goes to
     /// `owner` when a listed entry changed. The entry as it is then, if
     /// there is one.
-    async fn make_accepted(
+    pub(super) async fn make_accepted(
         &self,
         owner: &Actor,
         dm_id: &DmId,

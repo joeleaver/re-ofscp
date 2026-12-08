@@ -33,7 +33,7 @@ re-ofscp means to implement the whole spec, optional parts included, so no item 
 |---|---|---|---|---|---|---|
 | Provider MUST | 75 | 65 | 10 | 0 | 0 | 0 |
 | Provider SHOULD | 4 | 4 | 0 | 0 | 0 | 0 |
-| Provider MAY (optional) | 20 | 10 | 10 | 0 | 0 | 0 |
+| Provider MAY (optional) | 20 | 12 | 8 | 0 | 0 | 0 |
 | Client MUST | 21 | 0 | 0 | 0 | 0 | 21 |
 | Client SHOULD | 12 | 0 | 0 | 0 | 0 | 12 |
 
@@ -139,19 +139,19 @@ re-ofscp means to implement the whole spec, optional parts included, so no item 
 | Y5 | For Web Push subscriptions: reject a denied host with `403`… | Done | `src/push/routes.rs`, `src/push/store.rs`; `tests/push.rs`, `tests/push_takeover.rs` | `ede987c11126` |
 | Y6 | For Web Push sends: before every send attempt, retries included,… | Done | `src/push/deliver.rs`, `src/push/queue.rs`; `tests/push_checks.rs`, `tests/push_delivery.rs` | `05dc210f001d` |
 | Y7 | For Web Push payloads: show a remote author as the… | Done | `src/push/preview.rs` (unit tests there) | `b5c06c1b80c4` |
-| Y8 | Embed DM reactions inline in DM history (§7.4) | In progress | Session `dms-contacts` | `5ad69386f4d5` |
+| Y8 | Embed DM reactions inline in DM history (§7.4) | Done | `src/dms/inline.rs`, `src/messages/store_reactions.rs`; `tests/dms_reactions.rs::history_carries_each_message_s_reactions_by_time`; decision 0036 | `5ad69386f4d5` |
 | Y9 | Support DM reactions with the §7.1 checks and no-op rules:… | Done | `src/dms/edits.rs`, `src/messages/scoped_reactions.rs`; `tests/dms_reactions.rs`; decision 0036 | `4053ad90a2f1` |
 | Y10 | Support DM edits and deletes by the original author only… | Done | `src/dms/edits.rs`; `tests/dms_edits.rs`; decision 0036 | `93b6710be036` |
 | Y11 | Support DM typing for any participant (no `post` grant), answering… | Done | `src/dms/live.rs`, `src/ws/message_commands.rs`, `src/ws/typing.rs`; `tests/dms_ws.rs::typing_goes_as_far_as_the_recipient_s_consent`; decision 0036 | `45b1b2a5d8ce` |
 | Y12 | Support DM replies: reject (`400`) a `reference` whose `type` is… | Done | `src/dms/send.rs`, `src/dms/read.rs`; `tests/dms_send.rs::replies_name_a_parent_here_or_on_a_participants_provider`; decision 0036 | `03fed5571d8c` |
-| Y13 | Keep read markers and unread counts by message id, with… | In progress | `src/read_markers/`; Channel scopes done: `tests/read_markers.rs`, `tests/read_marker_counts.rs`; decision 0022. DM scopes come with DMs (session `dms-contacts`) | `ae977d2fb4b2` |
+| Y13 | Keep read markers and unread counts by message id, with… | Done | `src/read_markers/`, `src/read_markers/scopes.rs`; channel scopes: `tests/read_markers.rs`, `tests/read_marker_counts.rs`; DM scopes: `tests/dms_markers.rs`; decisions 0022, 0036 | `ae977d2fb4b2` |
 | Y14 | Host calls (§9): advertise `capabilities.calls` (§9.1); bind each participation to… | In progress | Session `calls` | `24b9e0f16e7b` |
 | Y15 | For call signalling: deliver a `call.signal` only to the participant… | In progress | Session `calls` | `b2d93a9df701` |
 | Y16 | For call state: keep the §9.5 participant flags, refuse a… | In progress | Session `calls` | `6f03a29f797e` |
 | Y17 | For channel calls: carry the `call` summary on every `call`… | In progress | Session `calls` | `479519958238` |
 | Y18 | For direct calls (advertising `directCalls` and `ringSeconds`): host a call… | In progress | Session `calls` (needs DMs from session `dms-contacts`) | `fbbcf2462631` |
 | Y19 | Support blocking (§6.8): advertise `capabilities.blocking`; keep blocks at `GET /api/me/blocks`… | In progress | Blocks, and their effects on contacts, privacy and notifications, done, and `capabilities.blocking` advertised: `src/blocks/`; `tests/blocks.rs`, `tests/blocks_races.rs`; `src/discovery.rs::blocking_and_dm_consent_are_advertised`; decision 0030. A block refuses DMs (`dm_refused`): `tests/dms_consent.rs::blocks_refusals_and_allow_decide_in_order`. The refusals of DM edits, reactions and typing come with them (session `dms-contacts`) | `0ecb13c93690` |
-| Y20 | Support DM consent (§6.9): advertise `capabilities.dmConsent`; keep `GET`/`PUT /api/me/dm-settings` (full… | In progress | `dmConsent` advertised and `GET`/`PUT /api/me/dm-settings` served: `tests/blocks.rs::dm_settings_routes_are_served`, `tests/blocks.rs::dm_settings_store_keeps_each_users_preferences`. The delivery decision, message requests and their limit, `consent` in `DmConversation`, `dm.conversation` before `dm.message`, accept and decline, consent by pointer, by writing or by becoming contacts, and the same decision for edits, reaction adds and typing: `src/dms/gate.rs`, `src/dms/pointers.rs`, `src/dms/contacts.rs`, `src/dms/edits.rs`, `src/dms/live.rs`; `tests/dms_consent.rs`, `tests/dms_repair.rs`, `tests/dms_edits.rs`, `tests/dms_reactions.rs`, `tests/dms_ws.rs`; decisions 0030, 0036. Rings come with direct calls (session `calls`), no Web Push for a request with DM push (session `dms-contacts`) | `b6a2b20ccb69` |
+| Y20 | Support DM consent (§6.9): advertise `capabilities.dmConsent`; keep `GET`/`PUT /api/me/dm-settings` (full… | In progress | `dmConsent` advertised and `GET`/`PUT /api/me/dm-settings` served: `tests/blocks.rs::dm_settings_routes_are_served`, `tests/blocks.rs::dm_settings_store_keeps_each_users_preferences`. The delivery decision, message requests and their limit, `consent` in `DmConversation`, `dm.conversation` before `dm.message`, accept and decline, consent by pointer, by writing or by becoming contacts, and the same decision for edits, reaction adds and typing: `src/dms/gate.rs`, `src/dms/pointers.rs`, `src/dms/contacts.rs`, `src/dms/edits.rs`, `src/dms/live.rs`; `tests/dms_consent.rs`, `tests/dms_repair.rs`, `tests/dms_edits.rs`, `tests/dms_reactions.rs`, `tests/dms_ws.rs`; decisions 0030, 0036. No Web Push for a request, or after a decline or block: `src/dms/push.rs`; `tests/dms_push.rs`. Rings come with direct calls (session `calls`) | `b6a2b20ccb69` |
 
 ### Client MUST
 

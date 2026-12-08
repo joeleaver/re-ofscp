@@ -1015,6 +1015,9 @@ type DmEntry {
     peer: String @indexed
     received_id: String
     received_at: i64
+    // The log position of `received_id`'s message; 0 when unknown
+    // (absent on entries written before it was kept: no migration).
+    received_seq: i64
     sent_doc: String
     sent_at: i64
     pointer: i64

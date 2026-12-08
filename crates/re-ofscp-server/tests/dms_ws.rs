@@ -9,7 +9,7 @@ mod common;
 use std::time::Duration;
 
 use axum::http::StatusCode;
-use common::dms::{Target, WRITE_PREFIXES, consent, dm, edit_text, sent};
+use common::dms::{Target, WRITE_PREFIXES, block_of, consent, dm, edit_text, sent};
 use common::groups::{Env, Party, env_with_remotes, local, remote};
 use common::harness::SIGNED_AT;
 use common::schema;
@@ -100,6 +100,7 @@ async fn a_resume_replays_the_conversation_after_its_cursor() {
     let carol = remote("carol", "b.example");
     let env = env_with_remotes(&[&carol]).await;
     let alice = local(&env, "alice").await;
+    let bob = local(&env, "bob").await;
     let ca = dm(&carol, &alice);
     let first = sent(&env, &carol, &alice, "t1", "one").await; // t1
     let second = sent(&env, &carol, &alice, "t2", "two").await; // t2
@@ -145,14 +146,23 @@ async fn a_resume_replays_the_conversation_after_its_cursor() {
         ]
     );
 
-    // A cursor past the end, or not this timeline's, is truncated; a
-    // non-participant's resume is refused before anything is replayed.
+    // A cursor past the end, or not this timeline's, is truncated.
     for since in ["t9", "junk"] {
         let mut c = connect(&env, &alice).await;
         let (_, got) = subscribe(&mut c, &ca, Some(since)).await;
         assert_eq!(got.len(), 1, "{since} {got:?}");
         assert_eq!(got[0]["data"]["truncated"], json!([ca]), "{since}");
     }
+    // A non-participant's resume, with a cursor that would replay, is
+    // refused as an unknown conversation before anything is replayed.
+    let mut bobs = connect(&env, &bob).await;
+    let (cmd, got) = subscribe(&mut bobs, &ca, Some("t1")).await;
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(
+        error_for(&got, &cmd)["data"]["code"],
+        "not_found",
+        "{got:?}"
+    );
 }
 
 #[tokio::test]
@@ -280,4 +290,46 @@ async fn a_dm_announces_no_channel_event_and_no_notification() {
         common::groups::call(&env, Some(&alice), "GET", "/api/me/notifications", None).await;
     assert_eq!(s, StatusCode::OK, "{page}");
     assert_eq!(page["items"], json!([]), "{page}");
+}
+
+#[tokio::test]
+async fn a_dropped_connection_ends_typing_only_where_it_may_still_be_seen() {
+    let env = env_with_remotes(&[]).await;
+    let alice = local(&env, "alice").await;
+    let bob = local(&env, "bob").await;
+    let ab = dm(&alice, &bob);
+    sent(&env, &bob, &alice, "z1", "hi").await;
+    let (s, _) = consent(&env, &alice, &ab, "accept").await;
+    assert_eq!(s, StatusCode::OK);
+    let mut alices = connect(&env, &alice).await;
+    alices.events_for(QUIET).await;
+    let start = json!({"channelId": ab});
+    let typing = |state: &str| json!({"dmId": ab, "user": bob.actor, "state": state});
+
+    // Still accepted: bob's connection closing stops his indicator.
+    let mut bobs = connect(&env, &bob).await;
+    bobs.command("typing.start", start.clone()).await;
+    assert_eq!(alices.event().await["data"], typing("start"));
+    drop(bobs);
+    assert_eq!(alices.event().await["data"], typing("stop"));
+
+    // Declined, or blocked, after the start: the automatic stop is
+    // checked as a start is, and dropped (as the expiry's would be).
+    for refuse in ["decline", "block"] {
+        let (s, _) = consent(&env, &alice, &ab, "accept").await;
+        assert_eq!(s, StatusCode::OK);
+        alices.events_for(QUIET).await;
+        let mut bobs = connect(&env, &bob).await;
+        bobs.command("typing.start", start.clone()).await;
+        assert_eq!(alices.event().await["data"], typing("start"), "{refuse}");
+        if refuse == "decline" {
+            let (s, _) = consent(&env, &alice, &ab, "decline").await;
+            assert_eq!(s, StatusCode::OK);
+        } else {
+            block_of(&env, &alice, &bob).await;
+        }
+        alices.events_for(QUIET).await;
+        drop(bobs);
+        assert!(alices.silent_for(QUIET * 3).await, "{refuse}");
+    }
 }

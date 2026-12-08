@@ -12,6 +12,10 @@
 //!   (a merge), the target's stands, keeping its pointer and preview,
 //!   with the stronger of the two consent states (`declined` over
 //!   `accepted` over `request`, §6.9), and the guest's is deleted.
+//! - A `declined` a merge decides (the stronger of two states, or the
+//!   guest's decline moved beside the target's contacts) is timed at the
+//!   merge, so no contact accepted before it overturns it
+//!   (`Dms::settle_contact`, §6.9: `declined` wins in a merge).
 //! - The messages of a conversation stay in the DM log of its old `dmId`
 //!   until that log is re-keyed too (a later step), so a moved entry drops
 //!   its record of the last message received: it would name a message the
@@ -20,7 +24,7 @@
 use futures_util::future::BoxFuture;
 use ofscp_core::{Actor, DmId};
 
-use super::store::{Entry, Written};
+use super::store::{Consent, Entry, Written};
 use crate::db::DbError;
 use crate::upgrade::rekey::{BATCH, Rekey, RekeyStep};
 
@@ -97,10 +101,18 @@ async fn move_entry(r: &Rekey<'_>, old: &Entry) -> Result<(), DbError> {
         return store.delete_entry(old).await;
     }
     let dm_id = DmId::derive(&owner, &peer);
+    let now = r.state.dms.now_micros();
     let written = match store.entry(&owner, &dm_id).await? {
         Some(mut kept) => {
             let consent = kept.consent.stronger(old.consent);
-            if consent == kept.consent {
+            if consent == Consent::Declined {
+                // The merge decided it: timed now, so a contact either
+                // account held before cannot overturn it
+                // (`Dms::settle_contact`).
+                kept.consent = consent;
+                kept.consent_at = kept.consent_at.max(now);
+                store.write(&kept).await?
+            } else if consent == kept.consent {
                 Written::Done(Box::new(kept))
             } else {
                 kept.consent = consent;
@@ -109,13 +121,27 @@ async fn move_entry(r: &Rekey<'_>, old: &Entry) -> Result<(), DbError> {
             }
         }
         None => {
+            // In a merge, the target's contacts now stand beside the
+            // guest's decline: the decline wins (§6.9), timed now so that
+            // none of them overturns it.
+            let consent_at = if r.merging() && old.consent == Consent::Declined {
+                old.consent_at.max(now)
+            } else {
+                old.consent_at
+            };
             let moved = Entry {
                 owner,
+                consent_at,
                 peer,
                 received: if dm_id == old.dm_id {
                     old.received.clone()
                 } else {
                     None
+                },
+                received_seq: if dm_id == old.dm_id {
+                    old.received_seq
+                } else {
+                    0
                 },
                 rev: String::new(),
                 dm_id,

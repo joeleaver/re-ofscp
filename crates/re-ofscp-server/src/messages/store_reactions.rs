@@ -4,6 +4,8 @@
 //! history does. At most one reaction per (message, author, key) (§7.1):
 //! the `@unique` `key` column enforces it.
 
+use std::collections::HashMap;
+
 use ofscp_core::{Actor, LocalId};
 use serde::Deserialize;
 
@@ -133,6 +135,51 @@ impl MessageStore {
             .str(id.as_str())
             .raw(").delete()");
         self.db.write_one_object(&q).await.map(|_| ())
+    }
+
+    /// The reactions of each of `messages` (id and `reaction_seq`) that has
+    /// at most `cap` of them, by message id, in no particular order. A
+    /// message with none, or with more than `cap`, is left out. Bounded:
+    /// a message whose counter is at most `cap` is read by its positions,
+    /// all such together in batched point lookups; one past it by an
+    /// indexed read of at most `cap + 1` rows.
+    pub async fn reactions_of(
+        &self,
+        messages: &[(LocalId, i64)],
+        cap: usize,
+    ) -> Result<HashMap<LocalId, Vec<StoredReaction>>, DbError> {
+        let limit = i64::try_from(cap).unwrap_or(i64::MAX);
+        let mut keys = Vec::new();
+        let mut out: HashMap<LocalId, Vec<StoredReaction>> = HashMap::new();
+        for (id, seq) in messages {
+            if *seq <= 0 {
+                continue;
+            }
+            if *seq <= limit {
+                keys.extend((1..=*seq).map(|n| position(id.as_str(), n)));
+                continue;
+            }
+            let q = Ql::new("Reaction.filter(.message_id == ")
+                .str(id.as_str())
+                .raw(").limit(")
+                .uint(u64::try_from(cap).unwrap_or(u64::MAX).saturating_add(1))
+                .raw(")");
+            let rows = self.db.fetch::<ReactionRow>(&q).await?;
+            if !rows.is_empty() && rows.len() <= cap {
+                let found = rows
+                    .into_iter()
+                    .map(|r| r.data.decode())
+                    .collect::<Result<Vec<_>, _>>()?;
+                out.insert(id.clone(), found);
+            }
+        }
+        let rows: Vec<ReactionRow> =
+            lookup(&self.db, "Reaction.filter(", ".rpos == ", &keys).await?;
+        for row in rows {
+            let r = row.decode()?;
+            out.entry(r.message_id.clone()).or_default().push(r);
+        }
+        Ok(out)
     }
 
     /// The reactions at positions `ns` of `message_id`.
