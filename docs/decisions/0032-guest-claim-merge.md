@@ -176,7 +176,12 @@ allow and deny lists naming the guest), `Group.owner` and
 `GroupInviteUse.actor`, `Message`, `MessageTally`, `ChannelLog`,
 `Reaction`, `ReadMarker`, `Follow`, `GroupPointer`, `Block`,
 `ContactPair`, `DmPreferences`, `Notification`, `NotificationFeed`,
-`NotificationSetting`, `PushSubscription`.
+`NotificationSetting`, `PushSubscription`, `Upload.uploader` and
+`MediaUsage` (0029). A claim renames the guest's usage row; a merge adds
+its bytes to the target's, past the target's quota if need be, since
+the bytes are already stored. A crash between charging the target and
+emptying the guest's row charges the bytes twice on the rerun: an
+over-count, never an under-count, as 0029 requires of the quota.
 
 A step writes through the owning module's own writes wherever that
 module keeps rules on who writes its rows. Decision 0020 lets only
@@ -197,7 +202,8 @@ registration and settlement records (`RegistrationInvite`,
 `InviteRedemption`, `AccountSettlement`), the replay store, the admin
 tables (an audit names who acted then), and tables that name no user
 (`Channel`, `GroupClaim`, federation policy, `KnownProvider` (its
-`added_by` is an admin), `TimelineEvent`). Mentions inside message text
+`added_by` is an admin), `TimelineEvent`, `MediaObject` (its upload
+names the uploader)). Mentions inside message text
 are words a person wrote and are not rewritten.
 
 There are no DM tables yet (0028). When they land, they add their

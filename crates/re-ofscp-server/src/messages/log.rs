@@ -1,5 +1,6 @@
-//! A channel's timeline counter (`ChannelLog` in `schema.rhype`), and its
-//! closing when the channel or its group is deleted.
+//! A log's timeline counter (`ChannelLog` in `schema.rhype`): a channel's,
+//! or a direct conversation's (`scope.rs`, keyed by its `dmId`), and the
+//! closing of a channel's when the channel or its group is deleted.
 //!
 //! Positions are taken by a compare-and-set on `last_seq` that also
 //! requires the log to be open (rhypedb #59 makes a filtered update a real
@@ -7,7 +8,7 @@
 //! in it. A write that took its position just before the close may still
 //! land after the close's purge; the sweeper's second purge, a grace period
 //! later, removes it, and the writer itself re-checks the log after writing
-//! (`ops.rs`). See docs/decisions/0017.
+//! (`scoped.rs`). See docs/decisions/0017.
 //!
 //! The log also counts the channel's messages, for exact unread counts
 //! (§7.7, lost-conn/ofscp#41; docs/decisions/0022): a create takes its
@@ -20,6 +21,7 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 
+use super::scope::DM_GROUP;
 use crate::db::lookup::lookup;
 use crate::db::{Db, DbError, Ql};
 
@@ -453,8 +455,13 @@ pub async fn mark_uncounted(db: &Db, channel_id: &str, last_seq: i64) -> Result<
 }
 
 /// Close the log of `channel_id`, creating it closed if the channel never
-/// had one, so that nothing can be written to it from now on.
+/// had one, so that nothing can be written to it from now on. Only a
+/// channel's log closes: a call naming [`DM_GROUP`] changes nothing, since
+/// a DM log is never closed (docs/decisions/0029).
 pub async fn close_channel(db: &Db, group_id: &str, channel_id: &str) -> Result<(), DbError> {
+    if group_id == DM_GROUP {
+        return Ok(());
+    }
     let close = by_channel(channel_id)
         .raw(").update({ state: ")
         .str(state::CLOSED)
@@ -480,8 +487,13 @@ pub async fn close_channel(db: &Db, group_id: &str, channel_id: &str) -> Result<
 
 /// Close every log of `group_id`'s channels. A channel of the group with no
 /// log yet gets none: a writer that opens one afterwards finds the channel
-/// gone when it re-checks, and closes the log itself (`ops.rs`).
+/// gone when it re-checks, and closes the log itself (`scoped.rs`). No
+/// group has the empty id, so [`DM_GROUP`] names none, and DM logs, which
+/// are never closed, are left alone.
 pub async fn close_group(db: &Db, group_id: &str) -> Result<(), DbError> {
+    if group_id == DM_GROUP {
+        return Ok(());
+    }
     let q = Ql::new("ChannelLog.filter(.group_id == ")
         .str(group_id)
         .raw(" && .state == ")
