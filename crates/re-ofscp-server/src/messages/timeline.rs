@@ -1,5 +1,6 @@
 //! Replaying a channel's timeline after a resume cursor (§7.1 "Resuming
-//! after a disconnect"; decision 0017).
+//! after a disconnect"; decision 0017): the channel's access check here,
+//! the log's positions in [`super::ScopedLog::replay_after`].
 //!
 //! A timeline position is taken by every create, edit and delete, and a
 //! live event carries its position as `cursor` (`t{n}`, the space REST
@@ -17,18 +18,15 @@
 //! to replay. Reactions and typing are not timeline events and are never
 //! replayed.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use ofscp_core::Actor;
 
+use super::Messages;
 use super::error::MessageError;
-use super::fanout::Live;
-use super::model::StoredMessage;
-use super::ops::{channel_message, message_deleted};
 use super::pager::{self, CursorKind};
-use super::store::{StoredEvent, event_kind};
-use super::{Messages, log};
+use super::scope::Scope;
+use super::scoped_read::Replayed;
 use crate::groups::Caller;
 use crate::ws::protocol;
 use crate::ws::seams::{Replay, ReplayFuture, SeamError, Timeline};
@@ -90,63 +88,21 @@ impl Messages {
             Err(MessageError::NotFound(_) | MessageError::Forbidden(_)) => return Ok(truncated()),
             Err(e) => return Err(e),
         }
-        let last = log::read(self.store.db(), channel_id).await?.last();
-        if after > last || last - after > MAX_REPLAY {
+        let Some(scope) = Scope::channel(&group_id, channel_id) else {
             return Ok(truncated());
-        }
-        let positions: Vec<i64> = (after + 1..=last).collect();
-        if positions.is_empty() {
-            return Ok(Replay::default());
-        }
-        let created: HashMap<i64, StoredMessage> = self
-            .store
-            .at_positions(channel_id, &positions)
-            .await?
-            .into_iter()
-            .collect();
-        let events: Vec<StoredEvent> = self.store.events_at(channel_id, &positions).await?;
-        let mut ids: Vec<String> = events.iter().map(|e| e.message_id.clone()).collect();
-        ids.sort();
-        ids.dedup();
-        let current: HashMap<String, StoredMessage> = self
-            .store
-            .by_ids(&ids)
-            .await?
-            .into_iter()
-            .map(|m| (m.id.as_str().to_owned(), m))
-            .collect();
-        let events: HashMap<i64, StoredEvent> = events.into_iter().map(|e| (e.seq, e)).collect();
+        };
+        let Some(replayed) = self.in_scope(&scope).replay_after(after).await? else {
+            return Ok(truncated());
+        };
         let now = self.now();
-        let mut out = Vec::new();
-        for pos in positions {
-            // Both lookups read the messages as they stand now.
-            let live = if let Some(m) = created.get(&pos) {
-                Some(Live::Created(channel_message(m, Some(pos))))
-            } else if let Some(e) = events.get(&pos) {
-                current
-                    .get(e.message_id.as_str())
-                    .and_then(|m| replayed_event(e, m, pos))
-            } else {
-                None
-            };
-            if let Some(live) = live {
-                out.push(protocol::event(live.kind(), None, live.data(), now));
-            }
-        }
+        let events = replayed
+            .iter()
+            .filter_map(Replayed::live)
+            .map(|live| protocol::event(live.kind(), None, live.data(), now))
+            .collect();
         Ok(Replay {
-            events: out,
+            events,
             truncated: false,
         })
-    }
-}
-
-/// What an edit or delete at `pos` replays as, given the message as it
-/// now stands. An event of a kind this version does not write replays as
-/// nothing.
-fn replayed_event(e: &StoredEvent, m: &StoredMessage, pos: i64) -> Option<Live> {
-    match e.kind.as_str() {
-        event_kind::UPDATED => Some(Live::Updated(channel_message(m, Some(pos)))),
-        event_kind::DELETED => Some(Live::Deleted(message_deleted(m, Some(pos)))),
-        _ => None,
     }
 }
