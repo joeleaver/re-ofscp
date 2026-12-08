@@ -28,7 +28,15 @@ open_enum! {
 /// `active`. Decoding checks neither that nor that `state` is not
 /// `ringing` (which [`CallState`] can hold, for [`super::Call`]): a reader
 /// tolerates a sloppy summary, and a host builds one only from its call.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// A summary in the shape that preceded §9, `{"active": bool,
+/// "participants": [UserRef]}`, still decodes, since a provider that has
+/// not upgraded may send it: `false` reads as `inactive` and `true` as
+/// `active` with `id`, `startedAt` and `participants` absent. Its
+/// participants carry none of the flags a [`CallSummaryParticipant`]
+/// holds, so they are dropped rather than given invented ones. A summary
+/// is always written in the current shape.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CallSummary {
     /// `inactive` or `active`.
@@ -42,6 +50,54 @@ pub struct CallSummary {
     /// Who is in it, in `joinedAt` order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub participants: Option<Vec<CallSummaryParticipant>>,
+}
+
+impl<'de> Deserialize<'de> for CallSummary {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        /// The summary's fields, in either shape. `participants` waits
+        /// until the shape is known: the legacy one holds bare user refs.
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Fields {
+            #[serde(default)]
+            state: Option<CallState>,
+            /// Read only when `state` is absent: beside a `state`, it is an
+            /// unknown member like any other, and is ignored.
+            #[serde(default)]
+            active: Option<serde_json::Value>,
+            #[serde(default)]
+            id: Option<LocalId>,
+            #[serde(default)]
+            started_at: Option<Timestamp>,
+            #[serde(default)]
+            participants: Option<serde_json::Value>,
+        }
+
+        let f = Fields::deserialize(d)?;
+        match (f.state, f.active) {
+            (Some(state), _) => Ok(Self {
+                state,
+                id: f.id,
+                started_at: f.started_at,
+                participants: f
+                    .participants
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .map_err(serde::de::Error::custom)?,
+            }),
+            (None, Some(active)) => Ok(Self {
+                state: if bool::deserialize(active).map_err(serde::de::Error::custom)? {
+                    CallState::Active
+                } else {
+                    CallState::Inactive
+                },
+                id: f.id,
+                started_at: f.started_at,
+                participants: None,
+            }),
+            (None, None) => Err(serde::de::Error::missing_field("state")),
+        }
+    }
 }
 
 impl CallSummary {
@@ -221,6 +277,45 @@ mod tests {
         let s: CallSummary = serde_json::from_value(wire.clone()).unwrap();
         assert_eq!(s.state, CallState::Active);
         assert_eq!(serde_json::to_value(&s).unwrap(), wire);
+    }
+
+    #[test]
+    fn a_legacy_summary_reads_as_its_state() {
+        let off: CallSummary = serde_json::from_value(json!({ "active": false })).unwrap();
+        assert_eq!(off, CallSummary::inactive());
+        let on: CallSummary = serde_json::from_value(json!({
+            "active": true,
+            "participants": ["jane@a.com", "bob@b.com"]
+        }))
+        .unwrap();
+        assert_eq!(on.state, CallState::Active);
+        assert_eq!((on.id, on.started_at, on.participants), (None, None, None));
+        // Written back, it takes the current shape.
+        assert_eq!(
+            serde_json::to_value(CallSummary::inactive()).unwrap(),
+            json!({ "state": "inactive" })
+        );
+        // `state` wins over a stray `active`, of whatever type.
+        for stray in [json!(true), json!("yes")] {
+            let both: CallSummary =
+                serde_json::from_value(json!({ "state": "inactive", "active": stray })).unwrap();
+            assert_eq!(both.state, CallState::Inactive);
+        }
+    }
+
+    #[test]
+    fn a_summary_needs_a_state_or_the_legacy_flag() {
+        for bad in [
+            json!({}),
+            json!({ "state": null }),
+            json!({ "active": "yes" }),
+            json!({ "state": "active", "participants": ["jane@a.com"] }),
+        ] {
+            assert!(
+                serde_json::from_value::<CallSummary>(bad.clone()).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]
