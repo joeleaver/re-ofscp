@@ -6,6 +6,7 @@
 pub mod accounts;
 pub mod admin;
 pub mod blocks;
+mod builder;
 pub mod client;
 pub mod config;
 pub mod contacts;
@@ -53,6 +54,7 @@ pub mod ws;
 use std::sync::Arc;
 use std::time::Duration;
 
+pub use builder::AppStateBuilder;
 pub use config::Config;
 pub use problem::Problem;
 pub use router::router;
@@ -63,15 +65,15 @@ use db::{Db, DbConfig, DbError};
 use federation::FederationPolicy;
 use federation::store::PolicyStore;
 use groups::Groups;
-use messages::uploads::{NoUploads, Uploads};
+use messages::uploads::NoUploads;
 use messages::{MessageTimeline, Messages};
 use outbound::{OutboundClient, OutboundConfig};
-use privacy::{Contacts, GroupMemberships, Liveness, Relationships};
+use privacy::Relationships;
 use profiles::Profiles;
 use remote_keys::RemoteKeys;
 use replay::ReplayStore;
-use replay::ledger::{LedgerError, NonceLedger, RhypeLedger};
-use signing::{Clock, KeyResolver, SystemClock, Verifier};
+use replay::ledger::{LedgerError, RhypeLedger};
+use signing::{KeyResolver, SystemClock, Verifier};
 use ws::live::HubFanout;
 use ws::{GroupTopics, Hub, Seams, WsConfig};
 
@@ -164,167 +166,7 @@ pub enum BuildError {
     Media(#[from] media::s3::S3BuildError),
 }
 
-/// Builds an [`AppState`]. Defaults: the wall clock, local keys from the
-/// account store, remote keys fetched through the SSRF-safe outbound client
-/// configured from `OUTBOUND_ALLOW_HOSTS`, and the rhypedb-backed replay
-/// ledger.
-///
-/// The federation policy in force is the outbound client's: one built here
-/// starts with the policy unknown (federation refused) until
-/// [`AppState::load_federation`] reads it.
-pub struct AppStateBuilder {
-    config: Config,
-    keys: Option<Arc<dyn KeyResolver>>,
-    remote_keys: Option<Arc<dyn KeyResolver>>,
-    outbound: Option<Arc<OutboundClient>>,
-    ledger: Option<Arc<dyn NonceLedger>>,
-    clock: Arc<dyn Clock>,
-    relationships: Relationships,
-    group_memberships: Option<Arc<dyn GroupMemberships>>,
-    contacts: Option<Arc<dyn Contacts>>,
-    liveness: Option<Arc<dyn Liveness>>,
-    ws_config: WsConfig,
-    ws_seams: Option<Seams>,
-    uploads: Option<Arc<dyn Uploads>>,
-    media_store: Option<Arc<dyn media::store::ObjectStore>>,
-    group_list_backlog: usize,
-    push_pace: push::Pace,
-    push_limits: push::queue::Limits,
-    push_allow_hosts: Vec<re_ofscp_types::Authority>,
-    mail: Option<Arc<dyn mail::MailSender>>,
-}
-
 impl AppStateBuilder {
-    /// Resolve *every* signing key with `keys`, bypassing the account
-    /// store (tests).
-    #[must_use]
-    pub fn keys(mut self, keys: Arc<dyn KeyResolver>) -> Self {
-        self.keys = Some(keys);
-        self
-    }
-
-    /// Resolve remote signers with `remote` (local accounts still come from
-    /// the account store).
-    #[must_use]
-    pub fn remote_keys(mut self, remote: Arc<dyn KeyResolver>) -> Self {
-        self.remote_keys = Some(remote);
-        self
-    }
-
-    /// Make outbound requests (remote key fetches, pushes) through `client`
-    /// instead of one built from the configuration (tests trusting a local
-    /// certificate authority). Its federation policy becomes the state's.
-    #[must_use]
-    pub fn outbound(mut self, client: Arc<OutboundClient>) -> Self {
-        self.outbound = Some(client);
-        self
-    }
-
-    /// Persist nonces to `ledger` instead of rhypedb.
-    #[must_use]
-    pub fn ledger(mut self, ledger: Arc<dyn NonceLedger>) -> Self {
-        self.ledger = Some(ledger);
-        self
-    }
-
-    /// Answer the `sharedGroups` tier and membership listings (§6.1, §6.5)
-    /// from `groups` instead of this provider's own groups (tests).
-    #[must_use]
-    pub fn group_memberships(mut self, groups: Arc<dyn GroupMemberships>) -> Self {
-        self.group_memberships = Some(groups);
-        self
-    }
-
-    /// Answer the `contacts` tier (§6.1) from `contacts` instead of this
-    /// provider's own contacts (tests).
-    #[must_use]
-    pub fn contacts(mut self, contacts: Arc<dyn Contacts>) -> Self {
-        self.contacts = Some(contacts);
-        self
-    }
-
-    /// Derive online/offline (§7.5) from `liveness` instead of this
-    /// provider's own WebSocket connections.
-    #[must_use]
-    pub fn liveness(mut self, liveness: Arc<dyn Liveness>) -> Self {
-        self.liveness = Some(liveness);
-        self
-    }
-
-    /// Use `clock` instead of the wall clock.
-    #[must_use]
-    pub fn clock(mut self, clock: Arc<dyn Clock>) -> Self {
-        self.clock = clock;
-        self
-    }
-
-    /// Run the WebSocket layer with `config` instead of the defaults.
-    #[must_use]
-    pub fn ws_config(mut self, config: WsConfig) -> Self {
-        self.ws_config = config;
-        self
-    }
-
-    /// Plug channel access, timelines and messages into the WebSocket
-    /// layer instead of the provider's own (channel access from its
-    /// groups, the message log) (tests).
-    #[must_use]
-    pub fn ws_seams(mut self, seams: Seams) -> Self {
-        self.ws_seams = Some(seams);
-        self
-    }
-
-    /// Check message attachments' local media ids against `uploads`
-    /// instead of knowing none (§5.8).
-    #[must_use]
-    pub fn uploads(mut self, uploads: Arc<dyn Uploads>) -> Self {
-        self.uploads = Some(uploads);
-        self
-    }
-
-    /// Keep upload bytes in `store` instead of the `MEDIA_S3_*` object
-    /// store, turning media on whatever the configuration says (tests).
-    #[must_use]
-    pub fn media_store(mut self, store: Arc<dyn media::store::ObjectStore>) -> Self {
-        self.media_store = Some(store);
-        self
-    }
-
-    /// Hold at most `max` distinct hosted-membership changes waiting to
-    /// become `groups.updated` (default [`my_groups::events::PENDING_MAX`]).
-    /// A change that does not fit closes its member's connections (`1013`,
-    /// decision 0018); tests use `0` to force that.
-    #[must_use]
-    pub fn group_list_backlog(mut self, max: usize) -> Self {
-        self.group_list_backlog = max;
-        self
-    }
-
-    /// Pace pushes by `pace`, at most `limits` of them waiting, instead of
-    /// the defaults (docs/decisions/0024).
-    #[must_use]
-    pub fn push_bounds(mut self, pace: push::Pace, limits: push::queue::Limits) -> Self {
-        self.push_pace = pace;
-        self.push_limits = limits;
-        self
-    }
-
-    /// Push services allowed on internal addresses (tests only: users
-    /// choose the endpoints, so `OUTBOUND_ALLOW_HOSTS` does not cover them).
-    #[must_use]
-    pub fn push_allow_hosts(mut self, hosts: Vec<re_ofscp_types::Authority>) -> Self {
-        self.push_allow_hosts = hosts;
-        self
-    }
-
-    /// Send mail (recovery tokens) through `sender` instead of the one
-    /// `MAIL_TRANSPORT` configures (tests).
-    #[must_use]
-    pub fn mail(mut self, sender: Arc<dyn mail::MailSender>) -> Self {
-        self.mail = Some(sender);
-        self
-    }
-
     /// Build the state. The replay store starts in its restart warm-up;
     /// [`AppState::restore_replay`] ends it once the ledger is reloaded.
     /// Fails if the outbound HTTP client cannot be set up, the discovery

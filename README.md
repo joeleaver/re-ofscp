@@ -48,6 +48,9 @@ jkbase secret set DOMAIN=<public host>
 jkbase secret set PROVIDER_SIGNING_KEY=$(openssl rand -base64 32)
 jkbase secret set VAPID_PRIVATE_KEY=$(openssl rand -base64 32)   # optional: Web Push
 jkbase secret set SHARE_KNOWN_PROVIDERS=true                      # optional: share known providers
+jkbase secret set MAIL_TRANSPORT=smtp                             # optional: account recovery by mail
+jkbase secret set MAIL_FROM=<sender address>                      #   with MAIL_TRANSPORT
+jkbase secret set SMTP_HOST=<relay host name>                     #   with MAIL_TRANSPORT
 jkbase deploy
 ```
 
@@ -55,6 +58,7 @@ jkbase deploy
 `PROVIDER_SIGNING_KEY` is the provider's Ed25519 seed; discovery publishes its public half (§8.1, `docs/decisions/0007-discovery-and-cors.md`). Generate it once and keep it: changing it rotates the provider key.
 `VAPID_PRIVATE_KEY` identifies the provider to browsers' push services (§10.3, `docs/decisions/0024-web-push.md`). Without it the server runs with Web Push off. Generate it once and keep it: changing it ends every browser's push subscription.
 `SHARE_KNOWN_PROVIDERS=true` publishes the known-providers list at `GET /api/providers` (§8.6). It is off by default, because the list exposes who your users federate with (`docs/decisions/0034-known-providers-and-discover-feed.md`).
+`MAIL_TRANSPORT=smtp` turns on account recovery by mail (§4.1.3): with `MAIL_FROM`, `SMTP_HOST` and, if the relay needs them, `SMTP_USERNAME`/`SMTP_PASSWORD` (`SMTP_TLS`/`SMTP_PORT` choose implicit TLS on 465 over the default STARTTLS on 587). Without it the provider does not advertise recovery, and an operator can still issue a recovery token from the admin API (`docs/decisions/0033-account-recovery.md`).
 
 ## License
 

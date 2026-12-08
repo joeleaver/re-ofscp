@@ -19,6 +19,14 @@
 #   jkbase secret set MEDIA_S3_SECRET_ACCESS_KEY=<secret>
 #   jkbase secret set MEDIA_BASE_URL=https://<media host>   # optional: a second host, routed
 #     to this app, that then serves attachments only (§5.8 SHOULD)
+#   Account recovery by mail (§4.1.3; docs/decisions/0033), off without these:
+#   jkbase secret set MAIL_TRANSPORT=smtp
+#   jkbase secret set MAIL_FROM=<sender address>
+#   jkbase secret set SMTP_HOST=<relay host name>
+#   jkbase secret set SMTP_USERNAME=<user>       # with SMTP_PASSWORD, or neither
+#   jkbase secret set SMTP_PASSWORD=<password>
+#   jkbase secret set SMTP_TLS=implicit          # optional: default is STARTTLS
+#   jkbase secret set SMTP_PORT=465              # optional: default 587, or 465 for implicit
 #   jkbase deploy
 #
 # The runtime clears the environment: every env var the server reads
