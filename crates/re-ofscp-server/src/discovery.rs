@@ -51,6 +51,9 @@ pub fn document(config: &Config) -> DiscoveryDocument {
             authentication: Authentication {
                 login_endpoint: format!("{base}/api/auth/login"),
                 registration_endpoint,
+                // Not advertised until account recovery ships (decision
+                // 0033): §4.1.3 lists it only when mail can be delivered.
+                recovery_endpoint: None,
                 registration: Some(config.registration.clone()),
             },
             public_keys: config.provider_key.public_entries(),
