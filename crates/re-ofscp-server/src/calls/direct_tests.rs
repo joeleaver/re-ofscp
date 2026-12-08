@@ -65,7 +65,7 @@ fn a_join_on_a_conversation_without_a_call_rings_the_callee() {
         "a ringing call lists only the caller"
     );
     assert_eq!(call.participants[0].role, CallRole::Caller);
-    assert_eq!(h.calls.rings_for(&actor(CALLEE)), [call.clone()]);
+    assert_eq!(h.calls.rings_for(&actor(CALLEE)), std::slice::from_ref(call));
     assert!(h.calls.rings_for(&actor(CALLER)).is_empty());
 }
 

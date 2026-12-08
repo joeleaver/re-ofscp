@@ -227,7 +227,7 @@ fn move_starts_or_joins_the_target_call_on_the_same_connection() {
     assert_eq!(*c, conn(1));
     assert_ne!(*session, jane.session);
     assert_eq!(moved.participant.session, *session);
-    assert_eq!(call.participants, [moved.participant.clone()]);
+    assert_eq!(call.participants, std::slice::from_ref(&moved.participant));
     assert_eq!(call.started_by, actor("jane@a.com"));
     assert_eq!(
         h.calls.participation(&actor("jane@a.com")).unwrap().0,
