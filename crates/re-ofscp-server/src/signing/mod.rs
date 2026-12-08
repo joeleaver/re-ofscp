@@ -264,7 +264,8 @@ async fn read_small(body: Body) -> Result<axum::body::Bytes, Problem> {
 /// Seconds a client is asked to wait when the upload budget is spent.
 const BUSY_RETRY_SECS: u64 = 5;
 
-fn large_body_problem(e: LargeBodyError, limit: usize) -> Problem {
+/// The problem answering a large body that was not read.
+pub(crate) fn large_body_problem(e: LargeBodyError, limit: usize) -> Problem {
     match e {
         LargeBodyError::TooLarge => Problem::payload_too_large()
             .with_detail(format!("this request's body is limited to {limit} bytes")),

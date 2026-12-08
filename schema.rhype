@@ -888,6 +888,15 @@ type Upload {
 // is written, and refreshed (`claimed_at`, unix seconds) by every claim;
 // only the sweeper deletes one, after finding that its holder no longer
 // holds the upload, guarded on the `claimed_at` it read.
+// A pre-signed upload's slot (media/slots.rs; docs/decisions/0029
+// *Two-step uploads*): `secret` is the SHA-256 of the secret in its
+// `uploadUrl`, so a reader of the database cannot send the bytes. Created
+// with its `awaiting` `Upload`, deleted when the bytes arrive or the
+// upload is removed.
+type UploadSlot {
+    upload_id: String @unique
+    secret: String
+}
 type UploadUse {
     key: String @unique
     upload_id: String @indexed

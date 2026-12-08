@@ -145,6 +145,21 @@ impl LargeBodyRoute {
         }
     }
 
+    /// A route for bodies of `method` requests to `path`, up to `limit`
+    /// bytes, that draws on this one's budget and holder slots: the two
+    /// together hold at most `budget_bytes`, and a holder at most
+    /// [`PER_HOLDER`] bodies across both.
+    pub fn sharing(&self, method: Method, path: &'static str, limit: usize) -> Self {
+        Self {
+            method,
+            path,
+            limit,
+            budget: self.budget.clone(),
+            budget_bytes: self.budget_bytes,
+            holders: self.holders.clone(),
+        }
+    }
+
     /// Whether a request with `method` to `path` is one of this route's.
     pub fn matches(&self, method: &Method, path: &str) -> bool {
         *method == self.method && path == self.path

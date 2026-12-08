@@ -31,7 +31,7 @@ re-ofscp means to implement the whole spec, optional parts included, so no item 
 
 | Section | Items | Done | In progress | Partial | Missing | N/A |
 |---|---|---|---|---|---|---|
-| Provider MUST | 75 | 61 | 14 | 0 | 0 | 0 |
+| Provider MUST | 75 | 63 | 12 | 0 | 0 | 0 |
 | Provider SHOULD | 4 | 4 | 0 | 0 | 0 | 0 |
 | Provider MAY (optional) | 20 | 6 | 14 | 0 | 0 | 0 |
 | Client MUST | 21 | 0 | 0 | 0 | 0 | 21 |
@@ -52,7 +52,7 @@ re-ofscp means to implement the whole spec, optional parts included, so no item 
 | M7 | Apply the outbound-request rules (https only, public addresses only, no… | Done | `src/outbound/`; `tests/outbound.rs` | `8a9293a858e5` |
 | M8 | When acting as a client, never send a body on… | Done | `crates/ofscp-core/src/signing/client.rs`, `crates/ofscp-core/src/signing/target.rs`; the provider fetches no attachments; decision 0015 | `1fd2b92a7d10` |
 | M9 | Apply federation allow/deny policy to every outbound request (including to… | Done | `src/federation/`; `tests/federation_signers.rs`, `tests/push.rs`; decision 0008 | `db534a4a5804` |
-| M10 | Allow cross-origin access per §3.4 (CORS preflight and headers; no… | In progress | API, discovery and attachment CORS done: `src/cors.rs`; `tests/discovery_cors.rs`, `tests/media_serve.rs::a_preflight_allows_unsigned_reads`; decisions 0007, 0029. Pre-signed upload URLs come in a later media PR (session `media`) | `8f81fd535c92` |
+| M10 | Allow cross-origin access per §3.4 (CORS preflight and headers; no… | Done | `src/cors.rs` (API, discovery, attachment and `uploadUrl` scopes); `tests/discovery_cors.rs`, `tests/media_serve.rs::a_preflight_allows_unsigned_reads`, `tests/media_uploads.rs::the_upload_url_answers_a_preflight_for_put`; decisions 0007, 0029 | `8f81fd535c92` |
 | M11 | Authenticate WebSocket connections via the signed `auth.challenge`/`authenticate` handshake (§7.1), answering… | Done | `src/ws/handshake.rs`, `src/signing/ws.rs`; `tests/ws.rs`; decision 0010 | `03cd8653e07b` |
 | M12 | Follow the WebSocket envelope and command rules (§7.1): accept commands… | Done | `src/ws/wire.rs`, `src/ws/protocol.rs`; `tests/ws.rs` | `436dd20d0005` |
 | M13 | Subscribe the readable channels of a partially refused `subscribe` and… | Done | `src/ws/commands.rs`, `src/ws/registry_subs.rs`; `tests/ws_channels.rs` | `1b6c9d474a10` |
@@ -91,9 +91,9 @@ re-ofscp means to implement the whole spec, optional parts included, so no item 
 | M46 | Serve channel history and replies holding messages only, tombstones included,… | Done | `src/messages/pager.rs`; `tests/messages_read.rs` | `ee063d9601ba` |
 | M47 | Serve a single message at `GET /api/groups/{groupId}/channels/{channelId}/messages/{messageId}` (an anonymous-reader route)… | In progress | Channel route done (`src/messages/routes.rs`; `tests/messages.rs`, `tests/messages_edit.rs`); the DM route comes with DMs (session `dms-contacts`) | `97228ca2f261` |
 | M48 | Accept `text/plain` and `text/markdown` bodies for every message type; store… | Done | `src/messages/validate.rs`, `src/messages/sanitize.rs`; decision 0017 | `d5560381c2d9` |
-| M49 | Support single-step media upload at `POST /api/media`, recording its `target`… | Done | `src/media/upload.rs`, `src/media/form.rs`, `src/media/sniff.rs`, `src/media/probe.rs`, `src/media/thumbnail.rs`; `tests/media.rs`, `tests/media_probe.rs`; decision 0029. Pre-signed uploads are not offered yet, so no completion check applies | `b03c3e12ef35` |
+| M49 | Support single-step media upload at `POST /api/media`, recording its `target`… | Done | `src/media/upload.rs`, `src/media/form.rs`, `src/media/sniff.rs`, `src/media/probe.rs`, `src/media/thumbnail.rs`; `tests/media.rs`, `tests/media_probe.rs`; decision 0029. Two-step uploads refuse unconfirmed inline types at completion: `src/media/presign.rs`; `tests/media_uploads.rs` | `b03c3e12ef35` |
 | M50 | Serve attachments as capability URLs: `https`, at least 128 bits… | In progress | Session `media` | `da5423fcbe0e` |
-| M51 | Check each attachment in a stored message: for one it… | In progress | Remote-hosted attachment checks and uploads from `POST /api/media` done (`src/messages/validate.rs`, `src/messages/validate_tests.rs`, `src/media/hosted.rs`; `tests/media_refs.rs::a_local_author_attaches_only_their_own_uploads_here`; decision 0029); completed `POST /api/media/uploads` uploads come with pre-signed uploads (session `media`) | `be8446d8cc5a` |
+| M51 | Check each attachment in a stored message: for one it… | Done | `src/messages/validate.rs`, `src/messages/validate_tests.rs`, `src/media/hosted.rs` (only a `live` upload is complete); `tests/media_refs.rs::a_local_author_attaches_only_their_own_uploads_here`, `tests/media_uploads.rs::a_two_step_upload_becomes_usable_once_its_bytes_arrive`; decision 0029 | `be8446d8cc5a` |
 | M52 | Serve attachments with `Content-Disposition: attachment` (or `Content-Security-Policy: sandbox` where the… | In progress | Session `media` | `02cb33c62c62` |
 | M53 | Give remote uploads a stable `url` without `expiresAt`, and never… | In progress | Session `media` | `12d17b46fa7d` |
 | M54 | Keep each user's group list at `GET`/`PUT`/`DELETE /api/me/groups` (its own… | Done | `src/my_groups/`; `tests/my_groups.rs`, `tests/my_groups_ws.rs`; decision 0018 | `a1cc4ce04857` |

@@ -243,8 +243,8 @@ pub fn router(state: AppState) -> Router {
 }
 
 /// The signature layer: `POST /api/media` bodies up to the upload limit,
-/// charged to `MEDIA_BUFFER_BYTES`, and attachments served under
-/// `/media/`.
+/// charged to `MEDIA_BUFFER_BYTES` (a budget two-step upload bodies share,
+/// `media::presign`), and attachments served under `/media/`.
 fn signature_layer(state: &AppState) -> signing::SignatureLayer {
     let layer = signing::SignatureLayer::new(
         state.verifier.clone(),
@@ -252,12 +252,7 @@ fn signature_layer(state: &AppState) -> signing::SignatureLayer {
     )
     .attachments(media::serve::PREFIX);
     match &state.media {
-        Some(m) => layer.large_body(signing::LargeBodyRoute::new(
-            axum::http::Method::POST,
-            media::routes::UPLOAD_PATH,
-            m.max_body_bytes(),
-            state.config.media.buffer_bytes,
-        )),
+        Some(m) => layer.large_body(m.upload_bodies().clone()),
         None => layer,
     }
 }
