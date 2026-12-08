@@ -105,9 +105,10 @@ forms, as on the profile routes.
 ### Enforcing the caps
 
 rhypedb has no count aggregate and no multi-row transaction, so a cap
-cannot be checked and the row written atomically. Instead a new row is
-created first, the counts are taken *with it included*, and if any cap is
-exceeded the request takes its own row back and fails. Two racing
+cannot be checked and the row written atomically. The asker's own caps
+are checked before the create (so a block stays unobservable, above);
+then the new row is created, every count is taken *with it included*,
+and if any cap is exceeded the request takes its own row back and fails. Two racing
 requests may both take theirs back. Pending counts never settle above
 their caps; `MAX_CONTACTS` can be exceeded only by the crossed
 acceptance described next.

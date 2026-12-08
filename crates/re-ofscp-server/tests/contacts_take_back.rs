@@ -13,7 +13,7 @@ mod common;
 use std::sync::Arc;
 
 use axum::http::StatusCode;
-use common::contacts::{actor, ask, entry, remove, seed, states};
+use common::contacts::{accept, actor, ask, block, entry, remove, seed, states};
 use common::gated::Gated;
 use common::groups::{Env, Party, env_with_remotes, local};
 use common::harness::SIGNED_AT;
@@ -126,6 +126,40 @@ async fn over_a_cap_and_declined_meanwhile() {
     assert_eq!(remove(&env, &bob, "alice").await, StatusCode::NO_CONTENT);
     gated.hold(None);
     drop(take_back);
+    let refused = done(asking).await;
+    assert!(
+        matches!(refused, Err(ContactError::Limit(_))),
+        "{refused:?}"
+    );
+    assert!(states(&env, &bob).await.is_empty());
+}
+
+/// Over her own cap while bob blocks her, and accepted meanwhile: bob's
+/// accept skips the *Blocks* step (it finds a row, made after his block's
+/// delete), but no row may stand while a block does. The row is deleted,
+/// not merely taken back while pending, and alice is refused.
+#[tokio::test]
+async fn over_her_own_cap_while_blocked_and_accepted_meanwhile() {
+    let env = env_with_remotes(&[]).await;
+    let (alice, bob) = (local(&env, "alice").await, local(&env, "bob").await);
+    let me = actor("alice@providera.com");
+    seed(&env, MAX_OUTGOING_PENDING - 1, |i| {
+        (me.clone(), actor(&format!("user{i}@b.example")))
+    })
+    .await;
+    let mut gated = Gated::new(&env, CREATE).await;
+    let asking = request(book(&env, &gated), &alice, &bob);
+    let create = gated.held().await;
+    seed(&env, 1, |_| (me.clone(), actor("raced@b.example"))).await;
+    let (s, b) = block(&env, &bob, "alice@providera.com").await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    gated.hold(Some(TAKE_BACK));
+    drop(create);
+    let delete = gated.held().await;
+    let (s, b) = accept(&env, &bob, "alice@providera.com").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    gated.hold(None);
+    drop(delete);
     let refused = done(asking).await;
     assert!(
         matches!(refused, Err(ContactError::Limit(_))),

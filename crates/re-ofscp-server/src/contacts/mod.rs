@@ -473,12 +473,16 @@ impl ContactBook {
             // The asker's own limit is answered before `asked`'s block,
             // but that block still forbids the row: delete it as above
             // rather than leave an acceptance standing.
+            // If the block can't be read, the row is still taken back.
             Err(e @ ContactError::Limit(_)) => {
-                if self.blocks.blocked(asked, asker).await? {
-                    self.store.delete(asker, asked).await?;
-                    return Err(e);
-                }
-                return self.take_back(row, e).await.map(Some);
+                return match self.blocks.blocked(asked, asker).await {
+                    Ok(true) => {
+                        self.store.delete(asker, asked).await?;
+                        Err(e)
+                    }
+                    Ok(false) => self.take_back(row, e).await.map(Some),
+                    Err(db) => self.take_back(row, db.into()).await.map(Some),
+                };
             }
             Err(e) => return self.take_back(row, e).await.map(Some),
             Ok(()) => {}
@@ -495,8 +499,9 @@ impl ContactBook {
     /// crossed request or accept), the acceptance stands and is the
     /// answer: they were told it is accepted, so it must be. That holds
     /// for a limit too, even though the kept row may leave `MAX_CONTACTS`
-    /// one over (decision 0030, "Enforcing the caps"). Only an `e` that leaves the outcome unknown (the database
-    /// failed) is still returned, with the accepted row left in place.
+    /// one over (decision 0030, "Enforcing the caps"). Only an `e` that
+    /// leaves the outcome unknown (the database failed) is still
+    /// returned, with the accepted row left in place.
     async fn take_back(
         &self,
         row: &StoredPair,
