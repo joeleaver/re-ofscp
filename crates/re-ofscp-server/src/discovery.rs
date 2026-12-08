@@ -243,7 +243,7 @@ mod tests {
 
     #[test]
     fn blocking_is_advertised_and_dm_consent_is_not() {
-        let caps = document(&config(&[])).capabilities;
+        let caps = document(&config(&[]), None).capabilities;
         assert_eq!(caps.blocking, Some(true));
         assert_eq!(caps.dm_consent, None);
     }
