@@ -86,6 +86,8 @@ rest_samples! {
     "channel-list.sample.json" => ChannelsResponse,
     "channel.sample.json" => Channel,
     "contact-create-request.sample.json" => ContactCreateRequest,
+    "contact-event-accept.sample.json" => ContactEvent,
+    "contact-event-remove.sample.json" => ContactEvent,
     "contact-event.sample.json" => ContactEvent,
     "contact.sample.json" => Contact,
     "contacts-response.sample.json" => ContactsResponse,
@@ -163,6 +165,8 @@ const INVALID: &[&str] = &[
     "call.channel-ringing.invalid.json",
     "channel-update-request.zero-call-limit.invalid.json",
     "channel.text-with-call.invalid.json",
+    "contact-event.no-to.invalid.json",
+    "contact-event.unknown-action.invalid.json",
     "device-key-registration.spki.invalid.json",
     "dm-message-create-request.reference-not-reply.invalid.json",
     "join-create-request.null-message.invalid.json",
@@ -241,6 +245,31 @@ fn an_empty_reaction_body_is_the_default() {
     let empty: ReactionPut =
         serde_json::from_str(&read("reaction-put-request.empty.sample.json")).unwrap();
     assert_eq!(empty, ReactionPut::default());
+}
+
+/// A contact event needs a `to` (§6.7, lost-conn/ofscp#64): the type and
+/// the schema both refuse one without.
+#[test]
+fn a_contact_event_without_to_is_refused() {
+    let text = read("contact-event.no-to.invalid.json");
+    assert!(serde_json::from_str::<ContactEvent>(&text).is_err());
+    let instance: Value = serde_json::from_str(&text).unwrap();
+    assert!(!schema_errors("contact-event.json", &instance).is_empty());
+}
+
+/// The schema allows only the three actions §6.7 names. `ContactAction` is
+/// an open enum, so the type keeps an unknown one for the provider to
+/// refuse (`400`), and only the schema refuses the sample.
+#[test]
+fn an_unknown_contact_action_is_refused_by_the_schema() {
+    let text = read("contact-event.unknown-action.invalid.json");
+    let event: ContactEvent = serde_json::from_str(&text).unwrap();
+    assert!(!matches!(
+        event.action,
+        ContactAction::Request | ContactAction::Accept | ContactAction::Remove
+    ));
+    let instance: Value = serde_json::from_str(&text).unwrap();
+    assert!(!schema_errors("contact-event.json", &instance).is_empty());
 }
 
 /// The schema refuses an `http` image. Like `Reaction::image`, the type
