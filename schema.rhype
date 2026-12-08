@@ -111,6 +111,24 @@ type AccountSettlement {
     settled_at: DateTime
 }
 
+// A password-recovery token (§4.1.3, lost-conn/ofscp#71;
+// docs/decisions/0033): at most one per account, so issuing a newer token
+// overwrites the older one. Only the token's SHA-256 is stored. Spent by
+// one guarded update (`used == false` and unexpired); a password reset or
+// a disable marks it used.
+type PasswordReset {
+    handle: String @unique
+    token_hash: String @unique
+    // "mail" (requested by the user) or "admin" (issued in the console).
+    origin: String
+    // The admin who issued it; empty for "mail".
+    issued_by: String
+    issued_at: DateTime
+    expires_at: DateTime
+    used: Bool
+    used_at: DateTime
+}
+
 // The persistent replay ledger (spec §4.5 "Restarts"; docs/decisions/0001).
 // One row per accepted nonce, written before the request is accepted and
 // purged once expired. `key` is SHA-256 over (signer kind, key id, nonce).

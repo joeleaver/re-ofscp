@@ -14,6 +14,7 @@ pub mod keys;
 pub mod limits;
 pub mod password;
 pub mod pending;
+pub mod recovery;
 pub mod recovery_email;
 pub mod register;
 pub mod routes;
@@ -119,6 +120,8 @@ pub struct Accounts {
     pub store: AccountStore,
     /// Account invites.
     pub invites: InviteStore,
+    /// Recovery tokens (§4.1.3; docs/decisions/0033).
+    pub resets: recovery::tokens::ResetStore,
     /// Password hashing.
     pub passwords: Passwords,
     /// Outstanding bootstrap tokens.
@@ -145,6 +148,7 @@ impl Accounts {
         remote: Arc<dyn KeyResolver>,
     ) -> Self {
         let invites = InviteStore::new(db.clone());
+        let resets = recovery::tokens::ResetStore::new(db.clone());
         let store = AccountStore::new(db);
         let keys = Arc::new(ProviderKeys::new(domain.clone(), store.clone(), remote));
         Self {
@@ -152,6 +156,7 @@ impl Accounts {
             registration,
             store,
             invites,
+            resets,
             passwords: Passwords::new(4),
             tokens: BootstrapTokens::new(100_000),
             keys,
@@ -201,7 +206,32 @@ impl Accounts {
             key_id: None,
         });
         self.store.revoke_all_keys(&user.handle, now).await?;
+        // A recovery token for it is dead already (confirm wants an active
+        // account); spending it keeps it dead whatever happens later.
+        self.resets.invalidate(&user.handle, now).await?;
         Ok(())
+    }
+
+    /// The account `handle`'s password was just reset (§4.1.3): nothing
+    /// the old password led to may outlive it. Its unused bootstrap tokens
+    /// die, every device key is revoked (with the §4.7.1 effects: live
+    /// connections close, push subscriptions go), and its login backoff is
+    /// cleared, since the person has just proved they hold the mailbox.
+    ///
+    /// The bootstrap tokens go first: a key registration that already
+    /// added its key then fails to spend its token and takes the key back,
+    /// and one that spent its token in time had its key added before the
+    /// revocation below, which takes it.
+    pub async fn password_was_reset(&self, handle: &str, now: i64) -> Result<(), StoreError> {
+        self.tokens.revoke_handle(handle);
+        self.login_backoff.succeed(handle);
+        let revoked = self.store.revoke_all_keys(handle, now).await;
+        self.keys.invalidate(handle);
+        self.announce(Revocation {
+            handle: handle.to_owned(),
+            key_id: None,
+        });
+        revoked.map(|_| ())
     }
 
     /// Tell `listener` of every revocation from now on (§4.7.1).

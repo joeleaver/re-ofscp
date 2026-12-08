@@ -373,6 +373,29 @@ impl AccountStore {
         Ok(self.db.execute(&q).await?)
     }
 
+    /// Replace the password hash of the active account `handle` (a
+    /// recovery, §4.1.3), in one write guarded on its status. `false` if
+    /// no active account has that handle (gone, pending or disabled).
+    pub async fn set_password(
+        &self,
+        handle: &str,
+        password_hash: &str,
+    ) -> Result<bool, StoreError> {
+        let q = Ql::new("User.filter(.handle == ")
+            .str(handle)
+            .raw(" && .status == ")
+            .str(status::ACTIVE)
+            .raw(").update({ password_hash: ")
+            .str(password_hash)
+            .raw(" })");
+        Ok(!self
+            .db
+            .write_one_object(&q)
+            .await?
+            .into_objects()
+            .is_empty())
+    }
+
     /// Register a key for `user`. Returns the new key.
     pub async fn add_device_key(
         &self,

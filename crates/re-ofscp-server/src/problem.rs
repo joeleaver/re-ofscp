@@ -219,6 +219,16 @@ pub const CONTACT_REFUSED: ErrorCode = ErrorCode {
     description: "The user does not accept this contact request. Do not retry.",
 };
 
+/// Extension code until lost-conn/ofscp#71 joins it to the §7.3 registry
+/// (docs/decisions/0033): a recovery token that is unknown, expired, used,
+/// superseded, or for an account since disabled. One code for all of them.
+pub const RECOVERY_TOKEN_INVALID: ErrorCode = ErrorCode {
+    code: "recovery_token_invalid",
+    status: 400,
+    title: "Recovery Token Invalid",
+    description: "The account-recovery token cannot be used: it is unknown, expired, already used or superseded. Request a new one.",
+};
+
 /// Codes this provider uses beyond the registry.
 pub const EXTENSIONS: &[ErrorCode] = &[
     METHOD_NOT_ALLOWED,
@@ -231,6 +241,7 @@ pub const EXTENSIONS: &[ErrorCode] = &[
     DM_REFUSED,
     DM_REQUEST_PENDING,
     CONTACT_REFUSED,
+    RECOVERY_TOKEN_INVALID,
 ];
 
 /// Every registered code (§7.3).
@@ -301,6 +312,11 @@ impl Problem {
     /// 403 `contact_refused` (extension, docs/decisions/0030).
     pub fn contact_refused() -> Self {
         Self::new(&CONTACT_REFUSED)
+    }
+    /// 400 `recovery_token_invalid` (§4.1.3; extension until
+    /// lost-conn/ofscp#71 lands).
+    pub fn recovery_token_invalid() -> Self {
+        Self::new(&RECOVERY_TOKEN_INVALID)
     }
     /// 404 `not_found`.
     pub fn not_found() -> Self {

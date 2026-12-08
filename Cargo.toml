@@ -61,6 +61,9 @@ webpki-roots = "1"
 # 2.5.9 at least: it percent-encodes `^` in a path, as the current URL
 # Standard does (§4.4.2 *Targets* compares against the standard's parse).
 url = "2.5.9"
+# Recovery mail over SMTP (docs/decisions/0033): async on tokio, TLS through
+# rustls with ring and the bundled Mozilla roots, as the outbound client.
+lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1-rustls", "ring", "webpki-roots"] }
 # Allow-list HTML sanitizer for text/html message bodies (spec §5.3).
 ammonia = "4.2"
 

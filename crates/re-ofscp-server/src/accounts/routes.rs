@@ -4,6 +4,7 @@
 //! | --- | --- | --- |
 //! | `POST /api/auth/register` | none, or an account invite | §4.1.1 (open, invite or closed mode) |
 //! | `POST /api/auth/login` | none | §4.1.2 |
+//! | `POST /api/auth/recover`, `/recover/confirm` | none | §4.1.3 (`recovery::routes`) |
 //! | `POST /api/auth/device-keys` | bootstrap token | §4.3.1 |
 //! | `GET /api/auth/device-keys` | signed, local actor | §4.7 |
 //! | `DELETE /api/auth/device-keys/{keyId}` | signed, local actor | §4.7 |
@@ -63,12 +64,12 @@ pub(crate) fn limited(l: Limited) -> Problem {
 
 /// The budgets of the request's client (its address, and its /48 for
 /// IPv6).
-fn client_of(state: &AppState, headers: &HeaderMap, peer: &Peer) -> ClientKeys {
+pub(crate) fn client_of(state: &AppState, headers: &HeaderMap, peer: &Peer) -> ClientKeys {
     client_keys_by(state.config.client_ip_header.as_deref(), headers, peer)
 }
 
 /// Charge `client` for `charge`: `429` when any budget it needs is spent.
-fn charge_client(
+pub(crate) fn charge_client(
     state: &AppState,
     client: &ClientKeys,
     charge: Charge,
@@ -81,7 +82,7 @@ fn charge_client(
         .map_err(limited)
 }
 
-fn busy() -> Problem {
+pub(crate) fn busy() -> Problem {
     Problem::service_unavailable(super::password::BUSY_RETRY_SECS)
         .with_detail("too many sign-ins in progress; retry shortly")
 }

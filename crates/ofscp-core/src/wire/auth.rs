@@ -60,6 +60,34 @@ pub struct RegistrationRequest {
     pub invite_token: Option<String>,
 }
 
+/// `POST /api/auth/recover` (§4.1.3, lost-conn/ofscp#71): ask for a
+/// recovery token to be mailed to the account's `recoveryEmail`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoverRequest {
+    /// The account's handle, without the domain (§2.2.1).
+    pub handle: String,
+}
+
+/// `POST /api/auth/recover/confirm` (§4.1.3, lost-conn/ofscp#71): spend a
+/// recovery token to set a new password.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoverConfirmRequest {
+    /// The recovery token from the mail.
+    pub token: String,
+    /// The new password (§4.1.4).
+    pub new_password: String,
+}
+
+impl fmt::Debug for RecoverConfirmRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RecoverConfirmRequest")
+            .field("token", &REDACTED)
+            .field("new_password", &REDACTED)
+            .finish()
+    }
+}
+
 impl fmt::Debug for LoginRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LoginRequest")

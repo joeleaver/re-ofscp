@@ -141,6 +141,14 @@ pub fn disable_account(handle: &str) -> ApiCall {
     ApiCall::new(Method::Post, &format!("/accounts/{}/disable", seg(handle)))
 }
 
+/// `POST /accounts/{handle}/password-reset`.
+pub fn issue_password_reset(handle: &str) -> ApiCall {
+    ApiCall::new(
+        Method::Post,
+        &format!("/accounts/{}/password-reset", seg(handle)),
+    )
+}
+
 /// `GET /invites`.
 pub fn list_invites() -> ApiCall {
     ApiCall::new(Method::Get, "/invites")
@@ -314,6 +322,10 @@ mod tests {
         assert_eq!(
             disable_account("al-ice_1").url,
             "/api/admin/accounts/al-ice_1/disable"
+        );
+        assert_eq!(
+            issue_password_reset("al-ice_1").url,
+            "/api/admin/accounts/al-ice_1/password-reset"
         );
     }
 

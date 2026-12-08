@@ -10,6 +10,7 @@ use axum::http::{Request, StatusCode, header};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use ed25519_dalek::SigningKey;
+use re_ofscp_server::mail::MailSender;
 use re_ofscp_server::outbound::OutboundClient;
 use re_ofscp_server::privacy::{GroupMemberships, Liveness};
 use re_ofscp_server::push::Pace;
@@ -66,6 +67,8 @@ pub struct EnvOptions {
     pub push_allow_hosts: Vec<Authority>,
     /// `SHARE_KNOWN_PROVIDERS=true`.
     pub share_known_providers: bool,
+    /// The recovery mail sender (recovery is off without one).
+    pub mail: Option<Arc<dyn MailSender>>,
 }
 
 /// `ADMIN_SETUP_TOKEN` in tests.
@@ -130,6 +133,9 @@ pub async fn env_with(opts: EnvOptions) -> Env {
     }
     if let Some(n) = opts.group_list_backlog {
         b = b.group_list_backlog(n);
+    }
+    if let Some(m) = opts.mail {
+        b = b.mail_sender(m);
     }
     let state = b.build().unwrap();
     state.restore_replay().await.unwrap();

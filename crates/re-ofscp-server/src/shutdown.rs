@@ -23,6 +23,8 @@ pub const HTTP: Duration = Duration::from_secs(4);
 pub const JOINS: Duration = Duration::from_secs(7);
 /// When draining the notification queue ends.
 pub const NOTIFICATIONS: Duration = Duration::from_secs(8);
+/// When waiting for recovery mail already in hand ends.
+pub const MAIL: Duration = Duration::from_millis(8_500);
 /// When draining the push queue, the last step, ends.
 pub const PUSHES: Duration = Duration::from_secs(9);
 /// Within this, a shutdown has ended.

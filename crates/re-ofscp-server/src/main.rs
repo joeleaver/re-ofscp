@@ -100,6 +100,11 @@ async fn main() -> anyhow::Result<()> {
     if state.push.is_none() {
         tracing::warn!("VAPID_PRIVATE_KEY is not set; Web Push is off");
     }
+    if !state.recovery.enabled() {
+        tracing::warn!(
+            "MAIL_TRANSPORT is not set; password recovery is off (503) and not advertised"
+        );
+    }
     let purge_sessions = tokio::spawn(
         state
             .admins
@@ -124,6 +129,7 @@ async fn main() -> anyhow::Result<()> {
     let groups = state.groups.clone();
     let notifications = state.notifications.clone();
     let push = state.push.clone();
+    let recovery = state.recovery.clone();
     let app = router(state);
     let (began_tx, began_rx) = tokio::sync::oneshot::channel();
     let server = axum::serve(
@@ -153,6 +159,14 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!(
             messages = notifications.background().unfinished(),
             "shutting down with messages whose `message` notification entries were not made"
+        );
+    }
+    // Recovery mail for requests already answered `202` (docs/decisions/0033),
+    // given a bounded time; what is not sent is counted here.
+    if !shutdown::wait(began, shutdown::MAIL, recovery.idle()).await {
+        tracing::warn!(
+            requests = recovery.unfinished(),
+            "shutting down with recovery requests not finished"
         );
     }
     // The pushes those entries and earlier ones are still owed

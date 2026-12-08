@@ -8,6 +8,7 @@ mod common;
 mod federation;
 mod invites;
 mod password;
+mod password_reset;
 mod peers;
 mod setup;
 mod shell;

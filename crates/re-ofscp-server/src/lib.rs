@@ -21,6 +21,7 @@ pub mod guest_provision;
 pub mod inflight;
 pub mod json_text;
 pub mod logpath;
+pub mod mail;
 pub mod messages;
 pub mod my_groups;
 pub mod notifications;
@@ -98,6 +99,9 @@ pub struct AppState {
     pub db: Arc<Db>,
     /// Accounts, passwords, bootstrap tokens and device keys.
     pub accounts: Arc<Accounts>,
+    /// Password recovery by mail (§4.1.3, docs/decisions/0033): off,
+    /// answering `503`, when no mail transport is configured.
+    pub recovery: Arc<accounts::recovery::Recovery>,
     /// Admin identity, sessions and the audit log.
     pub admins: Arc<Admins>,
     /// Groups, channels and membership (§5.2, §5.5).
@@ -147,6 +151,8 @@ pub enum BuildError {
     Outbound(#[from] outbound::BuildError),
     #[error("preparing the discovery document: {0}")]
     Discovery(#[from] discovery::PublishError),
+    #[error("setting up the mail transport: {0}")]
+    Mail(#[from] mail::BuildError),
     /// The state starts background work (the WebSocket hub's group
     /// follower), so it must be built inside a Tokio runtime.
     #[error("the state must be built inside a Tokio runtime")]
@@ -179,6 +185,7 @@ pub struct AppStateBuilder {
     push_pace: push::Pace,
     push_limits: push::queue::Limits,
     push_allow_hosts: Vec<re_ofscp_types::Authority>,
+    mail_sender: Option<Arc<dyn mail::MailSender>>,
 }
 
 impl AppStateBuilder {
@@ -296,6 +303,14 @@ impl AppStateBuilder {
         self
     }
 
+    /// Send recovery mail with `sender` instead of the transport the
+    /// config names (tests).
+    #[must_use]
+    pub fn mail_sender(mut self, sender: Arc<dyn mail::MailSender>) -> Self {
+        self.mail_sender = Some(sender);
+        self
+    }
+
     /// Build the state. The replay store starts in its restart warm-up;
     /// [`AppState::restore_replay`] ends it once the ledger is reloaded.
     /// Fails if the outbound HTTP client cannot be set up, the discovery
@@ -309,7 +324,6 @@ impl AppStateBuilder {
     pub fn build(self) -> Result<AppState, BuildError> {
         let runtime = tokio::runtime::Handle::try_current().map_err(|_| BuildError::NoRuntime)?;
         let config = self.config;
-        let discovery = Arc::new(discovery::Published::new(&config)?);
         let outbound = match self.outbound {
             Some(client) => client,
             None => Arc::new(OutboundClient::new(&OutboundConfig::new(
@@ -342,6 +356,22 @@ impl AppStateBuilder {
             db.clone(),
             remote_keys,
         ));
+        let mail_sender = match self.mail_sender {
+            Some(sender) => Some(sender),
+            None => match &config.mail {
+                Some(mail) => Some(mail::build(
+                    mail,
+                    registrable::host_of(config.domain.as_str()),
+                )?),
+                None => None,
+            },
+        };
+        let recovery = Arc::new(accounts::recovery::Recovery::new(
+            accounts.clone(),
+            mail_sender,
+            self.clock.clone(),
+        ));
+        let discovery = Arc::new(discovery::Published::new(&config, recovery.enabled())?);
         let admins = Arc::new(Admins::new(
             config.domain.clone(),
             ConsoleOrigins::new(&config.domain, config.admin_loopback_http),
@@ -500,6 +530,7 @@ impl AppStateBuilder {
             config: Arc::new(config),
             db,
             accounts,
+            recovery,
             admins,
             groups,
             messages,
@@ -543,6 +574,7 @@ impl AppState {
             push_pace: push::Pace::default(),
             push_limits: push::queue::Limits::default(),
             push_allow_hosts: Vec::new(),
+            mail_sender: None,
         }
     }
 

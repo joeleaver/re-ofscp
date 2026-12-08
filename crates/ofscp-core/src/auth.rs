@@ -6,5 +6,6 @@
 pub use crate::wire::{
     BOOTSTRAP_TOKEN_TYPE, BootstrapResponse, DeviceKeyCreated, DeviceKeyInfo,
     DeviceKeyRegistration, DeviceKeysResponse, ED25519, LoginRequest, MAX_PASSWORD_LEN,
-    MIN_PASSWORD_LEN, PublicKey, RegistrationMode, RegistrationRequest, UserKeysResponse,
+    MIN_PASSWORD_LEN, PublicKey, RecoverConfirmRequest, RecoverRequest, RegistrationMode,
+    RegistrationRequest, UserKeysResponse,
 };

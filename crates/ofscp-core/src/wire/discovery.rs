@@ -53,7 +53,7 @@ pub struct Software {
     pub version: String,
 }
 
-/// Sign-in endpoints and the registration mode (§4.1).
+/// Sign-in endpoints, the registration mode and recovery (§4.1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Authentication {
     /// The login endpoint (HTTPS).
@@ -64,6 +64,10 @@ pub struct Authentication {
     /// Who may register (§4.1.1). Absent means `open`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registration: Option<RegistrationMode>,
+    /// The account-recovery endpoint (HTTPS), present only while the
+    /// provider can deliver recovery mail (§4.1.3, lost-conn/ofscp#71).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_endpoint: Option<String>,
 }
 
 open_enum! {
