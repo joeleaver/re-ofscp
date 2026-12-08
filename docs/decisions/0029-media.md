@@ -367,10 +367,24 @@ request is never authenticated or read):
   write. With no use left, the upload is moved to `removing` (the guarded
   write above), then its `MediaObject` rows are deleted (so its URLs
   answer `404` at once), then its objects, its use rows and its `Upload`
-  row, and the quota is recounted. A failure leaves it `removing`, and the
-  next pass finishes it. An upload still `storing` when it comes due is
+  row, and the quota is recounted. A failure leaves it `removing`, and a
+  later pass finishes it. An upload still `storing` when it comes due is
   removed the same way. Removal happens within minutes of the last
   reference ending, well inside §5.8's recommended 24 hours.
+- **A pass is bounded.** It visits at most the 2,000 uploads whose
+  `sweep_at` came longest ago (`MediaRows::due`, `media/due.rs`). The
+  pinned rhypedb cannot order a query, so the pass reads every due row by
+  ranges of `upload_id` and keeps only the oldest 2,000 as it reads:
+  memory per pass is that plus one range of 200, however many are due.
+- **A removal that fails backs off.** When the object store fails to
+  delete a `removing` upload's objects (its URLs already answer `404`),
+  its `sweep_at` is pushed to now + one minute, doubling with each further
+  failure up to an hour, counted in `Upload.removal_failures`. The write
+  is guarded on the upload still being `removing` with the `claims` and
+  `sweep_at` the pass read, so it cannot undo a release or another pass's
+  removal that landed meanwhile. So removals that keep failing go to the
+  back of the queue rather than filling every pass, and newer uploads are
+  still removed on time.
 - **Remote uploads** never keep a `sweep_at` once live, and are never
   claimed or released: their uses are on providers we cannot see. They
   are kept as long as the account is (accounts are disabled, never

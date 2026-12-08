@@ -20,6 +20,8 @@ use common::upgrade::{
 use re_ofscp_server::db::Ql;
 use re_ofscp_server::media::rows::{Charge, MediaRows, NewUpload};
 use re_ofscp_server::media::store::MemoryStore;
+use re_ofscp_server::upgrade::record::Kind;
+use re_ofscp_server::upgrade::rekey::{Rekey, registry};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -129,6 +131,44 @@ async fn recounts_while_a_merge_is_cut_short_never_leave_the_target_uncharged() 
         .await
         .unwrap();
     assert_eq!(usage(&env, &bob).await, Some(1300));
+    assert_eq!(usage(&env, &guest).await, None);
+}
+
+/// One run of the registry's media step (`Upload`, `MediaUsage`,
+/// `UploadUse`) merging `guest` into `target`, as a merge cut short right
+/// after it would leave things: without the registry's second pass to
+/// settle again.
+async fn run_media_step_once(env: &Env, guest: &Party, target: &Party) {
+    let step = registry()
+        .iter()
+        .find(|s| s.tables().contains(&"Upload"))
+        .expect("a step re-keying uploads");
+    let r = Rekey {
+        state: &env.state,
+        kind: Kind::Merge,
+        guest: guest.id(),
+        target: target.id(),
+    };
+    step.run(&r).await.unwrap();
+}
+
+#[tokio::test]
+async fn one_run_of_the_media_step_moves_the_uploads_before_settling_usage() {
+    let (env, _alice, _chan, guest) = setup().await;
+    let bob = account(&env, "bob").await;
+    upload(&env, &guest.actor, "upl_g1", 300).await;
+    upload(&env, &guest.actor, "upl_g2", 200).await;
+    upload(&env, &bob.actor, "upl_b1", 1000).await;
+
+    // Settling before the move would recount each account from the rows
+    // it owned before: bob left short of the guest's 500 bytes, and the
+    // guest keeping a usage row for uploads that are no longer its own.
+    run_media_step_once(&env, &guest, &bob).await;
+    assert_eq!(
+        uploads_of(&env, &bob.actor).await,
+        ["upl_b1", "upl_g1", "upl_g2"]
+    );
+    assert_eq!(usage(&env, &bob).await, Some(1500));
     assert_eq!(usage(&env, &guest).await, None);
 }
 

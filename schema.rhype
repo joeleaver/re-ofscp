@@ -848,6 +848,12 @@ type UpgradedGuest {
 // it read before counting uses, so it can never remove an upload a writer
 // has just claimed. Added with `UploadUse` (media PR 2), before any
 // `Upload` row existed in production, so every row has it.
+//
+// `removal_failures` counts the times the object store failed to delete a
+// `removing` upload's objects; each failure puts its next try off for
+// longer (media/due.rs). Rows written before it existed (only on
+// `develop`, never deployed) lack it, which reads as none; nothing
+// filters on it.
 type Upload {
     upload_id: String @unique
     uploader: String @indexed
@@ -859,6 +865,7 @@ type Upload {
     sweep_at: i64 @indexed
     created_at: i64
     claims: i64
+    removal_failures: i64
 }
 
 // A use of an upload (§5.8 *Revocation*; docs/decisions/0029): `key` is
