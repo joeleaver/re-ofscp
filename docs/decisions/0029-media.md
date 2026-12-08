@@ -376,6 +376,8 @@ request is never authenticated or read):
   pinned rhypedb cannot order a query, so the pass reads every due row by
   ranges of `upload_id` and keeps only the oldest 2,000 as it reads:
   memory per pass is that plus one range of 200, however many are due.
+  Its reads are not bounded: a pass makes about one query per 200 due
+  rows, until rhypedb can order a query.
 - **A removal that fails backs off.** When the object store fails to
   delete a `removing` upload's objects (its URLs already answer `404`),
   its `sweep_at` is pushed to now + one minute, doubling with each further
