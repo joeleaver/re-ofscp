@@ -9,6 +9,7 @@ use ofscp_core::{Actor, LocalId};
 use serde::Deserialize;
 
 use super::model::{MessageDoc, StoredMessage};
+use super::scope::Scope;
 use crate::db::doc::json;
 use crate::db::lookup::lookup;
 use crate::db::{Db, DbError, Ql};
@@ -88,8 +89,8 @@ impl MessageRow {
             parent_id,
             reply_n,
             client_message_id,
-            channel_id: LocalId::new(&self.channel_id).map_err(|_| bad("channel_id"))?,
-            group_id: LocalId::new(&self.group_id).map_err(|_| bad("group_id"))?,
+            scope: Scope::from_keys(&self.group_id, &self.channel_id)
+                .ok_or_else(|| bad("channel_id or group_id"))?,
             seq: self.seq,
             n: self.n,
             reply_seq: self.reply_seq,
@@ -134,7 +135,7 @@ pub struct StoredEvent {
 /// A message about to be written.
 #[derive(Debug, Clone)]
 pub struct NewMessage<'a> {
-    /// Its id, chosen before its ordinals were taken (`ops.rs`).
+    /// Its id, chosen before its ordinals were taken (`scoped_write.rs`).
     pub id: &'a str,
     /// Its channel.
     pub channel_id: &'a str,
@@ -247,7 +248,7 @@ impl MessageStore {
         let found = self
             .one_by(Ql::new("Message.filter(.message_id == ").str(id).raw(")"))
             .await?;
-        Ok(found.filter(|m| m.channel_id.as_str() == channel_id))
+        Ok(found.filter(|m| m.scope.log_key() == channel_id))
     }
 
     /// The message `author` created in `channel_id` with

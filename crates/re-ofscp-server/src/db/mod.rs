@@ -91,6 +91,19 @@ pub enum DbError {
 }
 
 impl DbError {
+    /// What kind of failure this is. Log this rather than the error: a
+    /// database's own message can repeat stored values.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Unavailable(_) => "unavailable",
+            Self::Conflict(_) => "conflict",
+            Self::Contended(_) => "contended",
+            Self::Vanished(_) => "vanished",
+            Self::Query(_) => "query rejected",
+            Self::Decode(_) => "unexpected result",
+        }
+    }
+
     fn from_client(e: ClientError) -> Self {
         match e {
             ClientError::Connect(e) | ClientError::Io(e) => Self::Unavailable(e.to_string()),

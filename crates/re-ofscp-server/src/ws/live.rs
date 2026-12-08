@@ -2,6 +2,10 @@
 //! (§7.1, §11.3; decision 0010 "The window between a commit and its
 //! hold").
 //!
+//! [`HubFanout`] takes a log's [`LogScope`]: a channel's events go through
+//! the checks below; a direct conversation's (docs/decisions/0029) go to
+//! the subscribers of its `dmId` topic.
+//!
 //! A subscription that a just-committed change revoked stays registered
 //! until the group follower holds and re-checks it. Publishing through
 //! [`super::Hub::publish`] would deliver to it in that window.
@@ -63,6 +67,7 @@ use crate::db::DbError;
 use crate::groups::access::{self, ChannelPolicy, GroupPolicy, Standing};
 use crate::groups::model::{StoredChannel, StoredGroup};
 use crate::groups::{Groups, Listing, MAX_CHANNELS_PER_GROUP, MembershipPrivacy};
+use crate::messages::Scope as LogScope;
 use crate::messages::fanout::{Fanout, FanoutFuture, Live, Origin};
 
 /// [`Fanout`] into a [`Hub`], over the provider's groups.
@@ -94,13 +99,7 @@ impl HubFanout {
         }
     }
 
-    async fn deliver_now(
-        &self,
-        group_id: &str,
-        channel_id: &str,
-        live: Live,
-        origin: Option<&Origin>,
-    ) {
+    async fn deliver_now(&self, scope: &LogScope, live: Live, origin: Option<&Origin>) {
         let Some(hub) = self.hub.get().and_then(Weak::upgrade) else {
             return;
         };
@@ -110,15 +109,31 @@ impl HubFanout {
             let t: Arc<str> = protocol::event(kind, Some(&o.correlation_id), data, now).into();
             (o.conn, t)
         });
-        hub.publish_to_readers(
-            &self.groups,
-            group_id,
-            channel_id,
-            kind,
-            &text,
-            own.as_ref().map(|(id, t)| (*id, t)),
-        )
-        .await;
+        let own = own.as_ref().map(|(id, t)| (*id, t));
+        match scope {
+            LogScope::Channel {
+                group_id,
+                channel_id,
+            } => {
+                hub.publish_to_readers(
+                    &self.groups,
+                    group_id.as_str(),
+                    channel_id.as_str(),
+                    kind,
+                    &text,
+                    own,
+                )
+                .await;
+            }
+            // A DM log's events go to the subscribers of its `dmId` topic,
+            // whose subscribe was access-checked; delivering to the
+            // participants without one comes with the DM endpoints
+            // (docs/decisions/0029).
+            LogScope::Dm { dm_id } => {
+                hub.registry()
+                    .publish_to(dm_id.as_str(), kind, &text, |_| true, own);
+            }
+        }
     }
 }
 
@@ -452,15 +467,14 @@ impl<'a> Audience<'a> {
 impl Fanout for HubFanout {
     fn deliver<'a>(
         &'a self,
-        group_id: &'a str,
-        channel_id: &'a str,
+        scope: &'a LogScope,
         live: Live,
         origin: Option<&'a Origin>,
     ) -> FanoutFuture<'a> {
-        Box::pin(self.deliver_now(group_id, channel_id, live, origin))
+        Box::pin(self.deliver_now(scope, live, origin))
     }
 
-    fn answer(&self, channel_id: &str, live: Live, origin: &Origin) {
+    fn answer(&self, scope: &LogScope, live: Live, origin: &Origin) {
         let Some(hub) = self.hub.get().and_then(Weak::upgrade) else {
             return;
         };
@@ -469,8 +483,13 @@ impl Fanout for HubFanout {
             protocol::event(kind, Some(&origin.correlation_id), live.data(), hub.now()).into();
         // No subscriber is admitted: only the origin's copy goes out, on
         // the same path (and through the same holds) as its other events
-        // of the channel.
-        hub.registry()
-            .publish_to(channel_id, kind, &own, |_| false, Some((origin.conn, &own)));
+        // of the log, whose topic is its log key (a channel id or a dmId).
+        hub.registry().publish_to(
+            scope.log_key(),
+            kind,
+            &own,
+            |_| false,
+            Some((origin.conn, &own)),
+        );
     }
 }

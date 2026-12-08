@@ -30,14 +30,7 @@ const UPSERT_ATTEMPTS: usize = 8;
 /// What kind of failure `e` is. Push code logs this and never the error: a
 /// database's own message can repeat stored values.
 pub fn class(e: &DbError) -> &'static str {
-    match e {
-        DbError::Unavailable(_) => "unavailable",
-        DbError::Conflict(_) => "conflict",
-        DbError::Contended(_) => "contended",
-        DbError::Vanished(_) => "vanished",
-        DbError::Query(_) => "query rejected",
-        DbError::Decode(_) => "unexpected result",
-    }
+    e.kind()
 }
 
 /// A stored subscription. `Debug` shows only its id.

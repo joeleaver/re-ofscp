@@ -96,6 +96,7 @@ pub fn registry() -> &'static [&'static dyn RekeyStep] {
         &steps_groups::GroupRecords,
         &steps_content::Messages,
         &steps_content::Reactions,
+        &steps_content::Media,
         &steps_personal::ReadMarkers,
         &steps_personal::Follows,
         &steps_personal::GroupPointers,
@@ -232,6 +233,8 @@ mod tests {
         // A peer provider; `added_by` names an admin, not an actor.
         "KnownProvider",
         "TimelineEvent",
+        // An upload's served objects: their upload names the uploader.
+        "MediaObject",
     ];
 
     #[test]

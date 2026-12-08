@@ -27,8 +27,7 @@ use super::commands::Session;
 use super::protocol::{self, Command, WsError};
 use super::typing::Typing;
 use crate::messages::{
-    Created, DbOutcome, Deleted, Live, MessageError, Messages, Origin, channel_message, db_outcome,
-    message_deleted,
+    Created, DbOutcome, Deleted, Live, MessageError, Messages, Origin, db_outcome,
 };
 
 /// The commands this module runs.
@@ -169,8 +168,11 @@ impl Session {
             )
             .await
             .map_err(ws_error)?;
-        if let Created::Existing(m) = created {
-            self.answer(cmd, &Live::Created(channel_message(&m, None)));
+        // A channel's message always has its channel event.
+        if let Created::Existing(m) = created
+            && let Some(live) = Live::created(&m, None)
+        {
+            self.answer(cmd, &live);
         }
         Ok(())
     }
@@ -213,8 +215,10 @@ impl Session {
             )
             .await
             .map_err(ws_error)?;
-        if let Deleted::Already(m) = deleted {
-            self.answer(cmd, &Live::Deleted(message_deleted(&m, None)));
+        if let Deleted::Already(m) = deleted
+            && let Some(live) = Live::deleted(&m, None)
+        {
+            self.answer(cmd, &live);
         }
         Ok(())
     }

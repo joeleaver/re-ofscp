@@ -47,7 +47,7 @@ data-encoding = { workspace = true }
 p256 = { workspace = true }
 hkdf = { workspace = true }
 aes-gcm = { workspace = true }
-reqwest = { workspace = true }
+reqwest = { workspace = true, features = ["stream"] }
 rustls = { workspace = true }
 webpki-roots = { workspace = true }
 url = { workspace = true }
@@ -57,6 +57,11 @@ percent-encoding = "2"
 # The URL Standard's `application/x-www-form-urlencoded` parser, for query
 # parameters (§2.5 *Repeated query parameters*).
 form_urlencoded = "1.2"
+rusty-s3 = { version = "0.12", default-features = false, features = ["rustcrypto"] }
+multer = "3"
+infer = { version = "0.22", default-features = false }
+imagesize = { version = "0.15", default-features = false, features = ["png", "jpeg", "gif", "webp", "heif", "bmp", "ico", "tiff", "jxl"] }
+bytes = "1"
 
 [dev-dependencies]
 rhypedb-schema = { workspace = true }
