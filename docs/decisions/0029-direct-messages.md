@@ -163,8 +163,12 @@ goes to all of the caller's connections. `200` with the
   `DmConversation` with `participants` (the owner and `peer`, sorted),
   `updatedAt`, and `lastMessage` = the newer by *stored* time of the
   received message (read live, so an edit or delete shows) and the cached
-  sent message; a tie goes to the received one. Plus the extension field
-  `consent` (0028). Entries whose `peer` does not derive their `dmId`
+  sent message; a tie goes to the received one. The consent state (0028) travels
+  in `metadata` as a §5.4 metadata object, `{ "schema":
+  "https://{DOMAIN}/schemas/dm-consent", "version": "1.0", "data": {
+  "state": "accepted" | "request" | "declined" } }`, until the spec adopts
+  consent; §5.4 requires a public JSON Schema, so this PR also serves it
+  at `GET /schemas/dm-consent`. Entries whose `peer` does not derive their `dmId`
   with the owner are skipped (§7.4 MUST).
 - `GET /api/dms/{dmId}/messages`: the log's history, §7.2 shape and
   cursors, with each message's `reactions` inline (ordered by
@@ -174,7 +178,10 @@ goes to all of the caller's connections. `200` with the
 - `GET /api/dms/{dmId}/messages/{messageId}/replies?provider=…`, and
   `GET …/reactions`: as for channels, scoped.
 
-None of the DM read routes admit anonymous readers.
+None of the DM read routes admit anonymous readers: an unsigned request
+is `401`. That is the spec's own rule, not a choice here: §4.5's list of
+routes open to anonymous viewers does not include §7.4's (confirmed by
+the OFSCP oracle, 2026-12-07).
 
 ## Edits, deletes, reactions (§7.4, §8.3)
 

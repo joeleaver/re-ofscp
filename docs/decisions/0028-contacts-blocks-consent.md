@@ -196,8 +196,20 @@ each delivery, in this order:
 
 A request is stored, delivered (`dm.message`) and listed like any DM, as
 §7.4's MUSTs require. What differs: the listing's `DmConversation` carries
-the extension field `"consent": "request"`, and no Web Push is sent for
+the consent state in its `metadata`, and no Web Push is sent for
 it (only the in-app event), so a stranger cannot buzz a phone.
+
+Until the spec adopts consent, the state is not a top-level field: it is
+a §5.4 metadata object in the `DmConversation`'s `metadata`,
+
+```json
+{ "schema": "https://{DOMAIN}/schemas/dm-consent", "version": "1.0",
+  "data": { "state": "request" } }
+```
+
+with `state` one of `accepted`, `request` or `declined`. §5.4 requires
+the schema to be public, so the provider serves it at
+`GET /schemas/dm-consent` (decision 0029 builds that route).
 
 The entry becomes `accepted` when the recipient:
 
@@ -210,8 +222,8 @@ The entry becomes `accepted` when the recipient:
 
 `POST /api/me/dms/{dmId}/decline` sets `declined`: later deliveries from
 that sender are refused `dm_refused`, the messages already delivered stay
-readable, and the conversation stays listed with `"consent":
-"declined"`, so a client may hide it. Any of the acceptances above
+readable, and the conversation stays listed with the consent
+metadata's `state` `declined`, so a client may hide it. Any of the acceptances above
 reverses a decline. Both routes are local-account endpoints; a `dmId`
 the caller has no entry for is `404`.
 
@@ -243,9 +255,23 @@ Each has a description at `/problems/{code}` like the registry codes
 
 ## Upstream
 
-Proposed to the OFSCP oracle on 2026-12-07 for a spec PR: blocking,
-DM preferences, message requests, the three codes and the `consent` field
-of `DmConversation`; and for §6.7, crossed requests, no downgrade on a
-repeated request, and the federation route's answers. Until the spec
-settles them they are this provider's extension, behind the seams above.
-Code comments name the spec PR once there is one.
+Proposed to the OFSCP oracle on 2026-12-07, which answered the same day:
+
+- **§6.7, accepted for the spec.** Crossed requests; no downgrade on a
+  repeated request (`200` unchanged, `201` new); the federation route's
+  answers (`request` and `accept` `200` with `to`'s `Contact`; `remove`
+  `204` even when nothing existed; `404` when `to` is not local; `400`
+  for `from` equal to `to` or a bad body; `403` when the signer is not
+  `from`; `404` for an `accept` without an outgoing pending request;
+  `federation_denied` per §8; a local `from` applied as the local
+  endpoint would); and `DELETE /api/me/contacts/{userRef}` with no entry
+  answering `204`. These land in one spec PR (oracle questions
+  Q108–Q111); code comments cite "spec Q108–Q111" where the behaviour
+  depends on them, until the PR has a number.
+- **Blocking and DM consent** are new public API, so they go to Joe and
+  Seth to decide. Meanwhile the three extension codes (`dm_refused`,
+  `dm_request_pending`, `contact_refused`, all `403`) are allowed now as
+  extension codes (§7.3), and everything else stays this provider's
+  extension, behind the seams above.
+- **The consent state** stays out of `DmConversation`'s top level until
+  the spec adopts it: it travels as the metadata object above.
