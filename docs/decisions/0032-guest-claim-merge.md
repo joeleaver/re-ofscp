@@ -217,15 +217,16 @@ allow and deny lists naming the guest), `Group.owner` and
 `Reaction`, `ReadMarker`, `Follow`, `GroupPointer`, `Block`,
 `ContactPair`, `DmPreferences`, `Notification`, `NotificationFeed`,
 `NotificationSetting`, `PushSubscription`, `Upload.uploader` and
-`MediaUsage` (0029). A claim renames the guest's usage row; a merge adds
-its bytes to the target's, past the target's quota if need be, since
-the bytes are already stored. A crash between charging the target and
-emptying the guest's row charges the bytes twice on the rerun: an
-over-count, never an under-count, as 0029 requires of the quota.
-The usage moves before the uploads, the same charge-first order as an
-upload: a crash between the two leaves the target charged for uploads
-still the guest's, never an upload owned by a target with no
-`MediaUsage` row for the sweeper's recount to visit.
+`MediaUsage` (0029). The uploads move first; then the target's usage is
+recounted from the uploads it owns (past its quota if need be, since the
+bytes are already stored), the guest's is recounted, and the guest's row
+is deleted once it holds nothing. Usage is only ever recounted from
+`Upload` rows (0029), so charging the target before its rows moved
+could be wiped out by any recount in between (an upload undone or
+swept); recounting after the move cannot. A crash between the two
+leaves the target short of the guest's bytes until the rerun recounts
+it, as an uploader is between its upload's row and its charge, and no
+bytes are ever charged twice.
 The guest's avatar references (`UploadUse` holder `a {handle}`) then
 become the target's, made afresh and sent to the sweeper to recheck:
 a claimed account takes the guest's avatar and keeps holding the upload

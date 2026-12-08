@@ -210,11 +210,9 @@ impl Media {
         Ok(())
     }
 
-    /// Every use row of upload `upload_id`.
+    /// Every use row of upload `row`.
     pub(super) async fn uses_of(&self, row: &UploadRow) -> Result<Vec<UseRow>, DbError> {
-        self.rows
-            .uses_where("UploadUse.filter(.upload_id == ", &row.upload_id)
-            .await
+        self.rows.uses_of(&row.upload_id).await
     }
 }
 
@@ -352,9 +350,16 @@ impl MediaRows {
         .await
     }
 
+    /// Every use row of upload `upload_id`, as the sweeper lists them.
+    pub async fn uses_of(&self, upload_id: &str) -> Result<Vec<UseRow>, DbError> {
+        self.uses_where("UploadUse.filter(.upload_id == ", upload_id)
+            .await
+    }
+
     /// Delete use row `u`, guarded on its `claimed_at` being what the
-    /// sweeper read: a claim since then refreshed it, and it stays.
-    pub(super) async fn drop_use(&self, u: &UseRow) -> Result<(), DbError> {
+    /// sweeper read: a claim since then refreshed it, and it stays. The
+    /// sweeper's step, public so tests can interleave a claim with it.
+    pub async fn drop_use(&self, u: &UseRow) -> Result<(), DbError> {
         let q = Ql::new("UploadUse.filter(.key == ")
             .str(&u.key)
             .raw(" && .claimed_at == ")
@@ -362,6 +367,7 @@ impl MediaRows {
             .raw(").delete()");
         self.db().write_one_object(&q).await.map(|_| ())
     }
+
     /// Send the sweeper to recheck every upload `holder` has a use row for
     /// but those in `keep`, at `at` (see `Uploads::release_holder`).
     pub(super) async fn release_holder(

@@ -84,6 +84,13 @@ pub struct UploadRow {
     pub claims: i64,
 }
 
+/// An upload the sweeper is due to visit ([`MediaRows::due`]).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Due {
+    pub upload_id: String,
+    pub sweep_at: i64,
+}
+
 #[derive(Debug, Deserialize)]
 struct Sized {
     upload_id: String,
@@ -260,20 +267,36 @@ impl MediaRows {
         Ok(self.db.fetch::<UploadRow>(&q).await?.pop().map(|r| r.data))
     }
 
-    /// Up to `limit` uploads whose `sweep_at` has come by `now`.
-    pub async fn due(&self, now: i64, limit: u64) -> Result<Vec<UploadRow>, DbError> {
-        let q = Ql::new("Upload.filter(.sweep_at > 0 && .sweep_at <= ")
-            .int(now)
-            .raw(").limit(")
-            .uint(limit)
-            .raw(")");
-        Ok(self
-            .db
-            .fetch::<UploadRow>(&q)
-            .await?
-            .into_iter()
-            .map(|r| r.data)
-            .collect())
+    /// Every upload whose `sweep_at` has come by `now`, oldest `sweep_at`
+    /// first (ties by id), read by ranges of `upload_id`: rhypedb has no
+    /// ordering, so the sweeper's order is made here, and each due upload
+    /// is listed exactly once.
+    pub async fn due(&self, now: i64) -> Result<Vec<Due>, DbError> {
+        let db = &self.db;
+        let mut due = key_range::read_all(
+            SUM_PAGE,
+            |d: &Due| d.upload_id.as_str(),
+            |after, through, limit| async move {
+                let q = Ql::new("Upload.filter(.sweep_at > 0 && .sweep_at <= ")
+                    .int(now)
+                    .raw(" && .upload_id > ")
+                    .str(&after);
+                let q = match through {
+                    Some(t) => q.raw(" && .upload_id <= ").str(&t),
+                    None => q,
+                };
+                let q = q.raw(").limit(").uint(limit).raw(")");
+                Ok(db
+                    .fetch::<Due>(&q)
+                    .await?
+                    .into_iter()
+                    .map(|r| r.data)
+                    .collect())
+            },
+        )
+        .await?;
+        due.sort_unstable_by(|a, b| (a.sweep_at, &a.upload_id).cmp(&(b.sweep_at, &b.upload_id)));
+        Ok(due)
     }
 
     /// If upload `upload_id`'s `claims` is still `claims` (and its state
@@ -474,37 +497,22 @@ impl MediaRows {
         }
     }
 
-    /// Fold `from`'s usage (a guest's, §4.8.1) into `to`'s: the upgrade's
-    /// re-keying (docs/decisions/0032). Where `to` has no row (always, in
-    /// a claim), `from`'s is renamed. Otherwise its bytes are charged to
-    /// `to` past any quota, then its row is emptied if it still holds
-    /// them (set to 0, then deleted); if it changed meanwhile, `to`'s row
-    /// is recounted from its `Upload` rows (which takes the charge back,
-    /// as `from`'s uploads are not yet `to`'s) and it is tried again. A crash between the charge
-    /// and emptying the row charges the bytes twice on the rerun: an
-    /// over-count, never an under-count, as for an upload (decision 0029).
-    pub async fn move_usage(&self, from: &str, to: &str) -> Result<(), DbError> {
-        for _ in 0..USAGE_ATTEMPTS {
-            let Some(bytes) = self.usage(from).await? else {
-                return Ok(());
-            };
-            let rename = usage_of(from)
-                .raw(").update({ owner: ")
-                .actor(to)
-                .raw(" })");
-            match self.db.write_one_object(&rename).await {
-                Ok(_) => return Ok(()),
-                Err(DbError::Conflict(_)) => {}
-                Err(e) => return Err(e),
-            }
-            let amount = u64::try_from(bytes).unwrap_or(0);
-            self.charge(to, amount, u64::MAX).await?;
-            if self.swap_usage(from, Some(bytes), 0).await? {
-                let q = usage_of(from).raw(" && .bytes == 0).delete()");
-                return self.db.write_one_object(&q).await.map(|_| ());
-            }
-            self.recount(to).await?;
-        }
-        Err(DbError::Contended("media usage".to_owned()))
+    /// Charge `to` for the uploads [`MediaRows::move_uploads`] made its,
+    /// and let `from` (a guest, §4.8.1) go: the upgrade's re-keying
+    /// (docs/decisions/0032). It runs after the uploads move, never
+    /// before: each account is recounted from the `Upload` rows it owns
+    /// by then, so whatever ran in between (a recount of either account,
+    /// an upload undone or swept, a crash before this step), `to` ends up
+    /// charged for every upload it owns, past any quota (the bytes are
+    /// already stored). Until then `to` is short of the moved bytes, as an
+    /// uploader is between its upload's row and its charge (decision
+    /// 0029), and a rerun of the step recounts it again; nothing is ever
+    /// charged twice. `from`'s row is then deleted if it holds nothing, so
+    /// a claim and a merge alike leave the guest no usage. Idempotent.
+    pub async fn settle_moved_usage(&self, from: &str, to: &str) -> Result<(), DbError> {
+        self.recount(to).await?;
+        self.recount(from).await?;
+        let q = usage_of(from).raw(" && .bytes == 0).delete()");
+        self.db.execute(&q).await
     }
 }

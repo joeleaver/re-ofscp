@@ -349,8 +349,9 @@ request is never authenticated or read):
   reserved handle is still pending, its use holds what the guest's
   avatar holds. A reaction's holder check compares only its `image`,
   not its author, since an upgrade re-keys reactions and uploads in
-  separate steps. Usage moves as before, with a recount in place of the
-  old credit when the guest's row changed meanwhile.
+  separate steps. The uploads move first, and then both accounts are
+  recounted from the rows they own (`MediaRows::settle_moved_usage`), so
+  no recount in between can leave the target uncharged for them.
 - **No upload predates targets** here, so the one-time decision for
   untargeted uploads never arises. Nor does any predate `claims`: the
   first media PR was never promoted, so the schema adds `Upload.claims`

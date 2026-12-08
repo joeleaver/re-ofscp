@@ -20,6 +20,11 @@
 //! stops it (`refs.rs`). Then its `MediaObject` rows go (its URLs answer
 //! `404` at once), then its objects in the store, its leftover use rows
 //! and its row, and the uploader's usage is recounted from their rows.
+//!
+//! A pass visits each due upload once, oldest `sweep_at` first. If the
+//! object store fails to delete an upload's objects, that upload stays
+//! `removing` and due, and the pass moves on, so one bad object cannot
+//! hold up the others.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,11 +40,9 @@ use crate::db::DbError;
 
 /// How often the sweeper runs.
 pub const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
-/// Uploads visited per batch.
-const BATCH: u64 = 100;
-/// Batches per pass at most, so one pass cannot run unbounded when uploads
-/// stay due (a removal stopped by a claim is retried next pass).
-const MAX_BATCHES: usize = 20;
+/// Uploads visited per pass at most, oldest `sweep_at` first, so one pass
+/// cannot run unbounded; the rest are visited by the next.
+const MAX_VISITS: usize = 2_000;
 
 /// What one sweeper pass did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -48,6 +51,9 @@ pub struct Swept {
     pub visited: usize,
     /// Uploads removed.
     pub removed: usize,
+    /// Uploads whose removal the object store failed: still `removing`
+    /// and due, so a later pass retries them.
+    pub failed: usize,
 }
 
 /// Why a sweeper pass stopped.
@@ -68,20 +74,35 @@ enum Visit {
 }
 
 impl Media {
-    /// One sweeper pass at `now` (unix seconds).
+    /// One sweeper pass at `now` (unix seconds): each due upload is
+    /// visited at most once, oldest `sweep_at` first. An object the store
+    /// fails to delete is logged and its upload left due, and the pass
+    /// goes on to the others; a database failure ends the pass.
     pub async fn sweep(&self, now: i64) -> Result<Swept, SweepError> {
         let mut swept = Swept::default();
-        for _ in 0..MAX_BATCHES {
-            let batch = self.rows.due(now, BATCH).await?;
-            let full = batch.len() as u64 == BATCH;
-            for row in batch {
-                swept.visited += 1;
-                if let Visit::Removed = self.visit(row, now).await? {
-                    swept.removed += 1;
-                }
+        for due in self.rows.due(now).await?.into_iter().take(MAX_VISITS) {
+            // Read afresh: a claim, a release or a removal may have
+            // landed since it was listed, and `claims` must be read
+            // before its uses are.
+            let Some(row) = self.rows.upload_row(&due.upload_id).await? else {
+                continue;
+            };
+            if row.sweep_at <= 0 || row.sweep_at > now {
+                continue;
             }
-            if !full {
-                break;
+            swept.visited += 1;
+            match self.visit(row, now).await {
+                Ok(Visit::Removed) => swept.removed += 1,
+                Ok(Visit::Kept) => {}
+                Err(SweepError::Store(e)) => {
+                    tracing::warn!(
+                        upload_id = due.upload_id,
+                        error = %e,
+                        "removing an upload's objects failed; retried next pass"
+                    );
+                    swept.failed += 1;
+                }
+                Err(e) => return Err(e),
             }
         }
         Ok(swept)
@@ -96,7 +117,11 @@ impl Media {
             tick.tick().await;
             match self.sweep(self.now()).await {
                 Ok(Swept { removed: 0, .. }) => {}
-                Ok(s) => tracing::info!(removed = s.removed, "removed unreferenced uploads"),
+                Ok(s) => tracing::info!(
+                    removed = s.removed,
+                    failed = s.failed,
+                    "removed unreferenced uploads"
+                ),
                 Err(e) => tracing::warn!(error = %e, "sweeping uploads failed"),
             }
         }

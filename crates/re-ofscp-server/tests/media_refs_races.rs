@@ -1,0 +1,234 @@
+//! The sweeper racing the writers that claim and release uploads (§5.8
+//! *Revocation*; docs/decisions/0029), driven step by step: each guard
+//! the sweeper's writes carry is shown to stop a write that would lose a
+//! reference. And a pass that the object store fails partway.
+
+mod common;
+
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+
+use axum::http::StatusCode;
+use common::accounts::{Env, EnvOptions, env_with};
+use common::groups::{Party, local};
+use common::media::media_env;
+use common::media_refs::{
+    HOUR, at, carrying, holders, id, media, png, removed, row, served, sweep_at,
+};
+use common::messages::{Chan, call, post, public_channel};
+use re_ofscp_server::media::holders::{Held, holds};
+use re_ofscp_server::media::rows::LIVE;
+use re_ofscp_server::media::store::{
+    MemoryStore, ObjectBody, ObjectStore, StoreError, StoreFuture,
+};
+use serde_json::{Value, json};
+
+/// `PATCH` message `m` to carry `attachments`.
+async fn reattach(env: &Env, by: &Party, chan: &Chan, m: &Value, attachments: &[&Value]) {
+    let (s, edited) = call(
+        env,
+        Some(by),
+        "PATCH",
+        &chan.message(id(m)),
+        Some(carrying(attachments)),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{edited}");
+}
+
+/// `DELETE` message `m`.
+async fn delete(env: &Env, by: &Party, chan: &Chan, m: &Value) {
+    let (s, _) = call(env, Some(by), "DELETE", &chan.message(id(m)), None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+}
+
+/// Whether each of `att`'s use rows' holders still holds it, as the
+/// sweeper asks.
+async fn held_by(env: &Env, att: &Value) -> Vec<bool> {
+    let url = att["url"].as_str().unwrap();
+    let held = Held {
+        upload_id: id(att),
+        url,
+    };
+    let mut out = Vec::new();
+    for u in media(env).rows().uses_of(id(att)).await.unwrap() {
+        out.push(holds(&env.state.db, &u.holder, held).await.unwrap());
+    }
+    out
+}
+
+#[tokio::test]
+async fn a_use_refreshed_after_the_sweeper_read_it_is_not_dropped() {
+    let (env, _) = media_env(&[]).await;
+    let alice = local(&env, "alice").await;
+    let chan = public_channel(&env, &alice).await;
+    let att = png(&env, &alice, "a.png").await;
+    let m = post(&env, &alice, &chan, carrying(&[&att])).await;
+    let holder = format!("m {}", id(&m));
+
+    // An edit drops the attachment, which sends the upload to be swept.
+    at(&env, 60);
+    reattach(&env, &alice, &chan, &m, &[]).await;
+
+    // Once the use is stale, the sweeper reads the upload and its use,
+    // and finds the message no longer carries it…
+    at(&env, 11 * 60);
+    let read = row(&env, id(&att)).await.unwrap();
+    let uses = media(&env).rows().uses_of(id(&att)).await.unwrap();
+    assert_eq!(uses.len(), 1);
+    assert_eq!(held_by(&env, &att).await, [false]);
+
+    // …then alice attaches it again, refreshing the use and bumping
+    // `claims`, before the sweeper's drop lands.
+    reattach(&env, &alice, &chan, &m, &[&att]).await;
+    media(&env).rows().drop_use(&uses[0]).await.unwrap();
+
+    // The refreshed use survives, and the sweeper's removal, guarded on
+    // the `claims` it read, does not happen.
+    assert_eq!(holders(&env, id(&att)).await, std::slice::from_ref(&holder));
+    assert!(
+        !media(&env)
+            .rows()
+            .start_removal(id(&att), LIVE, read.claims)
+            .await
+            .unwrap()
+    );
+
+    // Later passes keep it as long as the message carries it: first the
+    // use is young, then its holder holds the upload.
+    assert_eq!(sweep_at(&env, 11 * 60 + 1).await.removed, 0);
+    assert!(served(&env, &att).await);
+    let swept = sweep_at(&env, 25 * HOUR).await;
+    assert_eq!((swept.visited, swept.removed), (1, 0));
+    assert!(served(&env, &att).await);
+    assert_eq!(holders(&env, id(&att)).await, [holder]);
+    assert_eq!(row(&env, id(&att)).await.unwrap().sweep_at, 0);
+}
+
+#[tokio::test]
+async fn a_release_after_the_sweeper_read_is_not_cancelled() {
+    let (env, _) = media_env(&[]).await;
+    let alice = local(&env, "alice").await;
+    let chan = public_channel(&env, &alice).await;
+    let att = png(&env, &alice, "a.png").await;
+    let m1 = post(&env, &alice, &chan, carrying(&[&att])).await;
+    let m2 = post(&env, &alice, &chan, carrying(&[&att])).await;
+
+    // Past its pending day the sweeper reads the upload and finds both
+    // messages hold it…
+    at(&env, 25 * HOUR);
+    let read = row(&env, id(&att)).await.unwrap();
+    assert_eq!(held_by(&env, &att).await, [true, true]);
+
+    // …then m2 is deleted, which releases the upload, before the
+    // sweeper's "held: no visit until a release" write lands.
+    delete(&env, &alice, &chan, &m2).await;
+    let released = row(&env, id(&att)).await.unwrap();
+    assert!(released.sweep_at > 0);
+    assert!(
+        !media(&env)
+            .rows()
+            .set_sweep_at(id(&att), read.claims, 0)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        row(&env, id(&att)).await.unwrap().sweep_at,
+        released.sweep_at
+    );
+
+    // So the next pass visits it: m2's stale use goes, m1's holds.
+    let swept = sweep_at(&env, 25 * HOUR + 11 * 60).await;
+    assert_eq!((swept.visited, swept.removed), (1, 0));
+    assert_eq!(holders(&env, id(&att)).await, [format!("m {}", id(&m1))]);
+
+    // Once m1 goes too, nothing holds it, and it is removed.
+    at(&env, 25 * HOUR + 12 * 60);
+    delete(&env, &alice, &chan, &m1).await;
+    let swept = sweep_at(&env, 25 * HOUR + 23 * 60).await;
+    assert_eq!(swept.removed, 1);
+    assert!(removed(&env, &att).await);
+}
+
+/// A memory store whose deletes fail for the keys of the uploads named.
+#[derive(Default)]
+struct FlakyStore {
+    inner: MemoryStore,
+    failing: Mutex<HashSet<String>>,
+}
+
+impl FlakyStore {
+    fn fail(&self, upload_id: &str, on: bool) {
+        let mut failing = self.failing.lock().unwrap();
+        if on {
+            failing.insert(upload_id.to_owned());
+        } else {
+            failing.remove(upload_id);
+        }
+    }
+
+    fn fails(&self, key: &str) -> bool {
+        let failing = self.failing.lock().unwrap();
+        failing
+            .iter()
+            .any(|id| key.starts_with(&format!("media/{id}/")))
+    }
+}
+
+impl ObjectStore for FlakyStore {
+    fn put<'a>(&'a self, key: &'a str, bytes: bytes::Bytes, ct: &'a str) -> StoreFuture<'a, ()> {
+        self.inner.put(key, bytes, ct)
+    }
+    fn get<'a>(
+        &'a self,
+        key: &'a str,
+        range: Option<std::ops::RangeInclusive<u64>>,
+    ) -> StoreFuture<'a, Option<ObjectBody>> {
+        self.inner.get(key, range)
+    }
+    fn delete<'a>(&'a self, key: &'a str) -> StoreFuture<'a, ()> {
+        if self.fails(key) {
+            return Box::pin(async { Err(StoreError::Unavailable("down".to_owned())) });
+        }
+        self.inner.delete(key)
+    }
+}
+
+#[tokio::test]
+async fn an_object_the_store_fails_to_delete_does_not_hold_up_the_rest() {
+    let store = Arc::new(FlakyStore::default());
+    let env = env_with(EnvOptions {
+        media_store: Some(store.clone()),
+        ..Default::default()
+    })
+    .await;
+    let alice = local(&env, "alice").await;
+    // The stuck upload comes due first, so it is visited first.
+    let stuck = png(&env, &alice, "stuck.png").await;
+    at(&env, 1);
+    let fine = png(&env, &alice, "fine.png").await;
+    let other = png(&env, &alice, "other.png").await;
+    store.fail(id(&stuck), true);
+
+    // The pass logs the failure, leaves that upload removing and due, and
+    // removes the others.
+    let swept = sweep_at(&env, 25 * HOUR).await;
+    assert_eq!((swept.removed, swept.failed), (2, 1), "{swept:?}");
+    assert!(removed(&env, &fine).await);
+    assert!(removed(&env, &other).await);
+    let left = row(&env, id(&stuck)).await.unwrap();
+    assert_eq!(left.state, "removing");
+    assert!(left.sweep_at > 0);
+    assert!(!served(&env, &stuck).await);
+
+    // Still failing: retried, and still left.
+    let swept = sweep_at(&env, 25 * HOUR + 60).await;
+    assert_eq!((swept.visited, swept.failed), (1, 1));
+
+    // Once the store recovers, the next pass finishes it.
+    store.fail(id(&stuck), false);
+    let swept = sweep_at(&env, 25 * HOUR + 120).await;
+    assert_eq!((swept.removed, swept.failed), (1, 0));
+    assert!(removed(&env, &stuck).await);
+    assert_eq!(json!(store.inner.keys()), json!([]));
+}
