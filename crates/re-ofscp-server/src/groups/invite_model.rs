@@ -62,19 +62,12 @@ pub fn parse_create(body: &[u8]) -> Result<InviteCreateRequest, Invalid> {
         .map_err(|e| Invalid(format!("invalid request body: {e}")))
 }
 
-/// The terms of a create request that need no group to check: guests are
-/// refused (this provider has no guest accounts, §4.8), `maxUses` is
+/// The terms of a create request that need no group to check: `maxUses` is
 /// within `1..=`[`MAX_INVITE_USES`], and `expiresAt` lies after `now` and
 /// at most [`MAX_INVITE_LIFETIME_SECS`] ahead. The role and channel are
 /// checked against the group by the caller; `role` here is the requested
 /// one, `member` when absent.
 pub fn terms(req: &InviteCreateRequest, now: i64) -> Result<InviteTerms, Invalid> {
-    if req.grants_guest == Some(true) {
-        return Err(Invalid(
-            "`grantsGuest` is not supported: this provider does not offer guest accounts"
-                .to_owned(),
-        ));
-    }
     if let Some(n) = req.max_uses
         && !(1..=MAX_INVITE_USES).contains(&n)
     {
@@ -105,6 +98,7 @@ pub fn terms(req: &InviteCreateRequest, now: i64) -> Result<InviteTerms, Invalid
             .unwrap_or_else(|| super::access::roles::MEMBER.to_owned()),
         max_uses: req.max_uses,
         expires_at,
+        grants_guest: req.grants_guest == Some(true),
     })
 }
 
@@ -126,7 +120,7 @@ impl StoredInvite {
             },
             token: None,
             role: Some(self.role.clone()),
-            grants_guest: None,
+            grants_guest: Some(self.grants_guest),
             max_uses: self.max_uses,
             uses,
             expires_at: self.expires_at.map(timefmt::timestamp),
@@ -201,15 +195,18 @@ mod tests {
                 role: "member".to_owned(),
                 max_uses: None,
                 expires_at: None,
+                grants_guest: false,
             }
         );
         let t = terms(&req(serde_json::json!({"grantsGuest": false})), NOW).unwrap();
         assert_eq!(t.role, "member");
+        assert!(!t.grants_guest);
+        let t = terms(&req(serde_json::json!({"grantsGuest": true})), NOW).unwrap();
+        assert!(t.grants_guest);
     }
 
     #[test]
-    fn terms_refuse_guests_and_out_of_range_limits() {
-        assert!(terms(&req(serde_json::json!({"grantsGuest": true})), NOW).is_err());
+    fn terms_refuse_out_of_range_limits() {
         assert!(terms(&req(serde_json::json!({"maxUses": 0})), NOW).is_err());
         assert!(terms(&req(serde_json::json!({"maxUses": 1001})), NOW).is_err());
         assert!(terms(&req(serde_json::json!({"maxUses": 1000})), NOW).is_ok());

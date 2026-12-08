@@ -69,6 +69,8 @@ pub struct EnvOptions {
     pub media_store: Option<Arc<dyn ObjectStore>>,
     /// More configuration variables.
     pub vars: Vec<(&'static str, String)>,
+    /// `SHARE_KNOWN_PROVIDERS=true`.
+    pub share_known_providers: bool,
 }
 
 /// `ADMIN_SETUP_TOKEN` in tests.
@@ -83,6 +85,7 @@ fn config(
     admin: bool,
     vapid: Option<&'static str>,
     vars: &[(&'static str, String)],
+    share_known_providers: bool,
 ) -> Config {
     let addr = server.tcp_addr();
     let vars = vars.to_vec();
@@ -91,6 +94,7 @@ fn config(
             return Some(x.clone());
         }
         match k {
+            "SHARE_KNOWN_PROVIDERS" if share_known_providers => Some("true".into()),
             "DOMAIN" => Some("providera.com".into()),
             "PROVIDER_SIGNING_KEY" => Some(super::PROVIDER_SIGNING_KEY.into()),
             "RHYPEDB_ADDR" => Some(addr.clone()),
@@ -118,6 +122,7 @@ pub async fn env_with(opts: EnvOptions) -> Env {
         !opts.no_admin,
         opts.vapid,
         &opts.vars,
+        opts.share_known_providers,
     );
     let mut b = AppState::builder(config).clock(clock.clone());
     if let Some(store) = opts.media_store {
@@ -171,7 +176,7 @@ pub async fn restarted_with(
     outbound: Option<Arc<OutboundClient>>,
     push_hosts: Vec<Authority>,
 ) -> AppState {
-    let mut b = AppState::builder(config(&env.server, None, true, vapid, &[]));
+    let mut b = AppState::builder(config(&env.server, None, true, vapid, &[], false));
     if let Some(o) = outbound {
         b = b.outbound(o);
     }

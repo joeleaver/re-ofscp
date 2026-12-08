@@ -1,12 +1,12 @@
-//! Reading a request's signing headers (§4.5 step 1) and the target and
-//! host it was addressed to (step 2).
+//! Reading the signing headers and the request-target of a signed request
+//! (spec §4.4.1, §4.4.2 *Targets*, §4.5 steps 1–2).
 
 use std::borrow::Cow;
 
 use axum::http::{HeaderMap, Uri, header};
 use re_ofscp_types::{Actor, Authority};
 
-use super::{MAX_TOKEN_LEN, RequestParts, Signer, VerifyError, headers};
+use super::verify::{MAX_TOKEN_LEN, RequestParts, Signer, VerifyError, headers};
 
 /// Borrowed signing headers, straight from the request.
 pub(super) struct SigHeaders<'a> {
