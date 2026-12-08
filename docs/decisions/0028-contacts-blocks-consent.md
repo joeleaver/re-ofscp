@@ -1,0 +1,251 @@
+# 0028: Contacts, blocking and DM consent
+
+- **Status:** accepted (blocking and consent proposed upstream; see
+  *Upstream*)
+- **Date:** 2026-12-07
+- **Spec:** §6.1 (the `contacts` tier), §6.7 (contacts and their
+  federation), §7.3 (extension error codes), §7.4 (DMs), §9.7 (*Who may
+  ring*)
+- **Security requirements:** 1 (identity is `(handle, domain)`), 4
+  (federated `accept` only answers an outgoing request), 9 (DMs need
+  blocking and consent)
+- **Replaces:** decision 0009's `NoContacts` seam and its "Contacts are a
+  follow-up"
+
+## Context
+
+The `contacts` visibility tier (§6.1) has been backed by `NoContacts`:
+nobody was anyone's contact. §6.7 defines contacts and how two providers
+mirror them. Spec v0.1 has no blocking and no DM consent, and a provider
+that accepts every DM from anyone is an open spam and harassment channel
+(security requirement 9). This record designs all three. DMs themselves
+are decision 0029; this record defines the gate they pass through.
+
+The code is in `crates/re-ofscp-server/src/contacts/` (contacts and their
+federation route), `src/blocks/` (blocks and DM preferences) and
+`src/privacy/seams.rs` (the seams other modules consult).
+
+## Contacts (§6.7)
+
+### One row per pair
+
+A `ContactPair` row holds one relationship this provider knows, keyed
+`"{lo} {hi}"` by the two canonical actors sorted (`@unique`), with `a`
+and `b` (`@indexed`, sorted), `requester` (who sent the request),
+`state` (`pending` or `accepted`), `created_at` and `updated_at`.
+
+- When both users are local, the one row *is* both users' entries, so
+  the two sides cannot diverge and every change is one compare-and-set on
+  one row (decision 0012: rhypedb has no multi-statement transaction).
+- When one user is remote, the row is the local user's side only; the
+  remote side lives at the remote provider, and the clients keep the two
+  in step (§6.7 *Federation*). A row never has two remote actors.
+- Each user's view is derived: `user` is the other actor; `direction` is
+  `outgoing` when the viewer is `requester`, `incoming` otherwise, and is
+  present only while `pending`. `metadata` is `[]`.
+
+### Local endpoints
+
+All are signed local-account endpoints: a remote signer gets `403` before
+anything else (security requirement 1). `{userRef}` takes the three §2.2
+forms, as on the profile routes.
+
+| Request | Row before | Result |
+| --- | --- | --- |
+| `POST /api/me/contacts` `{user}` | none | new `pending` row, requester = caller: **`201`** |
+| | `pending`, requester = caller | unchanged: **`200`** |
+| | `pending`, requester = `user` | **accepted** (*Crossed requests*): **`200`** |
+| | `accepted` | unchanged, never downgraded: **`200`** |
+| `POST …/{userRef}/accept` | `pending`, requester = `user` | `accepted`: **`200`** |
+| | anything else | **`404`**, nothing changes |
+| `DELETE …/{userRef}` | any | row deleted (cancel, decline or remove): **`204`** |
+| | none | **`204`** (idempotent) |
+| `GET /api/me/contacts` | | every row of the caller, both directions: **`200`** |
+
+- `user` equal to the caller, or not a canonical actor, is `400`.
+- A `user` on a provider the federation policy denies is `403`
+  `federation_denied`, after the `400` checks, as for follows.
+- A request to a local user who has blocked the caller is `403`
+  `contact_refused` (*Blocking*). So is a request whose target holds more
+  than `MAX_INCOMING_PENDING` (1,000) incoming requests.
+- A caller holds at most `MAX_OUTGOING_PENDING` (200) outgoing requests
+  and `MAX_CONTACTS` (5,000) rows in all; past either, a new request is
+  `409`. Requests are also rate-limited per caller (`ratelimit.rs`).
+
+### Crossed requests
+
+A request that meets the other party's own outstanding request to the
+caller is an acceptance: both have asked, so both have consented. The
+same rule holds on the federation route. Without it, two users who ask
+each other at the same time end with two outgoing requests at two
+providers and no way to accept either (each accept is valid only against
+an outgoing request, §6.7). It does not weaken requirement 4: the row
+becomes `accepted` only when the receiving provider already holds a
+request *from its own user* to the other.
+
+### Federation route
+
+`POST /api/federation/contacts` `{action, from, to}`, user-signed:
+
+1. A body that does not parse, or a non-canonical actor, is `400`.
+2. The signer is not `from`: `403` (§6.7 MUST).
+3. `to` is not an active local user: `404`. `from` equal to `to`: `400`.
+4. `request`: as the local `POST` with the roles swapped (`from` asks
+   `to`). A new row is `pending` with requester `from`. Blocked by `to`,
+   or `to` over its incoming cap: `403` `contact_refused`. Answer
+   **`200`** with `to`'s `Contact` (Forumall does the same).
+5. `accept`: valid **only** when the row is `pending` with requester
+   `to` (requirement 4; the spec's MUST). Otherwise **`404`** and nothing
+   changes. Answer **`200`** with `to`'s `Contact`.
+6. `remove`: delete the row; **`204`** whether or not there was one.
+
+`from` may be local: the row model makes the route do exactly what the
+local endpoint does, so a client may use either. The provider never sends
+contact requests itself: §6.7 makes the client mirror its changes, so
+this work adds **no outbound request path**.
+
+### The `contacts` tier
+
+`Contacts::are_contacts(a, b)` reads the pair's row: true only when it is
+`accepted`. A remote viewer passes a local subject's `contacts` tier
+once the local side is accepted, which §6.7 reaches only after the
+reverse `accept`.
+
+## Blocking (proposed extension)
+
+A local user may block any actor, local or remote.
+
+- `GET /api/me/blocks` → `{ "blocks": [ { "user", "createdAt" } ],
+  "metadata": [] }`, newest first.
+- `PUT /api/me/blocks/{userRef}` → **`201`** with the `Block` when new,
+  **`200`** when already blocked. Blocking yourself is `400`.
+- `DELETE /api/me/blocks/{userRef}` → **`204`**, idempotent.
+- At most `MAX_BLOCKS` (10,000) per user; past that `409`.
+- Signed local-account endpoints, as above. Stored as `Block` rows keyed
+  `"{owner} {blocked}"` (`@unique`), `owner` `@indexed`.
+
+When B blocks A:
+
+1. **Contacts:** the pair's row is deleted. If A is remote, B's client
+   mirrors `remove` to A's provider, as for any removal. A's contact
+   requests to B are refused `403` `contact_refused`.
+2. **DMs to B:** every delivery from A to B (messages, edits, reactions,
+   typing, decision 0029) is refused `403` `dm_refused`; typing over
+   WebSocket gets an `error` `forbidden`, correlated. A may still delete
+   messages A already sent (a sender can always retract), and both keep
+   reading the conversation's history: a block stops new contact, it does
+   not rewrite what was said.
+3. **Direct calls:** A may not ring B (§9.7 *Who may ring*: whoever may
+   not DM B may not call B). The calls work asks `DmGate` (below).
+4. **Privacy:** A is treated as if in B's `denyList` (§6.1 step 2), so A
+   sees B's profile without extras, B's presence as `offline`, and none
+   of B's memberships.
+5. **Notifications:** A's mentions and replies make no feed entry, and no
+   push, for B.
+6. **Not affected:** channel messages in groups both belong to (hiding
+   them is the client's business), and anything B sends to A.
+
+**What a blocked sender sees:** the same `403` `dm_refused` a recipient's
+`refuse` setting gives (below), so a block is indistinguishable from a
+refusal. Silently accepting and dropping was rejected: A reads B's
+provider for its own sent messages (§7.4 *Reading a whole conversation*),
+so a "delivered" message that is not there is a contradiction, not
+discretion.
+
+**Blocks are never federated.** B's provider holds B's inbox and is the
+only place a block can be enforced; telling A's provider would reveal the
+block and enforce nothing more.
+
+## DM consent (proposed extension)
+
+Each local user has DM preferences, `GET|PUT /api/me/dm-settings`:
+
+```json
+{ "allow": "sharedGroups", "others": "requests" }
+```
+
+- `allow` is the tier whose members may DM the user directly:
+  `authenticated` (anyone), `sharedGroups` (shares a group hosted here,
+  or a contact), `contacts`, or `nobody`. Default **`sharedGroups`**.
+- `others` is what happens to a sender outside `allow`: `requests` (the
+  message is delivered as a *message request*) or `refuse` (`403`
+  `dm_refused`). Default **`requests`**.
+- `PUT` replaces both (each required); unknown values are `400`. Stored
+  as a `DmPreferences` row per user; a user with no row has the defaults.
+
+Defaults never refuse a well-formed DM, so a client that knows nothing of
+this extension interoperates: the first message from a stranger arrives,
+only marked as a request.
+
+### Message requests
+
+The recipient's conversation entry (decision 0029, `DmEntry`) holds a
+`consent` state: `accepted`, `request` or `declined`. It is decided at
+each delivery, in this order:
+
+1. Blocked by the recipient: refuse `dm_refused`.
+2. The entry is `declined`: refuse `dm_refused`.
+3. The entry is `accepted`, or the sender is inside `allow` now: deliver
+   as normal, and the entry becomes (or stays) `accepted`.
+4. `others` is `refuse`: refuse `dm_refused`.
+5. Otherwise it is a request. A sender may have at most
+   `MAX_REQUEST_MESSAGES` (3) messages delivered while the entry is
+   `request`; past that, `403` `dm_request_pending`. Reactions from a
+   requester are `403` `dm_request_pending`; their typing is dropped
+   without an answer (a successful `typing.start` has none anyway, §7.4).
+
+A request is stored, delivered (`dm.message`) and listed like any DM, as
+§7.4's MUSTs require. What differs: the listing's `DmConversation` carries
+the extension field `"consent": "request"`, and no Web Push is sent for
+it (only the in-app event), so a stranger cannot buzz a phone.
+
+The entry becomes `accepted` when the recipient:
+
+- accepts: `POST /api/me/dms/{dmId}/accept` (**`200`**, the
+  `DmConversation`);
+- sends the requester a message (on this provider) or records a
+  conversation pointer to them (`PUT /api/me/dms/{dmId}`): writing to
+  someone is consent;
+- becomes their contact, or the sender comes inside `allow`.
+
+`POST /api/me/dms/{dmId}/decline` sets `declined`: later deliveries from
+that sender are refused `dm_refused`, the messages already delivered stay
+readable, and the conversation stays listed with `"consent":
+"declined"`, so a client may hide it. Any of the acceptances above
+reverses a decline. Both routes are local-account endpoints; a `dmId`
+the caller has no entry for is `404`.
+
+### The seam: `DmGate`
+
+`privacy::seams` gains:
+
+- `Blocks` (`blocked(owner, actor) -> bool`), implemented by `blocks`;
+  `NoBlocks` for bare states.
+- `DmPreferencesSource` (`preferences(owner)`), implemented by `blocks`.
+
+`dms::gate::DmGate::check(sender, recipient, entry)` applies the order
+above and returns `Deliver { consent }` or a refusal. It is the one place
+consent is decided: DM delivery, reactions and typing (0029), and direct
+calls (§9.7) all call it.
+
+## Errors
+
+Extension codes (§7.3: each paired with its nearest registry status):
+
+| Code | Status | When |
+| --- | --- | --- |
+| `dm_refused` | 403 | blocked, declined, or `others: refuse` |
+| `dm_request_pending` | 403 | a requester past the request limit, or reacting |
+| `contact_refused` | 403 | a contact request to someone who blocked you or is full |
+
+Each has a description at `/problems/{code}` like the registry codes
+(decision 0002).
+
+## Upstream
+
+Proposed to the OFSCP oracle on 2026-12-07 for a spec PR: blocking,
+DM preferences, message requests, the three codes and the `consent` field
+of `DmConversation`; and for §6.7, crossed requests, no downgrade on a
+repeated request, and the federation route's answers. Until the spec
+settles them they are this provider's extension, behind the seams above.
+Code comments name the spec PR once there is one.
