@@ -79,7 +79,22 @@ static ASSETS: [Asset; 4] = [
     },
 ];
 
+/// Every path [`router`] serves: the pages, then their static files.
+///
+/// jkbase sends a request to the app only when a `[routes]` entry in
+/// `jkbase.toml` covers its path, and answers anything else with the
+/// platform's own 404; `tests/scaffold.rs` checks each of these paths
+/// against that table.
+pub fn paths() -> Vec<String> {
+    std::iter::once(REGISTER_PATH.to_owned())
+        .chain(ASSETS.iter().map(|a| format!("{ASSET_PREFIX}{}", a.name)))
+        .collect()
+}
+
 /// The pages' routes, with [`secure`] around each.
+///
+/// A page added here must be added to [`paths`] too: axum cannot list a
+/// router's routes, so that list is what the jkbase routes check reads.
 pub fn router() -> Router<AppState> {
     let assets = ASSETS
         .iter()

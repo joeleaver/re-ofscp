@@ -93,10 +93,11 @@ pub fn metadata(field: &str, list: &[MetadataObject]) -> Result<(), Invalid> {
 
 /// A `PATCH /api/me/profile` body, as changes to store.
 ///
-/// Avatars: `null` removes the avatar. Any URL is refused for now: an
-/// avatar must be an `Attachment` this provider hosts (§6.3 SHOULD), and it
-/// hosts no media until §5.8 is built (docs/decisions/0009). A URL that is
-/// not `https` is refused with its own message (§6.3 MUST).
+/// Avatars: `null` removes the avatar (the empty string in the changes).
+/// A URL that is not `https` is refused here (§6.3 MUST); whether an
+/// `https` one is an image the caller uploaded to this provider (§6.3
+/// SHOULD, which this provider follows) is the route's check against its
+/// media (`media::Media::avatar_upload`; docs/decisions/0029).
 pub fn profile_update(
     update: &re_ofscp_types::profile::ProfileUpdate,
 ) -> Result<ProfileChanges, Invalid> {
@@ -111,12 +112,7 @@ pub fn profile_update(
         Patch::Set(url) if !is_https_url(url) => {
             return Err(invalid("avatar must be an https URL"));
         }
-        Patch::Set(_) => {
-            return Err(invalid(
-                "avatar must be an image uploaded to this provider with POST /api/media, \
-                 which this provider does not offer yet; only null (remove) is accepted",
-            ));
-        }
+        Patch::Set(url) => Some(url.clone()),
     };
     if let Some(bio) = &update.bio {
         text("bio", bio, MAX_BIO_CHARS, true)?;

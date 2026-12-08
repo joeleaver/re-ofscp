@@ -132,6 +132,8 @@ So a viewer cannot tell refusal from absence.
   `avatar: null` (remove) is accepted. When media lands, accept URLs of
   media the caller uploaded here, and nothing else: a profile must not
   point other users' clients at arbitrary hosts (security requirement 8).
+  *Superseded by decision 0029 (Attachments in messages, avatars,
+  reactions), which does exactly that.*
 - **Metadata** (every surface): at most 32 entries, 16 KiB serialized;
   `schema` must be an absolute `https` URI, `version` non-empty, and
   `data` present (it may be `null`).

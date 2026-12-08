@@ -119,6 +119,8 @@ async fn main() -> anyhow::Result<()> {
             .sweep_guests_forever(std::sync::Arc::new(re_ofscp_server::signing::SystemClock)),
     );
     let sweep_messages = tokio::spawn(state.messages.clone().sweep_forever());
+    // Uploads nothing references any more (docs/decisions/0029).
+    let sweep_media = state.media.clone().map(|m| tokio::spawn(m.sweep_forever()));
     // Media usage corrected from the uploads (docs/decisions/0029 *Quota*).
     let recount_media = state
         .media
@@ -213,6 +215,9 @@ async fn main() -> anyhow::Result<()> {
     sweep_groups.abort();
     sweep_guests.abort();
     sweep_messages.abort();
+    if let Some(task) = sweep_media {
+        task.abort();
+    }
     if let Some(task) = recount_media {
         task.abort();
     }

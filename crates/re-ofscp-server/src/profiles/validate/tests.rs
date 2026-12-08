@@ -49,15 +49,16 @@ fn display_names_are_trimmed_and_bounded() {
 }
 
 #[test]
-fn avatars_can_only_be_removed_until_media_exists() {
+fn avatars_must_be_https_urls_or_null() {
     assert_eq!(
         profile(json!({"avatar": null})).unwrap().avatar.as_deref(),
         Some("")
     );
     let not_https = profile(json!({"avatar": "http://a.com/x.png"})).unwrap_err();
     assert!(not_https.0.contains("https"), "{not_https}");
-    let not_hosted = profile(json!({"avatar": "https://a.com/x.png"})).unwrap_err();
-    assert!(not_hosted.0.contains("POST /api/media"), "{not_hosted}");
+    // Whether an https URL is hosted here is the route's check.
+    let https = profile(json!({"avatar": "https://a.com/x.png"})).unwrap();
+    assert_eq!(https.avatar.as_deref(), Some("https://a.com/x.png"));
 }
 
 #[test]
