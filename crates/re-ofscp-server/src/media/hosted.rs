@@ -41,6 +41,8 @@ pub enum AvatarRefusal {
 impl Media {
     /// Upload `upload_id` as a hosted upload, if this provider issued it.
     pub async fn hosted(&self, upload_id: &str) -> Result<Option<HostedUpload>, DbError> {
+        // Rows from before `claims` are made whole first (`backfill.rs`).
+        self.ready().await?;
         match self.rows.upload_row(upload_id).await? {
             Some(row) => Ok(hosted_from(&row)),
             None => Ok(None),
@@ -50,6 +52,19 @@ impl Media {
     /// The upload whose file this provider serves at `url`, if any. A
     /// thumbnail's URL names none, nor does a URL on any other origin.
     pub async fn hosted_url(&self, url: &str) -> Result<Option<HostedUpload>, DbError> {
+        let Some(upload_id) = self.file_upload_id(url).await? else {
+            return Ok(None);
+        };
+        Ok(self
+            .hosted(&upload_id)
+            .await?
+            .filter(|h| h.attachment.url == url))
+    }
+
+    /// The id of the upload whose file this provider serves at `url`, if
+    /// any, read from its `MediaObject` alone (no `Upload` row). The
+    /// caller still checks that the upload's own record names `url`.
+    pub(super) async fn file_upload_id(&self, url: &str) -> Result<Option<String>, DbError> {
         let Some(rest) = url.strip_prefix(self.base_url.as_str()) else {
             return Ok(None);
         };
@@ -65,10 +80,7 @@ impl Media {
         if object.role != rows::ROLE_FILE || object.name != name {
             return Ok(None);
         }
-        Ok(self
-            .hosted(&object.upload_id)
-            .await?
-            .filter(|h| h.attachment.url == url))
+        Ok(Some(object.upload_id))
     }
 
     /// The upload `caller` may set as their avatar at `url` (§6.3): one of
@@ -103,9 +115,25 @@ impl Media {
         Ok(self
             .hosted_url(url)
             .await?
-            .filter(|up| up.uploader == *author && up.local_target && up.complete)
+            .filter(|up| references(up, author))
             .map(|up| up.attachment.id.as_str().to_owned()))
     }
+}
+
+/// Whether a reaction by `author` references upload `up` it names as its
+/// image ([`Media::reaction_upload`]).
+fn references(up: &HostedUpload, author: &Actor) -> bool {
+    up.uploader == *author && up.local_target && up.complete
+}
+
+/// The upload a reaction by `author` with image `url` references, given
+/// the row of the upload served at `url` ([`Media::file_upload_id`]): the
+/// rule of [`Media::reaction_upload`], for a row read by other means
+/// (`backfill.rs`).
+pub(super) fn reaction_upload_of(row: &UploadRow, author: &Actor, url: &str) -> Option<String> {
+    hosted_from(row)
+        .filter(|up| up.attachment.url == url && references(up, author))
+        .map(|up| up.attachment.id.as_str().to_owned())
 }
 
 /// An `Upload` row as a hosted upload; `None` (and a log line) if its

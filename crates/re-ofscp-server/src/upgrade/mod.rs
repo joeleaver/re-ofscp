@@ -15,10 +15,15 @@
 //! * `rekey.rs`: the registry of per-table re-keying steps, and the
 //!   `steps_*.rs` files that make it up.
 //! * `tombstone.rs`: what a finished upgrade leaves, for good.
+//! * `actor_fields.rs`: the fields of the covered tables that hold actors,
+//!   which debug builds hold every write to (`db::declared`).
 //! * `fence.rs`: re-keying writes that land under a guest's name after its
-//!   upgrade re-keyed it.
+//!   upgrade re-keyed it, once their round trip is over.
+//! * `watch.rs`: a pass for every upgraded guest at growing intervals, for
+//!   good, for writes the database applies after their round trip failed.
 //! * `routes.rs`: the endpoints.
 
+pub mod actor_fields;
 mod claim;
 mod fence;
 mod merge;
@@ -34,6 +39,7 @@ mod steps_media;
 mod steps_personal;
 mod steps_relations;
 pub mod tombstone;
+mod watch;
 
 use std::time::Duration;
 
@@ -44,35 +50,14 @@ use crate::messages::locks::ChannelLocks;
 use crate::ratelimit::RateLimiter;
 
 /// How long an upgrade may go unworked before the sweeper resumes it, or
-/// runs a settling one's final pass.
-///
-/// - Far longer than one step of a live run, which touches its record
-///   before each step.
-/// - Longer than a write can be applied after its caller gave up on it.
-///   A write whose round trip failed is noted for the fence then
-///   ([`crate::db::named`]), but the database may still apply it: the
-///   client gives up after [`crate::db::QUERY_TIMEOUT`], and rhypedb's
-///   query governor ends a query that runs past [`SERVER_QUERY_BUDGET`].
-///   The fence's pass may come before that apply, so it leaves the record
-///   settling and touched, and the final pass waits this long after it.
-///   The bound is checked below with a margin for a query that waited in
-///   the server's queue before it began.
+/// runs a settling one's final pass: far longer than one step of a live
+/// run, which touches its record before each step. The settling pass is
+/// for promptness only: no interval bounds when a write whose round trip
+/// failed is applied, and the watch (`watch.rs`) is what re-keys such a
+/// write whenever it lands.
 pub const RESUME_AFTER_SECS: i64 = 120;
 
-/// rhypedb's default wall-clock budget for one query (`max_duration` of
-/// its query governor, `RHYPEDB_MAX_QUERY_*` on the managed platform):
-/// past it a query fails rather than applies.
-pub const SERVER_QUERY_BUDGET: Duration = Duration::from_secs(30);
-
-// A write applied late lands at most the client's timeout plus the
-// server's budget after it was sent: the final pass waits at least twice
-// that.
-const _: () = assert!(
-    RESUME_AFTER_SECS as u64
-        >= 2 * (crate::db::QUERY_TIMEOUT.as_secs() + SERVER_QUERY_BUDGET.as_secs())
-);
-
-/// How often the sweeper looks for upgrades to resume.
+/// How often the sweeper looks for upgrades to resume and watch passes due.
 pub const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Upgrades the sweeper resumes per pass, and settling passes it runs per
@@ -238,18 +223,42 @@ impl Upgrades {
         }
     }
 
-    /// Run [`Self::resume_stale`] now and every [`SWEEP_INTERVAL`] until
-    /// the task is dropped: what finishes an upgrade whose request failed
-    /// or whose process died.
+    /// Run [`Self::resume_stale`] and [`Self::watch_due`] now and every
+    /// [`SWEEP_INTERVAL`] until the task is dropped: what finishes an
+    /// upgrade whose request failed or whose process died, and re-keys
+    /// writes that land late. Until it has succeeded once, each sweep
+    /// first gives tombstones from before the watch one
+    /// ([`Self::watch_unwatched`]).
     pub async fn sweep_forever(state: AppState) {
         let mut tick = tokio::time::interval(SWEEP_INTERVAL);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut backfilled = false;
         loop {
             tick.tick().await;
-            match Self::resume_stale(&state, state.verifier.now()).await {
+            let now = state.verifier.now();
+            if !backfilled {
+                match Self::watch_unwatched(&state, now).await {
+                    Ok(n) => {
+                        backfilled = true;
+                        if n > 0 {
+                            tracing::info!(
+                                guests = n,
+                                "watching upgraded guests from before the watch"
+                            );
+                        }
+                    }
+                    Err(e) => tracing::warn!(error = %e, "watching older upgraded guests failed"),
+                }
+            }
+            match Self::resume_stale(&state, now).await {
                 Ok(0) => {}
                 Ok(n) => tracing::info!(upgrades = n, "resumed guest upgrades"),
                 Err(e) => tracing::warn!(error = %e, "resuming guest upgrades failed"),
+            }
+            match Self::watch_due(&state, now).await {
+                Ok(0) => {}
+                Ok(n) => tracing::info!(guests = n, "watch passes over upgraded guests"),
+                Err(e) => tracing::warn!(error = %e, "watching upgraded guests failed"),
             }
         }
     }

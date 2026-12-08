@@ -11,11 +11,13 @@ use std::sync::{Arc, Mutex};
 use axum::http::StatusCode;
 use common::accounts::{Env, EnvOptions, env_with};
 use common::groups::{Party, local};
+use common::harness::SIGNED_AT;
 use common::media::media_env;
 use common::media_refs::{
     HOUR, at, carrying, holders, id, media, png, removed, row, served, sweep_at,
 };
 use common::messages::{Chan, call, post, public_channel};
+use re_ofscp_server::db::Ql;
 use re_ofscp_server::media::holders::{Held, holds};
 use re_ofscp_server::media::rows::LIVE;
 use re_ofscp_server::media::store::{
@@ -196,13 +198,7 @@ impl ObjectStore for FlakyStore {
 
 #[tokio::test]
 async fn an_object_the_store_fails_to_delete_does_not_hold_up_the_rest() {
-    let store = Arc::new(FlakyStore::default());
-    let env = env_with(EnvOptions {
-        media_store: Some(store.clone()),
-        ..Default::default()
-    })
-    .await;
-    let alice = local(&env, "alice").await;
+    let (env, store, alice) = flaky_env().await;
     // The stuck upload comes due first, so it is visited first.
     let stuck = png(&env, &alice, "stuck.png").await;
     at(&env, 1);
@@ -218,17 +214,143 @@ async fn an_object_the_store_fails_to_delete_does_not_hold_up_the_rest() {
     assert!(removed(&env, &other).await);
     let left = row(&env, id(&stuck)).await.unwrap();
     assert_eq!(left.state, "removing");
-    assert!(left.sweep_at > 0);
+    assert_eq!(left.sweep_at, unix(25 * HOUR + 60));
     assert!(!served(&env, &stuck).await);
 
-    // Still failing: retried, and still left.
+    // Still failing: retried once its minute is up, and still left.
     let swept = sweep_at(&env, 25 * HOUR + 60).await;
     assert_eq!((swept.visited, swept.failed), (1, 1));
 
-    // Once the store recovers, the next pass finishes it.
+    // Once the store recovers, the retry after that finishes it.
     store.fail(id(&stuck), false);
-    let swept = sweep_at(&env, 25 * HOUR + 120).await;
+    let swept = sweep_at(&env, 25 * HOUR + 180).await;
     assert_eq!((swept.removed, swept.failed), (1, 0));
+    assert!(removed(&env, &stuck).await);
+    assert_eq!(json!(store.inner.keys()), json!([]));
+}
+
+/// `secs` after [`SIGNED_AT`], in unix seconds, leaving the clock alone.
+fn unix(secs: i64) -> i64 {
+    SIGNED_AT.unix_timestamp() + secs
+}
+
+/// A provider storing media in a [`FlakyStore`], with alice.
+async fn flaky_env() -> (Env, Arc<FlakyStore>, Party) {
+    let store = Arc::new(FlakyStore::default());
+    let env = env_with(EnvOptions {
+        media_store: Some(store.clone()),
+        ..Default::default()
+    })
+    .await;
+    let alice = local(&env, "alice").await;
+    (env, store, alice)
+}
+
+#[tokio::test]
+async fn a_removal_that_keeps_failing_backs_off_and_never_starves_newer_uploads() {
+    let (env, store, alice) = flaky_env().await;
+    let stuck = png(&env, &alice, "stuck.png").await;
+    at(&env, 1);
+    let first = png(&env, &alice, "first.png").await;
+    at(&env, 2);
+    let second = png(&env, &alice, "second.png").await;
+    store.fail(id(&stuck), true);
+    let m = media(&env);
+
+    // Passes with room for one visit each, as a pass with more removals
+    // failing than `MAX_VISITS` would be. The stuck upload is the oldest
+    // due, so the first visits it, and its removal fails.
+    let swept = m.sweep_visiting(at(&env, 25 * HOUR + 2), 1).await.unwrap();
+    assert_eq!(
+        (swept.visited, swept.removed, swept.failed),
+        (1, 0, 1),
+        "{swept:?}"
+    );
+    let left = row(&env, id(&stuck)).await.unwrap();
+    assert_eq!(left.state, "removing");
+    assert_eq!(left.removal_failures, Some(1));
+    assert_eq!(left.sweep_at, unix(25 * HOUR + 2 + 60));
+
+    // Put off by a minute, it no longer comes first: the next passes
+    // remove the newer uploads.
+    let swept = m.sweep_visiting(at(&env, 25 * HOUR + 3), 1).await.unwrap();
+    assert_eq!((swept.removed, swept.failed), (1, 0), "{swept:?}");
+    assert!(removed(&env, &first).await);
+    let swept = m.sweep_visiting(at(&env, 25 * HOUR + 4), 1).await.unwrap();
+    assert_eq!((swept.removed, swept.failed), (1, 0), "{swept:?}");
+    assert!(removed(&env, &second).await);
+
+    // Nothing is due until its minute is up; then it is retried, fails
+    // again, and is put off twice as long.
+    assert_eq!(sweep_at(&env, 25 * HOUR + 61).await.visited, 0);
+    let swept = sweep_at(&env, 25 * HOUR + 62).await;
+    assert_eq!((swept.visited, swept.failed), (1, 1), "{swept:?}");
+    let left = row(&env, id(&stuck)).await.unwrap();
+    assert_eq!(left.removal_failures, Some(2));
+    assert_eq!(left.sweep_at, unix(25 * HOUR + 62 + 120));
+
+    // The backoff's write is guarded: one based on a row read before
+    // another write changed it does not undo that write.
+    let rows = m.rows();
+    assert!(
+        rows.set_sweep_at(id(&stuck), left.claims, unix(25 * HOUR + 100))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !rows
+            .defer_removal(&left, unix(25 * HOUR + 99))
+            .await
+            .unwrap()
+    );
+    let now = row(&env, id(&stuck)).await.unwrap();
+    assert_eq!(
+        (now.sweep_at, now.removal_failures),
+        (unix(25 * HOUR + 100), Some(2))
+    );
+    // Nor does one whose `claims` no longer match the row's.
+    let mut other_claims = now.clone();
+    other_claims.claims += 1;
+    assert!(
+        !rows
+            .defer_removal(&other_claims, unix(25 * HOUR + 99))
+            .await
+            .unwrap()
+    );
+    // Nor one on an upload that is no longer being removed.
+    let set_state = |state: &str| {
+        Ql::new("Upload.filter(.upload_id == ")
+            .str(id(&stuck))
+            .raw(").update({ state: ")
+            .str(state)
+            .raw(" })")
+    };
+    env.state
+        .db
+        .write_one_object(&set_state("live"))
+        .await
+        .unwrap();
+    assert!(
+        !rows
+            .defer_removal(&now, unix(25 * HOUR + 99))
+            .await
+            .unwrap()
+    );
+    env.state
+        .db
+        .write_one_object(&set_state("removing"))
+        .await
+        .unwrap();
+    let unchanged = row(&env, id(&stuck)).await.unwrap();
+    assert_eq!(
+        (unchanged.sweep_at, unchanged.removal_failures),
+        (unix(25 * HOUR + 100), Some(2))
+    );
+
+    // Once the store recovers, the retry removes it.
+    store.fail(id(&stuck), false);
+    let swept = sweep_at(&env, 25 * HOUR + 100).await;
+    assert_eq!((swept.removed, swept.failed), (1, 0), "{swept:?}");
     assert!(removed(&env, &stuck).await);
     assert_eq!(json!(store.inner.keys()), json!([]));
 }

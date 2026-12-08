@@ -30,7 +30,7 @@
 #   jkbase deploy
 #
 # The runtime clears the environment: every env var the server reads
-# (see crates/re-ofscp-server/src/config.rs) is supplied as a secret.
+# (see crates/re-ofscp-server/src/config/mod.rs) is supplied as a secret.
 
 [project]
 name = "re-ofscp"

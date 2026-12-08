@@ -1,5 +1,7 @@
 //! The provider's own web pages (docs/decisions/0035): the sign-up page at
-//! the account-invite link, `GET /register?invite={token}` (§4.1.1).
+//! the account-invite link, `GET /register?invite={token}` (§4.1.1), and
+//! the recovery page at the recovery link, `GET /recover?token={token}`
+//! (§4.1.3).
 //!
 //! Each page is a small server-rendered HTML document plus static CSS and
 //! JavaScript served from [`ASSETS`], with no third-party resources and no
@@ -14,18 +16,20 @@
 //! Adding a page: render it with [`Page`], put its script under `assets/`,
 //! list that in [`ASSETS`], and route the page in [`router`].
 
+mod recover;
 mod register;
 
 use axum::Router;
 use axum::http::header::{
-    CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
+    CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, REFERRER_POLICY,
+    X_CONTENT_TYPE_OPTIONS,
 };
-use axum::http::{HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{MethodRouter, get};
 
-use crate::AppState;
+use crate::{AppState, Problem, etag};
 
 /// The pages' Content-Security-Policy: their own script, style and API
 /// only, no framing, no `<base>`, and forms that post nowhere else.
@@ -34,6 +38,9 @@ pub const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; 
 
 /// The sign-up page (§4.1.1).
 pub const REGISTER_PATH: &str = "/register";
+
+/// The recovery page (§4.1.3).
+pub const RECOVER_PATH: &str = "/recover";
 
 /// Where the pages' static files are served.
 pub const ASSET_PREFIX: &str = "/web/";
@@ -50,7 +57,7 @@ const JS: &str = "text/javascript; charset=utf-8";
 const HTML: &str = "text/html; charset=utf-8";
 
 /// Every static file the pages use.
-static ASSETS: [Asset; 3] = [
+static ASSETS: [Asset; 4] = [
     Asset {
         name: "pages.css",
         content_type: CSS,
@@ -66,6 +73,11 @@ static ASSETS: [Asset; 3] = [
         content_type: JS,
         body: include_str!("assets/register.js"),
     },
+    Asset {
+        name: "recover.js",
+        content_type: JS,
+        body: include_str!("assets/recover.js"),
+    },
 ];
 
 /// Every path [`router`] serves: the pages, then their static files.
@@ -75,12 +87,14 @@ static ASSETS: [Asset; 3] = [
 /// platform's own 404; `tests/scaffold.rs` checks each of these paths
 /// against that table.
 pub fn paths() -> Vec<String> {
-    std::iter::once(REGISTER_PATH.to_owned())
+    [REGISTER_PATH, RECOVER_PATH]
+        .into_iter()
+        .map(str::to_owned)
         .chain(ASSETS.iter().map(|a| format!("{ASSET_PREFIX}{}", a.name)))
         .collect()
 }
 
-/// The pages' routes, with [`secure`] around each.
+/// The pages' routes, each [`secured`].
 ///
 /// A page added here must be added to [`paths`] too: axum cannot list a
 /// router's routes, so that list is what the jkbase routes check reads.
@@ -88,24 +102,45 @@ pub fn router() -> Router<AppState> {
     let assets = ASSETS
         .iter()
         .fold(Router::new(), |r, asset: &'static Asset| {
+            // Tagged once: the files are compiled in.
+            let tag = etag::strong(asset.body.as_bytes()).ok();
             r.route(
                 &format!("{ASSET_PREFIX}{}", asset.name),
-                get(move || async move {
-                    (
-                        [
-                            (CONTENT_TYPE, HeaderValue::from_static(asset.content_type)),
-                            // Revalidated on each use, so a deploy never pairs a
-                            // fresh page with a stale script.
-                            (CACHE_CONTROL, HeaderValue::from_static("no-cache")),
-                        ],
-                        asset.body,
-                    )
-                }),
+                secured(get(move |headers: HeaderMap| async move {
+                    serve(asset, tag, &headers)
+                })),
             )
         });
     assets
-        .route(REGISTER_PATH, get(register::page))
-        .route_layer(middleware::map_response(secure))
+        .route(REGISTER_PATH, secured(get(register::page)))
+        .route(RECOVER_PATH, secured(get(recover::page)))
+}
+
+/// `route` with [`secure`] around every answer it gives, a `405 Method Not
+/// Allowed` (such as the form's no-script POST) included. The 405 is the
+/// route's own fallback: the app router's `method_not_allowed_fallback`
+/// fills in only routes without one, outside any layer of theirs.
+fn secured(route: MethodRouter<AppState>) -> MethodRouter<AppState> {
+    route
+        .fallback(|| async { Problem::method_not_allowed() })
+        .layer(middleware::map_response(secure))
+}
+
+/// `asset`, tagged with a strong `ETag` of its bytes and `no-cache`, so a
+/// browser revalidates it on each use (a deploy never pairs a fresh page
+/// with a stale script) and gets `304 Not Modified` while it is unchanged.
+fn serve(asset: &Asset, tag: Option<HeaderValue>, headers: &HeaderMap) -> Response {
+    let no_cache = (CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    let content_type = (CONTENT_TYPE, HeaderValue::from_static(asset.content_type));
+    match tag {
+        Some(tag) if etag::not_modified(&tag, headers) => {
+            (StatusCode::NOT_MODIFIED, [no_cache, (ETAG, tag)]).into_response()
+        }
+        Some(tag) => ([content_type, no_cache, (ETAG, tag)], asset.body).into_response(),
+        // A base64 digest is always a valid header value; were it not, the
+        // file is still served, only without a tag.
+        None => ([content_type, no_cache], asset.body).into_response(),
+    }
 }
 
 /// The headers every page and asset response carries. A response that set

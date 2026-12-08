@@ -10,10 +10,12 @@ mod common;
 
 use axum::http::StatusCode;
 use common::groups::{env_with_remotes, join, local};
+use common::guests::call_at;
 use common::read_markers::{connect, mark, posts, scopes, unread};
 use common::upgrade::{PASSWORD, account, guest_of, merge, say};
 use re_ofscp_server::db::Ql;
 use serde_json::{Value, json};
+use time::format_description::well_known::Rfc3339;
 
 /// bob's marker in `scope`: its message id.
 fn marker(got: &[Value], scope: &str) -> Value {
@@ -127,4 +129,55 @@ async fn a_kept_target_marker_is_recounted_with_the_guests_messages() {
     // bob's marker (42) wins; before the merge he owned none of the
     // messages before it, now the guest's two are his.
     assert_eq!(counted(30, 42).await, 2);
+}
+
+#[derive(serde::Deserialize)]
+struct Stamp {
+    updated_at: String,
+}
+
+/// When bob's marker in `scope` last moved, as Unix seconds.
+async fn stamped(env: &common::groups::Env, bob: &str, scope: &str) -> i64 {
+    let q = Ql::new("ReadMarker.filter(.owner == ")
+        .str(bob)
+        .raw(" && .scope_id == ")
+        .str(scope)
+        .raw(")");
+    let rows = env.state.db.fetch::<Stamp>(&q).await.unwrap();
+    assert_eq!(rows.len(), 1, "bob has one marker in {scope}");
+    time::OffsetDateTime::parse(&rows[0].data.updated_at, &Rfc3339)
+        .unwrap()
+        .unix_timestamp()
+}
+
+/// A marker the merge moves forward to the guest's is stamped with when it
+/// moved, as an advance is; a marker the merge keeps keeps its stamp.
+#[tokio::test]
+async fn a_marker_the_merge_moves_is_stamped_with_the_merge() {
+    for (guest_at, bob_at, moved) in [(50, 40, true), (40, 50, false)] {
+        let env = env_with_remotes(&[]).await;
+        let alice = local(&env, "alice").await;
+        let (chan, guest) = guest_of(&env, &alice).await;
+        let bob = account(&env, "bob").await;
+        join(&env, &chan.g, &bob, "member").await;
+        let ms = posts(&env, &alice, &chan, 50).await;
+        mark(&env, &guest, &[(&chan.c, &ms[guest_at - 1])]).await;
+        mark(&env, &bob, &[(&chan.c, &ms[bob_at - 1])]).await;
+        let marked = stamped(&env, &bob.actor, &chan.c).await;
+
+        let later = "2026-01-01T13:00:00Z";
+        let at = time::OffsetDateTime::parse(later, &Rfc3339).unwrap();
+        assert!(at.unix_timestamp() > marked);
+        env.clock.set(at);
+        let body = json!({"handle": "bob", "password": PASSWORD});
+        let (s, p) = call_at(&env, &guest, "POST", "/api/me/merge", Some(body), later).await;
+        assert_eq!(s, StatusCode::OK, "{p}");
+
+        let want = if moved { at.unix_timestamp() } else { marked };
+        assert_eq!(
+            stamped(&env, &bob.actor, &chan.c).await,
+            want,
+            "guest at {guest_at}, bob at {bob_at}"
+        );
+    }
 }

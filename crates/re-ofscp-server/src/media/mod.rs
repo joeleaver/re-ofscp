@@ -9,15 +9,20 @@
 //! * [`routes`] and [`serve`]: `POST /api/media` and the attachment `GET`.
 //! * [`token`]: capability URLs.
 //! * [`hosted`]: uploads as attachments, avatars and reaction images.
-//! * [`refs`], [`holders`] and [`sweep`]: the references that hold an
+//! * [`refs`], [`holders`], [`sweep`] and [`due`]: the references that hold an
 //!   upload, and the sweeper that removes one nothing holds.
 //! * [`recount`]: the background task that corrects usage that drifted
 //!   from the uploads.
+//! * [`backfill`]: making rows from media PR 1 whole before anything reads
+//!   them as references.
 
+pub mod backfill;
 pub mod config;
+pub mod due;
 pub mod form;
 pub mod holders;
 pub mod hosted;
+pub mod ready;
 pub mod recount;
 pub mod refs;
 pub mod routes;
@@ -39,6 +44,7 @@ use re_ofscp_types::Authority;
 use url::Url;
 
 use self::config::MediaConfig;
+use self::ready::Readiness;
 use self::recount::Recount;
 use self::rows::MediaRows;
 use self::store::ObjectStore;
@@ -63,6 +69,8 @@ pub struct Media {
     rows: MediaRows,
     clock: Arc<dyn Clock>,
     recount: Recount,
+    /// Whether [`Media::backfill`] has run in this process (`ready.rs`).
+    readiness: Readiness,
 }
 
 impl std::fmt::Debug for Media {
@@ -94,6 +102,7 @@ impl Media {
             rows: MediaRows::new(db),
             clock,
             recount: Recount::default(),
+            readiness: Readiness::default(),
         }
     }
 

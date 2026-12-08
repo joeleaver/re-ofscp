@@ -367,5 +367,4 @@ pub(crate) fn positive(
 }
 
 #[cfg(test)]
-#[path = "config_tests.rs"]
 mod tests;

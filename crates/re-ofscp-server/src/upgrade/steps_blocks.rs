@@ -125,12 +125,12 @@ impl Steps {
                     continue;
                 }
                 if b.owner == to {
-                    self.drop_block(&owner, &b).await?;
+                    self.drop_block(&owner, &b, r.state.verifier.now()).await?;
                     continue;
                 }
                 match self.store.rekey(&b, &b.owner, &to).await? {
                     Rekeyed::Moved(m) => unpair(&self.pairs, &r.target, &m.owner).await?,
-                    Rekeyed::Taken => self.drop_block(&owner, &b).await?,
+                    Rekeyed::Taken => self.drop_block(&owner, &b, r.state.verifier.now()).await?,
                     Rekeyed::Changed => {}
                 }
             }
@@ -140,8 +140,8 @@ impl Steps {
     /// Drop `b`, `owner`'s block (unmarked when read), giving its place
     /// back if this drop's mark won (a concurrent unblock whose mark won
     /// gives it back itself, and the next read deletes the row).
-    async fn drop_block(&self, owner: &Actor, b: &StoredBlock) -> Result<(), DbError> {
-        if let Some(marked) = self.store.mark_unblocking(b).await? {
+    async fn drop_block(&self, owner: &Actor, b: &StoredBlock, now: i64) -> Result<(), DbError> {
+        if let Some(marked) = self.store.mark_unblocking(b, now).await? {
             self.store.delete_exact(&marked).await?;
             self.counts.release(owner).await?;
         }

@@ -130,7 +130,10 @@ pub async fn unblock(
 ) -> Result<StatusCode, Problem> {
     let owner = auth.local_actor(&state.config.domain)?;
     let actor = path_user(&raw, &state)?;
-    state.blocks.unblock(owner, &actor).await?;
+    state
+        .blocks
+        .unblock(owner, &actor, state.verifier.now())
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

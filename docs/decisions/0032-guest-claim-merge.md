@@ -81,7 +81,8 @@ handle):
    creation time and disabled state), or the merged guest is deleted. The
    request answers here.
 6. **Settling**: the record stays for one more registry pass (below),
-   then is deleted. The tombstone stays for good.
+   then is deleted. The tombstone stays for good, and so do its watch
+   passes (*Writes that land late*).
 
 Before any step the guest is frozen: its status becomes `upgrading`, so
 it cannot sign, its keys are dropped from the verifier's cache and its
@@ -130,14 +131,17 @@ the store layer:
   are the ones whose writes declare: a new table that names actors adds
   a step and declares its writes. **Nothing in a query's type says which
   literals are stored**, so builds with debug assertions (every test
-  run) check each write to a covered table before it is sent: a string
-  literal outside the write's `filter(…)` clauses whose whole value is a
-  guest's actor or handle, or a JSON document in one with such a string
-  (an object's key included), must be declared, or the write panics
-  (`db::declared`). Free text that merely mentions a guest-like token (a
-  message body, a nickname) names nobody and is not held; a key that
-  embeds an actor is always written with the actor's own column, which
-  is. A store that forgets fails every test that drives that write.
+  run) check each write before it is sent (`db::declared::check`). The
+  check goes by field, not by text: `upgrade/actor_fields.rs` lists, per
+  covered table, the fields that hold actors and where in the value they
+  are (the whole value, given words of a space-joined key, or a JSON
+  list). Every guest a write stores in one of those fields, outside its
+  `filter(…)` clauses, must be declared, or the write panics. What a user
+  wrote (a message body, a reaction's name) is never in an actor field,
+  so text such as "hi guest_bob" is never taken for a guest. Unit tests
+  keep the list true to `schema.rhype` (every field named exists) and to
+  the registry (every covered table has its fields). A store that forgets
+  a declaration fails every test that drives that write.
 - **The fence** (`upgrade/fence.rs`, `Upgrades::fence_forever`, started
   by `main`) takes the notes in batches and looks the local guests up:
   one with an upgrade in flight, or a tombstone, gets one more registry
@@ -150,13 +154,15 @@ the store layer:
   pass; a finished one, whose record is gone, is given a fresh
   `Settling` record first. **Either way the record is left settling**,
   never deleted by the fence, so the sweeper runs one more pass once it
-  has been idle for `RESUME_AFTER_SECS` (below).
+  has been idle for `RESUME_AFTER_SECS` (below). A write noted because
+  its round trip failed may be applied after both: the watch (below)
+  re-keys it whenever it lands.
 - **Notes taken are handed out as a guard** (`db::named::Taken`) that
   puts back what was not handled when it is dropped: a fence stopped
   part-way loses no note.
 - **The tombstone** (`UpgradedGuest`, written before the guest's row is
-  deleted) maps the guest to the account it became, for good, so a late
-  write the fence or the sweeper reaches, however late, still resolves.
+  deleted) maps the guest to the account it became, for good, so a write
+  however late still resolves, and carries the guest's watch schedule.
   No new guest is ever given a tombstoned handle.
 
 Two alternatives were set aside. Refusing or rewriting the write at
@@ -165,50 +171,98 @@ every hot path; and a write rewritten to the target skips the target's
 own rules (its follow cap, a clashing reaction), which the re-keying
 steps already apply. Re-keying after the write reuses those steps.
 
-**The settling pass** remains, bounded: the sweeper runs one registry
-pass once a settling record has been idle for `RESUME_AFTER_SECS` (two
-minutes), deletes it, and waits for nothing else. It is the durable
-backstop for two things the in-memory notes cannot cover:
+**The settling pass** remains, for promptness: the sweeper runs one
+registry pass once a settling record has been idle for
+`RESUME_AFTER_SECS` (two minutes), and deletes it. The final pass reads
+the record's `rev` and when it was last touched first: one touched since
+the sweep's cutoff is left for a later sweep, and the delete is
+conditional on `rev` (every record written gets a fresh one), so a fence on another node that owed the record a
+pass while the final one ran keeps it for one more.
 
-- **A write applied after its caller gave up.** The client times out
-  after `db::QUERY_TIMEOUT` (10 s) and notes the write then, but the
-  server may still apply it, up to its query governor's budget (30 s by
-  default, `upgrade::SERVER_QUERY_BUDGET`) after it began. The fence's
-  pass for that note may come first. Because the fence leaves the record
-  settling and touched, the final pass comes at least two minutes after
-  it: more than twice the longest such lag (a compile-time assertion
-  holds `RESUME_AFTER_SECS` to that), with a margin for a query that
-  waited in the server's queue.
-- **A shutdown or crash.** The shutdown flushes the queues whose jobs
-  write rows naming guests (joins, notifications, pushes), then stops the
-  fence's task (its taken notes go back) and runs one last fence round,
-  within `shutdown::FENCE` (`Upgrades::fence_at_shutdown`). What that
-  does not reach, and what a crash loses, is a write naming a guest
-  whose record the fence or the upgrade left settling: the next
-  process's sweeper runs its final pass, since records are read from the
-  database, not from memory.
+**No interval bounds a late write.** A write whose round trip ended
+without an answer (the client gave up after `db::QUERY_TIMEOUT`, the
+connection broke, or the process died holding it) may still be applied,
+and nothing tells the provider when. In rhypedb at our pinned commit
+(`rhypedb-server` `run_query`), a query read from a connection first
+waits for one of the execution slots (one per core, at least two), for
+as long as they are busy; only then does the query governor's
+wall-clock budget (`RHYPEDB_MAX_QUERY_MS`) start, and the commit (the
+commit lock, the WAL sync) comes after its last check. The connection's
+loop runs the query inline and notices a closed socket only when it
+next reads or writes, so closing the connection cancels nothing. A
+2-vCPU database whose two slots are held by slow queries can apply a
+write naming a guest minutes after its caller gave up, after every pass
+an upgrade could time. So nothing here assumes a bound. An earlier
+version did: it required the database's budget as a secret
+(`DB_QUERY_BUDGET_MS`) and timed the final pass from it, which the slot
+wait and the commit both escape; that secret is gone.
 
-The final pass reads the record's `rev` and when it was last touched
-first: one touched since the sweep's cutoff is left for a later sweep,
-and the delete is conditional on `rev`, so a fence on another node that
-owed the record a pass while the final one ran keeps it for one more.
+**The watch** (`upgrade/watch.rs`) is what makes a late write always
+repaired. Every tombstone carries a schedule, `watch_due` and
+`watch_every`: its first pass is due `WATCH_FIRST_SECS` (two minutes)
+after the upgrade finished, each pass doubles the interval up to
+`WATCH_MAX_SECS` (a week), and the schedule never ends. A pass is one run
+of the registry from the tombstone. So a row stored under an upgraded
+guest's name, whenever its write lands, is re-keyed by the next pass
+after it, at most a week later, whatever the database's load. And the
+fence, which sees writes whose round trip failed too (they are noted
+when it ends), starts the guest's schedule over before its own pass
+(`tombstone::rewatch`), so a write that may still land soon gets passes
+two, four, eight minutes later rather than a week.
 
-**The guarantee, and its gap.** A late write is re-keyed if its note
-reaches a fence (in this process, or the shutdown's last round), or if
-it lands before the last registry pass over the guest's record (the
-upgrade's own, or a settling pass, run by any process from the record
-in the database) reads the table it wrote. It is **not** guaranteed
-otherwise: a write whose note is lost in a crash (the process dies
-before fencing it), and which lands after that last pass read past it,
-the settling record then deleted, stays under the guest's name. Its writer read the
-guest's name before the upgrade's final pass, more than two minutes
-earlier, and was still writing at the crash. Nothing re-keys it until
-some later write naming that guest is fenced, which, the guest being
-gone, may never happen. Each record written gets a fresh `rev`, so a
-final pass that read an earlier record cannot delete one a fence made
-since, and does not widen this gap. Closing it would need the note made
-durable before the write is sent (a write-ahead note per write naming a
-guest), which this decision does not take on.
+- **Processes and restarts:** the schedule is in the database, not in
+  memory. A sweep reads due tombstones (`watch_due <= now`, indexed) and
+  takes each by compare-and-set on `watch_due` (`tombstone::claim`),
+  which also puts it off by `WATCH_FIRST_SECS`: two processes never both
+  double one schedule, and a process that dies mid-pass leaves the pass
+  due again two minutes later. The pass runs under the guest's turn;
+  passes are idempotent, so two that overlap anyway converge. The next
+  interval is written by compare-and-set on the claimed value, so a
+  fence's reset meanwhile stands.
+- **Notes a crash lost:** a write whose note died with its process, and
+  which lands after the last settling pass, is re-keyed by the
+  schedule's next pass. Without the watch nothing would re-key it until
+  some later write naming that guest was fenced, which, the guest being
+  gone, might never happen; no write-ahead note is needed.
+- **An upgrade still finishing** (its tombstone is written at the start
+  of stage 5, *Finishing*) is left to its own run: the pass is put off
+  two minutes. A settling one is finished and gets the pass.
+- **Tombstones from before the watch** have no schedule. rhypedb's
+  filters match no absent field, not even `== null`, so the sweeper reads
+  the whole `UpgradedGuest` table once per process start, in ranges of
+  `guest` (`db::key_range`), and gives each such row a schedule due at
+  once (`Upgrades::watch_unwatched`). A tombstone an older binary writes
+  after that read would stay unwatched until the next start; jkbase
+  drains the old process before starting the new one, so none does.
+- **A shutdown** still flushes the queues whose jobs write rows naming
+  guests (joins, notifications, pushes), then stops the fence's task
+  (its taken notes go back) and runs one last fence round, within
+  `shutdown::FENCE` (`Upgrades::fence_at_shutdown`), so what the flushed
+  jobs wrote is re-keyed at once rather than by the schedule.
+
+Set aside:
+
+- **A guard in the write itself**, failing a write that stores a guest
+  once the guest is upgraded. rhypedb's atomic checks are per object: a
+  filtered `update` or `delete` re-checks the written object's own
+  fields, and security rules can read linked objects, but a `create`
+  sees only its own fields. Most rows naming a guest are created, so no
+  query can refuse one for the state of another row.
+- **Counting each process's writes in flight** and waiting for them to
+  end. A write abandoned on a closed connection is still run by the
+  server (above), and one sent by a process that died is counted
+  nowhere, so the count reaching zero says nothing.
+- **Watching the database's change feed** (subscriptions) for rows
+  naming upgraded guests. It is complete only with a rescan after every
+  gap (start, reconnect, `SubLagged`), which costs what a round of watch
+  passes does, and it streams every write of every covered table to the
+  provider.
+- **Ending a guest's watch.** Retiring a schedule would need to know that
+  no write naming the guest can still be applied, which the database
+  cannot say. Proposed for rhypedb: a per-query deadline that starts when
+  the query is read from the connection and is checked under the commit
+  lock, so a write past it is never applied. With that, a guest's watch
+  could end once its deadline after the last write naming it has passed.
 
 **Connections.** Re-keying, and finishing again, close the guest's
 WebSocket connections (`Hub::revoke_actor`), which moves the access
@@ -438,7 +492,15 @@ so §5.7 can tell a claimed account from one of its own guests.
   for the settling pass, and two minutes after any fence pass for a late
   write. A second claim or merge by the same guest is
   impossible meanwhile (it no longer exists as a guest).
-- Every upgraded guest leaves a small `UpgradedGuest` row for good.
+- Every upgraded guest leaves a small `UpgradedGuest` row for good, and
+  its watch runs for good: about a dozen passes in the first week, then
+  one a week. A pass that finds nothing costs the registry's reads (a few
+  dozen indexed queries), so a provider with N upgraded guests pays about
+  N such passes a week. The sweeper runs at most 20 passes a minute,
+  longest-due first, so past that a pass comes later but none is starved.
+- A row stored under an upgraded guest's name after every pass is
+  re-keyed by the watch's next one: within minutes when the fence saw its
+  write, at most a week later when nothing did.
 - A write that names a guest costs one note, and the fence one batched
   look-up of the guests noted; only an upgraded guest's costs a pass.
 - An admin disabling a guest merged or claimed meanwhile gets `404`;

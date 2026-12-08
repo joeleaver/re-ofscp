@@ -33,6 +33,10 @@
 //! "Any session" includes sessions still finishing setup; every other
 //! route needs a full one. Refusals (role, CSRF, restricted session) are
 //! audited as `denied`.
+//!
+//! Every response carries `Cache-Control: no-store`: several are secrets
+//! shown once (a TOTP secret, an invite or reset token) and the rest are
+//! account data, none of which a browser or proxy cache may keep.
 
 mod accounts;
 mod admins;
@@ -42,7 +46,10 @@ mod recovery;
 mod session;
 
 use axum::Router;
-use axum::routing::{delete, get, patch, post, put};
+use axum::http::{HeaderValue, header};
+use axum::middleware;
+use axum::response::Response;
+use axum::routing::{any, delete, get, patch, post, put};
 
 use crate::AppState;
 use crate::accounts::PasswordError;
@@ -104,7 +111,25 @@ pub fn router() -> Router<AppState> {
             get(peers::list).post(peers::add),
         )
         .route("/api/admin/known-providers/{domain}", delete(peers::remove))
+        // An unknown admin path answers 404 here, inside the `no_store`
+        // layer, rather than from the outer router's fallback.
+        .route("/api/admin", any(unknown))
+        .route("/api/admin/", any(unknown))
+        .route("/api/admin/{*rest}", any(unknown))
         .layer(axum::extract::DefaultBodyLimit::max(ADMIN_BODY_LIMIT))
+        .layer(middleware::map_response(no_store))
+}
+
+/// An admin path no route serves.
+async fn unknown() -> Problem {
+    Problem::not_found()
+}
+
+/// Mark `res` as one no cache may keep (see the module's docs).
+async fn no_store(mut res: Response) -> Response {
+    res.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res
 }
 
 fn internal(e: impl std::fmt::Display) -> Problem {
