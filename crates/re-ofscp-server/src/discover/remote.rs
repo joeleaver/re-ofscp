@@ -126,7 +126,13 @@ impl PeerFeeds {
 
     /// The items to show now: from peers on the list now (an admin removal
     /// or an eviction takes effect at once, not at the next refresh) that
-    /// the policy permits now, fetched within [`STALE_AFTER_SECS`].
+    /// the policy permits now, fetched within [`STALE_AFTER_SECS`]. Until
+    /// the policy has loaded no peer is permitted, so no remote item is
+    /// shown, even one fetched before a restart's policy load.
+    ///
+    /// "At once" is why the list is read on each request rather than kept:
+    /// it is at most [`re_ofscp_types::peers::MAX_KNOWN_PROVIDERS`] rows, and the feed is
+    /// rate-limited per client address (decision 0034).
     pub async fn items(&self) -> Result<Vec<RemoteItem>, DbError> {
         let listed: HashSet<Authority> = self
             .peers
