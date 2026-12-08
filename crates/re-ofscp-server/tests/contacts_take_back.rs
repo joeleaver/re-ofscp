@@ -1,5 +1,5 @@
 //! A request taken back for a cap while the other party accepts it
-//! (docs/decisions/0030 *Exact caps*), on a real rhypedb-server. The
+//! (docs/decisions/0030 *Enforcing the caps*), on a real rhypedb-server. The
 //! asker's contact book reads the database through a proxy that holds the
 //! take-back's delete, so the crossed acceptance lands between the count
 //! and the take-back: the interleaving is forced, not raced.

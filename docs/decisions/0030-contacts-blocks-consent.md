@@ -90,14 +90,15 @@ forms, as on the profile routes.
   (`ratelimit.rs`). Past either, `429` with `Retry-After`.
 - `GET` lists the caller's rows oldest first.
 
-### Exact caps
+### Enforcing the caps
 
 rhypedb has no count aggregate and no multi-row transaction, so a cap
 cannot be checked and the row written atomically. Instead a new row is
 created first, the counts are taken *with it included*, and if any cap is
 exceeded the request takes its own row back and fails. Two racing
-requests may both take theirs back, but no count ever settles above its
-cap.
+requests may both take theirs back. Pending counts never settle above
+their caps; `MAX_CONTACTS` can be exceeded only by the crossed
+acceptance described next.
 
 The take-back deletes the row only while it is still the request this
 operation made: guarded on `key`, `rev` (a fresh random id on every write:
@@ -107,8 +108,14 @@ the same row once it changed. If the other party accepted the request in
 between (their crossed request, or their `accept`), they were told
 `accepted`, so the acceptance stands: the take-back matches nothing, and
 the request is answered as the crossed acceptance it became (**`200`**
-with the accepted row), not `409` or `403`. An acceptance adds no row and
-no pending request, so no cap is exceeded by letting it stand. Only when
+with the accepted row), not `409` or `403`. Letting it stand keeps the
+row that pushed a count over its cap. So when the cap was `MAX_CONTACTS`,
+either party may settle one row over it for each acceptance that lands
+inside that window. We accept that small overshoot: undoing a contact the
+other side was already told is accepted would make the two providers
+disagree. If the other party removed the row instead (a decline), the
+take-back matches nothing, and the request fails with its original
+refusal. Only when
 the count itself failed (a database error) is the request still `500`,
 the accepted row left in place. `Block` rows are never updated, so their
 take-back for `MAX_BLOCKS` guards on `key` and `rev` alone.

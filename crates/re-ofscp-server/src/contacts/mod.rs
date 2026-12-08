@@ -431,8 +431,8 @@ impl ContactBook {
     /// request. If the other party accepted it meanwhile (their own
     /// crossed request or accept), the acceptance stands and is the
     /// answer: they were told it is accepted, so it must be. That holds
-    /// for a limit too, since an acceptance adds no row and no pending
-    /// request. Only an `e` that leaves the outcome unknown (the database
+    /// for a limit too, even though the kept row may leave `MAX_CONTACTS`
+    /// one over (decision 0030, "Enforcing the caps"). Only an `e` that leaves the outcome unknown (the database
     /// failed) is still returned, with the accepted row left in place.
     async fn take_back(
         &self,
