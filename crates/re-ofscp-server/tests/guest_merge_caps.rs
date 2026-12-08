@@ -88,7 +88,21 @@ async fn a_merge_moves_the_guests_uploads_and_their_bytes() {
     let bob = account(&env, "bob").await;
     let rows = MediaRows::new(env.state.db.clone());
     let now = SIGNED_AT.unix_timestamp();
-    // bob near a small quota; the guest with one upload of its own.
+    // bob near a small quota; the guest with one upload of its own. Usage
+    // is recounted from the `Upload` rows an account owns (decision 0029),
+    // so each charge has its row.
+    rows.create_upload(&NewUpload {
+        upload_id: "upl_bob",
+        uploader: &bob.actor,
+        target: "providera.com",
+        local: true,
+        doc: "{}",
+        bytes: 900,
+        sweep_at: 0,
+        created_at: now,
+    })
+    .await
+    .unwrap();
     rows.charge(&bob.actor, 900, 1_000).await.unwrap();
     rows.charge(&guest.actor, 300, 1_000).await.unwrap();
     rows.create_upload(&NewUpload {

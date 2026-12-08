@@ -8,18 +8,30 @@
 //! * [`upload`]: storing one ([`Media::upload`]).
 //! * [`routes`] and [`serve`]: `POST /api/media` and the attachment `GET`.
 //! * [`token`]: capability URLs.
+//! * [`hosted`]: uploads as attachments, avatars and reaction images.
+//! * [`refs`], [`holders`] and [`sweep`]: the references that hold an
+//!   upload, and the sweeper that removes one nothing holds.
+//! * [`recount`]: the background task that corrects usage that drifted
+//!   from the uploads.
 
 pub mod config;
 pub mod form;
+pub mod holders;
+pub mod hosted;
 pub mod recount;
+pub mod refs;
 pub mod routes;
 pub mod rows;
 pub mod s3;
 pub mod serve;
 pub mod sniff;
 pub mod store;
+pub mod sweep;
 pub mod token;
 pub mod upload;
+
+pub use hosted::{AvatarRefusal, HostedUploads};
+pub use refs::{Claim, Holder};
 
 use std::sync::Arc;
 

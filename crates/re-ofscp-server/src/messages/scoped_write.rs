@@ -11,16 +11,34 @@ use super::model::StoredMessage;
 use super::numbering::InlineBudget;
 use super::scoped::{Draft, NO_MESSAGE, Parent, ScopedLog};
 use super::store::{Counter, NewMessage, event_kind};
+use super::uploads::hosted_ids;
 use super::validate::{self, Invalid};
 use super::{edit_window, log, tally};
 use crate::db::DbError;
 use crate::db::doc::new_id;
+use crate::media::refs::{Claim, Holder, STALE_SECS};
 
 const NOT_AUTHOR: &str = "only the author may edit a message";
 const EDIT_CLOSED: &str = "the edit window of this message has closed";
 const EDITED_MEANWHILE: &str = "the message was edited meanwhile; fetch it and retry";
 const UNREADABLE: &str = "what is stored of the message cannot be read, so it cannot be edited";
 const MAY_NOT_DELETE: &str = "only the author or a moderator may delete a message";
+const UPLOAD_GONE: &str = "an attachment is no longer an upload on this provider: it was removed";
+
+/// The `400` of a write whose attachment was removed by the sweeper after
+/// the checks found it (§5.8 *Revocation*: "rejected as for an unknown
+/// upload").
+fn upload_gone() -> MessageError {
+    MessageError::Invalid(Invalid(UPLOAD_GONE.to_owned()))
+}
+
+/// The `503` of a write that took too long after claiming its uploads to
+/// rely on the claim (`media::refs::CLAIM_WRITE_SECS`): the client retries.
+fn claim_stale() -> MessageError {
+    MessageError::Db(DbError::Contended(
+        "the write took too long after claiming its attachments".to_owned(),
+    ))
+}
 
 /// How a delete was answered.
 #[derive(Debug, Clone, PartialEq)]
@@ -105,13 +123,26 @@ impl ScopedLog<'_> {
                 Parent::InLog(p) => p.id.as_str().to_owned(),
             }),
         };
+        // The message's uploads are claimed under its id before it can be
+        // written, so the sweeper cannot remove them under it (§5.8
+        // *Revocation*; docs/decisions/0029).
+        let hosted = hosted_ids(&draft.doc.attachments, draft.actor.is_local_to(&m.home));
+        let holder = Holder::Message {
+            id: &pending.message_id,
+            scope: key,
+        };
+        let claim = m
+            .uploads
+            .claim(&hosted, holder)
+            .await?
+            .ok_or_else(upload_gone)?;
         let db = m.store.db();
         let (seq, n) = match log::take_create(db, key, &pending).await? {
             log::CreateTake::Taken { seq, n } => (seq, n),
             log::CreateTake::Closed => return Err(self.gone()),
             log::CreateTake::Unsettled => return Err(foreign_pending(key)),
         };
-        let written = self.write_taken(draft, &pending, seq, n).await;
+        let written = self.write_taken(draft, &pending, seq, n, claim).await;
         match &written {
             Ok(Created::New(message)) => {
                 if let Err(e) = log::clear_pending(db, key, &pending.message_id).await {
@@ -131,13 +162,15 @@ impl ScopedLog<'_> {
     }
 
     /// The rest of [`Self::create`], once the create holds position `seq`
-    /// and creation ordinal `n` and is `pending` on the log.
+    /// and creation ordinal `n` and is `pending` on the log, and its
+    /// uploads are claimed by `claim`.
     async fn write_taken(
         &self,
         draft: &Draft<'_>,
         pending: &log::Pending,
         seq: i64,
         n: i64,
+        claim: Claim,
     ) -> Result<Created, MessageError> {
         let (actor, key, store) = (draft.actor, self.scope.log_key(), &self.messages.store);
         let author_n = tally::take(store.db(), key, &pending.author).await?;
@@ -167,6 +200,9 @@ impl ScopedLog<'_> {
             now,
             edit_until: edit_window(draft.kind).map(|w| now.saturating_add(w.as_secs() as i64)),
         };
+        if !claim.fresh(now) {
+            return Err(claim_stale());
+        }
         let message = match store.insert(&new).await {
             Ok(m) => m,
             // A concurrent create with the same key won (from another
@@ -185,6 +221,7 @@ impl ScopedLog<'_> {
         };
         if !self.still_open().await? {
             store.remove(&message.id).await?;
+            self.dropped(message.id.as_str(), &[], now).await;
             return Err(self.gone());
         }
         Ok(Created::New(message))
@@ -231,8 +268,34 @@ impl ScopedLog<'_> {
         };
         let doc = validate::edited_doc(&message.kind, &message.doc, &edit, attachments)?;
 
+        // New attachments are claimed before the edit is written; one that
+        // replaced the old ones may drop some, so the sweeper is told to
+        // recheck them, ahead of the write in case its later word is lost.
+        let local = actor.is_local_to(&m.home);
+        let holder = Holder::Message {
+            id: message.id.as_str(),
+            scope: self.scope.log_key(),
+        };
+        let kept = hosted_ids(&doc.attachments, local);
+        let claim = match edit.attachments {
+            Some(_) => m
+                .uploads
+                .claim(&kept, holder)
+                .await?
+                .ok_or_else(upload_gone)?,
+            None => Claim::none(),
+        };
+        let replaces = edit.attachments.is_some() && local && !message.doc.attachments.is_empty();
+        if replaces {
+            m.uploads
+                .release_holder(holder, &kept, m.now().saturating_add(STALE_SECS))
+                .await?;
+        }
         let seq = self.take_position().await?;
         let now = m.now();
+        if !claim.fresh(now) {
+            return Err(claim_stale());
+        }
         let Some(edited) = m
             .store
             .update_doc(&message.id, message.revision, &doc, now)
@@ -244,6 +307,9 @@ impl ScopedLog<'_> {
                 _ => MessageError::Conflict(EDITED_MEANWHILE),
             });
         };
+        if replaces {
+            self.dropped(edited.id.as_str(), &kept, now).await;
+        }
         self.record(seq, event_kind::UPDATED, &edited, now).await?;
         self.announce(Live::updated(&edited, Some(seq)), origin)
             .await;
@@ -270,15 +336,49 @@ impl ScopedLog<'_> {
         }
         let m = self.messages;
         let _turn = m.locks.lock(self.scope.log_key()).await;
+        // A tombstone holds no uploads: the sweeper is told to recheck the
+        // message's, ahead of the write in case its later word is lost.
+        let held = message.author.is_local_to(&m.home) && !message.doc.attachments.is_empty();
+        if held {
+            let holder = Holder::Message {
+                id: message.id.as_str(),
+                scope: self.scope.log_key(),
+            };
+            m.uploads
+                .release_holder(holder, &[], m.now().saturating_add(STALE_SECS))
+                .await?;
+        }
         let seq = self.take_position().await?;
         let now = m.now();
         let Some(gone) = m.store.tombstone(&message.id, now).await? else {
             // Deleted meanwhile, by another process: nothing more to do.
             return Ok(Deleted::Already(Box::new(self.message(message_id).await?)));
         };
+        if held {
+            self.dropped(gone.id.as_str(), &[], now).await;
+        }
         self.record(seq, event_kind::DELETED, &gone, now).await?;
         self.announce(Live::deleted(&gone, Some(seq)), origin).await;
         Ok(Deleted::Now)
+    }
+
+    /// Tell the sweeper that message `id` may have dropped some of its
+    /// uploads (all but `kept`), to recheck them now. Already told to
+    /// recheck them shortly before the write, so a failure here only
+    /// delays their removal.
+    async fn dropped(&self, id: &str, kept: &[String], now: i64) {
+        let holder = Holder::Message {
+            id,
+            scope: self.scope.log_key(),
+        };
+        if let Err(e) = self
+            .messages
+            .uploads
+            .release_holder(holder, kept, now)
+            .await
+        {
+            tracing::warn!(error = %e, message = id, "releasing a message's uploads failed");
+        }
     }
 
     /// Record the edit or delete (`kind`) of `message` at position `seq`,
