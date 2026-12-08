@@ -329,17 +329,11 @@ as ofscp-core's `DmSettings` and `DmSettingsUpdate`:
 { "allow": "sharedGroups", "others": "requests", "metadata": [] }
 ```
 
-DM consent is not served yet: the settings mean nothing until DMs and
-the message requests they lead to (the conversation's consent state,
-accept and decline) come with decision 0036. One switch,
-`discovery::DM_CONSENT` (off), gates both `capabilities.dmConsent` and
-the mounting of `GET|PUT /api/me/dm-settings`. While it is off the routes
-are not mounted and answer the router's ordinary `404`, as §6.9 has a
-provider that does not advertise `dmConsent` do; the tests that check
-the served behaviour run when it is on, and the store behind the routes
-is tested directly. Turning DM consent on is that one change, made with
-the DM work. Everything below describes the routes as they are served
-then.
+DM consent is served, with the DMs of decision 0036: discovery
+advertises `capabilities.dmConsent`, and the settings routes are always
+mounted. (Until DMs gated on it, a switch kept both off, since
+advertising consent the server did not enforce would have claimed a
+guarantee it did not keep; the switch went with the DM work.)
 
 - `allow` is the tier whose members may DM the user directly:
   `authenticated` (anyone), `sharedGroups` (shares a group hosted here,
@@ -374,22 +368,17 @@ each delivery, in this order:
    requester are `403` `dm_request_pending`; their typing is dropped
    without an answer (a successful `typing.start` has none anyway, §7.4).
 
+The limit counts the messages delivered while the entry is `request`
+(`DmEntry.requests`); it is not reset, so a conversation that goes back
+to `request` never does (only `accepted` and `declined` are set by
+hand).
+
 A request is stored, delivered (`dm.message`) and listed like any DM, as
-§7.4's MUSTs require. What differs: the listing's `DmConversation` carries
-the consent state in its `metadata`, and no Web Push is sent for
-it (only the in-app event), so a stranger cannot buzz a phone.
-
-Until the spec adopts consent, the state is not a top-level field: it is
-a §5.4 metadata object in the `DmConversation`'s `metadata`,
-
-```json
-{ "schema": "https://{DOMAIN}/schemas/dm-consent", "version": "1.0",
-  "data": { "state": "request" } }
-```
-
-with `state` one of `accepted`, `request` or `declined`. §5.4 requires
-the schema to be public, so the provider serves it at
-`GET /schemas/dm-consent` (decision 0036 builds that route).
+§7.4's MUSTs require. What differs: the `DmConversation`'s top-level
+`consent` field (§6.9) says `request`, and no Web Push is sent for it
+(only the in-app event), so a stranger cannot buzz a phone. When a
+delivery creates the recipient's entry or changes its consent,
+`dm.conversation` goes to the recipient before the `dm.message`.
 
 The entry becomes `accepted` when the recipient:
 
@@ -398,14 +387,21 @@ The entry becomes `accepted` when the recipient:
 - sends the requester a message (on this provider) or records a
   conversation pointer to them (`PUT /api/me/dms/{dmId}`): writing to
   someone is consent;
-- becomes their contact, or the sender comes inside `allow`.
+- becomes their contact (not built yet: until it is, a contact is
+  inside every `allow` but `nobody`, so their next message makes the
+  conversation `accepted` by rule 3), or the sender comes inside
+  `allow`.
 
 `POST /api/me/dms/{dmId}/decline` sets `declined`: later deliveries from
 that sender are refused `dm_refused`, the messages already delivered stay
-readable, and the conversation stays listed with the consent
-metadata's `state` `declined`, so a client may hide it. Any of the acceptances above
-reverses a decline. Both routes are local-account endpoints; a `dmId`
-the caller has no entry for is `404`.
+readable, and the conversation stays listed with `consent: "declined"`,
+so a client may hide it. Any of the acceptances above but a sender's
+coming inside `allow` reverses a decline. Both routes are
+local-account endpoints, define no body (one sent is ignored), and
+answer `200` with the `DmConversation`, sending `dm.conversation` to
+the caller's connections when the state changed; a `dmId` not in the
+caller's list (no entry, or one with neither a received message nor a
+pointer) is `404`.
 
 ### The seam: `DmGate`
 
@@ -415,8 +411,8 @@ the caller has no entry for is `404`.
   `NoBlocks` for bare states.
 - `DmPreferencesSource` (`preferences(owner)`), implemented by `blocks`.
 
-`dms::gate::DmGate::check(sender, recipient, entry)` applies the order
-above and returns `Deliver { consent }` or a refusal. It is the one place
+`dms::gate::DmGate::decide(recipient, sender, entry)` applies the order
+above and returns `Verdict::Deliver(consent)`, `Refused` or `Pending`. It is the one place
 consent is decided: DM delivery, reactions and typing (0036), and direct
 calls (§9.7) all call it.
 
@@ -501,5 +497,6 @@ Proposed to the OFSCP oracle on 2026-12-07, which answered the same day:
   request across a block, the `404` for an accept across one, the limits
   applying only to new requests, the federation route's `201`, and the
   `blocking` capability.
-- **The consent state** stays out of `DmConversation`'s top level until
-  the spec adopts it: it travels as the metadata object above.
+- **The consent state** is `DmConversation`'s top-level `consent`, as
+  §6.9 defines it; the metadata object this record once proposed for it
+  was never served.

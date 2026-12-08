@@ -516,7 +516,7 @@ type Presence {
 // a REST cursor and a live event's cursor are the same kind of value.
 // A position whose write failed is simply a gap.
 //
-// A direct conversation's messages (docs/decisions/0029) are a log in the
+// A direct conversation's messages (docs/decisions/0036) are a log in the
 // same tables: in every type below, `channel_id` holds a channel id or a
 // dmId ("dm_" + 64 hex), and `group_id` is the channel's group, or "" for
 // a DM. A dmId is never a channel id and no group has an empty id, so no
@@ -622,6 +622,10 @@ type Message {
     n: i64
     author_n: i64
     apos: String @unique
+    // A DM reply whose parent another provider holds (§7.4 *Replies*;
+    // docs/decisions/0036): "{dmId} {provider} {parent id}", for the
+    // replies listing. Absent on every other message.
+    foreign_parent: String @indexed
 }
 
 // How many messages an author has in a channel (§7.7; docs/decisions/0022):
@@ -966,4 +970,41 @@ type DmPreferences {
     allow: String
     others: String
     updated_at: DateTime
+}
+
+// The two participants of a direct conversation (§7.4) this provider
+// found by derivation (docs/decisions/0036, *Participants*): `a` and `b`
+// are canonical actors, at least one of them a local user. Written the
+// first time a derivation finds the pair, so later lookups need none.
+type DmPair {
+    dm_id: String @unique
+    a: String @indexed
+    b: String @indexed
+}
+
+// One entry of a local user's conversation list (§7.4, §6.9;
+// docs/decisions/0036): `key` is "{owner} {dmId}", `peer` the other
+// participant. `received_id`/`received_at` name the last message the
+// owner received (unix microseconds, "" and 0 for none); `sent_doc` is the
+// conversation pointer's cached `lastMessage` (canonical Message JSON, ""
+// for none) and `sent_at` when it was stored; `pointer` is 1 once the
+// owner recorded a pointer (or sent a DM here). `consent` is "accepted",
+// "request" or "declined"; `requests` counts the messages delivered while
+// it is "request". `updated_at` (unix microseconds) is the conversation's
+// activity time, which orders the listing. `rev` changes on every write
+// (compare-and-set).
+type DmEntry {
+    key: String @unique
+    owner: String @indexed
+    dm_id: String @indexed
+    peer: String @indexed
+    received_id: String
+    received_at: i64
+    sent_doc: String
+    sent_at: i64
+    pointer: i64
+    consent: String
+    requests: i64
+    updated_at: i64
+    rev: String
 }

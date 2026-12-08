@@ -6,6 +6,7 @@ pub mod admin;
 pub mod calls;
 pub mod cloudflare;
 pub mod contacts;
+pub mod dms;
 pub mod follows;
 pub mod gated;
 pub mod groups;

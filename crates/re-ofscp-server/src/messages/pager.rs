@@ -210,6 +210,35 @@ where
     })
 }
 
+/// One page of `items`, a whole sequence already read (each with its
+/// position, in any order), with the same cursors and order as [`walk`]
+/// would give over their positions.
+pub fn page_of<T>(kind: CursorKind, req: PageRequest, mut items: Vec<(i64, T)>) -> Walked<T> {
+    match req.direction {
+        Direction::Backward => {
+            items.retain(|(p, _)| req.cursor.is_none_or(|c| *p < c));
+            items.sort_by_key(|(p, _)| std::cmp::Reverse(*p));
+        }
+        Direction::Forward => {
+            items.retain(|(p, _)| req.cursor.is_none_or(|c| *p > c));
+            items.sort_by_key(|(p, _)| *p);
+        }
+    }
+    let next_cursor = if items.len() > req.limit {
+        items.truncate(req.limit);
+        items.last().map(|(p, _)| *p)
+    } else {
+        None
+    };
+    Walked {
+        page: Page {
+            next_cursor: next_cursor.map(|p| encode_cursor(kind, p)),
+            prev_cursor: items.first().map(|(p, _)| encode_cursor(kind, *p)),
+        },
+        items,
+    }
+}
+
 #[cfg(test)]
 #[path = "pager_tests.rs"]
 mod tests;

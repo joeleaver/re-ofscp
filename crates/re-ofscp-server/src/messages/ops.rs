@@ -91,7 +91,7 @@ impl Messages {
         )
         .await?;
         let doc = validate::new_doc(&head.kind, &req, attachments)?;
-        let parent_author = parent.as_ref().map(|p| p.author().clone());
+        let parent_author = parent.as_ref().and_then(|p| p.author().cloned());
         let draft = Draft {
             actor,
             kind: &head.kind,
@@ -154,7 +154,7 @@ impl Messages {
         {
             return Err(MessageError::Forbidden(REPLY_TYPE));
         }
-        Ok(Some(Parent::InLog(parent)))
+        Ok(Some(Parent::InLog(Box::new(parent))))
     }
 
     /// `PATCH …/messages/{messageId}` and `message.update` (§7.1): `body`

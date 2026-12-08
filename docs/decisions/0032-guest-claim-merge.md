@@ -229,7 +229,8 @@ allow and deny lists naming the guest), `Group.owner` and
 `transfer_from`, `Membership`, `JoinRequest`, `GroupInvite.created_by`,
 `GroupInviteUse.actor`, `Message`, `MessageTally`, `ChannelLog`,
 `Reaction`, `ReadMarker`, `Follow`, `GroupPointer`, `Block` and
-`BlockCount` (0038), `ContactPair`, `DmPreferences`, `Notification`, `NotificationFeed`,
+`BlockCount` (0038), `ContactPair`, `DmPreferences`, `DmPair` and
+`DmEntry` (0036), `Notification`, `NotificationFeed`,
 `NotificationSetting`, `PushSubscription`, `Upload.uploader` and
 `MediaUsage` (0029). The uploads move first; then the target's usage is
 recounted from the uploads it owns (past its quota if need be, since the
@@ -249,7 +250,7 @@ finishes); a merged guest's avatar is dropped, so its upload is removed.
 Message and reaction references name ids, not actors, and stay.
 
 Message logs are found by their key (`channel_id`), which holds a
-channel id or a `dmId` (decision 0029, `messages::Scope`), so a direct
+channel id or a `dmId` (decision 0036, `messages::Scope`), so a direct
 conversation's messages, tallies, pending create and reactions move as a
 channel's do.
 
@@ -278,12 +279,16 @@ guest has no password, so none is ever issued for one, and confirming
 refuses a guest's handle). Mentions inside message text
 are words a person wrote and are not rewritten.
 
-There are no DM conversation tables yet (0028): a DM log keeps its
-`dmId` through a merge. When the DM core lands, it adds its steps, and
-the `dmId` re-derivation of §4.8.1 with them (a conversation whose
-participants changed moves to its new `dmId`; one that becomes the
-target's conversation with itself is dropped, with its pointers and
-read markers).
+The DM conversation tables (0036) have their step, `dms::rekey::DmRows`,
+which re-derives the `dmId` of §4.8.1: a `DmPair` or `DmEntry` naming
+the guest is written anew under the conversation's new `dmId` and the
+guest's row deleted; one that becomes the target's conversation with
+itself is dropped; where the target already holds an entry for the same
+conversation, the target's stands with the stronger consent state
+(`declined` over `accepted` over `request`, §6.9 *Guest accounts*). The
+DM log itself still keeps its old `dmId` through a merge, and so do its
+read markers: moving the log's rows to the new `dmId` is the next DM
+step's (0036 *Guests*).
 
 ### Merge: the target wins
 
