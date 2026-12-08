@@ -24,7 +24,7 @@ use crate::db::lookup::lookup;
 use crate::db::{Db, DbError, Ql};
 
 /// `status` values (`Group`, `Channel`, `Membership`).
-pub(super) mod status {
+pub(crate) mod status {
     /// Visible and usable.
     pub const ACTIVE: &str = "active";
     /// A group being deleted: invisible everywhere, children being removed.

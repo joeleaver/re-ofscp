@@ -6,6 +6,8 @@
 //! * [`verify`]: the §4.5 verification pipeline.
 //! * [`ws`]: the WebSocket `authenticate` handshake (§7.1) and re-confirming
 //!   the key of a live connection.
+//! * [`in_flight`]: guest requests still being handled, which a guest
+//!   upgrade waits for (§4.8.1).
 //! * [`authenticate`]: middleware that verifies any request carrying
 //!   `X-OFSCP-*` headers and exposes the result to handlers via
 //!   [`Authenticated`].
@@ -21,6 +23,7 @@
 //! docs/decisions/0021.
 
 pub mod canonical;
+pub mod in_flight;
 pub mod keys;
 pub mod verify;
 pub mod ws;
@@ -63,15 +66,23 @@ pub struct SignatureLayer {
     /// `CLIENT_IP_HEADER`: how to tell clients apart, so the remote key
     /// fetches a request causes are charged to the client that sent it.
     client_ip_header: Option<String>,
+    /// Guest requests being handled ([`in_flight`]).
+    in_flight: Arc<in_flight::InFlight>,
 }
 
 impl SignatureLayer {
     /// Verify with `verifier`, identifying clients as `client::client_key`
-    /// does with `client_ip_header`.
-    pub fn new(verifier: Arc<Verifier>, client_ip_header: Option<String>) -> Self {
+    /// does with `client_ip_header`, and counting guests' requests being
+    /// handled in `in_flight`.
+    pub fn new(
+        verifier: Arc<Verifier>,
+        client_ip_header: Option<String>,
+        in_flight: Arc<in_flight::InFlight>,
+    ) -> Self {
         Self {
             verifier,
             client_ip_header,
+            in_flight,
         }
     }
 }
@@ -134,6 +145,9 @@ pub async fn authenticate(
     };
     match verifier.complete(pre, request, &bytes, &requester).await {
         Ok(verified) => {
+            // Held until the handler has answered: a guest upgrade waits
+            // for it (`in_flight`).
+            let _busy = layer.in_flight.enter(&verified.actor);
             let mut req = Request::from_parts(parts, Body::from(bytes));
             req.extensions_mut().insert(verified);
             next.run(req).await

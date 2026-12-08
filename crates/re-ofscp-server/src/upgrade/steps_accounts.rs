@@ -82,18 +82,35 @@ struct ListsRow {
     deny_list: String,
 }
 
-/// `list` with `from` replaced by `to` (once), as stored JSON.
-fn replaced(list: &str, from: &str, to: &str) -> Result<String, DbError> {
-    let mut actors: Vec<String> =
-        serde_json::from_str(list).map_err(|_| DbError::Decode("privacy actor list".to_owned()))?;
+fn parse_list(list: &str) -> Result<Vec<String>, DbError> {
+    serde_json::from_str(list).map_err(|_| DbError::Decode("privacy actor list".to_owned()))
+}
+
+/// `actors` with `from` replaced by `to`, naming `to` once.
+fn replace_in(actors: &mut Vec<String>, from: &str, to: &str) {
     let had_target = actors.iter().any(|a| a == to);
     actors.retain(|a| a != from || !had_target);
-    for a in &mut actors {
+    for a in actors.iter_mut() {
         if a == from {
             *a = to.to_owned();
         }
     }
-    serde_json::to_string(&actors).map_err(|e| DbError::Decode(e.to_string()))
+}
+
+/// An allow and a deny list (as stored JSON) with `from` replaced by `to`
+/// in each. Where that leaves `to` in both (the owner allowed one of the
+/// two and denied the other), the deny wins and `to` leaves the allow list
+/// (docs/decisions/0032).
+fn replaced(allow: &str, deny: &str, from: &str, to: &str) -> Result<(String, String), DbError> {
+    let (mut allow, mut deny) = (parse_list(allow)?, parse_list(deny)?);
+    replace_in(&mut allow, from, to);
+    replace_in(&mut deny, from, to);
+    if deny.iter().any(|a| a == to) {
+        allow.retain(|a| a != to);
+    }
+    let json =
+        |l: &Vec<String>| serde_json::to_string(l).map_err(|e| DbError::Decode(e.to_string()));
+    Ok((json(&allow)?, json(&deny)?))
 }
 
 /// Every other user's allow and deny list naming the guest.
@@ -114,6 +131,7 @@ async fn lists(r: &Rekey<'_>) -> Result<(), DbError> {
         }
         for row in rows {
             let row = row.data;
+            let (allow, deny) = replaced(&row.allow_list, &row.deny_list, &from, &to)?;
             // Compare-and-set on both lists as read: a concurrent change is
             // read again on the next pass.
             let q = Ql::new("PrivacySettings.filter(.handle == ")
@@ -123,9 +141,9 @@ async fn lists(r: &Rekey<'_>) -> Result<(), DbError> {
                 .raw(" && .deny_list == ")
                 .str(&row.deny_list)
                 .raw(").update({ allow_list: ")
-                .str(&replaced(&row.allow_list, &from, &to)?)
+                .str(&allow)
                 .raw(", deny_list: ")
-                .str(&replaced(&row.deny_list, &from, &to)?)
+                .str(&deny)
                 .raw(" })");
             r.db().write_one_object(&q).await?;
         }
@@ -139,14 +157,39 @@ mod tests {
     #[test]
     fn a_list_names_the_target_once() {
         let (g, t) = ("guest_1@p.example", "ada@p.example");
+        let one = |list: &str| replaced(list, "[]", g, t).unwrap().0;
         assert_eq!(
-            replaced(r#"["guest_1@p.example","bo@q.example"]"#, g, t).unwrap(),
+            one(r#"["guest_1@p.example","bo@q.example"]"#),
             r#"["ada@p.example","bo@q.example"]"#
         );
         assert_eq!(
-            replaced(r#"["ada@p.example","guest_1@p.example"]"#, g, t).unwrap(),
+            one(r#"["ada@p.example","guest_1@p.example"]"#),
             r#"["ada@p.example"]"#
         );
-        assert_eq!(replaced("[]", g, t).unwrap(), "[]");
+        assert_eq!(one("[]"), "[]");
+    }
+
+    #[test]
+    fn a_deny_of_either_wins_over_an_allow_of_the_other() {
+        let (g, t) = ("guest_1@p.example", "ada@p.example");
+        // Allowed the guest, denied the target.
+        assert_eq!(
+            replaced(r#"["guest_1@p.example"]"#, r#"["ada@p.example"]"#, g, t).unwrap(),
+            ("[]".to_owned(), r#"["ada@p.example"]"#.to_owned())
+        );
+        // Denied the guest, allowed the target.
+        assert_eq!(
+            replaced(
+                r#"["ada@p.example","bo@q.example"]"#,
+                r#"["guest_1@p.example"]"#,
+                g,
+                t
+            )
+            .unwrap(),
+            (
+                r#"["bo@q.example"]"#.to_owned(),
+                r#"["ada@p.example"]"#.to_owned()
+            )
+        );
     }
 }

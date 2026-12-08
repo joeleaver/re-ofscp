@@ -9,7 +9,11 @@
 //! 3. The target is not the caller: `409`. (A guest has no password, so
 //!    this answers what step 4 would only answer `401`.)
 //! 4. The target's handle and password, exactly as a login checks them:
-//!    the per-handle lockout (`429`), and one password verification
+//!    the per-source limit (`429`, as a login's: one guest per address
+//!    cannot spray passwords across many handles, which the per-handle
+//!    lockout alone would allow), then a per-guest-actor limit (`429`:
+//!    nor can one guest from many addresses), then the per-handle lockout
+//!    (`429`), and one password verification
 //!    whether or not the handle names an active full account, so an
 //!    unknown handle, an account without a password (a guest) and a wrong
 //!    password are one `401`, alike in body and in time.
@@ -22,14 +26,17 @@
 use re_ofscp_types::wire::GuestMergeRequest;
 use re_ofscp_types::{Actor, is_valid_handle};
 
-use super::record::{self, Created, Kind, Record};
+use super::record::{Kind, Record};
 use super::{UpgradeError, may_upgrade, run};
 use crate::AppState;
 
-/// Merge `guest` into the account `req.handle`. Returns its handle.
+/// Merge `guest`, whose request came from the client `source` (its
+/// rate-limit key, `client::client_key`), into the account `req.handle`.
+/// Returns its handle.
 pub(super) async fn merge(
     state: &AppState,
     guest: &Actor,
+    source: &str,
     req: &GuestMergeRequest,
 ) -> Result<String, UpgradeError> {
     let accounts = &state.accounts;
@@ -45,38 +52,42 @@ pub(super) async fn merge(
         return Err(UpgradeError::SameAccount);
     }
     // 4.
-    let target = authenticate(state, req, now).await?;
+    let target = authenticate(state, guest, source, req, now).await?;
     // 6.
-    let _turn = state.upgrades.turn(guest.handle()).await;
-    let mut rec = match record::get(&state.db, guest.handle()).await? {
-        Some(existing) => same_merge(existing, &target)?,
-        None => {
-            let rec = Record {
-                guest: guest.handle().to_owned(),
-                kind: Kind::Merge,
-                target: target.clone(),
-                stage: Record::first_stage(Kind::Merge),
-                password_hash: String::new(),
-                display_name: None,
-                invite_hash: None,
-            };
-            match record::create(&state.db, &rec, now).await? {
-                Created::New => rec,
-                Created::Existing(existing) => same_merge(existing, &target)?,
-            }
-        }
+    let rec = Record {
+        guest: guest.handle().to_owned(),
+        kind: Kind::Merge,
+        target: target.clone(),
+        stage: Record::first_stage(Kind::Merge),
+        password_hash: String::new(),
+        display_name: None,
+        invite_hash: None,
     };
-    run::drive(state, &mut rec).await?;
-    Ok(rec.target)
+    run::start(
+        state,
+        rec,
+        |e| e.kind == Kind::Merge && e.target == target,
+        now,
+    )
+    .await
 }
 
 /// Step 4: the handle of the active full account `req` authenticates.
 async fn authenticate(
     state: &AppState,
+    guest: &Actor,
+    source: &str,
     req: &GuestMergeRequest,
     now: i64,
 ) -> Result<String, UpgradeError> {
     let accounts = &state.accounts;
+    let limited = |l: crate::ratelimit::Limited| UpgradeError::Limited(l.retry_after);
+    accounts.per_source.check(source, now).map_err(limited)?;
+    state
+        .upgrades
+        .per_guest
+        .check(&guest.to_string(), now)
+        .map_err(limited)?;
     // An invalid handle cannot exist: answered like an unknown one, but
     // kept out of the lockout table (as a login does).
     let valid = is_valid_handle(&req.handle);
@@ -117,14 +128,4 @@ async fn authenticate(
     };
     accounts.login_backoff.succeed(&target.handle);
     Ok(target.handle)
-}
-
-/// An upgrade already in flight for this guest: resumed if it is this same
-/// merge, refused otherwise.
-fn same_merge(existing: Record, target: &str) -> Result<Record, UpgradeError> {
-    if existing.kind == Kind::Merge && existing.target == target {
-        Ok(existing)
-    } else {
-        Err(UpgradeError::InProgress)
-    }
 }

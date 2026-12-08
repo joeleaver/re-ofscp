@@ -17,7 +17,6 @@ use common::notifications::set;
 use common::push::{Browser, PushCast, mention, quick, subscriptions, until, until_subscriptions};
 use common::remote_peer::Reply;
 use common::ws::{Client, denying, serve};
-use re_ofscp_server::accounts::store::status;
 use re_ofscp_server::push::Pace;
 use re_ofscp_server::push::queue::Limits;
 use serde_json::json;
@@ -116,7 +115,7 @@ async fn queued_then_the_account_is_disabled() {
     queued_then(async |p, _| {
         let store = &p.cast.env.state.accounts.store;
         let bob = store.find_user("bob").await.unwrap().unwrap();
-        store.set_status(&bob, status::DISABLED).await.unwrap();
+        assert!(store.disable(&bob).await.unwrap());
     })
     .await;
 }

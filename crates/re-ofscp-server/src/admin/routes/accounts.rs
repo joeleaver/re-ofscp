@@ -13,7 +13,7 @@ use serde::Deserialize;
 use super::{SERVER_ERROR, internal, password_problem};
 use crate::AppState;
 use crate::accounts::{
-    AccountSummary, CreateError, InviteError, PasswordError, Revoked, StoreError, invites,
+    AccountSummary, CreateError, Disabled, InviteError, PasswordError, Revoked, StoreError, invites,
 };
 use crate::admin::MAX_OUTSTANDING_INVITES;
 use crate::admin::audit::{self, ListError};
@@ -175,9 +175,14 @@ pub async fn disable_account(
         }
     };
     match state.accounts.disable_account(&user, ctx.now).await {
-        Ok(()) => {
+        Ok(Disabled::Done) => {
             entry.ok("").await;
             Ok(StatusCode::NO_CONTENT)
+        }
+        Ok(Disabled::Upgrading) => {
+            let detail = "the guest account is being claimed or merged; retry shortly";
+            entry.failed(detail).await;
+            Err(Problem::conflict().with_detail(detail))
         }
         Err(e) => {
             entry.failed(SERVER_ERROR).await;

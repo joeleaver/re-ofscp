@@ -173,6 +173,7 @@ pub fn router(state: AppState) -> Router {
             signing::SignatureLayer::new(
                 state.verifier.clone(),
                 state.config.client_ip_header.clone(),
+                state.upgrades.in_flight().clone(),
             ),
             signing::authenticate,
         ))

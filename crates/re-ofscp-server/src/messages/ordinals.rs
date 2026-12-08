@@ -192,9 +192,43 @@ impl Messages {
                 .into()),
             };
         };
-        // The reader's ordinals 1..=hi, in creation order; the answer is the
-        // last whose message is at or before `n`. One not yet written is a
-        // pending create, later than every written message.
+        let own = self.own_through(channel_id, reader, n).await?;
+        Ok(Some(MarkPoint {
+            message_id: message.id,
+            n,
+            own,
+        }))
+    }
+
+    /// How many of `reader`'s messages in `channel_id` have a creation
+    /// ordinal of at most `n`: a read marker's `own` at the position `n`,
+    /// whether or not the message at `n` is still held. `None` if the
+    /// channel's log is not open (a channel being deleted). Numbers the
+    /// channel first if it predates ordinals, within `budget`.
+    pub async fn own_at(
+        &self,
+        channel_id: &str,
+        reader: &str,
+        n: i64,
+        budget: &InlineBudget,
+    ) -> Result<Option<i64>, CountError> {
+        let db = self.store.db();
+        let Some(counts) = log::read_counts(db, channel_id).await? else {
+            return Ok(None);
+        };
+        if counts.messages.is_none() {
+            let _turn = self.locks.lock(channel_id).await;
+            self.settle_counts(channel_id, budget).await?;
+        }
+        Ok(Some(self.own_through(channel_id, reader, n).await?))
+    }
+
+    /// The reader's ordinals 1..=hi, in creation order; the answer is the
+    /// last whose message is at or before `n`. One not yet written is a
+    /// pending create, later than every written message. The caller has
+    /// settled the channel's counts.
+    async fn own_through(&self, channel_id: &str, reader: &str, n: i64) -> Result<i64, DbError> {
+        let db = self.store.db();
         let (mut lo, mut hi) = (0, tally::get(db, channel_id, reader).await?);
         while lo < hi {
             let mid = lo + (hi - lo + 1) / 2;
@@ -203,11 +237,7 @@ impl Messages {
                 _ => hi = mid - 1,
             }
         }
-        Ok(Some(MarkPoint {
-            message_id: message.id,
-            n,
-            own: lo,
-        }))
+        Ok(lo)
     }
 
     /// The [`ChannelTotals`] of each of `channel_ids` for `reader`, by

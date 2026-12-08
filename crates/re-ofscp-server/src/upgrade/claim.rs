@@ -18,7 +18,7 @@
 use re_ofscp_types::Actor;
 use re_ofscp_types::wire::GuestClaimRequest;
 
-use super::record::{self, Created, Kind, Record};
+use super::record::{Kind, Record};
 use super::{UpgradeError, may_upgrade, run};
 use crate::AppState;
 use crate::accounts::password::check_length;
@@ -69,40 +69,28 @@ pub(super) async fn claim(
         return Err(UpgradeError::HandleTaken);
     }
     // 6.
-    let _turn = state.upgrades.turn(guest.handle()).await;
-    let mut rec = match record::get(&state.db, guest.handle()).await? {
-        Some(existing) => same_claim(existing, &req.handle)?,
-        None => {
-            let rec = Record {
-                guest: guest.handle().to_owned(),
-                kind: Kind::Claim,
-                target: req.handle.clone(),
-                stage: Record::first_stage(Kind::Claim),
-                password_hash: accounts.passwords.hash(&req.password).await?,
-                display_name,
-                invite_hash: Some(invite_hash),
-            };
-            match record::create(&state.db, &rec, now).await? {
-                Created::New => rec,
-                Created::Existing(existing) => same_claim(existing, &req.handle)?,
-            }
-        }
+    let rec = Record {
+        guest: guest.handle().to_owned(),
+        kind: Kind::Claim,
+        target: req.handle.clone(),
+        stage: Record::first_stage(Kind::Claim),
+        password_hash: accounts.passwords.hash(&req.password).await?,
+        display_name,
+        invite_hash: Some(invite_hash),
     };
-    run::drive(state, &mut rec).await?;
-    Ok(rec.target)
+    // A claim already in flight for this guest is resumed if it is this
+    // same one (an earlier request that failed part-way; its password
+    // stands).
+    let handle = req.handle.clone();
+    run::start(
+        state,
+        rec,
+        |e| e.kind == Kind::Claim && e.target == handle,
+        now,
+    )
+    .await
 }
 
 fn invalid(e: CreateError) -> UpgradeError {
     UpgradeError::Invalid(e.to_string())
-}
-
-/// An upgrade already in flight for this guest: resumed if it is this same
-/// claim (an earlier request that failed part-way; its password stands),
-/// refused otherwise.
-fn same_claim(existing: Record, handle: &str) -> Result<Record, UpgradeError> {
-    if existing.kind == Kind::Claim && existing.target == handle {
-        Ok(existing)
-    } else {
-        Err(UpgradeError::InProgress)
-    }
 }

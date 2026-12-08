@@ -335,14 +335,24 @@ impl AccountStore {
             .map(|r| r.data.into()))
     }
 
-    /// Set an account's status.
-    pub async fn set_status(&self, user: &User, status: &str) -> Result<(), StoreError> {
-        let q = Ql::new("User.get(")
-            .uint(user.id)
+    /// Disable an account (or confirm it disabled). `false`, changing
+    /// nothing, while it is a guest being upgraded ([`status::UPGRADING`]):
+    /// the upgrade decides what becomes of it, and a disable must not be
+    /// lost under it (docs/decisions/0032, *Revoked guests*).
+    pub async fn disable(&self, user: &User) -> Result<bool, StoreError> {
+        let q = Ql::new("User.filter(.handle == ")
+            .str(&user.handle)
+            .raw(" && .status != ")
+            .str(status::UPGRADING)
             .raw(").update({ status: ")
-            .str(status)
+            .str(status::DISABLED)
             .raw(" })");
-        Ok(self.db.execute(&q).await?)
+        Ok(!self
+            .db
+            .write_one_object(&q)
+            .await?
+            .into_objects()
+            .is_empty())
     }
 
     /// Register a key for `user`. Returns the new key.

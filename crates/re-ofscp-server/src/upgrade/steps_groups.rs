@@ -7,6 +7,7 @@ use serde::Deserialize;
 use super::rekey::{BATCH, Keyed, Rekey, RekeyStep, actor_suffix, move_keyed};
 use crate::db::{DbError, Ql};
 use crate::groups::access::roles;
+use crate::groups::store::status as member_status;
 use crate::timefmt;
 
 /// `Group.owner` and `Group.transfer_from`.
@@ -133,6 +134,44 @@ struct MovingMember {
     key: String,
     group_id: String,
     role: String,
+    status: String,
+}
+
+#[derive(Deserialize)]
+struct StatusRow {
+    status: String,
+}
+
+/// What becomes of the guest's membership row when the target already has
+/// a row in the same group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Clash {
+    /// The guest's row is dropped: the target's active membership wins, or
+    /// the guest's row is no membership itself, or the group is being
+    /// deleted (`ended`).
+    TargetWins,
+    /// The target's row is dead (`leaving`): it is deleted, as the next
+    /// write of a member deletes it (docs/decisions/0020), and the guest's
+    /// active membership moves in its place.
+    ReplaceDead,
+    /// The target's row is another join still being recorded (`pending`):
+    /// the guest's active membership must not be lost to a join that may
+    /// yet be taken back, so the step waits for that join to settle (it
+    /// fails, and the upgrade is resumed later).
+    Wait,
+}
+
+/// The rule for a clash between the guest's row (`guest`'s status) and the
+/// target's (`target`'s status).
+fn clash(guest: &str, target: &str) -> Clash {
+    if guest != member_status::ACTIVE {
+        return Clash::TargetWins;
+    }
+    match target {
+        member_status::LEAVING => Clash::ReplaceDead,
+        member_status::PENDING => Clash::Wait,
+        _ => Clash::TargetWins,
+    }
 }
 
 async fn memberships(r: &Rekey<'_>) -> Result<(), DbError> {
@@ -179,7 +218,8 @@ async fn memberships(r: &Rekey<'_>) -> Result<(), DbError> {
                 match r.db().write_one_object(&q).await {
                     Ok(_) => {}
                     Err(DbError::Conflict(_)) => {
-                        r.db().write_one_object(&one().raw(").delete()")).await?;
+                        let target_key = member_key(&m.group_id, &to);
+                        resolve_clash(r, &target_key, &m, &one()).await?;
                     }
                     Err(e) => return Err(e),
                 }
@@ -189,6 +229,43 @@ async fn memberships(r: &Rekey<'_>) -> Result<(), DbError> {
                 .membership_moved(&m.group_id, &r.guest, &r.target);
         }
     }
+}
+
+/// The target holds the row `target_key` in the group of the guest's row
+/// `m` (found by `mine`): apply [`clash`]. A row that changed meanwhile is
+/// met again on the step's next read.
+async fn resolve_clash(
+    r: &Rekey<'_>,
+    target_key: &str,
+    m: &MovingMember,
+    mine: &Ql,
+) -> Result<(), DbError> {
+    let theirs = || Ql::new("Membership.filter(.key == ").str(target_key);
+    let found = r.db().fetch::<StatusRow>(&theirs().raw(")")).await?;
+    // Gone meanwhile: the guest's row moves on the next read.
+    let Some(t) = found.into_iter().next() else {
+        return Ok(());
+    };
+    match clash(&m.status, &t.data.status) {
+        Clash::TargetWins => {
+            r.db()
+                .write_one_object(&mine.clone().raw(").delete()"))
+                .await?;
+        }
+        Clash::ReplaceDead => {
+            let dead = theirs()
+                .raw(" && .status == ")
+                .str(member_status::LEAVING)
+                .raw(").delete()");
+            r.db().write_one_object(&dead).await?;
+        }
+        Clash::Wait => {
+            return Err(DbError::Contended(format!(
+                "membership {target_key}: a join of the target is still being recorded"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// `JoinRequest` (the target's own request wins), and who made or used an
@@ -226,5 +303,23 @@ impl RekeyStep for GroupRecords {
                 .raw(" })");
             r.db().execute(&q).await
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Clash, clash, member_status as st};
+
+    #[test]
+    fn the_targets_row_wins_a_clash_only_when_it_is_a_membership() {
+        assert_eq!(clash(st::ACTIVE, st::ACTIVE), Clash::TargetWins);
+        assert_eq!(clash(st::ACTIVE, st::ENDED), Clash::TargetWins);
+        assert_eq!(clash(st::ACTIVE, st::LEAVING), Clash::ReplaceDead);
+        assert_eq!(clash(st::ACTIVE, st::PENDING), Clash::Wait);
+        for target in [st::ACTIVE, st::PENDING, st::LEAVING, st::ENDED] {
+            for guest in [st::PENDING, st::LEAVING, st::ENDED] {
+                assert_eq!(clash(guest, target), Clash::TargetWins, "{guest} {target}");
+            }
+        }
     }
 }

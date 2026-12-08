@@ -40,10 +40,25 @@ impl Kind {
     }
 }
 
-/// How far an upgrade got. Only the first two may still be refused (and
-/// undone); from [`Stage::Rekeying`] on, an upgrade only goes forward.
+/// Why an upgrade was refused before re-keying began.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// The claimed handle was taken meanwhile: `409`.
+    HandleTaken,
+    /// The claim's invite was spent on another handle meanwhile: `403
+    /// invite_required`.
+    InviteRequired,
+    /// The guest was disabled (revoked) or is gone: `403`.
+    Revoked,
+}
+
+/// How far an upgrade got. Only [`Stage::refusable`] stages may still be
+/// refused (and undone); from [`Stage::Rekeying`] on, an upgrade only goes
+/// forward.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
+    /// A merge about to begin: the guest is frozen, and found not revoked.
+    Starting,
     /// A claim reserving its new handle.
     Reserving,
     /// A claim redeeming its account invite for the new handle.
@@ -52,24 +67,41 @@ pub enum Stage {
     Rekeying,
     /// Making the account that is left, and deleting the guest.
     Finishing,
+    /// Finished: waiting until nothing the guest started before its freeze
+    /// can still write under its name, for one last pass (`run::settle`).
+    Settling,
+    /// Refused before re-keying began, and being undone. Written before
+    /// anything is undone, so a crash part-way through the undoing never
+    /// lets a resumed run carry the upgrade on.
+    Refused(Refusal),
 }
 
 impl Stage {
     fn as_str(self) -> &'static str {
         match self {
+            Stage::Starting => "starting",
             Stage::Reserving => "reserving",
             Stage::Redeeming => "redeeming",
             Stage::Rekeying => "rekeying",
             Stage::Finishing => "finishing",
+            Stage::Settling => "settling",
+            Stage::Refused(Refusal::HandleTaken) => "refused:handle_taken",
+            Stage::Refused(Refusal::InviteRequired) => "refused:invite_required",
+            Stage::Refused(Refusal::Revoked) => "refused:revoked",
         }
     }
 
     fn parse(s: &str) -> Result<Self, DbError> {
         match s {
+            "starting" => Ok(Stage::Starting),
             "reserving" => Ok(Stage::Reserving),
             "redeeming" => Ok(Stage::Redeeming),
             "rekeying" => Ok(Stage::Rekeying),
             "finishing" => Ok(Stage::Finishing),
+            "settling" => Ok(Stage::Settling),
+            "refused:handle_taken" => Ok(Stage::Refused(Refusal::HandleTaken)),
+            "refused:invite_required" => Ok(Stage::Refused(Refusal::InviteRequired)),
+            "refused:revoked" => Ok(Stage::Refused(Refusal::Revoked)),
             other => Err(DbError::Decode(format!(
                 "unknown guest upgrade stage {other:?}"
             ))),
@@ -78,7 +110,7 @@ impl Stage {
 
     /// Whether the upgrade may still be refused and undone.
     pub fn refusable(self) -> bool {
-        matches!(self, Stage::Reserving | Stage::Redeeming)
+        matches!(self, Stage::Starting | Stage::Reserving | Stage::Redeeming)
     }
 }
 
@@ -107,7 +139,7 @@ impl Record {
     pub fn first_stage(kind: Kind) -> Stage {
         match kind {
             Kind::Claim => Stage::Reserving,
-            Kind::Merge => Stage::Rekeying,
+            Kind::Merge => Stage::Starting,
         }
     }
 }
@@ -230,7 +262,8 @@ pub async fn touch(db: &Db, guest: &str, now: i64) -> Result<(), DbError> {
     db.write_one_object(&q).await.map(drop)
 }
 
-/// Delete `guest`'s record: its upgrade finished, or was refused.
+/// Delete `guest`'s record: its upgrade settled, or its refusal was
+/// undone.
 pub async fn delete(db: &Db, guest: &str) -> Result<(), DbError> {
     db.execute(&by_guest(guest).raw(").delete()")).await
 }
@@ -260,10 +293,15 @@ mod tests {
             assert_eq!(Kind::parse(k.as_str()).unwrap(), k);
         }
         for s in [
+            Stage::Starting,
             Stage::Reserving,
             Stage::Redeeming,
             Stage::Rekeying,
             Stage::Finishing,
+            Stage::Settling,
+            Stage::Refused(Refusal::HandleTaken),
+            Stage::Refused(Refusal::InviteRequired),
+            Stage::Refused(Refusal::Revoked),
         ] {
             assert_eq!(Stage::parse(s.as_str()).unwrap(), s);
         }
@@ -272,10 +310,13 @@ mod tests {
     }
 
     #[test]
-    fn only_a_claim_before_rekeying_is_refusable() {
+    fn only_an_upgrade_before_rekeying_is_refusable() {
         assert_eq!(Record::first_stage(Kind::Claim), Stage::Reserving);
-        assert_eq!(Record::first_stage(Kind::Merge), Stage::Rekeying);
+        assert_eq!(Record::first_stage(Kind::Merge), Stage::Starting);
+        assert!(Stage::Starting.refusable());
         assert!(Stage::Reserving.refusable() && Stage::Redeeming.refusable());
         assert!(!Stage::Rekeying.refusable() && !Stage::Finishing.refusable());
+        assert!(!Stage::Settling.refusable());
+        assert!(!Stage::Refused(Refusal::Revoked).refusable());
     }
 }

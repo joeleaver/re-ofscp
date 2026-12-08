@@ -14,7 +14,7 @@ use common::members::roster;
 use common::notifications::{prefs, set as set_pref};
 use common::read_markers::{connect, mark, scopes};
 use common::upgrade::{
-    PASSWORD, account_invite, claim, react, reactions, say, setup, signing_as, timeline,
+    PASSWORD, account_invite, claim, react, reactions, say, setup, signing_as, stage, timeline,
 };
 use common::{assert_valid, schema};
 use re_ofscp_server::upgrade::record::{self, Kind, Record, Stage};
@@ -106,12 +106,7 @@ async fn a_claim_turns_the_guest_into_a_full_account_with_its_records() {
     // The guest account is gone, and nothing is left in flight.
     let store = &env.state.accounts.store;
     assert!(store.find_user(handle(&guest)).await.unwrap().is_none());
-    assert!(
-        record::get(&env.state.db, handle(&guest))
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert_eq!(stage(&env, handle(&guest)).await, Some(Stage::Settling));
 }
 
 #[tokio::test]
@@ -255,12 +250,7 @@ async fn a_claim_that_stopped_part_way_is_finished_by_the_sweeper() {
     assert_eq!(Upgrades::resume_stale(&env.state, now).await.unwrap(), 0);
     let later = now + RESUME_AFTER_SECS + 1;
     assert_eq!(Upgrades::resume_stale(&env.state, later).await.unwrap(), 1);
-    assert!(
-        record::get(&env.state.db, handle(&guest))
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert_eq!(stage(&env, handle(&guest)).await, Some(Stage::Settling));
     let ada = signing_as(&guest, "ada@providera.com");
     let (s, me) = call(&env, Some(&ada), "GET", "/api/me", None).await;
     assert_eq!(s, StatusCode::OK, "{me}");

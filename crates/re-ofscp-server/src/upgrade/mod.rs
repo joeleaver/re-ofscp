@@ -27,6 +27,7 @@ mod steps_content;
 mod steps_groups;
 mod steps_personal;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::OwnedMutexGuard;
@@ -34,6 +35,8 @@ use tokio::sync::OwnedMutexGuard;
 use crate::AppState;
 use crate::accounts::GuestBinding;
 use crate::messages::locks::ChannelLocks;
+use crate::ratelimit::RateLimiter;
+use crate::signing::in_flight::InFlight;
 
 /// Whether a guest whose `expiresAt` has passed, but which the sweeper has
 /// not yet revoked, may still claim or merge. §4.8.1 does not say, and the
@@ -132,9 +135,28 @@ impl From<crate::accounts::PasswordError> for UpgradeError {
 }
 
 /// Guest upgrades in this process: one run per guest at a time.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Upgrades {
     turns: ChannelLocks,
+    /// Guests' signed requests being handled, which an upgrade waits for
+    /// before its last pass (`run::settle`).
+    in_flight: Arc<InFlight>,
+    /// Merge attempts per guest actor: what keeps one guest from trying
+    /// passwords against many handles (the per-handle backoff cannot).
+    pub per_guest: RateLimiter,
+}
+
+/// Merge attempts a guest may make at once, then per minute.
+const MERGES_PER_GUEST: (u32, u32) = (5, 5);
+
+impl Default for Upgrades {
+    fn default() -> Self {
+        Self {
+            turns: ChannelLocks::default(),
+            in_flight: Arc::default(),
+            per_guest: RateLimiter::new(MERGES_PER_GUEST.0, MERGES_PER_GUEST.1, 100_000),
+        }
+    }
 }
 
 impl Upgrades {
@@ -143,9 +165,16 @@ impl Upgrades {
         self.turns.lock(guest).await
     }
 
+    /// The guests' signed requests being handled: the signature layer
+    /// counts them here.
+    pub fn in_flight(&self) -> &Arc<InFlight> {
+        &self.in_flight
+    }
+
     /// Resume every upgrade nobody has worked on since `now -
-    /// RESUME_AFTER_SECS`, a batch at a time. Returns how many finished or
-    /// were refused (their records are gone).
+    /// RESUME_AFTER_SECS`, a batch at a time, and settle every finished one
+    /// that has waited that long (`run::settle`). Returns how many ended
+    /// (their records are gone, or settling).
     pub async fn resume_stale(state: &AppState, now: i64) -> Result<usize, crate::db::DbError> {
         let cutoff = now.saturating_sub(RESUME_AFTER_SECS);
         let mut ended = 0;
@@ -155,6 +184,16 @@ impl Upgrades {
             let Some(mut rec) = record::get(&state.db, &stale.guest).await? else {
                 continue;
             };
+            if rec.stage == record::Stage::Settling {
+                match run::settle(state, &rec).await {
+                    Ok(true) => ended += 1,
+                    Ok(false) => {}
+                    Err(e) => {
+                        tracing::warn!(error = %e, guest = %rec.guest, "settling a guest upgrade failed");
+                    }
+                }
+                continue;
+            }
             match run::drive(state, &mut rec).await {
                 Ok(()) => ended += 1,
                 Err(UpgradeError::Internal(e)) => {

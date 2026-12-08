@@ -12,6 +12,7 @@ use super::guests::provision;
 use super::harness::{SIGNED_AT, new_key};
 use super::invites::{create_invite, token};
 use super::messages::{Chan, group_and_channel, post, raw, text, text_with_id};
+use re_ofscp_server::upgrade::record::{self, Stage};
 
 /// The password of every account made here.
 pub const PASSWORD: &str = "correct horse battery staple";
@@ -155,4 +156,17 @@ pub async fn reactions(env: &Env, chan: &Chan, m: &str) -> Vec<(String, String)>
         .collect();
     out.sort();
     out
+}
+
+/// The stage of `guest`'s upgrade record, if it has one.
+pub async fn stage(env: &Env, guest: &str) -> Option<Stage> {
+    record::get(&env.state.db, guest)
+        .await
+        .unwrap()
+        .map(|r| r.stage)
+}
+
+/// The handle of `p`'s actor.
+pub fn handle_of(p: &Party) -> &str {
+    p.actor.split_once('@').unwrap().0
 }

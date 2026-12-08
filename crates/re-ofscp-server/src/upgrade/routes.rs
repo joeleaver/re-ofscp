@@ -5,6 +5,7 @@
 
 use axum::Json;
 use axum::extract::State;
+use axum::http::HeaderMap;
 use re_ofscp_types::Actor;
 use re_ofscp_types::wire::{GuestClaimRequest, GuestMergeRequest, GuestUpgradeResponse};
 
@@ -12,6 +13,7 @@ use super::{UpgradeError, claim, merge};
 use crate::AppState;
 use crate::accounts::password::BUSY_RETRY_SECS;
 use crate::accounts::routes::internal;
+use crate::client::{Peer, client_key};
 use crate::problem::Problem;
 use crate::secret_body::SecretBody;
 use crate::signing::Authenticated;
@@ -33,11 +35,16 @@ pub async fn claim(
 /// `POST /api/me/merge`.
 pub async fn merge(
     State(state): State<AppState>,
+    peer: Peer,
+    headers: HeaderMap,
     auth: Authenticated,
     SecretBody(req): SecretBody<GuestMergeRequest>,
 ) -> Result<Json<GuestUpgradeResponse>, Problem> {
     let guest = auth.local_actor(&state.config.domain)?;
-    let handle = merge::merge(&state, guest, &req).await.map_err(problem)?;
+    let source = client_key(&state.config, &headers, &peer);
+    let handle = merge::merge(&state, guest, &source, &req)
+        .await
+        .map_err(problem)?;
     respond(&state, &auth, &handle).await
 }
 

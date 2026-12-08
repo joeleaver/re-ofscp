@@ -270,10 +270,8 @@ impl FeedStore {
     pub async fn move_owner(&self, from: &str, to: &str) -> Result<(), DbError> {
         let mut moving = self.entries(from).await?;
         moving.sort_by_key(|e| e.n);
-        let mut last = 0;
         for e in &moving {
             let n = self.take(to).await?;
-            last = n;
             let q = Ql::new("Notification.filter(.id == ")
                 .str(&e.id)
                 .raw(" && .owner == ")
@@ -298,6 +296,10 @@ impl FeedStore {
                 Err(e) => return Err(e),
             }
         }
+        // Pruned whenever the feed is past its bound, not only when this
+        // run moved entries: a run that stopped between moving them and
+        // pruning is finished by the next, which moves nothing.
+        let last = self.last(to).await?;
         if last > FEED_CAP {
             let prune = Ql::new("Notification.filter(.owner == ")
                 .str(to)

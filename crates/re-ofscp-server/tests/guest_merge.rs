@@ -12,12 +12,12 @@ use common::groups::{Party, call, env_with_remotes, join, local, remote};
 use common::members::roster;
 use common::read_markers::{connect, mark, unread};
 use common::upgrade::{
-    PASSWORD, account, guest_of, merge, react, reactions, say, setup, signing_as, timeline,
+    PASSWORD, account, guest_of, merge, react, reactions, say, setup, signing_as, stage, timeline,
 };
 use common::{assert_valid, schema};
 use re_ofscp_server::db::Ql;
 use re_ofscp_server::push::store::SubscriptionStore;
-use re_ofscp_server::upgrade::record;
+use re_ofscp_server::upgrade::record::Stage;
 use re_ofscp_types::Actor;
 use serde_json::json;
 
@@ -70,12 +70,7 @@ async fn a_merge_folds_the_guest_into_the_target_whose_records_win() {
     );
     let store = &env.state.accounts.store;
     assert!(store.find_user(handle(&guest)).await.unwrap().is_none());
-    assert!(
-        record::get(&env.state.db, handle(&guest))
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert_eq!(stage(&env, handle(&guest)).await, Some(Stage::Settling));
 
     // bob's membership won (role `member`), and the guest's is gone.
     let members = roster(&env, &alice, &chan.g).await;

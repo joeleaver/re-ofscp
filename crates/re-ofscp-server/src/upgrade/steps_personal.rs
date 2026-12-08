@@ -23,11 +23,20 @@ const MARKERS: Keyed = Keyed {
     rekey: owner_prefix,
 };
 
-/// `ReadMarker`: the target's marker of a scope wins. In a merge, each of
-/// the target's markers then counts the reader's own messages afresh
-/// (`own`, docs/decisions/0022), since the guest's messages are the
-/// target's now; this runs after the messages step. A claim's markers
-/// count the same messages as before.
+/// `ReadMarker`. A claim renames the guest's markers. In a merge a marker
+/// is the exception to "the target's record wins" (§4.8.1, as amended by
+/// lost-conn/ofscp#68): where the guest and the target both hold one for a
+/// scope, the further-forward one in the scope's timeline order is kept,
+/// so a merge never marks messages unread again. Positions are compared by
+/// the creation ordinal each marker stored (`n`), which stays meaningful
+/// whether or not its message is still held (docs/decisions/0032, *Read
+/// markers*).
+///
+/// Each of the target's markers then counts the reader's own messages
+/// afresh (`own`, docs/decisions/0022), since the guest's messages are the
+/// target's now; this runs after the messages step. Every scope whose
+/// marker or count changed is announced to the target's connections with
+/// `read.updated` (§7.7).
 pub struct ReadMarkers;
 
 impl RekeyStep for ReadMarkers {
@@ -37,9 +46,20 @@ impl RekeyStep for ReadMarkers {
 
     fn run<'a>(&'a self, r: &'a Rekey<'a>) -> BoxFuture<'a, Result<(), DbError>> {
         Box::pin(async move {
-            move_keyed(r.db(), &MARKERS, &r.from(), &r.to()).await?;
-            if r.merging() {
-                recount_markers(r).await?;
+            if !r.merging() {
+                return move_keyed(r.db(), &MARKERS, &r.from(), &r.to())
+                    .await
+                    .map(drop);
+            }
+            let mut changed = merge_markers(r).await?;
+            changed.extend(recount_markers(r).await?);
+            changed.sort_unstable();
+            changed.dedup();
+            if !changed.is_empty()
+                && let Err(e) = r.state.read_markers.announce(&r.target, &changed).await
+            {
+                // The markers are stored; only the announcement is lost.
+                tracing::warn!(error = %e, "announcing merged read markers failed");
             }
             Ok(())
         })
@@ -55,32 +75,123 @@ struct MarkerRow {
     own: i64,
 }
 
-/// Set `own` afresh on every marker of the target.
-async fn recount_markers(r: &Rekey<'_>) -> Result<(), DbError> {
+/// How often one clashing marker is compared again when the target's own
+/// marker keeps moving under the merge.
+const CLASH_ATTEMPTS: usize = 5;
+
+/// Move the guest's markers to the target, keeping the further-forward one
+/// of a clashing pair. Returns the scopes where the target's marker moved.
+async fn merge_markers(r: &Rekey<'_>) -> Result<Vec<String>, DbError> {
+    let (from, to) = (r.from(), r.to());
+    let read = Ql::new("ReadMarker.filter(.owner == ")
+        .str(&from)
+        .raw(").limit(")
+        .uint(BATCH)
+        .raw(")");
+    let mut changed = Vec::new();
+    loop {
+        let rows = r.db().fetch::<MarkerRow>(&read).await?;
+        if rows.is_empty() {
+            return Ok(changed);
+        }
+        for row in rows {
+            let g = row.data;
+            let mine = || {
+                Ql::new("ReadMarker.filter(.key == ")
+                    .str(&g.key)
+                    .raw(" && .owner == ")
+                    .str(&from)
+            };
+            let Some(new_key) = owner_prefix(&g.key, &from, &to) else {
+                r.db().write_one_object(&mine().raw(").delete()")).await?;
+                continue;
+            };
+            let rename = mine()
+                .raw(").update({ key: ")
+                .str(&new_key)
+                .raw(", owner: ")
+                .str(&to)
+                .raw(" })");
+            match r.db().write_one_object(&rename).await {
+                Ok(_) => changed.push(g.scope_id.clone()),
+                Err(DbError::Conflict(_)) => {
+                    if keep_further(r, &new_key, &g).await? {
+                        changed.push(g.scope_id.clone());
+                    }
+                    r.db().write_one_object(&mine().raw(").delete()")).await?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+/// The target holds the marker `key` for the scope of the guest's marker
+/// `g`: move it up to `g` if `g` is further forward. Returns whether it
+/// moved. Its `own` is the guest's for now; [`recount_markers`] counts it
+/// afresh.
+async fn keep_further(r: &Rekey<'_>, key: &str, g: &MarkerRow) -> Result<bool, DbError> {
+    let theirs = Ql::new("ReadMarker.filter(.key == ").str(key).raw(")");
+    for _ in 0..CLASH_ATTEMPTS {
+        let Some(t) = r.db().fetch::<MarkerRow>(&theirs).await?.into_iter().next() else {
+            // Purged meanwhile with its channel: the guest's goes too.
+            return Ok(false);
+        };
+        if t.data.n >= g.n {
+            return Ok(false);
+        }
+        // Guarded on the position as read: the target advancing meanwhile
+        // is compared again.
+        let q = Ql::new("ReadMarker.filter(.key == ")
+            .str(key)
+            .raw(" && .n == ")
+            .int(t.data.n)
+            .raw(").update({ message_id: ")
+            .str(&g.message_id)
+            .raw(", n: ")
+            .int(g.n)
+            .raw(", own: ")
+            .int(g.own)
+            .raw(" })");
+        match r.db().write_one_object(&q).await {
+            Ok(w) => {
+                if !w.into_objects().is_empty() {
+                    return Ok(true);
+                }
+            }
+            Err(DbError::Contended(_)) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(DbError::Contended(format!(
+        "read marker {key}: still moving after {CLASH_ATTEMPTS} attempts"
+    )))
+}
+
+/// Set `own` afresh on every marker of the target, from the position each
+/// stored. Returns the scopes whose count changed.
+async fn recount_markers(r: &Rekey<'_>) -> Result<Vec<String>, DbError> {
     let to = r.to();
     let q = Ql::new("ReadMarker.filter(.owner == ").str(&to).raw(")");
     let messages = &r.state.messages;
+    let mut changed = Vec::new();
     for row in r.db().fetch::<MarkerRow>(&q).await? {
         let m = row.data;
         let budget = InlineBudget::new();
-        let point = match messages
-            .mark_point(&m.scope_id, &m.message_id, &to, &budget)
-            .await
-        {
-            Ok(p) => p,
+        let own = match messages.own_at(&m.scope_id, &to, m.n, &budget).await {
+            Ok(own) => own,
             Err(CountError::Db(e)) => return Err(e),
             Err(CountError::Numbering(channel)) => {
                 // Too long to number within the budget: number it now.
                 messages.number(&channel).await?;
                 messages
-                    .mark_point(&m.scope_id, &m.message_id, &to, &budget)
+                    .own_at(&m.scope_id, &to, m.n, &budget)
                     .await
                     .map_err(|e| DbError::Contended(e.to_string()))?
             }
         };
-        // No such message or channel any more: the marker is left for the
-        // purge that removes it.
-        let Some(point) = point.filter(|p| p.own != m.own) else {
+        // The channel is being deleted: the marker goes with it.
+        let Some(own) = own.filter(|own| *own != m.own) else {
             continue;
         };
         // Guarded on the position as read: an advance meanwhile wrote its
@@ -90,11 +201,13 @@ async fn recount_markers(r: &Rekey<'_>) -> Result<(), DbError> {
             .raw(" && .n == ")
             .int(m.n)
             .raw(").update({ own: ")
-            .int(point.own)
+            .int(own)
             .raw(" })");
-        r.db().write_one_object(&q).await?;
+        if !r.db().write_one_object(&q).await?.into_objects().is_empty() {
+            changed.push(m.scope_id);
+        }
     }
-    Ok(())
+    Ok(changed)
 }
 
 /// `Follow`: a channel the target already follows keeps the target's
