@@ -91,6 +91,12 @@ pub fn document(config: &Config, max_upload_bytes: Option<u64>) -> DiscoveryDocu
             // No calls are hosted yet (docs/decisions/0028): the §9.1
             // refusals apply.
             calls: None,
+            // Neither §6.8 blocking nor §6.9 DM consent is advertised: the
+            // block and DM-settings bodies served here (docs/decisions/0030)
+            // carry no `metadata`, and message requests (`consent`,
+            // accept/decline) are not served, so neither meets the spec yet.
+            blocking: None,
+            dm_consent: None,
         },
         endpoints: None,
     }
