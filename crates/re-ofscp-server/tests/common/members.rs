@@ -121,7 +121,7 @@ pub async fn write_row(env: &Env, group: &str, actor: &Actor, role: &str, now: i
         .raw(", group_id: ")
         .str(group)
         .raw(", actor: ")
-        .str(&actor.to_string())
+        .actor(&actor.to_string())
         .raw(", role: ")
         .str(role)
         .raw(", status: \"pending\", joined_at: ")

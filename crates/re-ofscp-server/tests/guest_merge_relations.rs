@@ -237,7 +237,7 @@ async fn a_guest_owner_brings_the_group_to_the_target_member() {
     let q = Ql::new("Group.filter(.group_id == ")
         .str(&chan.g)
         .raw(").update({ owner: ")
-        .str(&guest.actor)
+        .actor(&guest.actor)
         .raw(" })");
     env.state.db.execute(&q).await.unwrap();
     let q = Ql::new("Membership.filter(.key == ")

@@ -299,9 +299,8 @@ pub async fn freshness(db: &Db, guest: &str) -> Result<Option<Freshness>, DbErro
     else {
         return Ok(None);
     };
-    let updated_at = timefmt::unix(&row.data.updated_at).ok_or_else(|| {
-        DbError::Decode(format!("guest upgrade of {guest}: bad updated_at"))
-    })?;
+    let updated_at = timefmt::unix(&row.data.updated_at)
+        .ok_or_else(|| DbError::Decode(format!("guest upgrade of {guest}: bad updated_at")))?;
     Ok(Some(Freshness {
         rev: row.data.rev.unwrap_or_default(),
         updated_at,

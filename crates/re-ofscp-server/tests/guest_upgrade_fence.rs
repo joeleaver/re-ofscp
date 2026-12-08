@@ -9,13 +9,20 @@ mod common;
 use axum::http::StatusCode;
 use common::groups::join;
 use common::read_markers::{connect, scopes};
-use common::upgrade::{PASSWORD, account, handle_of, merge, say, setup, stage};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+
+use common::accounts::EnvOptions;
+use common::upgrade::{PASSWORD, account, handle_of, merge, say, setup, setup_with, stage};
 use re_ofscp_server::accounts::Disabled;
 use re_ofscp_server::db::Ql;
 use re_ofscp_server::notifications::background::Job;
+use re_ofscp_server::signing::{KeyFuture, KeyResolver, Requester, StaticKeys};
 use re_ofscp_server::upgrade::record::{self, Kind, Record, Stage};
 use re_ofscp_server::upgrade::{RESUME_AFTER_SECS, Upgrades, tombstone};
+use re_ofscp_types::Actor;
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 
 fn merge_record(guest: &str, target: &str, stage: Stage) -> Record {
     Record {
@@ -114,26 +121,82 @@ async fn a_guest_connection_open_across_the_merge_is_closed_and_holds_nothing_up
     assert_eq!(code, 4003);
 }
 
+/// Resolves through the provider's own keys (set once it is built), but
+/// holds the first lookup after [`HeldOnce::arm`] once it has read the
+/// key, until released: a handshake that verified before what follows.
+#[derive(Default)]
+struct HeldOnce {
+    inner: OnceLock<Arc<dyn KeyResolver>>,
+    armed: AtomicBool,
+    entered: Notify,
+    release: Notify,
+}
+
+impl HeldOnce {
+    fn arm(&self) {
+        self.armed.store(true, Ordering::SeqCst);
+    }
+}
+
+impl KeyResolver for HeldOnce {
+    fn resolve<'a>(
+        &'a self,
+        actor: &'a Actor,
+        key_id: &'a str,
+        fresh: bool,
+        requester: &'a Requester,
+    ) -> KeyFuture<'a> {
+        Box::pin(async move {
+            let inner = self.inner.get().expect("set once the provider is built");
+            let resolved = inner.resolve(actor, key_id, fresh, requester).await;
+            if self.armed.swap(false, Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            resolved
+        })
+    }
+}
+
 #[tokio::test]
-async fn a_guest_handshake_verifying_across_the_merge_checks_its_key_again() {
-    let (env, _alice, _chan, guest) = setup().await;
+async fn a_guest_handshake_verified_before_the_merge_and_registered_after_is_closed() {
+    let keys = Arc::new(HeldOnce::default());
+    let opts = EnvOptions {
+        remote: Some(StaticKeys::default()),
+        keys: Some(keys.clone()),
+        ..Default::default()
+    };
+    let (env, _alice, _chan, guest) = setup_with(opts, |env| {
+        let own: Arc<dyn KeyResolver> = env.state.accounts.keys.clone();
+        assert!(keys.inner.set(own).is_ok());
+    })
+    .await;
     let _bob = account(&env, "bob").await;
-    // A handshake reads the access epoch before it verifies, and checks
-    // its key again once registered if the epoch moved meanwhile; so one
-    // that verified before the freeze and registers after the merge closed
-    // the guest's connections is closed then.
-    let before = env.state.ws.access_epoch();
-    let (s, p) = merge(&env, &guest, "bob", PASSWORD).await;
-    assert_eq!(s, StatusCode::OK, "{p}");
-    assert!(env.state.ws.access_epoch() > before);
-    // And that check finds no key for the guest any more.
+    // A handshake reads the access epoch, then verifies: held here with
+    // the guest's key read, before the freeze.
+    keys.arm();
     let mut late =
         common::ws::Client::connect(common::ws::serve(env.app.clone()).await, "10.0.0.2").await;
     let at = common::harness::SIGNED_AT.unix_timestamp();
     late.answer_challenge("providera.com", &guest.actor, &guest.key_id, &guest.key, at)
         .await;
-    let (code, _) = late.closed().await;
-    assert_eq!(code, 4001);
+    keys.entered.notified().await;
+    // The merge freezes the guest, closes its connections (moving the
+    // epoch) and deletes it with its keys, all while the handshake waits.
+    let before = env.state.ws.access_epoch();
+    let (s, p) = merge(&env, &guest, "bob", PASSWORD).await;
+    assert_eq!(s, StatusCode::OK, "{p}");
+    assert!(env.state.ws.access_epoch() > before);
+    // Registered after every `revoke_actor`, the connection is closed only
+    // because the moved epoch makes it check its key again, and finds it
+    // gone: never acknowledged.
+    keys.release.notify_one();
+    let (code, events) = late.closed().await;
+    assert_eq!(code, 4003);
+    assert!(
+        events.iter().all(|e| e["type"] != "authenticated"),
+        "{events:?}"
+    );
 }
 
 /// A read marker of `owner` in `scope` at message `m`, written the way the
@@ -184,7 +247,11 @@ async fn a_write_naming_the_guest_after_its_upgrade_settled_is_re_keyed_by_the_f
     let got = scopes(&env, &bob).await;
     let entry = got.iter().find(|s| s["scopeId"] == chan.c).unwrap();
     assert_eq!(entry["lastReadMessageId"], json!(g1), "{got:?}");
-    // The fence's pass settled again: no record is left behind.
+    // The fence left the record settling, for one more sweeper pass once
+    // idle (a write noted on a failed round trip may land later still);
+    // that pass removes it.
+    assert_eq!(stage(&env, handle_of(&guest)).await, Some(Stage::Settling));
+    assert_eq!(Upgrades::resume_stale(&env.state, later).await.unwrap(), 1);
     assert_eq!(stage(&env, handle_of(&guest)).await, None);
 }
 

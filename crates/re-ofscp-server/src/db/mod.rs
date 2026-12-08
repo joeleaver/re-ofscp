@@ -15,6 +15,7 @@
 //! sent once more, for writes too. Every round trip runs in its own task, so
 //! a cancelled caller cannot poison a connection.
 
+pub mod declared;
 pub mod doc;
 pub mod key_range;
 pub mod lookup;
@@ -336,6 +337,18 @@ impl Db {
     /// A connection found already closed is replaced and the query sent
     /// once more, even for a write: nothing was sent on it.
     async fn query_once(&self, q: &Ql) -> Result<QueryResult, DbError> {
+        // Every write that stores a guest declares it, or the fence cannot
+        // see it land late ([`declared`]).
+        #[cfg(debug_assertions)]
+        {
+            let covered = crate::upgrade::rekey::covered_tables();
+            let missing = declared::undeclared(q.as_str(), q.named(), &covered);
+            assert!(
+                missing.is_empty(),
+                "a write stores {missing:?} without declaring it (Ql::actor or Ql::names): {}",
+                q.as_str()
+            );
+        }
         let (mut slot, mut client) = self.client().await?;
         for attempt in 0..2 {
             if attempt > 0 {

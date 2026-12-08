@@ -7,6 +7,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use serde_json::{Value, json};
 
+use super::accounts::{EnvOptions, env_with};
 use super::groups::{Env, Party, call, env_with_remotes, local};
 use super::guests::provision;
 use super::harness::{SIGNED_AT, new_key};
@@ -79,6 +80,16 @@ pub async fn merge(env: &Env, by: &Party, handle: &str, password: &str) -> (Stat
 /// its public text channel; and a guest provisioned into the group.
 pub async fn setup() -> (Env, Party, Chan, Party) {
     let env = env_with_remotes(&[]).await;
+    let alice = local(&env, "alice").await;
+    let (chan, guest) = guest_of(&env, &alice).await;
+    (env, alice, chan, guest)
+}
+
+/// [`setup`] on a provider built with `opts`, `built` run on it before
+/// anyone signs a request.
+pub async fn setup_with(opts: EnvOptions, built: impl FnOnce(&Env)) -> (Env, Party, Chan, Party) {
+    let env = env_with(opts).await;
+    built(&env);
     let alice = local(&env, "alice").await;
     let (chan, guest) = guest_of(&env, &alice).await;
     (env, alice, chan, guest)

@@ -124,9 +124,17 @@ the store layer:
   `Ql::names` for actors inside a JSON list, such as privacy lists). The
   database notes the guest actors a write declared once its round trip
   is over, in the task that ran it, so a caller cancelled mid-write
-  cannot skip the note (`db::named`). The rekey registry's tables are
-  the ones whose writes declare: a new table that names actors adds a
-  step and declares its writes.
+  cannot skip the note (`db::named`). A write whose round trip failed
+  is noted too (other than one on a connection found closed, which sent
+  nothing): it may still have been applied. The rekey registry's tables
+  are the ones whose writes declare: a new table that names actors adds
+  a step and declares its writes. **Nothing in a query's type says which
+  literals are stored**, so builds with debug assertions (every test
+  run) check each write to a covered table before it is sent: a guest
+  token in a string literal outside the write's `filter(…)` clauses, a
+  JSON document included, must be declared, or the write panics
+  (`db::declared`). A store that forgets fails every test that drives
+  that write.
 - **The fence** (`upgrade/fence.rs`, `Upgrades::fence_forever`, started
   by `main`) takes the notes in batches and looks the local guests up:
   one with an upgrade in flight, or a tombstone, gets one more registry
@@ -134,8 +142,15 @@ the store layer:
   look-up comes after it: either the upgrade had not begun when the
   write landed, and its own passes re-key the row, or the fence finds it
   and its pass comes after the write. An upgrade still in flight is
-  driven on (its passes come after the write); a finished one is given a
-  `Settling` record first, so a crash mid-pass leaves it to the sweeper.
+  driven on (its passes come after the write). A settling one is marked
+  owed another pass (a fresh `rev`, and touched) before the fence's own
+  pass; a finished one, whose record is gone, is given a fresh
+  `Settling` record first. **Either way the record is left settling**,
+  never deleted by the fence, so the sweeper runs one more pass once it
+  has been idle for `RESUME_AFTER_SECS` (below).
+- **Notes taken are handed out as a guard** (`db::named::Taken`) that
+  puts back what was not handled when it is dropped: a fence stopped
+  part-way loses no note.
 - **The tombstone** (`UpgradedGuest`, written before the guest's row is
   deleted) maps the guest to the account it became, for good, so a write
   however late still resolves. No new guest is ever given a tombstoned
@@ -148,13 +163,38 @@ own rules (its follow cap, a clashing reaction), which the re-keying
 steps already apply. Re-keying after the write reuses those steps.
 
 **The settling pass** remains, bounded: the sweeper runs one registry
-pass once the finished upgrade's record has been idle for two minutes,
-and waits for nothing else. It is the durable backstop for the fence's
-notes, which live in memory: a write that lands in that window and whose
-note a crash loses is still re-keyed. A late write noted after the
-settling pass, by a process that then dies before the fence handles the
-note, is the one case left; it is re-keyed by the fence the next time
-any write names that guest.
+pass once a settling record has been idle for `RESUME_AFTER_SECS` (two
+minutes), deletes it, and waits for nothing else. It is the durable
+backstop for two things the in-memory notes cannot cover:
+
+- **A write applied after its caller gave up.** The client times out
+  after `db::QUERY_TIMEOUT` (10 s) and notes the write then, but the
+  server may still apply it, up to its query governor's budget (30 s by
+  default, `upgrade::SERVER_QUERY_BUDGET`) after it began. The fence's
+  pass for that note may come first. Because the fence leaves the record
+  settling and touched, the final pass comes at least two minutes after
+  it: more than twice the longest such lag (a compile-time assertion
+  holds `RESUME_AFTER_SECS` to that), with a margin for a query that
+  waited in the server's queue.
+- **A shutdown or crash.** The shutdown flushes the queues whose jobs
+  write rows naming guests (joins, notifications, pushes), then stops the
+  fence's task (its taken notes go back) and runs one last fence round,
+  within `shutdown::FENCE` (`Upgrades::fence_at_shutdown`). What that
+  does not reach, and what a crash loses, is a write naming a guest
+  whose record the fence or the upgrade left settling: the next
+  process's sweeper runs its final pass, since records are read from the
+  database, not from memory.
+
+The final pass reads the record's `rev` and when it was last touched
+first: one touched since the sweep's cutoff is left for a later sweep,
+and the delete is conditional on `rev`, so a fence on another node that
+owed the record a pass while the final one ran keeps it for one more.
+
+What is left: a write noted by a process that dies before fencing it,
+naming a guest whose settling record was already deleted. Its writer
+read the guest's name before the upgrade's final pass, more than two
+minutes earlier, and was still writing at the crash. It is re-keyed by
+the fence the next time any write names that guest.
 
 **Connections.** Re-keying, and finishing again, close the guest's
 WebSocket connections (`Hub::revoke_actor`), which moves the access
@@ -176,7 +216,12 @@ allow and deny lists naming the guest), `Group.owner` and
 `GroupInviteUse.actor`, `Message`, `MessageTally`, `ChannelLog`,
 `Reaction`, `ReadMarker`, `Follow`, `GroupPointer`, `Block`,
 `ContactPair`, `DmPreferences`, `Notification`, `NotificationFeed`,
-`NotificationSetting`, `PushSubscription`.
+`NotificationSetting`, `PushSubscription`, `Upload`, `MediaUsage`.
+
+Message logs are found by their key (`channel_id`), which holds a
+channel id or a `dmId` (decision 0029, `messages::Scope`), so a direct
+conversation's messages, tallies, pending create and reactions move as a
+channel's do.
 
 A step writes through the owning module's own writes wherever that
 module keeps rules on who writes its rows. Decision 0020 lets only
@@ -197,11 +242,16 @@ registration and settlement records (`RegistrationInvite`,
 `InviteRedemption`, `AccountSettlement`), the replay store, the admin
 tables (an audit names who acted then), and tables that name no user
 (`Channel`, `GroupClaim`, federation policy, `KnownProvider` (its
-`added_by` is an admin), `TimelineEvent`). Mentions inside message text
+`added_by` is an admin), `TimelineEvent`, `MediaObject` (its upload
+names the uploader)). Mentions inside message text
 are words a person wrote and are not rewritten.
 
-There are no DM tables yet (0028). When they land, they add their
-steps, and the `dmId` re-derivation of §4.8.1 with them.
+There are no DM conversation tables yet (0028): a DM log keeps its
+`dmId` through a merge. When the DM core lands, it adds its steps, and
+the `dmId` re-derivation of §4.8.1 with them (a conversation whose
+participants changed moves to its new `dmId`; one that becomes the
+target's conversation with itself is dropped, with its pointers and
+read markers).
 
 ### Merge: the target wins
 
@@ -247,13 +297,26 @@ privacy and presence settings are kept and the guest's are deleted
   never turns a request into a contact. A moved row re-checks the blocks
   after it is written, as a request does, and is dropped if either party
   blocks the other.
-- **Caps:** the moves never leave the target past `MAX_BLOCKS` or
-  `MAX_CONTACTS`, past which listing them fails with `500`. After each
-  batch the target's rows are counted, and those the batch moved past
-  the cap are dropped (contacts: requests before accepted ones), with a
-  warning in the log. The pending-request caps are not enforced on the
-  move: past them the target can neither send nor receive a new request
-  until some are answered, which is the state those caps already allow.
+- **Caps:**
+  - **Blocks are never dropped.** They are safety data the user already
+    chose, so every block moves, even past `MAX_BLOCKS`. The limit then
+    only refuses new blocks (`PUT /api/me/blocks/{userRef}`, `409`)
+    while the account is over it, as it counts every block after the
+    write. Listing reads every block, past the limit too, in ranges of
+    the block's `@unique` key (`db::key_range`), so no block is skipped
+    or repeated.
+  - **Contacts** never leave the target past `MAX_CONTACTS`, past which
+    listing them fails with `500`. After each batch the target's rows
+    are counted, and those the batch moved past the cap are dropped
+    (requests before accepted ones), with a warning in the log.
+  - The pending-request caps are not enforced on the move: past them the
+    target can neither send nor receive a new request until some are
+    answered, which is the state those caps already allow.
+  - **Media:** the guest's uploads become the target's, and their bytes
+    are added to the target's usage even past its quota; it then uploads
+    nothing more until under it. Each step adds to the target before it
+    takes the same off the guest, so a crash between the two counts the
+    bytes twice, an over-count, never an under-count.
 - **DM preferences:** the target's are kept and the guest's deleted, as
   for the other settings; a claim renames them.
 - **Notifications** take new positions after the target's newest, oldest
@@ -291,7 +354,8 @@ so §5.7 can tell a claimed account from one of its own guests.
 - A guest whose upgrade crashed cannot sign until the sweeper finishes
   it, up to about three minutes later.
 - An upgrade's record lives on two minutes after the request answers,
-  for the settling pass. A second claim or merge by the same guest is
+  for the settling pass, and two minutes after any fence pass for a late
+  write. A second claim or merge by the same guest is
   impossible meanwhile (it no longer exists as a guest).
 - Every upgraded guest leaves a small `UpgradedGuest` row for good.
 - A write that names a guest costs one note, and the fence one batched

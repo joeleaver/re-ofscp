@@ -216,7 +216,7 @@ async fn a_write_that_lands_after_rekeying_is_moved_when_the_merge_settles() {
     let late = Ql::new("ReadMarker.create({ key: ")
         .str(&format!("{} {}", guest.actor, chan.c))
         .raw(", owner: ")
-        .str(&guest.actor)
+        .actor(&guest.actor)
         .raw(", scope_id: ")
         .str(&chan.c)
         .raw(", message_id: ")
