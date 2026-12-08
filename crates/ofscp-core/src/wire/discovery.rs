@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use serde_json::{Map, Value};
 
-use super::{KeyAlgorithm, MessageType, Tier, Timestamp, open_enum};
+use super::{CallsCapabilities, KeyAlgorithm, MessageType, Tier, Timestamp, open_enum};
 use crate::Authority;
 
 /// `GET https://{domain}/.well-known/ofscp-provider` (§3.1).
@@ -114,6 +114,9 @@ pub struct Capabilities {
     /// What it shares for discovery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discovery: Option<DiscoveryCapabilities>,
+    /// The calls it hosts (§9.1); absent when it hosts none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calls: Option<CallsCapabilities>,
 }
 
 /// A metadata extension a provider knows.
