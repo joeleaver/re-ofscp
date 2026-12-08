@@ -271,6 +271,34 @@ impl SubscriptionStore {
         self.db.write_one_object(&q).await.map(|_| ())
     }
 
+    /// Move every subscription of `from` to `to`, keeping its device key
+    /// and registration time, then drop `to`'s least recently registered
+    /// beyond [`MAX_PER_USER`] (§10.3 *Bounds*): a guest upgrade re-binds
+    /// the device key, and its subscriptions go with it (§4.8.1).
+    pub async fn move_owner(&self, from: &Actor, to: &Actor) -> Result<(), DbError> {
+        let target = to.to_string();
+        let _turn = self.users.lock(&target).await;
+        loop {
+            let moving = self.rows(from).await?;
+            if moving.is_empty() {
+                break;
+            }
+            for s in &moving {
+                let q = by_rev(s)
+                    .raw(" && .owner == ")
+                    .str(&s.owner)
+                    .raw(").update({ owner: ")
+                    .str(&target)
+                    .raw(" })");
+                self.db.write_one_object(&q).await?;
+            }
+        }
+        for old in self.rows(to).await?.iter().skip(MAX_PER_USER) {
+            self.delete(old).await?;
+        }
+        Ok(())
+    }
+
     /// Delete `owner`'s subscriptions made with the device key `key_id`, or
     /// all of them.
     pub async fn delete_by_key(&self, owner: &Actor, key_id: Option<&str>) -> Result<(), DbError> {

@@ -32,6 +32,11 @@ pub mod status {
     /// Shown by the admin listings for a registration in flight (a row
     /// with `pending: true`); never stored in `User.status`.
     pub const PENDING: &str = "pending";
+    /// A guest being claimed or merged (§4.8.1; docs/decisions/0032): it
+    /// can no longer log in or sign, and its records are being re-keyed.
+    /// The account is deleted when the upgrade finishes, or set back to
+    /// [`ACTIVE`] if the upgrade is refused before re-keying begins.
+    pub const UPGRADING: &str = "upgrading";
 }
 
 /// An account.
@@ -45,7 +50,8 @@ pub struct User {
     pub display_name: String,
     /// Argon2id PHC string.
     pub password_hash: String,
-    /// [`status::ACTIVE`] or [`status::DISABLED`].
+    /// [`status::ACTIVE`], [`status::DISABLED`] or, for a guest being
+    /// upgraded, [`status::UPGRADING`].
     pub status: String,
     /// Set for a guest account (§4.8): its binding and expiry.
     pub guest: Option<GuestBinding>,

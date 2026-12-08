@@ -318,6 +318,14 @@ impl Groups {
         self.tell_listeners(group_id, actor);
     }
 
+    /// Announce that a guest upgrade (§4.8.1) moved `from`'s membership of
+    /// `group_id` to `to`, or dropped it for `to`'s own: `from`'s ended and
+    /// `to`'s may have begun.
+    pub(crate) fn membership_moved(&self, group_id: &str, from: &Actor, to: &Actor) {
+        self.member_changed(group_id, from);
+        self.member_changed(group_id, to);
+    }
+
     /// One sweeper pass at `now` (unix seconds): finish the group
     /// deletions a crash or a database fault interrupted (announcing their
     /// memberships' end first, `finish_deletion` in `ending.rs`), expire the

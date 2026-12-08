@@ -117,6 +117,11 @@ async fn main() -> anyhow::Result<()> {
     // Channels from before message ordinals, numbered in the background
     // (docs/decisions/0022).
     let number_messages = tokio::spawn(state.messages.clone().number_forever());
+    // Guest upgrades whose request failed or whose process died part-way
+    // (docs/decisions/0032).
+    let resume_upgrades = tokio::spawn(re_ofscp_server::upgrade::Upgrades::sweep_forever(
+        state.clone(),
+    ));
     let ws_recheck = tokio::spawn(state.ws.clone().recheck_forever());
     let hub = state.ws.clone();
     let groups = state.groups.clone();
@@ -173,6 +178,7 @@ async fn main() -> anyhow::Result<()> {
     sweep_guests.abort();
     sweep_messages.abort();
     number_messages.abort();
+    resume_upgrades.abort();
     Ok(())
 }
 

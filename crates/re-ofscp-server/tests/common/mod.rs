@@ -31,6 +31,7 @@ pub mod read_markers;
 pub mod remote_peer;
 pub mod rhypedb;
 pub mod stall;
+pub mod upgrade;
 pub mod ws;
 
 use std::path::PathBuf;

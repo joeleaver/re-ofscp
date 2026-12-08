@@ -126,6 +126,49 @@ impl Accounts {
         })
     }
 
+    /// The hash of `token`, if the registration mode lets `handle` be
+    /// registered with it at `now`: what a registration (§4.1.1) and a guest
+    /// claim (§4.8.1) check first, before anything reveals whether a handle
+    /// exists. `Closed` when registration is closed; otherwise
+    /// `InviteRequired` for no token, or one unknown, expired, pinned to
+    /// another handle, or used by another handle or for a handle that is
+    /// already an account.
+    pub(crate) async fn usable_invite(
+        &self,
+        token: Option<&str>,
+        handle: &str,
+        now: i64,
+    ) -> Result<String, RegisterError> {
+        if self.registration == RegistrationMode::Closed {
+            return Err(RegisterError::Closed);
+        }
+        // `Open` is refused by the configuration (docs/decisions/0004); were
+        // it ever set, an invite would still be required here.
+        let hash = token
+            .and_then(token_hash)
+            .ok_or(RegisterError::InviteRequired)?;
+        let invite = self
+            .invites
+            .find_live(&hash, now)
+            .await?
+            .ok_or(RegisterError::InviteRequired)?;
+        if invite.handle.as_deref().is_some_and(|h| h != handle) {
+            return Err(RegisterError::InviteRequired);
+        }
+        // A used invite is spent, except to resume its own handle's
+        // registration (or claim) when that never made the account (its
+        // request crashed or failed after redeeming; docs/decisions/0012):
+        // a pending registration is not an account, so `find_user` does not
+        // see it. The lookup only answers a caller holding this invite, for
+        // the handle it was redeemed for.
+        if let Some(by) = &invite.used_by
+            && (by != handle || self.store.find_user(handle).await?.is_some())
+        {
+            return Err(RegisterError::InviteRequired);
+        }
+        Ok(hash)
+    }
+
     /// Register a full account (§4.1.1). The display name starts as the
     /// handle (the registration request carries none).
     pub async fn register(
@@ -134,35 +177,9 @@ impl Accounts {
         now: i64,
     ) -> Result<User, RegisterError> {
         // 1. The mode and the invite, before anything else.
-        if self.registration == RegistrationMode::Closed {
-            return Err(RegisterError::Closed);
-        }
-        // `Open` is refused by the configuration (docs/decisions/0004); were
-        // it ever set, an invite would still be required here.
-        let hash = req
-            .invite_token
-            .as_deref()
-            .and_then(token_hash)
-            .ok_or(RegisterError::InviteRequired)?;
-        let invite = self
-            .invites
-            .find_live(&hash, now)
-            .await?
-            .ok_or(RegisterError::InviteRequired)?;
-        if invite.handle.as_deref().is_some_and(|h| h != req.handle) {
-            return Err(RegisterError::InviteRequired);
-        }
-        // A used invite is spent, except to resume its own handle's
-        // registration when that never made the account (its request
-        // crashed or failed after redeeming; docs/decisions/0012): a
-        // pending registration is not an account, so `find_user` does not
-        // see it. The lookup only answers a caller holding this invite, for
-        // the handle it was redeemed for.
-        if let Some(by) = &invite.used_by
-            && (by != &req.handle || self.store.find_user(&req.handle).await?.is_some())
-        {
-            return Err(RegisterError::InviteRequired);
-        }
+        let hash = self
+            .usable_invite(req.invite_token.as_deref(), &req.handle, now)
+            .await?;
 
         // 2. The handle and password, then hash. The lookup only spares a
         // hash for a handle that is plainly taken: it holds nothing, and

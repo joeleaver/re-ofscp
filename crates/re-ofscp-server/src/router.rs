@@ -9,7 +9,7 @@ use re_ofscp_types::{Health, OFSCP_VERSION};
 use crate::problem::{self, Problem, ProblemBase};
 use crate::{
     AppState, accounts, admin, cors, discovery, follows, groups, messages, my_groups,
-    notifications, profiles, push, read_markers, signing, ws,
+    notifications, profiles, push, read_markers, signing, upgrade, ws,
 };
 
 /// Build the HTTP router.
@@ -142,6 +142,18 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/users/{user_ref}/groups",
             get(profiles::routes::user_groups),
+        )
+        .route(
+            "/api/me/claim",
+            post(upgrade::routes::claim).layer(axum::extract::DefaultBodyLimit::max(
+                upgrade::routes::BODY_LIMIT,
+            )),
+        )
+        .route(
+            "/api/me/merge",
+            post(upgrade::routes::merge).layer(axum::extract::DefaultBodyLimit::max(
+                upgrade::routes::BODY_LIMIT,
+            )),
         )
         .route(discovery::PATH, get(discovery::get))
         .route("/problems/{code}", get(problem::describe))

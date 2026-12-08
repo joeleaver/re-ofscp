@@ -135,6 +135,32 @@ pub async fn set(db: &Db, channel_id: &str, author: &str, count: i64) -> Result<
     )))
 }
 
+/// Delete `author`'s tally in `channel_id`: a guest upgrade moved every one
+/// of their messages there to another author (`rekey.rs`). Idempotent.
+pub async fn delete(db: &Db, channel_id: &str, author: &str) -> Result<(), DbError> {
+    let q = by_key(channel_id, author).raw(").delete()");
+    db.write_one_object(&q).await.map(|_| ())
+}
+
+/// The channels where `author` has a tally, i.e. has written messages. A
+/// scan of the tallies (one row per channel and author), for the rare guest
+/// upgrade (`rekey.rs`). The key is "{channel} {author}" and neither part
+/// holds a space, so of the keys containing " {author}" those that are
+/// exactly that are theirs. Unbounded: one row per channel they wrote in.
+pub async fn channels_of(db: &Db, author: &str) -> Result<Vec<String>, DbError> {
+    let suffix = format!(" {author}");
+    let q = Ql::new("MessageTally.filter(.key.contains(")
+        .str(&suffix)
+        .raw("))");
+    Ok(db
+        .fetch::<TallyRow>(&q)
+        .await?
+        .into_iter()
+        .filter(|r| r.data.key == key(&r.data.channel_id, author))
+        .map(|r| r.data.channel_id)
+        .collect())
+}
+
 /// Compare-and-set `author`'s tally in `channel_id` from `from` to `to`.
 async fn set_from(
     db: &Db,

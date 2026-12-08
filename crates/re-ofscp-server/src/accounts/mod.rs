@@ -15,6 +15,7 @@ pub mod pending;
 pub mod register;
 pub mod routes;
 pub mod store;
+pub mod upgrades;
 
 use std::sync::{Arc, PoisonError, RwLock};
 

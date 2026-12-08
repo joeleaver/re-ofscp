@@ -40,6 +40,7 @@ pub mod secret_body;
 pub mod shutdown;
 pub mod signing;
 pub mod timefmt;
+pub mod upgrade;
 pub mod ws;
 
 use std::sync::Arc;
@@ -122,6 +123,8 @@ pub struct AppState {
     pub push: Option<Arc<push::Push>>,
     /// The WebSocket layer (§7.1): live connections, fan-out, force-close.
     pub ws: Arc<Hub>,
+    /// Guest upgrades in flight in this process (§4.8.1).
+    pub upgrades: Arc<upgrade::Upgrades>,
 }
 
 /// Why [`AppStateBuilder::build`] failed.
@@ -448,6 +451,7 @@ impl AppStateBuilder {
             notifications,
             push,
             ws,
+            upgrades: Arc::new(upgrade::Upgrades::default()),
         })
     }
 }

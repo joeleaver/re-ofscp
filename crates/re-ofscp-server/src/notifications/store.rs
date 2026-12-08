@@ -261,6 +261,61 @@ impl FeedStore {
             .collect())
     }
 
+    /// Move `from`'s entries to the end of `to`'s feed, oldest first, for a
+    /// guest upgrade (§4.8.1; docs/decisions/0032), then delete what is
+    /// left of `from`'s feed. An entry for a message `to` already has one
+    /// for is dropped (the target's record wins). Each entry takes a new
+    /// position before it moves; a crash in between leaves a gap, which
+    /// costs nothing, and running this again moves the rest.
+    pub async fn move_owner(&self, from: &str, to: &str) -> Result<(), DbError> {
+        let mut moving = self.entries(from).await?;
+        moving.sort_by_key(|e| e.n);
+        let mut last = 0;
+        for e in &moving {
+            let n = self.take(to).await?;
+            last = n;
+            let q = Ql::new("Notification.filter(.id == ")
+                .str(&e.id)
+                .raw(" && .owner == ")
+                .str(from)
+                .raw(").update({ owner: ")
+                .str(to)
+                .raw(", source_key: ")
+                .str(&source_key(to, &e.message_id))
+                .raw(", n: ")
+                .int(n)
+                .raw(" })");
+            match self.db.write_one_object(&q).await {
+                Ok(_) => {}
+                Err(DbError::Conflict(_)) => {
+                    let gone = Ql::new("Notification.filter(.id == ")
+                        .str(&e.id)
+                        .raw(" && .owner == ")
+                        .str(from)
+                        .raw(").delete()");
+                    self.db.write_one_object(&gone).await?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if last > FEED_CAP {
+            let prune = Ql::new("Notification.filter(.owner == ")
+                .str(to)
+                .raw(" && .n <= ")
+                .int(last.saturating_sub(FEED_CAP))
+                .raw(").delete()");
+            self.db.execute(&prune).await?;
+        }
+        let rest = Ql::new("Notification.filter(.owner == ")
+            .str(from)
+            .raw(").delete()");
+        self.db.execute(&rest).await?;
+        let feed = Ql::new("NotificationFeed.filter(.owner == ")
+            .str(from)
+            .raw(").delete()");
+        self.db.execute(&feed).await
+    }
+
     /// Set `mark` at `now` on those of `owner`'s entries `ids` that lack
     /// it. Returns the entries changed, as they now stand.
     pub async fn mark(

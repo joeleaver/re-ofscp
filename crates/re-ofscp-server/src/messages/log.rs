@@ -427,6 +427,27 @@ pub async fn mark_counted(
     Ok(!db.write_one_object(&q).await?.into_objects().is_empty())
 }
 
+/// Mark the open, numbered log of `channel_id` as needing numbering again,
+/// if nothing is pending on it and no position was taken after `last_seq`.
+/// Returns whether it applied.
+///
+/// A guest upgrade moving one author's messages to another (§4.8.1,
+/// `messages/rekey.rs`) does this before it rewrites their authors: creates
+/// are refused until the channel is numbered again (their compare-and-set
+/// requires `counted == 1`), and every reader numbers it first
+/// (`numbering.rs`), so nobody counts with ordinals half rewritten.
+pub async fn mark_uncounted(db: &Db, channel_id: &str, last_seq: i64) -> Result<bool, DbError> {
+    let q = by_channel(channel_id)
+        .raw(" && .state == ")
+        .str(state::OPEN)
+        .raw(" && .counted == ")
+        .int(COUNTED)
+        .raw(" && .pending_id == \"\" && .last_seq == ")
+        .int(last_seq)
+        .raw(").update({ counted: 0 })");
+    Ok(!db.write_one_object(&q).await?.into_objects().is_empty())
+}
+
 /// Close the log of `channel_id`, creating it closed if the channel never
 /// had one, so that nothing can be written to it from now on.
 pub async fn close_channel(db: &Db, group_id: &str, channel_id: &str) -> Result<(), DbError> {
