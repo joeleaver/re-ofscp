@@ -72,7 +72,7 @@ impl Upgrades {
             return Ok(false);
         }
         run::watch_pass(state, &w.tombstone).await?;
-        tombstone::advance(db, guest, now, tombstone::next_interval(w.every)).await?;
+        tombstone::advance(db, w, now, tombstone::next_interval(w.every)).await?;
         Ok(true)
     }
 

@@ -215,11 +215,16 @@ pub async fn claim(db: &Db, w: &Watched, now: i64) -> Result<bool, DbError> {
     Ok(!db.write_one_object(&q).await?.into_objects().is_empty())
 }
 
-/// After the pass of a watch claimed at `now`: the next one is due
-/// `every` seconds from `now`, unless the fence moved it meanwhile (its
-/// reset stands).
-pub async fn advance(db: &Db, guest: &str, now: i64, every: i64) -> Result<(), DbError> {
-    let q = by_due(guest, now.saturating_add(WATCH_FIRST_SECS))
+/// After the pass of `w`, claimed at `now`: the next one is due `every`
+/// seconds from `now`, unless the fence moved it meanwhile (its reset
+/// stands). The guard is the claim's `watch_due` and `w`'s interval: a
+/// reset in the very second of the claim writes the same `watch_due`, but
+/// its interval differs unless `w`'s was the first one already, when
+/// overwriting it costs one doubled interval (`2 * WATCH_FIRST_SECS`).
+pub async fn advance(db: &Db, w: &Watched, now: i64, every: i64) -> Result<(), DbError> {
+    let q = by_due(&w.tombstone.guest, now.saturating_add(WATCH_FIRST_SECS))
+        .raw(" && .watch_every == ")
+        .int(w.every)
         .raw(").update({ watch_due: ")
         .unix_seconds(now.saturating_add(every))
         .raw(", watch_every: ")

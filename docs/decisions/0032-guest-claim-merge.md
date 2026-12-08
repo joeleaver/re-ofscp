@@ -231,7 +231,9 @@ two, four, eight minutes later rather than a week.
   filters match no absent field, not even `== null`, so the sweeper reads
   the whole `UpgradedGuest` table once per process start, in ranges of
   `guest` (`db::key_range`), and gives each such row a schedule due at
-  once (`Upgrades::watch_unwatched`).
+  once (`Upgrades::watch_unwatched`). A tombstone an older binary writes
+  after that read would stay unwatched until the next start; jkbase
+  drains the old process before starting the new one, so none does.
 - **A shutdown** still flushes the queues whose jobs write rows naming
   guests (joins, notifications, pushes), then stops the fence's task
   (its taken notes go back) and runs one last fence round, within

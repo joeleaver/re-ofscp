@@ -115,12 +115,25 @@ async fn the_watch_is_in_the_database_and_one_process_takes_each_pass() {
     // The process holding the note dies; the write lands.
     unnoted_write(&env, &guest.actor, "chn_other").await;
 
+    // Two processes, one restarted, both read the pass as due before
+    // either takes it: exactly one claim wins.
     let next = restarted(&env).await;
-    assert_eq!(Upgrades::watch_due(&next, w.due).await.unwrap(), 1);
+    let mine = tombstone::due(&next.db, w.due, 10).await.unwrap();
+    let theirs = tombstone::due(&env.state.db, w.due, 10).await.unwrap();
+    assert_eq!((mine.len(), theirs.len()), (1, 1));
+    assert!(tombstone::claim(&next.db, &mine[0], w.due).await.unwrap());
+    assert!(
+        !tombstone::claim(&env.state.db, &theirs[0], w.due)
+            .await
+            .unwrap()
+    );
+    // The winner dies before running it: the pass falls due again
+    // WATCH_FIRST_SECS later, and the restarted process runs it then.
+    let again = w.due + WATCH_FIRST_SECS;
+    assert_eq!(Upgrades::watch_due(&next, again - 1).await.unwrap(), 0);
+    assert_eq!(Upgrades::watch_due(&next, again).await.unwrap(), 1);
     assert_eq!(markers_of(&env, &guest.actor).await, 0);
     assert_eq!(markers_of(&env, &bob.actor).await, 1);
-    // Another process at the same moment finds the pass taken.
-    assert_eq!(Upgrades::watch_due(&env.state, w.due).await.unwrap(), 0);
 }
 
 #[tokio::test]
