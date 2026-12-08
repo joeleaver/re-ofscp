@@ -25,6 +25,7 @@
 pub mod canonical;
 pub mod in_flight;
 pub mod keys;
+mod parse;
 pub mod verify;
 pub mod ws;
 
@@ -48,6 +49,16 @@ pub use ws::{WsAuthenticate, WsPrecheck, WsVerified};
 
 use crate::client::{Peer, client_keys_by};
 use crate::problem::Problem;
+
+/// Where the verifier reports the providers it has federated with: called
+/// with the home provider of every remote actor whose signature verifies
+/// (signed HTTP and the WebSocket handshake alike), after the federation
+/// policy permitted it and the nonce was recorded. Called on the request
+/// path, so it must return at once (docs/decisions/0034).
+pub trait PeerSink: Send + Sync {
+    /// A remote actor of `provider` just verified.
+    fn verified(&self, provider: &Authority);
+}
 
 /// Largest request body the signature layer will buffer (it must hash the
 /// whole body before any handler runs). Larger bodies get `413`.

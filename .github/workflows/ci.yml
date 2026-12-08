@@ -1,12 +1,34 @@
 name: CI
 
+# Work lands on `develop`, and `main` moves only by promotion (CLAUDE.md,
+# "CI"; ~/.claude/rules/batched-ci.md). Two tiers run here:
+# - per PR (pull requests to `develop`): the server and admin-web jobs, with
+#   every test except the sampled stall suites (scripts/ci-test.sh per-pr).
+#   Their two check names are `develop`'s required checks: keep them stable.
+# - per landing (every push to `develop`, and pull requests to `main`, the
+#   rare urgent-fix path): the same jobs with the full suite. On `develop` the
+#   landing gate then posts the `landing` commit status, which `main`
+#   requires. No job may be named `landing` (scripts/check-landing-status.sh).
 on:
   push:
-    branches: [main]
+    branches: [develop]
   pull_request:
+    branches: [develop, main]
+
+# A newer push supersedes a run in progress: on `develop` the newer landing
+# run covers the older commits too, and a PR's newer head replaces its old
+# one. A cancelled landing run posts no `landing` status.
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
+  # per-pr on pull requests to `develop`; landing everywhere else.
+  CI_TIER: ${{ (github.event_name == 'pull_request' && github.base_ref == 'develop') && 'per-pr' || 'landing' }}
 
 jobs:
   server:
@@ -14,6 +36,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # Only the landing gate below may produce the `landing` check.
+      - run: scripts/check-landing-status.sh
       # rustup reads rust-toolchain.toml (pinned 1.99.0 + rustfmt/clippy).
       - run: rustup show
       - uses: Swatinem/rust-cache@v2
@@ -33,7 +57,7 @@ jobs:
       - run: cargo fetch --locked
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test --all-targets
+      - run: scripts/ci-test.sh "$CI_TIER"
       # The protocol core and the wire types must stay wasm-safe (no I/O, no
       # tokio, no clock reads): OFSCP clients and the admin UI build them
       # for the browser.
@@ -63,3 +87,34 @@ jobs:
       - run: cargo test --manifest-path admin-web/Cargo.toml
       - run: trunk build --release
         working-directory: admin-web
+
+  # The per-landing summary: posts `landing` on the pushed `develop` commit,
+  # success only if every job above succeeded (a skipped job counts as
+  # passing on GitHub, so each result is checked to be `success`). Its own
+  # check name must never be `landing`.
+  landing-gate:
+    name: landing gate
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/develop' }}
+    needs: [server, admin-web]
+    runs-on: ubuntu-latest
+    permissions:
+      statuses: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          SERVER: ${{ needs.server.result }}
+          ADMIN_WEB: ${{ needs.admin-web.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ "$SERVER" = success ] && [ "$ADMIN_WEB" = success ]; then
+            state=success
+            description="full suite passed: promotable to main"
+          else
+            state=failure
+            description="server: $SERVER, admin-web: $ADMIN_WEB"
+          fi
+          gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" \
+            -f state="$state" -f context=landing \
+            -f description="$description" -f target_url="$RUN_URL" > /dev/null
+          echo "landing: $state ($description) on $GITHUB_SHA"
+          [ "$state" = success ]

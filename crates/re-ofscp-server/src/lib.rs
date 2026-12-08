@@ -9,6 +9,7 @@ pub mod client;
 pub mod config;
 pub mod cors;
 pub mod db;
+pub mod discover;
 pub mod discovery;
 pub mod federation;
 pub mod follows;
@@ -23,6 +24,7 @@ pub mod notifications;
 pub mod object_body;
 pub mod optional_body;
 pub mod outbound;
+pub mod peers;
 pub mod person_name;
 pub mod privacy;
 pub mod problem;
@@ -125,6 +127,11 @@ pub struct AppState {
     pub ws: Arc<Hub>,
     /// Guest upgrades in flight in this process (§4.8.1).
     pub upgrades: Arc<upgrade::Upgrades>,
+    /// The known-providers list (§8.6): learned from verified remote
+    /// signers, curated by admins.
+    pub peers: peers::KnownProviders,
+    /// The discovery feed (§11.2).
+    pub discover: Arc<discover::Discover>,
 }
 
 /// Why [`AppStateBuilder::build`] failed.
@@ -351,15 +358,31 @@ impl AppStateBuilder {
         let keys: Arc<dyn KeyResolver> = self.keys.unwrap_or_else(|| accounts.keys.clone());
         let clock = self.clock.clone();
         let push_clock = self.clock.clone();
-        let verifier = Arc::new(Verifier::new(
+        // Every remote signer that verifies teaches the list its provider.
+        let known = peers::KnownProviders::new(
+            db.clone(),
+            policy.clone(),
             config.domain.clone(),
-            MAX_SKEW_SECS,
-            replay,
-            ledger,
-            keys,
-            policy,
-            self.clock,
+            self.clock.clone(),
+        );
+        let feeds = Arc::new(discover::remote::PeerFeeds::new(
+            outbound.clone(),
+            known.clone(),
+            config.domain.clone(),
+            self.clock.clone(),
         ));
+        let verifier = Arc::new(
+            Verifier::new(
+                config.domain.clone(),
+                MAX_SKEW_SECS,
+                replay,
+                ledger,
+                keys,
+                policy,
+                self.clock,
+            )
+            .with_peers(Arc::new(known.clone())),
+        );
         let fanout = Arc::new(HubFanout::new(groups.clone()));
         let notifications =
             notifications::Notifications::new(db.clone(), groups.clone(), accounts.store.clone());
@@ -427,6 +450,12 @@ impl AppStateBuilder {
             messages.clone(),
             ws.clone(),
         ));
+        let discover = Arc::new(discover::Discover::new(
+            config.domain.clone(),
+            groups.clone(),
+            messages.clone(),
+            feeds,
+        ));
         let liveness = self.liveness.unwrap_or_else(|| ws.clone());
         let profiles = Arc::new(Profiles::new(
             config.domain.clone(),
@@ -452,6 +481,8 @@ impl AppStateBuilder {
             push,
             ws,
             upgrades: Arc::new(upgrade::Upgrades::default()),
+            peers: known,
+            discover,
         })
     }
 }

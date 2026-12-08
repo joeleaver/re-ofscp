@@ -638,6 +638,9 @@ impl GroupStore {
     }
 }
 
+#[path = "store_discoverable.rs"]
+mod discoverable;
+
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;

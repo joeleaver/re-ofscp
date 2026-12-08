@@ -11,6 +11,7 @@ use re_ofscp_types::groups::{
     Channel, ChannelCreateRequest, ChannelType, ChannelUpdateRequest, Group, GroupCreateRequest,
     GroupUpdateRequest, JoinPolicy, MetadataObject, PermissionMap, RoleDefinition, Tier,
 };
+use re_ofscp_types::wire::CallSummary;
 use serde::{Deserialize, Serialize};
 
 use super::access::{self, ChannelPolicy, GroupPolicy, actions, effective_permissions};
@@ -316,6 +317,13 @@ impl StoredChannel {
             topic: self.doc.topic.clone(),
             tags: self.doc.tags.clone(),
             permissions: self.doc.permissions.clone(),
+            // No call channel can be created or limited yet, so none has a
+            // limit (docs/decisions/0028).
+            call_limit: None,
+            // This provider hosts no calls yet (§9.1, docs/decisions/0028),
+            // so a `call` channel, which only an earlier release could have
+            // created, never has one.
+            call: (self.kind == ChannelType::Call).then(CallSummary::inactive),
             created_at: self.created_at.clone(),
             updated_at: self.updated_at.clone(),
             metadata: self.doc.metadata.to_vec(),
@@ -348,8 +356,27 @@ fn check_channel_doc(doc: &ChannelDoc) -> Result<(), Invalid> {
     validate::metadata(&doc.metadata)
 }
 
-/// A new channel's type and fields, defaults applied.
+/// Why a `call` channel cannot be created: this provider does not
+/// advertise `capabilities.calls` (§9.1).
+pub const NO_CALLS: &str = "this provider hosts no calls, so it cannot create a `call` channel";
+
+/// Why `callLimit` is refused on a `text` channel (§5.5, §9.6).
+pub const TEXT_CALL_LIMIT: &str = "`callLimit` is for `call` channels only";
+
+/// Why `callLimit` is refused on a stored `call` channel while no calls are
+/// hosted (§9.1, docs/decisions/0028).
+pub const NO_CALL_LIMIT: &str =
+    "this provider hosts no calls, so a channel's `callLimit` cannot be set";
+
+/// A new channel's type and fields, defaults applied. A `call` channel is
+/// refused while this provider hosts no calls (§9.1).
 pub fn new_channel(req: ChannelCreateRequest) -> Result<(ChannelType, ChannelFields), Invalid> {
+    if req.kind == ChannelType::Call {
+        return Err(Invalid(NO_CALLS.to_owned()));
+    }
+    if req.call_limit.is_some() {
+        return Err(Invalid(TEXT_CALL_LIMIT.to_owned()));
+    }
     let doc = ChannelDoc {
         name: req.name,
         topic: req.topic,
@@ -376,6 +403,16 @@ pub fn patch_channel(
 ) -> Result<Option<ChannelFields>, Invalid> {
     if patch.kind.is_some_and(|k| k != channel.kind) {
         return Err(Invalid("a channel's `type` cannot be changed".to_owned()));
+    }
+    // The member is refused whatever its value, `null` included (§5.5).
+    if !patch.call_limit.is_keep() {
+        return Err(Invalid(
+            match channel.kind {
+                ChannelType::Call => NO_CALL_LIMIT,
+                _ => TEXT_CALL_LIMIT,
+            }
+            .to_owned(),
+        ));
     }
     let mut next = ChannelFields {
         tier: channel.tier,
@@ -406,6 +443,10 @@ pub fn patch_channel(
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU32;
+
+    use re_ofscp_types::wire::Patch;
+
     use super::*;
 
     fn stored() -> StoredGroup {
@@ -476,6 +517,7 @@ mod tests {
             topic: None,
             tags: None,
             permissions: None,
+            call_limit: None,
             metadata: None,
         })
         .unwrap();
@@ -500,5 +542,58 @@ mod tests {
             ..Default::default()
         };
         assert!(patch_channel(&c, &other).is_err());
+        assert_eq!(c.to_wire().call, None, "a text channel has no summary");
+        for call_limit in [Patch::Clear, Patch::Set(NonZeroU32::MIN)] {
+            let limit = ChannelUpdateRequest {
+                call_limit,
+                ..Default::default()
+            };
+            let refused = Err(Invalid(TEXT_CALL_LIMIT.to_owned()));
+            assert_eq!(patch_channel(&c, &limit), refused);
+        }
+    }
+
+    #[test]
+    fn a_call_channel_is_refused_and_a_stored_one_reads_as_inactive() {
+        let req = ChannelCreateRequest {
+            name: None,
+            kind: ChannelType::Call,
+            tier: None,
+            topic: None,
+            tags: None,
+            permissions: None,
+            call_limit: None,
+            metadata: None,
+        };
+        assert_eq!(new_channel(req), Err(Invalid(NO_CALLS.to_owned())));
+        let stored = StoredChannel {
+            id: "chn_v".into(),
+            group_id: "grp_x".into(),
+            kind: ChannelType::Call,
+            tier: Tier::Private,
+            revision: 0,
+            doc: ChannelDoc::default(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        assert_eq!(stored.to_wire().call, Some(CallSummary::inactive()));
+        let limit = ChannelUpdateRequest {
+            call_limit: Patch::Set(NonZeroU32::MIN),
+            ..Default::default()
+        };
+        let refused = Err(Invalid(NO_CALL_LIMIT.to_owned()));
+        assert_eq!(patch_channel(&stored, &limit), refused);
+        let text_with_limit = ChannelCreateRequest {
+            name: None,
+            kind: ChannelType::Text,
+            tier: None,
+            topic: None,
+            tags: None,
+            permissions: None,
+            call_limit: Some(NonZeroU32::MIN),
+            metadata: None,
+        };
+        let refused = Err(Invalid(TEXT_CALL_LIMIT.to_owned()));
+        assert_eq!(new_channel(text_with_limit), refused);
     }
 }

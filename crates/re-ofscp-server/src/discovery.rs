@@ -82,10 +82,16 @@ pub fn document(config: &Config) -> DiscoveryDocument {
             federation: Some(FederationCapabilities {
                 realtime_delivery: Some(RealtimeDelivery::DirectWs),
             }),
+            // The known-providers list is always kept, and shared only
+            // when the operator opts in; the discovery feed is always
+            // offered (§8.6, §11.2; docs/decisions/0034).
             discovery: Some(DiscoveryCapabilities {
-                shares_known_providers: Some(false),
-                discover_feed: Some(false),
+                shares_known_providers: Some(config.share_known_providers),
+                discover_feed: Some(true),
             }),
+            // No calls are hosted yet (docs/decisions/0028): the §9.1
+            // refusals apply.
+            calls: None,
         },
         endpoints: None,
     }
@@ -215,6 +221,16 @@ mod tests {
                 .is_none()
         );
         assert_eq!(json["provider"]["authentication"]["registration"], "closed");
+    }
+
+    #[test]
+    fn discovery_capabilities_follow_the_configuration() {
+        let caps = |pairs| document(&config(pairs)).capabilities.discovery.unwrap();
+        let off = caps(&[]);
+        assert_eq!(off.shares_known_providers, Some(false));
+        assert_eq!(off.discover_feed, Some(true));
+        let on = caps(&[("SHARE_KNOWN_PROVIDERS", "true")]);
+        assert_eq!(on.shares_known_providers, Some(true));
     }
 
     #[test]

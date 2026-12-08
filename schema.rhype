@@ -393,6 +393,29 @@ type FederationRule {
     created_at: DateTime
 }
 
+// A known provider (peer, spec §8.6; docs/decisions/0034), by canonical
+// authority. Learned when a remote actor's signature verifies here (source
+// "federated"), or added by an admin (source "manual"). Bounded by
+// peers::MAX_KNOWN_PROVIDERS: a new federated peer evicts the federated
+// entry seen longest ago (of its own registrable domain once that holds
+// peers::MAX_FEDERATED_PER_GROUP), and manual entries are never evicted.
+// Peers the federation policy denies are never recorded nor listed.
+type KnownProvider {
+    domain: String @unique
+    // "federated" or "manual".
+    source: String
+    // The admin's display name for it; "" for none.
+    name: String
+    // The admin's note; "" for none.
+    note: String
+    // The admin who added it; "" for a federated entry.
+    added_by: String
+    added_at: DateTime
+    // When a signature from it last verified here (refreshed at most hourly),
+    // or when it was added.
+    last_seen_at: DateTime
+}
+
 // A user's privacy settings (§6.1, §6.6; docs/decisions/0009). One row per
 // account, created on its first `PUT /api/me/privacy`; an account without
 // one has the defaults. The lists hold canonical actors (§2.2) as JSON
