@@ -3,11 +3,35 @@
 //! against the spec schemas.
 
 use axum::http::StatusCode;
+use futures_util::{StreamExt, stream};
+use re_ofscp_server::contacts::store::{Created, PairStore};
+use re_ofscp_types::Actor;
 use serde_json::{Value, json};
 
 use super::groups::{Env, Party, call};
+use super::harness::SIGNED_AT;
 use super::my_groups::segment;
 use super::{assert_valid, schema};
+
+/// `s` as a canonical actor.
+pub fn actor(s: &str) -> Actor {
+    Actor::parse_canonical(s).unwrap()
+}
+
+/// Seed `n` pending rows straight into the store, `rows(i)` giving the
+/// asker and the asked of row `i`, as other providers' users' requests
+/// (or a raced state) would leave them.
+pub async fn seed(env: &Env, n: usize, rows: impl Fn(usize) -> (Actor, Actor)) {
+    let store = PairStore::new(env.state.db.clone());
+    let now = SIGNED_AT.unix_timestamp();
+    let store = &store;
+    stream::iter((0..n).map(rows))
+        .for_each_concurrent(32, |(asker, asked)| async move {
+            let made = store.create(&asker, &asked, now).await.unwrap();
+            assert!(matches!(made, Created::Written(_)));
+        })
+        .await;
+}
 
 /// The contacts endpoint.
 pub const CONTACTS: &str = "/api/me/contacts";

@@ -40,11 +40,12 @@ use store::{Created, PairStore, StoredPair};
 
 /// Most rows (pending or accepted, both directions) one actor may have on
 /// this provider. A request past it is `409` for the asker and `403`
-/// `contact_refused` when it is the asked party who is full.
+/// `contact_refused` when it is the asked party, a local user, who is
+/// full.
 pub const MAX_CONTACTS: usize = 5_000;
 /// Most outgoing pending requests one actor may have here (`409` past it).
 pub const MAX_OUTGOING_PENDING: usize = 200;
-/// Most incoming pending requests one actor may have here; a request past
+/// Most incoming pending requests one local user may have; a request past
 /// it is `403` `contact_refused`.
 pub const MAX_INCOMING_PENDING: usize = 1_000;
 /// How often an operation decides again when the row changed under it,
@@ -201,11 +202,11 @@ impl ContactBook {
             let at = |p: &StoredPair| timefmt::unix(&p.created_at).unwrap_or(i64::MAX);
             at(x).cmp(&at(y)).then_with(|| x.key.cmp(&y.key))
         });
+        // A damaged row (an unknown `state`, a bad timestamp) fails the
+        // list with a logged `500`, as the block list does, rather than
+        // being left out of it.
         let me = actor.to_string();
-        rows.iter()
-            .filter(|p| p.view(&me).is_some())
-            .map(|p| to_wire(p, &me))
-            .collect()
+        rows.iter().map(|p| to_wire(p, &me)).collect()
     }
 
     /// Whether `actor` is an active local user who may have contacts with
@@ -330,9 +331,13 @@ impl ContactBook {
             Change::Request => Action::Request,
             Change::Accept => Action::Accept,
         };
-        if change == Change::Request {
-            self.check_blocks(actor, other).await?;
-        }
+        // An accept is refused for a block as a request is. It needs no
+        // later check: the row it accepts was created either before the
+        // blocker's delete (which follows the block, so it removes the
+        // row, accepted or not, or leaves nothing to accept), or after the
+        // block, by a request whose own later check then sees the block
+        // and deletes the row, accepted or not (`settle_new`).
+        self.check_blocks(actor, other).await?;
         let me = actor.to_string();
         for _ in 0..ATTEMPTS {
             let row = self.store.get(actor, other).await?;
@@ -340,8 +345,12 @@ impl ContactBook {
             match (decide(action, view), row) {
                 (Step::Create, _) => match self.store.create(actor, other, now).await? {
                     Created::Written(row) => {
-                        self.settle_new(&row, actor, other).await?;
-                        return Ok((row, true));
+                        return Ok(match self.settle_new(&row, actor, other).await? {
+                            None => (row, true),
+                            // Taken back too late: the other party had
+                            // already accepted it (a crossed request).
+                            Some(accepted) => (accepted, false),
+                        });
                     }
                     // Another request made the row first: decide again.
                     Created::Taken => {}
@@ -366,10 +375,10 @@ impl ContactBook {
         Err(ContactError::Contended)
     }
 
-    /// Refuse a request between two parties one of whom blocked the other:
-    /// `contact_refused` when the asked party blocked the asker, `409` when
-    /// the asker blocked the party they ask (no row may exist while either
-    /// blocks the other).
+    /// Refuse a request (or an accept) between two parties one of whom
+    /// blocked the other: `contact_refused` when the other party (`asked`)
+    /// blocked the acting one (`asker`), `409` when the acting party
+    /// blocked the other (no row may exist while either blocks the other).
     async fn check_blocks(&self, asker: &Actor, asked: &Actor) -> Result<(), ContactError> {
         if self.blocks.blocked(asked, asker).await? {
             return Err(ContactError::Refused);
@@ -391,31 +400,60 @@ impl ContactBook {
     ///   after its own create and takes its row back when over, so
     ///   concurrent requests can be refused together but never leave more
     ///   rows than a limit allows.
+    ///
+    /// `None` when the row stands as created; `Some` with the accepted row
+    /// when the other party accepted it before it could be taken back.
     async fn settle_new(
         &self,
         row: &StoredPair,
         asker: &Actor,
         asked: &Actor,
-    ) -> Result<(), ContactError> {
-        let refusal = match self.check_blocks(asker, asked).await {
-            Err(e @ (ContactError::Refused | ContactError::Blocking)) => Some(e),
-            Err(e) => return self.take_back(row, e).await,
-            Ok(()) => self.over_limit(asker, asked).await?,
-        };
-        match refusal {
-            Some(e) => self.take_back(row, e).await,
-            None => Ok(()),
+    ) -> Result<Option<StoredPair>, ContactError> {
+        match self.check_blocks(asker, asked).await {
+            // No row may stand while a block does, whatever it holds by
+            // now (accepted meanwhile, too): delete it as the blocker
+            // does.
+            Err(e @ (ContactError::Refused | ContactError::Blocking)) => {
+                self.store.delete(asker, asked).await?;
+                return Err(e);
+            }
+            Err(e) => return self.take_back(row, e).await.map(Some),
+            Ok(()) => {}
+        }
+        match self.over_limit(asker, asked).await {
+            Ok(None) => Ok(None),
+            Ok(Some(e)) | Err(e) => self.take_back(row, e).await.map(Some),
         }
     }
 
-    /// Delete `row`, which this operation created, then fail with `e`.
-    async fn take_back(&self, row: &StoredPair, e: ContactError) -> Result<(), ContactError> {
-        self.store.delete_exact(row).await?;
-        Err(e)
+    /// Take back `row`, a request this operation created, and fail with
+    /// `e`: the delete applies only while the row is still that pending
+    /// request. If the other party accepted it meanwhile (their own
+    /// crossed request or accept), the acceptance stands and is the
+    /// answer: they were told it is accepted, so it must be. That holds
+    /// for a limit too, since an acceptance adds no row and no pending
+    /// request. Only an `e` that leaves the outcome unknown (the database
+    /// failed) is still returned, with the accepted row left in place.
+    async fn take_back(
+        &self,
+        row: &StoredPair,
+        e: ContactError,
+    ) -> Result<StoredPair, ContactError> {
+        self.store.delete_pending(row).await?;
+        match self.store.reread(row).await? {
+            Some(now) if now.state == store::state::ACCEPTED => match e {
+                ContactError::Db(_) | ContactError::Rel(_) => Err(e),
+                _ => Ok(now),
+            },
+            _ => Err(e),
+        }
     }
 
     /// The limit a new request from `asker` to `asked` exceeds, counting
-    /// it, if any.
+    /// it, if any. The asked party's limits apply only when they are a
+    /// local user: a remote provider enforces its own users' limits, and
+    /// counting a remote user's rows here would let local users lock each
+    /// other out of asking them.
     async fn over_limit(
         &self,
         asker: &Actor,
@@ -430,6 +468,9 @@ impl ContactBook {
             return Ok(Some(ContactError::Limit(
                 "you have the most outstanding contact requests this provider allows",
             )));
+        }
+        if !asked.is_local_to(&self.home) {
+            return Ok(None);
         }
         if self.store.of(asked, MAX_CONTACTS + 1).await?.len() > MAX_CONTACTS
             || self.store.incoming(asked, MAX_INCOMING_PENDING + 1).await? > MAX_INCOMING_PENDING

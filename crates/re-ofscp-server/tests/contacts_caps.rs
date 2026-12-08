@@ -6,31 +6,10 @@
 mod common;
 
 use axum::http::StatusCode;
-use common::contacts::{ask, list};
-use common::groups::{Env, env_with_remotes, local};
-use common::harness::SIGNED_AT;
-use futures_util::{StreamExt, stream};
-use re_ofscp_server::contacts::store::{Created, PairStore};
+use common::contacts::{actor, ask, list, seed};
+use common::groups::{env_with_remotes, local};
 use re_ofscp_server::contacts::{MAX_CONTACTS, MAX_INCOMING_PENDING, MAX_OUTGOING_PENDING};
-use re_ofscp_types::Actor;
 use serde_json::Value;
-
-fn actor(s: &str) -> Actor {
-    Actor::parse_canonical(s).unwrap()
-}
-
-/// Seed `n` pending rows: `asker(i)` asking `asked(i)`.
-async fn seed(env: &Env, n: usize, rows: impl Fn(usize) -> (Actor, Actor)) {
-    let store = PairStore::new(env.state.db.clone());
-    let now = SIGNED_AT.unix_timestamp();
-    let store = &store;
-    stream::iter((0..n).map(rows))
-        .for_each_concurrent(32, |(asker, asked)| async move {
-            let made = store.create(&asker, &asked, now).await.unwrap();
-            assert!(matches!(made, Created::Written(_)));
-        })
-        .await;
-}
 
 fn assert_problem(status: StatusCode, body: &Value, want: StatusCode, code: &str) {
     assert_eq!(status, want, "{body}");
@@ -100,4 +79,20 @@ async fn the_total_is_capped_for_asker_and_asked() {
     let (s, b) = ask(&env, &erin, "dave@providera.com").await;
     assert_problem(s, &b, StatusCode::FORBIDDEN, "contact_refused");
     assert!(list(&env, &erin).await.is_empty());
+}
+
+/// The asked party's caps are counted only for a local user: a remote
+/// provider enforces its own users' caps, and counting them here would let
+/// local users lock each other out of asking a popular remote user.
+#[tokio::test]
+async fn a_remote_users_caps_are_left_to_their_provider() {
+    let env = env_with_remotes(&[]).await;
+    let alice = local(&env, "alice").await;
+    let star = actor("star@b.example");
+    seed(&env, MAX_INCOMING_PENDING, |i| {
+        (actor(&format!("user{i}@providera.com")), star.clone())
+    })
+    .await;
+    let (s, b) = ask(&env, &alice, "star@b.example").await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
 }

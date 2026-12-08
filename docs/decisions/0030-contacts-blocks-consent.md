@@ -71,11 +71,17 @@ forms, as on the profile routes.
   start a relationship the policy forbids. `DELETE` is never refused, so
   a user can always end a relationship.
 - A request to a local user who has blocked the caller is `403`
-  `contact_refused` (*Blocking*). So is a request whose target is full:
-  more than `MAX_INCOMING_PENDING` (1,000) incoming requests, or more than
-  `MAX_CONTACTS` rows in all.
+  `contact_refused` (*Blocking*). So is a request whose target is a local
+  user who is full: more than `MAX_INCOMING_PENDING` (1,000) incoming
+  requests, or more than `MAX_CONTACTS` rows in all. A remote target's
+  caps are its own provider's to enforce: counting a remote user's rows
+  here would let local users lock each other out of asking them.
 - A request to someone the caller has blocked is `409`: no row may exist
   while either side blocks the other, so the caller must unblock first.
+- An `accept` across a block is refused the same way: `403`
+  `contact_refused` when the requester has blocked the caller, `409` when
+  the caller has blocked the requester. (A block deletes the pair's row,
+  so this meets only a row a racing request left; see *Blocking*.)
 - A caller holds at most `MAX_OUTGOING_PENDING` (200) outgoing requests
   and `MAX_CONTACTS` (5,000) rows in all; past either, a new request is
   `409`. The same caps count a remote asker's rows here.
@@ -89,11 +95,23 @@ forms, as on the profile routes.
 rhypedb has no count aggregate and no multi-row transaction, so a cap
 cannot be checked and the row written atomically. Instead a new row is
 created first, the counts are taken *with it included*, and if any cap is
-exceeded the request deletes its own row (by `key` and `rev`, a fresh
-random id per create) and fails. Two racing requests may both take theirs
-back, but no count ever settles above its cap, and a guarded delete never
-touches a later row of the same pair. `Block` rows use the same scheme
-for `MAX_BLOCKS`.
+exceeded the request takes its own row back and fails. Two racing
+requests may both take theirs back, but no count ever settles above its
+cap.
+
+The take-back deletes the row only while it is still the request this
+operation made: guarded on `key`, `rev` (a fresh random id on every write:
+the create, and the update to `accepted`), `state == pending` and
+`requester` = the asker. So it never touches a later row of the pair, nor
+the same row once it changed. If the other party accepted the request in
+between (their crossed request, or their `accept`), they were told
+`accepted`, so the acceptance stands: the take-back matches nothing, and
+the request is answered as the crossed acceptance it became (**`200`**
+with the accepted row), not `409` or `403`. An acceptance adds no row and
+no pending request, so no cap is exceeded by letting it stand. Only when
+the count itself failed (a database error) is the request still `500`,
+the accepted row left in place. `Block` rows are never updated, so their
+take-back for `MAX_BLOCKS` guards on `key` and `rev` alone.
 
 ### Crossed requests
 
@@ -113,14 +131,18 @@ request *from its own user* to the other.
 1. A body that does not parse, or a non-canonical actor, is `400`.
 2. The signer is not `from`: `403` (§6.7 MUST).
 3. `to` is not an active local user: `404`. `from` equal to `to`: `400`.
+   This comes before the action is looked at, so an unknown `to` is
+   `404` for every action, `remove` included.
 4. `request`: as the local `POST` with the roles swapped (`from` asks
    `to`). A new row is `pending` with requester `from`. Blocked by `to`,
    or `to` over its incoming cap: `403` `contact_refused`. Answer
    **`200`** with `to`'s `Contact` (Forumall does the same).
 5. `accept`: valid **only** when the row is `pending` with requester
    `to` (requirement 4; the spec's MUST). Otherwise **`404`** and nothing
-   changes. Answer **`200`** with `to`'s `Contact`.
-6. `remove`: delete the row; **`204`** whether or not there was one.
+   changes. Across a block, refused as the local `accept` is. Answer
+   **`200`** with `to`'s `Contact`.
+6. `remove`: delete the row; **`204`** whether or not there was one (an
+   unknown `to` is still `404`, by step 3).
 
 `from` may be local: the row model makes the route do exactly what the
 local endpoint does, so a client may use either. The provider never sends
@@ -153,8 +175,14 @@ A local user may block any actor, local or remote.
 
 **A block racing a contact request.** The blocker creates the `Block`,
 then deletes the pair's row. A request creates its row, then checks for a
-block in either direction and takes its row back (by `rev`) if it finds
-one. Whichever order the steps interleave in, no row survives both.
+block in either direction and, if it finds one, deletes the pair's row
+whatever it holds by then (accepted meanwhile too), as the blocker does.
+Whichever order the steps interleave in, no row survives both. An
+`accept` needs no such second check: the row it accepts was created
+either before the blocker's delete, which then removes it (accepted or
+not) or leaves the accept nothing to find, or after the block, by a
+request whose own check then sees the block and deletes the row,
+accepted or not.
 
 When B blocks A:
 

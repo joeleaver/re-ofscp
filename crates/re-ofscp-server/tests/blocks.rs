@@ -7,7 +7,8 @@ mod common;
 
 use axum::http::StatusCode;
 use common::contacts::{
-    accept, ask, block, blocks, entry, event, list, presence, states, status_for, unblock,
+    accept, actor, ask, block, blocks, entry, event, list, presence, remove, seed, states,
+    status_for, unblock,
 };
 use common::groups::{call, env_with_remotes, local, remote};
 use common::harness::SIGNED_AT;
@@ -117,6 +118,32 @@ async fn a_block_ends_the_contact_and_refuses_new_requests() {
     );
 }
 
+/// An accept is refused across a block as a request is. A block deletes
+/// the pair's row, so the rows here are seeded as a request racing the
+/// block could leave them.
+#[tokio::test]
+async fn an_accept_across_a_block_is_refused() {
+    let env = env_with_remotes(&[]).await;
+    let alice = local(&env, "alice").await;
+    let carol = local(&env, "carol").await;
+    let (a, c) = (actor("alice@providera.com"), actor("carol@providera.com"));
+    assert_eq!(block(&env, &carol, "alice").await.0, StatusCode::CREATED);
+
+    // The blocker accepting: `409`, as asking would be.
+    seed(&env, 1, |_| (a.clone(), c.clone())).await;
+    let (s, b) = accept(&env, &carol, "alice@providera.com").await;
+    assert_problem(s, &b, StatusCode::CONFLICT, "conflict");
+    // The blocked party accepting: `contact_refused`.
+    assert_eq!(remove(&env, &carol, "alice").await, StatusCode::NO_CONTENT);
+    seed(&env, 1, |_| (c.clone(), a.clone())).await;
+    let (s, b) = accept(&env, &alice, "carol@providera.com").await;
+    assert_problem(s, &b, StatusCode::FORBIDDEN, "contact_refused");
+    assert_eq!(
+        states(&env, &alice).await,
+        [entry("carol@providera.com", "pending", "incoming")]
+    );
+}
+
 #[tokio::test]
 async fn a_blocked_viewer_sees_what_a_denied_one_does() {
     let env = env_with_remotes(&[]).await;
@@ -156,9 +183,13 @@ async fn nothing_a_blocked_author_writes_notifies_the_blocker() {
     ] {
         post(env, &cast.alice, &cast.chan, body).await;
     }
-    assert!(all_entries(env, &cast.bob).await.is_empty());
-    // Carol, who blocked no one, gets every entry.
+    // The all-mode entries are made by the background queue: wait until
+    // it has handled every post (the feed reads wait too, but this keeps
+    // the bob check from depending on it). Carol, who blocked no one, gets
+    // every entry, which shows the queue ran.
+    env.state.notifications.flush().await;
     assert_eq!(all_entries(env, &cast.carol).await.len(), 3);
+    assert!(all_entries(env, &cast.bob).await.is_empty());
     // Others' messages still reach bob, and alice still sees his.
     let mention = id_of(post(env, &cast.carol, &cast.chan, reply("@bob", &other)).await);
     assert_eq!(

@@ -157,6 +157,12 @@ pub async fn federation(
     let event = request::event_body(&body).map_err(bad_request)?;
     let now = state.verifier.now();
     let signer = auth.actor();
+    // Throttled on the verified signer before any other check, the
+    // `from` check included: `from` is only a claim in the body, so the
+    // signer is the one identity a limit can be keyed on, and counting
+    // every event it sends, refused ones too, bounds what a remote
+    // provider's users can make this one do (and probe, e.g. which local
+    // `to` exist).
     state.contacts.throttle(signer, now)?;
     match state.contacts.federated(signer, &event, now).await? {
         Some(row) => Ok(Json(state.contacts.view_of(&row, &event.to)?).into_response()),

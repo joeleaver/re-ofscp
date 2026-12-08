@@ -7,8 +7,10 @@
 //! guarded write is a compare-and-set on its object (docs/decisions/0012,
 //! *Update*). Every change here is one such write on one row: a `@unique`
 //! create, an update guarded on the row's `rev` and state, or a delete.
-//! `rev` is new on every create, so a write decided about one row never
-//! touches a later row of the same pair.
+//! `rev` is new on every write (a create, and the update to `accepted`),
+//! so a guarded write decided about one state of a row never applies to
+//! another: not to a later row of the same pair, and not to the same row
+//! once it has changed.
 
 use std::sync::Arc;
 
@@ -39,7 +41,7 @@ pub struct StoredPair {
     pub requester: String,
     /// [`state::PENDING`] or [`state::ACCEPTED`].
     pub state: String,
-    /// New on every create.
+    /// New on every write.
     pub rev: String,
     /// RFC 3339.
     pub created_at: String,
@@ -141,7 +143,16 @@ impl PairStore {
     /// The row of the pair `x`, `y`, if any.
     pub async fn get(&self, x: &Actor, y: &Actor) -> Result<Option<StoredPair>, DbError> {
         let (_, _, key) = pair_key(x, y);
-        let q = Ql::new("ContactPair.filter(.key == ").str(&key).raw(")");
+        self.by_key(&key).await
+    }
+
+    /// The pair's row as it is now (whatever `pair` was read as), if any.
+    pub async fn reread(&self, pair: &StoredPair) -> Result<Option<StoredPair>, DbError> {
+        self.by_key(&pair.key).await
+    }
+
+    async fn by_key(&self, key: &str) -> Result<Option<StoredPair>, DbError> {
+        let q = Ql::new("ContactPair.filter(.key == ").str(key).raw(")");
         Ok(self.rows(&q).await?.into_iter().next())
     }
 
@@ -240,9 +251,11 @@ impl PairStore {
         }
     }
 
-    /// Make `pair` accepted at `now`, if it is still that same pending
-    /// row: the accepted row, or `None` if it changed meanwhile.
+    /// Make `pair` accepted at `now`, with a new `rev`, if it is still
+    /// that same pending row: the accepted row, or `None` if it changed
+    /// meanwhile.
     pub async fn accept(&self, pair: &StoredPair, now: i64) -> Result<Option<StoredPair>, DbError> {
+        let rev = doc::new_id("rev_")?;
         let q = Ql::new("ContactPair.filter(.key == ")
             .str(&pair.key)
             .raw(" && .rev == ")
@@ -253,6 +266,8 @@ impl PairStore {
             .str(&pair.requester)
             .raw(").update({ state: ")
             .str(state::ACCEPTED)
+            .raw(", rev: ")
+            .str(&rev)
             .raw(", updated_at: ")
             .unix_seconds(now)
             .raw(" })");
@@ -274,13 +289,19 @@ impl PairStore {
         self.db.write_one_object(&q).await.map(|_| ())
     }
 
-    /// Delete `pair` if it is still that same row (its `rev`): a row
-    /// created since, by anyone, is left alone. Idempotent.
-    pub async fn delete_exact(&self, pair: &StoredPair) -> Result<(), DbError> {
+    /// Delete `pair` if it is still that same pending request: the same
+    /// `rev`, still `pending`, from the same requester. A row accepted
+    /// since, or created since by anyone, is left alone (re-read it to
+    /// learn which). Idempotent.
+    pub async fn delete_pending(&self, pair: &StoredPair) -> Result<(), DbError> {
         let q = Ql::new("ContactPair.filter(.key == ")
             .str(&pair.key)
             .raw(" && .rev == ")
             .str(&pair.rev)
+            .raw(" && .state == ")
+            .str(state::PENDING)
+            .raw(" && .requester == ")
+            .str(&pair.requester)
             .raw(").delete()");
         self.db.write_one_object(&q).await.map(|_| ())
     }
