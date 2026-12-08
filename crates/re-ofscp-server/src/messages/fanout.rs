@@ -87,4 +87,14 @@ pub trait Fanout: Send + Sync {
         live: Live,
         origin: Option<&'a Origin>,
     ) -> FanoutFuture<'a>;
+
+    /// Send `live`, an answer that changed nothing (a repeated add, a
+    /// remove that removed nothing, §7.1), to `origin` alone, correlated
+    /// with its command and never fanned out. Called with the channel's
+    /// lock held at the moment the state it reports was found, so it is
+    /// ordered on that connection as a change taking effect then: after
+    /// every earlier event of the channel, before every later one
+    /// (lost-conn/ofscp#63, Q104). A copy for a held subscription waits
+    /// with that subscription's other events.
+    fn answer(&self, channel_id: &str, live: Live, origin: &Origin);
 }
