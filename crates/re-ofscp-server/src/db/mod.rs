@@ -15,9 +15,11 @@
 //! sent once more, for writes too. Every round trip runs in its own task, so
 //! a cancelled caller cannot poison a connection.
 
+pub mod declared;
 pub mod doc;
 pub mod key_range;
 pub mod lookup;
+pub mod named;
 pub mod ql;
 pub mod stored_json;
 pub mod unreadable;
@@ -136,6 +138,20 @@ impl DbError {
     }
 }
 
+/// What a guarded re-key of one row did: a guest upgrade's (§4.8.1),
+/// moving a row from the guest to the target under the row's version as
+/// read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Rekeyed<T> {
+    /// Moved: the row as written.
+    Moved(T),
+    /// Not moved: the target already holds the row's re-keyed `@unique`
+    /// key.
+    Taken,
+    /// Not moved: the row changed or went meanwhile. Read it again.
+    Changed,
+}
+
 /// Whether `e`, the answer to a statement that writes **one** object, proves
 /// that the statement had no effect and never will.
 ///
@@ -158,6 +174,11 @@ pub fn had_no_effect(e: &DbError) -> bool {
         DbError::Unavailable(_) | DbError::Query(_) | DbError::Decode(_) => false,
     }
 }
+
+/// The bound on each query round trip by default ([`DbConfig::new`]).
+/// A write that runs past it fails on the client, but the server may still
+/// apply it (`upgrade::RESUME_AFTER_SECS` is longer for that reason).
+pub const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Connection settings.
 #[derive(Debug, Clone)]
@@ -184,7 +205,7 @@ impl DbConfig {
             addr: addr.into(),
             pool_size: 4,
             connect_timeout: Duration::from_secs(2),
-            query_timeout: Duration::from_secs(10),
+            query_timeout: QUERY_TIMEOUT,
             liveness_after: Duration::from_secs(5),
         }
     }
@@ -201,6 +222,8 @@ pub struct Db {
     config: DbConfig,
     slots: Vec<Mutex<Option<Pooled>>>,
     next: AtomicUsize,
+    /// The guest actors applied writes named ([`named`]).
+    named: Arc<named::Named>,
 }
 
 impl std::fmt::Debug for Db {
@@ -221,7 +244,14 @@ impl Db {
             config,
             slots,
             next: AtomicUsize::new(0),
+            named: Arc::default(),
         }
+    }
+
+    /// The guest actors applied writes named, for the guest upgrade's
+    /// fence ([`named`]).
+    pub fn named(&self) -> &Arc<named::Named> {
+        &self.named
     }
 
     /// A connection from the next slot: reused if fresh (pinged first if it
@@ -307,6 +337,18 @@ impl Db {
     /// A connection found already closed is replaced and the query sent
     /// once more, even for a write: nothing was sent on it.
     async fn query_once(&self, q: &Ql) -> Result<QueryResult, DbError> {
+        // Every write that stores a guest declares it, or the fence cannot
+        // see it land late ([`declared`]).
+        #[cfg(debug_assertions)]
+        {
+            let covered = crate::upgrade::rekey::covered_tables();
+            let missing = declared::undeclared(q.as_str(), q.named(), &covered);
+            assert!(
+                missing.is_empty(),
+                "a write stores {missing:?} without declaring it (Ql::actor or Ql::names): {}",
+                q.as_str()
+            );
+        }
         let (mut slot, mut client) = self.client().await?;
         for attempt in 0..2 {
             if attempt > 0 {
@@ -316,7 +358,20 @@ impl Db {
             }
             let text = q.as_str().to_owned();
             let task_client = client.clone();
-            let outcome = tokio::spawn(async move { task_client.query(&text).await }).await;
+            // Noted in the round trip's own task, once it is over, so a
+            // cancelled caller cannot skip it ([`named`]). A failed write
+            // is noted too (one that broke mid-exchange may have applied);
+            // only a closed connection sent nothing.
+            let names = q.named().to_vec();
+            let named = self.named.clone();
+            let outcome = tokio::spawn(async move {
+                let r = task_client.query(&text).await;
+                if !matches!(r, Err(ClientError::Closed)) {
+                    named.note(&names);
+                }
+                r
+            })
+            .await;
             let result = match outcome {
                 Ok(r) => r,
                 Err(join) => {

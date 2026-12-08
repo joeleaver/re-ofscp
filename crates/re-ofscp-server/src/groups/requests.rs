@@ -97,7 +97,7 @@ impl GroupStore {
                 .raw(", group_id: ")
                 .str(group_id)
                 .raw(", actor: ")
-                .str(&actor.to_string())
+                .actor(&actor.to_string())
                 .raw(", requested_at: ")
                 .unix_seconds(now);
             if let Some(m) = message {

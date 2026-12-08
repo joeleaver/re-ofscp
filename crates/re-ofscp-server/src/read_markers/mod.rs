@@ -190,6 +190,33 @@ impl ReadMarkers {
         }
     }
 
+    /// Tell `actor`'s connections, with `read.updated`, where their markers
+    /// in `scope_ids` stand now: for markers the provider moved itself (a
+    /// guest merge, §4.8.1; docs/decisions/0032). Only the scopes
+    /// `GET /api/me/read-markers` would list are announced (§7.7: any
+    /// other is an unknown scope), and nothing when none is left.
+    pub async fn announce(&self, actor: &Actor, scope_ids: &[String]) -> Result<(), MarkerError> {
+        let mut channels = Vec::with_capacity(scope_ids.len());
+        for id in scope_ids {
+            if LocalId::new(id).is_ok()
+                && let Some(c) = self.groups.readable_member_channel(actor, id).await?
+            {
+                channels.push(c);
+            }
+        }
+        let ids: Vec<String> = channels.iter().map(|c| c.id.clone()).collect();
+        let scopes = self
+            .entries(actor, &channels, &ids, &InlineBudget::new())
+            .await?;
+        if scopes.is_empty() {
+            return Ok(());
+        }
+        let data = serde_json::to_value(ReadUpdated { markers: scopes })
+            .map_err(|e| MarkerError::Db(DbError::Decode(e.to_string())))?;
+        self.hub.send_to_actor(actor, READ_UPDATED, data);
+        Ok(())
+    }
+
     /// The entries for the scopes that `moved`, read afresh. Should that
     /// read fail, they are built from the markers as moved and the totals
     /// read `before` any moved, exact as of that read (every marker's

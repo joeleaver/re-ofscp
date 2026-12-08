@@ -18,6 +18,7 @@ pub mod recovery_email;
 pub mod register;
 pub mod routes;
 pub mod store;
+pub mod upgrades;
 
 use std::sync::{Arc, PoisonError, RwLock};
 
@@ -108,6 +109,17 @@ pub fn check_new_handle(handle: &str) -> Result<(), CreateError> {
     Ok(())
 }
 
+/// What [`Accounts::disable_account`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Disabled {
+    /// The account is disabled and its keys revoked.
+    Done,
+    /// Nothing: the account is a guest being upgraded.
+    Upgrading,
+    /// Nothing: the account no longer exists.
+    Gone,
+}
+
 /// Account services shared by the routes and the admin API.
 #[derive(Debug)]
 pub struct Accounts {
@@ -192,8 +204,16 @@ impl Accounts {
     /// it), so once it is stored the in-process effects run unconditionally,
     /// before the fallible bulk revocation: a failure there leaves the keys
     /// marked active but unusable, and calling this again finishes the job.
-    pub async fn disable_account(&self, user: &User, now: i64) -> Result<(), StoreError> {
-        self.store.set_status(user, store::status::DISABLED).await?;
+    ///
+    /// A guest being claimed or merged (§4.8.1) is not disabled:
+    /// [`Disabled::Upgrading`]. Its upgrade either finishes, and the account
+    /// it became is the one to disable, or is refused, and the guest can be
+    /// disabled again (docs/decisions/0032, *Revoked guests*).
+    pub async fn disable_account(&self, user: &User, now: i64) -> Result<Disabled, StoreError> {
+        match self.store.disable(user).await? {
+            Disabled::Done => {}
+            other => return Ok(other),
+        }
         self.tokens.revoke_handle(&user.handle);
         self.keys.invalidate(&user.handle);
         self.announce(Revocation {
@@ -201,7 +221,7 @@ impl Accounts {
             key_id: None,
         });
         self.store.revoke_all_keys(&user.handle, now).await?;
-        Ok(())
+        Ok(Disabled::Done)
     }
 
     /// Tell `listener` of every revocation from now on (§4.7.1).

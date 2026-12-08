@@ -166,6 +166,14 @@ impl Notifications {
         self.background.flush().await;
     }
 
+    /// Move `from`'s feed into `to`'s, for a guest upgrade (§4.8.1;
+    /// [`FeedStore::move_owner`]).
+    pub async fn move_feed(&self, from: &Actor, to: &Actor) -> Result<(), DbError> {
+        self.feed
+            .move_owner(&from.to_string(), &to.to_string())
+            .await
+    }
+
     /// The queue of messages whose `message` entries are still to be made
     /// (docs/decisions/0023, *The background queue*).
     pub fn background(&self) -> &Background {

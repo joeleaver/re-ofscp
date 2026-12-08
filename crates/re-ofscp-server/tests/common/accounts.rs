@@ -15,7 +15,7 @@ use re_ofscp_server::outbound::OutboundClient;
 use re_ofscp_server::privacy::{GroupMemberships, Liveness};
 use re_ofscp_server::push::Pace;
 use re_ofscp_server::push::queue::Limits;
-use re_ofscp_server::signing::StaticKeys;
+use re_ofscp_server::signing::{KeyResolver, StaticKeys};
 use re_ofscp_server::ws::WsConfig;
 use re_ofscp_server::{AppState, Config, router};
 use re_ofscp_types::Authority;
@@ -74,6 +74,8 @@ pub struct EnvOptions {
     pub vars: Vec<(&'static str, String)>,
     /// `SHARE_KNOWN_PROVIDERS=true`.
     pub share_known_providers: bool,
+    /// Resolves every signing key (`AppStateBuilder::keys`).
+    pub keys: Option<Arc<dyn KeyResolver>>,
 }
 
 /// `ADMIN_SETUP_TOKEN` in tests.
@@ -143,6 +145,9 @@ pub async fn env_with(opts: EnvOptions) -> Env {
     b = b.push_allow_hosts(opts.push_allow_hosts);
     if let Some(r) = opts.remote {
         b = b.remote_keys(Arc::new(r));
+    }
+    if let Some(k) = opts.keys {
+        b = b.keys(k);
     }
     if let Some(g) = opts.groups {
         b = b.group_memberships(g);
