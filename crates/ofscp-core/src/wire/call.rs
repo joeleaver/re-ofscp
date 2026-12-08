@@ -61,8 +61,10 @@ impl<'de> Deserialize<'de> for CallSummary {
         struct Fields {
             #[serde(default)]
             state: Option<CallState>,
+            /// Read only when `state` is absent: beside a `state`, it is an
+            /// unknown member like any other, and is ignored.
             #[serde(default)]
-            active: Option<bool>,
+            active: Option<serde_json::Value>,
             #[serde(default)]
             id: Option<LocalId>,
             #[serde(default)]
@@ -84,7 +86,7 @@ impl<'de> Deserialize<'de> for CallSummary {
                     .map_err(serde::de::Error::custom)?,
             }),
             (None, Some(active)) => Ok(Self {
-                state: if active {
+                state: if bool::deserialize(active).map_err(serde::de::Error::custom)? {
                     CallState::Active
                 } else {
                     CallState::Inactive
@@ -293,10 +295,12 @@ mod tests {
             serde_json::to_value(CallSummary::inactive()).unwrap(),
             json!({ "state": "inactive" })
         );
-        // `state` wins over a stray `active`.
-        let both: CallSummary =
-            serde_json::from_value(json!({ "state": "inactive", "active": true })).unwrap();
-        assert_eq!(both.state, CallState::Inactive);
+        // `state` wins over a stray `active`, of whatever type.
+        for stray in [json!(true), json!("yes")] {
+            let both: CallSummary =
+                serde_json::from_value(json!({ "state": "inactive", "active": stray })).unwrap();
+            assert_eq!(both.state, CallState::Inactive);
+        }
     }
 
     #[test]

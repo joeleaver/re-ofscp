@@ -119,6 +119,8 @@ pub enum NotificationSubject {
     /// A subject this version cannot read: the entry's fields other than
     /// `id`, `type`, `author`, `createdAt`, `seenAt` and `readAt`, as
     /// they came. A client shows such an entry generically, or not at all.
+    /// The map is written as the entry's other members, so one built by
+    /// hand must not hold any of those six keys.
     Other(serde_json::Map<String, serde_json::Value>),
 }
 
@@ -324,10 +326,17 @@ mod tests {
     fn an_entry_of_an_unknown_shape_keeps_its_fields() {
         let wire = entry(
             "contactRequest",
-            json!({ "requestId": "req_1", "note": "hi" }),
+            json!({
+                "requestId": "req_1",
+                "note": "hi",
+                "seenAt": "2026-12-08T10:05:00Z",
+                "readAt": "2026-12-08T10:06:00Z"
+            }),
         );
         let n: Notification = serde_json::from_value(wire.clone()).unwrap();
         assert_eq!(n.kind, NotificationKind::Other("contactRequest".to_owned()));
+        // The entry's own fields are its own, never the subject's.
+        assert!(n.seen_at.is_some() && n.read_at.is_some());
         let NotificationSubject::Other(fields) = &n.subject else {
             panic!("expected Other, got {:?}", n.subject);
         };
