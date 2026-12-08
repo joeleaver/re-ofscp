@@ -92,6 +92,10 @@ pub fn document(config: &Config) -> DiscoveryDocument {
             // No calls are hosted yet (docs/decisions/0028): the §9.1
             // refusals apply.
             calls: None,
+            // Blocks (§6.8) and DM consent (§6.9) are not served yet
+            // (docs/decisions/0030; contacts and blocks land in PR #74).
+            blocking: Some(false),
+            dm_consent: Some(false),
         },
         endpoints: None,
     }

@@ -80,6 +80,8 @@ rest_samples! {
     "auth-bootstrap-response.sample.json" => BootstrapResponse,
     "auth-login-request.sample.json" => LoginRequest,
     "auth-registration-request.sample.json" => RegistrationRequest,
+    "block.sample.json" => Block,
+    "blocks-response.sample.json" => BlocksResponse,
     "channel-create-request.sample.json" => ChannelCreateRequest,
     "channel-update-request.null-call-limit.sample.json" => ChannelUpdateRequest,
     "channel-update-request.sample.json" => ChannelUpdateRequest,
@@ -96,9 +98,12 @@ rest_samples! {
     "device-keys-response.sample.json" => DeviceKeysResponse,
     "discover-response.sample.json" => DiscoverResponse,
     "dm-conversation-pointer-request.sample.json" => ConversationPointer,
+    "dm-conversation-request.sample.json" => DmConversation,
     "dm-conversation.sample.json" => DmConversation,
     "dm-conversations-response.sample.json" => DmConversationsResponse,
     "dm-message-create-request.sample.json" => DmMessageCreate,
+    "dm-settings-update-request.sample.json" => DmSettingsUpdate,
+    "dm-settings.sample.json" => DmSettings,
     "follow-create-request.sample.json" => FollowCreateRequest,
     "follow.sample.json" => Follow,
     "follows-response.sample.json" => FollowsResponse,
@@ -159,8 +164,10 @@ rest_samples! {
 }
 
 /// The samples the spec marks invalid, each refused by a test below (the
-/// call samples' in `calls.rs`, the contact events' in `contacts.rs`).
+/// call samples' in `calls.rs`, the contact events' in `contacts.rs`, the
+/// blocks' and DM consent's in `blocks_consent.rs`).
 const INVALID: &[&str] = &[
+    "block.no-user.invalid.json",
     "call-participant-update-request.empty.invalid.json",
     "call.channel-ringing.invalid.json",
     "channel-update-request.zero-call-limit.invalid.json",
@@ -168,7 +175,10 @@ const INVALID: &[&str] = &[
     "contact-event.no-to.invalid.json",
     "contact-event.unknown-action.invalid.json",
     "device-key-registration.spki.invalid.json",
+    "dm-conversation.unknown-consent.invalid.json",
     "dm-message-create-request.reference-not-reply.invalid.json",
+    "dm-settings-update-request.missing-others.invalid.json",
+    "dm-settings-update-request.public.invalid.json",
     "join-create-request.null-message.invalid.json",
     "notifications-mark-request.non-string-id.invalid.json",
     "notifications-mark-request.null-ids.invalid.json",

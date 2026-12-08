@@ -117,6 +117,14 @@ pub struct Capabilities {
     /// The calls it hosts (§9.1); absent when it hosts none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub calls: Option<CallsCapabilities>,
+    /// Whether its users can block actors, at `/api/me/blocks` (§6.8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocking: Option<bool>,
+    /// Whether it supports DM settings and message requests, at
+    /// `/api/me/dm-settings` and `/api/me/dms/{dmId}/accept|decline`
+    /// (§6.9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dm_consent: Option<bool>,
 }
 
 /// A metadata extension a provider knows.

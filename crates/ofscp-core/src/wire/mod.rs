@@ -45,6 +45,7 @@ mod open_enum;
 mod privacy;
 mod problem;
 mod profile;
+mod safety;
 
 pub use auth::*;
 pub use call::*;
@@ -67,6 +68,7 @@ pub use notify::*;
 pub use privacy::*;
 pub use problem::*;
 pub use profile::*;
+pub use safety::*;
 
 /// An RFC 3339 instant (§2.5).
 pub use jiff::Timestamp;

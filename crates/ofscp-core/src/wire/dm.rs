@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 use crate::{Actor, DmId};
 
 use super::{
-    Attachment, Content, Message, MessageReference, MetadataObject, Paged, Timestamp, some,
+    Attachment, Content, DmConsent, Message, MessageReference, MetadataObject, Paged, Timestamp,
+    some,
 };
 
 /// A private conversation, as `GET /api/me/dms` lists it (§7.4).
@@ -21,6 +22,11 @@ pub struct DmConversation {
     pub last_message: Option<Message>,
     /// When it last changed.
     pub updated_at: Timestamp,
+    /// Its consent state for its owner (§6.9), served only by a provider
+    /// that supports DM consent. A client treats `None` as
+    /// [`DmConsent::Accepted`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consent: Option<DmConsent>,
     /// Extension data.
     #[serde(default)]
     pub metadata: Vec<MetadataObject>,
