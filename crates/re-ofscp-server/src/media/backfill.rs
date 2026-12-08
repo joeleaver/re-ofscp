@@ -35,8 +35,9 @@
 //! the provider runs as one process (decision 0028).
 //!
 //! **Its cost.** Step 1 reads every `Upload` row on every start. That is
-//! what keeps it right after a rollback to PR 1 and back; once no
-//! deployment can go back to PR 1, the backfill can be retired.
+//! what keeps it right after a rollback to PR 1 and back. It is retired
+//! as decision 0029 *Retiring the backfill* sets out, once no deployment
+//! can go back to PR 1.
 
 use std::collections::HashSet;
 
@@ -118,26 +119,6 @@ struct ImageReaction {
 }
 
 impl Media {
-    /// Wait until [`Media::backfill`] has run in this process, running it
-    /// if no one is. A failure is returned to this caller, and the next
-    /// caller tries again.
-    pub async fn ready(&self) -> Result<(), DbError> {
-        self.backfilled
-            .get_or_try_init(|| async {
-                let done = self.backfill().await?;
-                if done != Backfilled::default() {
-                    tracing::info!(
-                        uploads = done.uploads,
-                        reactions = done.reactions,
-                        "made uploads from media PR 1 whole"
-                    );
-                }
-                Ok(())
-            })
-            .await
-            .map(|_| ())
-    }
-
     /// Mend rows written by media PR 1 (see the module docs). Idempotent:
     /// once it has finished, another run only reads.
     pub async fn backfill(&self) -> Result<Backfilled, DbError> {
@@ -156,6 +137,12 @@ impl Media {
         Ok(Backfilled { reactions, uploads })
     }
 
+    /// Step 3 alone, for upload `upload_id`: `claims` = 0 if it still
+    /// lacks it, and nothing if it has it by now. Whether it was written.
+    pub async fn settle_claims(&self, upload_id: &str) -> Result<bool, DbError> {
+        set_claims(self.rows.db(), upload_id).await
+    }
+
     /// Step 2: the use row of every reaction whose image is one of
     /// `lacking`, still lacking `claims`, that the reaction would hold.
     /// How many.
@@ -163,14 +150,12 @@ impl Media {
         let db = self.rows.db();
         let now = self.now();
         let mut written = 0;
-        let mut ranges = Ranges::new(PAGE);
-        while let Some(page) = ranges
-            .next(
-                |r: &ImageReaction| r.reaction_id.as_str(),
-                |after, through, limit| image_reactions(db, after, through, limit),
-            )
-            .await?
-        {
+        let mut ranges = Ranges::new(
+            PAGE,
+            |r: &ImageReaction| r.reaction_id.as_str(),
+            |after, through, limit| image_reactions(db, after, through, limit),
+        );
+        while let Some(page) = ranges.next().await? {
             for r in page {
                 let Some(upload_id) = self.file_upload_id(&r.image).await? else {
                     continue;
@@ -207,14 +192,12 @@ impl Media {
 /// of `upload_id`.
 async fn lacking_claims(db: &Db) -> Result<HashSet<String>, DbError> {
     let mut lacking = HashSet::new();
-    let mut ranges = Ranges::new(PAGE);
-    while let Some(page) = ranges
-        .next(
-            |r: &ClaimsOf| r.upload_id.as_str(),
-            |after, through, limit| uploads(db, after, through, limit),
-        )
-        .await?
-    {
+    let mut ranges = Ranges::new(
+        PAGE,
+        |r: &ClaimsOf| r.upload_id.as_str(),
+        |after, through, limit| uploads(db, after, through, limit),
+    );
+    while let Some(page) = ranges.next().await? {
         lacking.extend(
             page.into_iter()
                 .filter(|r| r.claims.is_none())

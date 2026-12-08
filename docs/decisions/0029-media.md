@@ -442,15 +442,47 @@ on another provider has no `Reaction` row here, so nothing holds its
 image either: that upload is removed too, and the image breaks on the
 remote side, as PR 2's rule has it for a new reaction.
 
-It runs once per process, before anything reads an upload as a
-reference: `Media::ready` runs it (or waits for the run in progress),
-and every read of an `Upload` row as a reference (`Media::hosted`), every
-claim and release, and every sweeper pass first awaits it. One that
-finds it failed tries again. `main` starts it before serving and waits
-for it up to the startup limit, so in practice nothing waits. With
-nothing to mend it only reads; it reads every upload on each start,
-which also keeps it right after a rollback to v31 and back. It can be
-retired once no deployment can go back to PR 1 data.
+It runs before anything reads an upload as a reference: every read of
+an `Upload` row as a reference (`Media::hosted`), every claim and release,
+and every sweeper pass first awaits it (`media/ready.rs`). `main` starts
+it before serving and waits for it up to the startup limit, so in
+practice nothing waits. With nothing to mend it only reads; it reads
+every upload on each start, which also keeps it right after a rollback
+to v31 and back.
+
+**When it fails** (the database is down, or a row it cannot read), the
+background owns the retry, not requests:
+
+- *Background* callers (`main`'s startup task and the sweeper, which
+  runs every minute) run it again after a backoff of 60 s, doubling with
+  each failure in a row up to 16 minutes, and wait for a run in progress
+  however long it takes.
+- *Requests* never run it after a failure. They wait for a run in
+  progress up to 5 s, and otherwise answer 503 with `Retry-After`
+  (`DbError::Unavailable`), as for any database outage. The only run a
+  request starts is the first one in a process (a test, or a request
+  that beats `main`'s task to it).
+
+So a broken row cannot make every request re-read every upload, and a
+burst of requests during an outage costs one run a minute at most, not
+one each. A run that is dropped (its task cancelled or panicking) is not
+a failure: the next caller runs it at once.
+
+### Retiring the backfill
+
+The backfill exists only for rows v31 wrote. Once every deployment is
+past it, and none can roll back to v31, it is dead weight: every start
+reads every upload, and every request awaits it. Its removal is its own
+PR, once the release that brought `UploadUse` has been deployed
+everywhere and no deployment can go back to v31:
+
+1. Confirm on each deployment that no `Upload` row lacks `claims` (the
+   backfill's own step 1, run as a query, finds none).
+2. Remove `media/backfill.rs` and `media/ready.rs`, the `Media::ready`
+   awaits in `hosted.rs`, `refs.rs` and `sweep.rs`, `main`'s startup
+   task, and `tests/media_backfill.rs`.
+3. Leave `UploadRow` strict: a row without `claims` after that is a bug
+   to fail loudly on, not one to mend.
 
 **`UploadRow` stays strict.** It could read an absent `claims` as 0
 (`#[serde(default)]`), but every guarded write compares `claims` with

@@ -13,6 +13,7 @@ use common::media::media_env;
 use common::media_refs::{HOUR, at, holders, id, media, png, removed, row, served, sweep_at};
 use common::messages::{Chan, call, post, public_channel};
 use re_ofscp_server::db::{DbError, Ql};
+use re_ofscp_server::media::Holder;
 use re_ofscp_server::media::backfill::Backfilled;
 use re_ofscp_server::media::rows::LIVE;
 use serde_json::{Value, json};
@@ -110,6 +111,8 @@ async fn claimed_at(env: &Env, upload_id: &str) -> Vec<i64> {
 /// uses, all written as PR 1 wrote them.
 struct Pr1 {
     env: Env,
+    /// The channel log the reactions are in.
+    scope: String,
     mine: Value,
     bobs: Value,
     lone: Value,
@@ -138,6 +141,7 @@ async fn pr1_provider() -> Pr1 {
     pr1_reaction(&env, &chan, id(&m), &alice, 2, url(&bobs)).await;
     Pr1 {
         env,
+        scope: chan.c.clone(),
         mine,
         bobs,
         lone,
@@ -153,6 +157,7 @@ async fn pr1_rows_are_made_whole_and_only_the_authors_own_image_is_kept() {
         bobs,
         lone,
         reaction,
+        ..
     } = pr1_provider().await;
     // As PR 1 left it, an upload row cannot be read as a reference.
     let unread = media(&env).rows().upload_row(id(&mine)).await;
@@ -208,6 +213,7 @@ async fn the_first_sweep_makes_pr1_rows_whole_before_it_visits_them() {
         bobs,
         lone,
         reaction,
+        ..
     } = pr1_provider().await;
     // No backfill called: the sweeper's own pass runs it first, rather
     // than stopping at a row it cannot read.
@@ -250,4 +256,128 @@ async fn a_request_meeting_pr1_rows_makes_them_whole_first() {
     let claimed = row(&env, id(&mine)).await.unwrap();
     assert_eq!(claimed.claims, 1);
     assert_eq!(holders(&env, id(&mine)).await, [format!("r {}", id(&r))]);
+}
+
+/// An `Upload` row that step 3 cannot read: an id and nothing else.
+const UNREADABLE: &str = "upl_unreadable";
+
+async fn write_unreadable(env: &Env, delete: bool) {
+    let q = Ql::new("Upload");
+    let q = if delete {
+        q.raw(".filter(.upload_id == ")
+            .str(UNREADABLE)
+            .raw(").delete()")
+    } else {
+        q.raw(".create({ upload_id: ").str(UNREADABLE).raw(" })")
+    };
+    env.state.db.execute(&q).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_backfill_is_retried_in_the_background_after_its_backoff() {
+    let (env, _) = media_env(&[]).await;
+    let m = media(&env);
+    write_unreadable(&env, false).await;
+
+    at(&env, 0);
+    let failed = m.run_backfill().await;
+    assert!(matches!(failed, Err(DbError::Decode(_))), "{failed:?}");
+    // A request does not run it again: it is refused at once (503), and
+    // so is everything that waits on it.
+    let refused = m.ready().await;
+    assert!(
+        matches!(refused, Err(DbError::Unavailable(_))),
+        "{refused:?}"
+    );
+    let hosted = m.hosted("upl_anything").await;
+    assert!(matches!(hosted, Err(DbError::Unavailable(_))), "{hosted:?}");
+
+    // Mended, but the background waits out its backoff of a minute.
+    write_unreadable(&env, true).await;
+    at(&env, 59);
+    let early = m.run_backfill().await;
+    assert!(matches!(early, Err(DbError::Unavailable(_))), "{early:?}");
+    assert!(matches!(m.ready().await, Err(DbError::Unavailable(_))));
+
+    at(&env, 60);
+    m.run_backfill().await.unwrap();
+    m.ready().await.unwrap();
+    assert!(m.hosted("upl_anything").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_second_failure_doubles_the_backoff() {
+    let (env, _) = media_env(&[]).await;
+    let m = media(&env);
+    write_unreadable(&env, false).await;
+    at(&env, 0);
+    assert!(m.run_backfill().await.is_err());
+    at(&env, 60);
+    let again = m.run_backfill().await;
+    assert!(matches!(again, Err(DbError::Decode(_))), "{again:?}");
+
+    write_unreadable(&env, true).await;
+    at(&env, 60 + 119);
+    assert!(matches!(
+        m.run_backfill().await,
+        Err(DbError::Unavailable(_))
+    ));
+    at(&env, 60 + 120);
+    m.run_backfill().await.unwrap();
+}
+
+#[tokio::test]
+async fn releasing_a_pr1_holder_makes_its_rows_whole_first() {
+    let Pr1 {
+        env,
+        mine,
+        reaction,
+        scope,
+        ..
+    } = pr1_provider().await;
+    // No backfill run: the release waits on it, so the reaction's use row
+    // exists to be released, and the upload has `claims` to bump.
+    let now = at(&env, 120);
+    let holder = Holder::Reaction {
+        id: &reaction,
+        scope: &scope,
+    };
+    media(&env).release_holder(holder, &[], now).await.unwrap();
+    let released = row(&env, id(&mine)).await.unwrap();
+    assert_eq!((released.claims, released.sweep_at), (1, now));
+}
+
+#[tokio::test]
+async fn releasing_a_pr1_scope_makes_its_rows_whole_first() {
+    let Pr1 {
+        env, mine, scope, ..
+    } = pr1_provider().await;
+    let now = at(&env, 120);
+    media(&env).release_scope(&scope, now).await.unwrap();
+    let released = row(&env, id(&mine)).await.unwrap();
+    assert_eq!((released.claims, released.sweep_at), (1, now));
+}
+
+#[tokio::test]
+async fn settling_claims_leaves_an_upload_that_has_them_alone() {
+    let (env, _) = media_env(&[]).await;
+    let alice = local(&env, "alice").await;
+    let att = png(&env, &alice, "mine.png").await;
+    let m = media(&env);
+    // Make it claimed, as a message holding it would.
+    let before = row(&env, id(&att)).await.unwrap();
+    assert!(
+        m.rows()
+            .swap_claims(id(&att), before.claims, None, None)
+            .await
+            .unwrap()
+    );
+    let claimed = row(&env, id(&att)).await.unwrap();
+    assert_eq!(claimed.claims, before.claims + 1);
+
+    assert!(!m.settle_claims(id(&att)).await.unwrap());
+    assert_eq!(row(&env, id(&att)).await.unwrap(), claimed);
+    // And a row that is gone is not made.
+    assert!(!m.settle_claims("upl_gone").await.unwrap());
+    assert!(row(&env, "upl_gone").await.is_none());
 }

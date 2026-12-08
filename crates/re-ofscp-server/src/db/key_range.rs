@@ -29,9 +29,9 @@ where
     F: FnMut(String, Option<String>, u64) -> Fut,
     Fut: Future<Output = Result<Vec<R>, DbError>>,
 {
-    let mut ranges = Ranges::new(page);
+    let mut ranges = Ranges::new(page, key, &mut read);
     let mut out = Vec::new();
-    while let Some(rows) = ranges.next(&key, &mut read).await? {
+    while let Some(rows) = ranges.next().await? {
         out.extend(rows);
     }
     Ok(out)
@@ -54,8 +54,8 @@ where
     Fut: Future<Output = Result<Vec<R>, DbError>>,
     S: FnMut(Vec<R>),
 {
-    let mut ranges = Ranges::new(page);
-    while let Some(rows) = ranges.next(&key, &mut read).await? {
+    let mut ranges = Ranges::new(page, key, &mut read);
+    while let Some(rows) = ranges.next().await? {
         sink(rows);
     }
     Ok(())
@@ -63,10 +63,12 @@ where
 
 /// The same walk as [`read_all`], a range at a time, for a caller that
 /// handles each range's rows before reading the next rather than holding
-/// them all.
-#[derive(Debug, Clone)]
-pub struct Ranges {
+/// them all. It holds its `key` and `read`, so every range is read the
+/// same way.
+pub struct Ranges<K, F> {
     page: usize,
+    key: K,
+    read: F,
     after: String,
     through: Option<String>,
     /// Upper bounds narrowed away, the innermost last; `None` is no bound.
@@ -74,12 +76,22 @@ pub struct Ranges {
     done: bool,
 }
 
-impl Ranges {
+impl<K, F> Ranges<K, F> {
     /// A walk from the start, reading at most `page + 1` rows a query
-    /// (`page` at least 2, so a narrowed range always shrinks).
-    pub fn new(page: usize) -> Self {
+    /// (`page` at least 2, so a narrowed range always shrinks). `key` and
+    /// `read` are as for [`read_all`].
+    pub fn new<R, Fut>(page: usize, key: K, read: F) -> Self
+    where
+        // Bounded here, not only on `next`, so a closure passed in is
+        // typed for rows of any lifetime.
+        K: Fn(&R) -> &str,
+        F: FnMut(String, Option<String>, u64) -> Fut,
+        Fut: Future<Output = Result<Vec<R>, DbError>>,
+    {
         Self {
             page: page.max(2),
+            key,
+            read,
             after: String::new(),
             through: None,
             bounds: Vec::new(),
@@ -88,13 +100,8 @@ impl Ranges {
     }
 
     /// The rows of the next range, at most `page` of them (possibly none),
-    /// or `None` once every range has been read. `read` and `key` are as
-    /// for [`read_all`], and must be the same on every call.
-    pub async fn next<R, K, F, Fut>(
-        &mut self,
-        key: K,
-        mut read: F,
-    ) -> Result<Option<Vec<R>>, DbError>
+    /// or `None` once every range has been read.
+    pub async fn next<R, Fut>(&mut self) -> Result<Option<Vec<R>>, DbError>
     where
         K: Fn(&R) -> &str,
         F: FnMut(String, Option<String>, u64) -> Fut,
@@ -104,14 +111,14 @@ impl Ranges {
             return Ok(None);
         }
         loop {
-            let rows = read(
+            let rows = (self.read)(
                 self.after.clone(),
                 self.through.clone(),
                 self.page as u64 + 1,
             )
             .await?;
             if rows.len() > self.page {
-                let mut keys: Vec<&str> = rows.iter().map(&key).collect();
+                let mut keys: Vec<&str> = rows.iter().map(&self.key).collect();
                 keys.sort_unstable();
                 // At least half of what was read lies above the new bound,
                 // and at least one key at or below it, so both halves
@@ -215,10 +222,10 @@ mod tests {
         let rows = RefCell::new(keys.clone());
         let queries = RefCell::new(0);
         let mut read = reader(&rows, &queries);
-        let mut ranges = Ranges::new(10);
+        let mut ranges = Ranges::new(10, |k: &String| k.as_str(), &mut read);
         let mut got = Vec::new();
         run(async {
-            while let Some(page) = ranges.next(|k: &String| k.as_str(), &mut read).await? {
+            while let Some(page) = ranges.next().await? {
                 assert!(page.len() <= 10, "{} rows in one range", page.len());
                 got.extend(page);
             }
@@ -229,11 +236,7 @@ mod tests {
         assert_eq!(got.into_iter().collect::<BTreeSet<_>>(), keys);
         // Finished: nothing more is read.
         let before = *queries.borrow();
-        assert!(
-            run(ranges.next(|k: &String| k.as_str(), &mut read))
-                .unwrap()
-                .is_none()
-        );
+        assert!(run(ranges.next()).unwrap().is_none());
         assert_eq!(*queries.borrow(), before);
     }
 
