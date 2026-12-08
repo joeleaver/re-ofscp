@@ -85,7 +85,17 @@ Every page and asset response carries (`web::secure`):
 - `X-Content-Type-Options: nosniff`.
 - `Cache-Control: no-store` on the HTML. The assets are `no-cache`, so a
   browser revalidates them on each use and a deploy never pairs a new page
-  with an old script.
+  with an old script. Each carries a strong `ETag` of its bytes, so an
+  unchanged file revalidates with `304 Not Modified` and no body.
+- These headers are on every answer from these routes, the `405` to the
+  form's no-script POST included: each route has its own 405 fallback
+  inside the layer, since the app router's fills in only outside it.
+
+The password's bounds are given to the script as `data-min-bytes` and
+`data-max-bytes`, and the script checks the UTF-8 length, since the provider
+counts bytes (`MIN_PASSWORD_LEN`, `MAX_PASSWORD_LEN`). The inputs carry no
+`minlength`/`maxlength`: those count UTF-16 code units, so they would turn
+away a short non-ASCII password that the provider accepts.
 
 There is no inline script, no inline style and no event-handler attribute.
 The page passes the authority and mode to its script through `data-`
