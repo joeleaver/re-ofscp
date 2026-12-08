@@ -73,7 +73,9 @@ pub fn local_ufrag(answer: &SdpAnswer) -> Option<String> {
 /// start `a=group:`, and splitting those at every space yields each of
 /// those runs whole, whichever line str0m settles on and however it treats
 /// the type, doubled or trailing spaces. Mids are compared after
-/// [`Mid::from`], as str0m compares them. The extra tokens only make a
+/// [`Mid::from`], as str0m compares them: it maps every character that is
+/// not alphanumeric to `_` and keeps at most 16, so `a=mid:m 0` matches a
+/// group token `m_0`, and comparing raw text would under-count. The extra tokens only make a
 /// port-0 section count when its mid is listed in some group, which no
 /// WebRTC stack does for a rejected section.
 fn bundle_candidates(sdp: &str) -> HashSet<Mid> {
@@ -227,6 +229,17 @@ mod tests {
             let sdp = offer_with(&sections, 7, prefix, "");
             assert_refused(&sdp, &format!("mid prefix {prefix:?}"));
         }
+    }
+
+    /// str0m matches mids after [`Mid::from`] rewrites them, so a section
+    /// whose `a=mid` differs from its group token in raw text can still be
+    /// bundle-only and must count.
+    #[test]
+    fn mids_match_as_str0m_normalises_them() {
+        let mut sections = vec!["sendonly"];
+        sections.extend(["bundle-only:sendonly"; MAX_SENDING_SECTIONS]);
+        let sdp = offer_with(&sections, 7, "m_", "").replace("a=mid:m_", "a=mid:m ");
+        assert_refused(&sdp, "a=mid:m N against group token m_N");
     }
 
     /// Lines str0m does not read as a BUNDLE group, before the one it
