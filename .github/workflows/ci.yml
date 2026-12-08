@@ -38,6 +38,11 @@ jobs:
   server:
     name: server (fmt, clippy, test)
     runs-on: ubuntu-latest
+    env:
+      # Line tables only, not full debug info: a failing test's backtrace
+      # still names its files and lines, and each of the test binaries,
+      # which link the whole server, is much smaller. `test` inherits `dev`.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       # The runner's root disk no longer held the debug builds of the test
       # binaries (it ran out on 2026-12-08). Delete preinstalled
@@ -71,6 +76,8 @@ jobs:
       - run: cargo fetch --locked
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets -- -D warnings
+      - name: Disk use after clippy
+        run: df -h /
       - run: scripts/ci-test.sh "$CI_TIER"
       # How much room the build left, failed or not, so growth shows before
       # it runs out again.
