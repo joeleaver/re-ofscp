@@ -23,6 +23,7 @@
 //!   which are snake_case (§2.5).
 
 mod auth;
+mod block;
 mod call;
 mod call_object;
 mod call_signal;
@@ -32,6 +33,7 @@ mod delivery;
 mod directory;
 mod discovery;
 mod dm;
+mod dm_consent;
 mod follow;
 mod group;
 mod guest;
@@ -47,6 +49,7 @@ mod problem;
 mod profile;
 
 pub use auth::*;
+pub use block::*;
 pub use call::*;
 pub use call_object::*;
 pub use call_signal::*;
@@ -56,6 +59,7 @@ pub use delivery::*;
 pub use directory::*;
 pub use discovery::*;
 pub use dm::*;
+pub use dm_consent::*;
 pub use follow::*;
 pub use group::*;
 pub use guest::*;
