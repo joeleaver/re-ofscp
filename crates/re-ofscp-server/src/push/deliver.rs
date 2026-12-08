@@ -239,20 +239,16 @@ impl Push {
         // Only an active account is pushed to: a guest past its `expiresAt`
         // is not one, revoked yet or not (§10.3, §4.8).
         let now = self.clock.now().unix_timestamp();
-        match self.accounts.find_user(job.owner.handle()).await {
-            Ok(Some(user)) if user.is_current(now) => {}
+        let user = match self.accounts.find_user(job.owner.handle()).await {
+            Ok(Some(user)) if user.is_current(now) => user,
             Ok(Some(_)) => return Err(Outcome::Skipped),
             Ok(None) => return Err(Outcome::Gone),
             Err(_) => {
                 tracing::error!("reading a push subscription's account failed");
                 return Err(Outcome::Skipped);
             }
-        }
-        match self
-            .accounts
-            .active_key(job.owner.handle(), &sub.key_id)
-            .await
-        {
+        };
+        match self.accounts.active_key(&user, &sub.key_id).await {
             Ok(Some(_)) => {}
             Ok(None) => return Err(Outcome::Gone),
             Err(_) => {

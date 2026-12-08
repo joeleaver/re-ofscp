@@ -212,26 +212,32 @@ impl Accounts {
         Ok(())
     }
 
-    /// The account `handle`'s password was just reset (§4.1.3): nothing
-    /// the old password led to may outlive it. Its unused bootstrap tokens
-    /// die, every device key is revoked (with the §4.7.1 effects: live
-    /// connections close, push subscriptions go), and its login backoff is
-    /// cleared, since the person has just proved they hold the mailbox.
-    ///
-    /// The bootstrap tokens go first: a key registration that already
-    /// added its key then fails to spend its token and takes the key back,
-    /// and one that spent its token in time had its key added before the
-    /// revocation below, which takes it.
-    pub async fn password_was_reset(&self, handle: &str, now: i64) -> Result<(), StoreError> {
+    /// The account `handle`'s password was just reset (§4.1.3): its new
+    /// hash and credential stamp are stored, and that one write already
+    /// killed every device key and bootstrap token issued under the old
+    /// stamp (docs/decisions/0033). This makes the rest of the process and
+    /// the stored rows agree: in memory, unconditionally, the bootstrap
+    /// tokens go, cached keys are dropped, live connections are told
+    /// (§4.7.1) and the login backoff is cleared (the person has just
+    /// proved they hold the mailbox); then every key row is marked
+    /// revoked. A failure of that last write is logged, not returned: the
+    /// keys verify nowhere already, and the next login marks them
+    /// ([`AccountStore::revoke_stale_keys`]).
+    pub async fn password_was_reset(&self, handle: &str, now: i64) {
         self.tokens.revoke_handle(handle);
         self.login_backoff.succeed(handle);
-        let revoked = self.store.revoke_all_keys(handle, now).await;
         self.keys.invalidate(handle);
         self.announce(Revocation {
             handle: handle.to_owned(),
             key_id: None,
         });
-        revoked.map(|_| ())
+        if let Err(e) = self.store.revoke_all_keys(handle, now).await {
+            tracing::error!(
+                error = %e,
+                "marking device keys revoked after a password reset failed; \
+                 they no longer verify, and the next login marks them"
+            );
+        }
     }
 
     /// Tell `listener` of every revocation from now on (§4.7.1).

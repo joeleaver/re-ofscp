@@ -14,7 +14,7 @@
 //! * An admin can issue a token for an account without mail
 //!   ([`Recovery::issue_for_admin`]); it is spent the same way.
 //!
-//! With no mail transport configured the request endpoint answers `503`
+//! With no mail transport configured the request endpoint answers `503` (with no `Retry-After`)
 //! and discovery does not advertise recovery; confirm still works, for
 //! admin-issued tokens.
 
@@ -44,7 +44,8 @@ pub const MAX_QUEUED: usize = 512;
 /// Most recovery mails being sent at once.
 pub const MAX_SENDING: usize = 8;
 
-/// `Retry-After` when the queue is full or no transport is configured.
+/// `Retry-After` when the queue is full (none when no transport is
+/// configured: waiting will not help).
 pub const RETRY_SECS: u64 = 60;
 
 /// Why a request could not be taken.
@@ -249,6 +250,13 @@ impl Recovery {
     /// Spend `token` to set `new_password` at `now`; the account's handle
     /// on success. The password is checked first, and nothing is spent
     /// until the new hash is ready (§4.1.3 check order).
+    ///
+    /// Without multi-object transactions the steps are ordered so that a
+    /// failure or crash between any two is safe (docs/decisions/0033):
+    /// spending the token first only loses the token; storing the new hash
+    /// and a fresh credential stamp, in one write, is the commit point,
+    /// after which no older key verifies and no older bootstrap token
+    /// registers one; what follows only tidies up.
     pub async fn confirm(
         &self,
         token: &str,
@@ -275,11 +283,12 @@ impl Recovery {
         if spent.as_deref() != Some(handle.as_str()) {
             return Err(ConfirmError::Invalid);
         }
-        // Disabled meanwhile: the guarded write refuses, and so do we.
+        // The commit point. Disabled meanwhile: the guarded write refuses,
+        // and so do we.
         if !accounts.store.set_password(&handle, &phc).await? {
             return Err(ConfirmError::Invalid);
         }
-        accounts.password_was_reset(&handle, now).await?;
+        accounts.password_was_reset(&handle, now).await;
         Ok(handle)
     }
 

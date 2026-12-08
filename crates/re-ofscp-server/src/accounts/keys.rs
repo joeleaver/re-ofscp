@@ -115,12 +115,15 @@ impl ProviderKeys {
             .find_user(handle)
             .await
             .map_err(|e| store_unavailable(e.to_string()))?;
-        if !user.is_some_and(|u| u.is_active()) {
+        let Some(user) = user.filter(|u| u.is_active()) else {
             return Ok(Resolved::authoritative(None));
-        }
+        };
+        // Only a key registered under the account's current credential
+        // stamp: a password reset's one write kills the rest
+        // (docs/decisions/0033).
         let Some(stored) = self
             .store
-            .active_key(handle, key_id)
+            .active_key(&user, key_id)
             .await
             .map_err(|e| store_unavailable(e.to_string()))?
         else {

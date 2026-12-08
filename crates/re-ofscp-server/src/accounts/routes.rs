@@ -26,7 +26,7 @@ use re_ofscp_types::{Actor, is_valid_handle};
 use super::limits::Charge;
 use super::{
     BOOTSTRAP_TTL_SECS, IssueError, MAX_DEVICE_KEYS, MAX_DEVICE_NAME_CHARS, RegisterError,
-    Revocation,
+    Revocation, User,
 };
 use crate::client::{ClientKeys, Peer, client_keys_by};
 use crate::problem::Problem;
@@ -129,7 +129,7 @@ pub async fn register(
         }
         register_problem(e)
     })?;
-    let token = issue_bootstrap(accounts, &user.handle, now)?;
+    let token = issue_bootstrap(accounts, &user, now)?;
     Ok((StatusCode::CREATED, Json(token)).into_response())
 }
 
@@ -172,12 +172,17 @@ pub(crate) fn check_device_key<'a>(
     Ok(device_name)
 }
 
+/// A bootstrap token for `user`, bound to the credential stamp read with
+/// the password hash that was just verified (docs/decisions/0033).
 fn issue_bootstrap(
     accounts: &super::Accounts,
-    handle: &str,
+    user: &User,
     now: i64,
 ) -> Result<BootstrapResponse, Problem> {
-    let token = accounts.tokens.issue(handle, now).map_err(|e| match e {
+    let issued = accounts
+        .tokens
+        .issue(&user.handle, &user.credential_stamp, now);
+    let token = issued.map_err(|e| match e {
         IssueError::Full => Problem::service_unavailable(BOOTSTRAP_TTL_SECS.unsigned_abs()),
         IssueError::Random(e) => internal(e),
     })?;
@@ -248,7 +253,13 @@ pub async fn login(
         return Err(Problem::unauthorized().with_detail("invalid handle or password"));
     };
     accounts.login_backoff.succeed(&user.handle);
-    Ok(Json(issue_bootstrap(accounts, &user.handle, now)?))
+    // Keys a password reset killed but did not get to mark revoked
+    // (docs/decisions/0033) are marked now. They verify nowhere already,
+    // so a failure here costs nothing but the tidy-up.
+    if let Err(e) = accounts.store.revoke_stale_keys(&user.handle, now).await {
+        tracing::warn!(error = %e, "marking keys killed by a password reset failed");
+    }
+    Ok(Json(issue_bootstrap(accounts, &user, now)?))
 }
 
 /// The bootstrap token from `Authorization: Bearer …`.
@@ -280,7 +291,8 @@ pub async fn register_device_key(
     let unauthorized =
         || Problem::unauthorized().with_detail("a valid bootstrap token is required");
     let token = bearer(&headers).ok_or_else(unauthorized)?;
-    let handle = accounts.tokens.peek(token, now).ok_or_else(unauthorized)?;
+    let bound = accounts.tokens.peek(token, now).ok_or_else(unauthorized)?;
+    let handle = bound.handle.clone();
 
     // Validate the request before the token is consumed (it is consumed only
     // by a successful registration, §4.2).
@@ -294,9 +306,15 @@ pub async fn register_device_key(
         .map_err(internal)?
         .filter(|u| u.is_active())
         .ok_or_else(unauthorized)?;
+    // Issued under a password since reset: refused exactly like an unknown
+    // token (§4.1.3). The key below is written with this same stamp, so a
+    // reset landing after this check still kills it (docs/decisions/0033).
+    if user.credential_stamp != bound.stamp {
+        return Err(unauthorized());
+    }
     if accounts
         .store
-        .active_keys(&handle)
+        .active_keys(&user)
         .await
         .map_err(internal)?
         .len()
@@ -308,7 +326,7 @@ pub async fn register_device_key(
     }
     // Still outstanding? (Registration is serialized, so nothing else can
     // consume it between this check and the consume below.)
-    if accounts.tokens.peek(token, now).as_deref() != Some(handle.as_str()) {
+    if accounts.tokens.peek(token, now).as_ref() != Some(&bound) {
         return Err(unauthorized());
     }
     let key = accounts
@@ -346,12 +364,13 @@ pub async fn list_device_keys(
     auth: Authenticated,
 ) -> Result<Json<DeviceKeysResponse>, Problem> {
     let actor = auth.local_actor(&state.accounts.domain)?;
-    let keys = state
-        .accounts
-        .store
-        .active_keys(actor.handle())
-        .await
-        .map_err(internal)?
+    let store = &state.accounts.store;
+    let user = store.find_user(actor.handle()).await.map_err(internal)?;
+    let keys = match user {
+        Some(user) => store.active_keys(&user).await.map_err(internal)?,
+        None => Vec::new(),
+    };
+    let keys = keys
         .into_iter()
         .map(|k| DeviceKeyInfo {
             key_id: k.key_id,
@@ -413,11 +432,11 @@ pub async fn user_keys(
         .find_user(&handle)
         .await
         .map_err(internal)?
-        .is_some_and(|u| u.is_active());
-    let keys = if active {
+        .filter(|u| u.is_active());
+    let keys = if let Some(user) = active {
         accounts
             .store
-            .active_keys(&handle)
+            .active_keys(&user)
             .await
             .map_err(internal)?
             .into_iter()

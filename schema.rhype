@@ -50,6 +50,15 @@ type User {
     guest: Bool
     guest_group: String
     guest_expires_at: DateTime @indexed
+    // The account's credential stamp (§4.1.3; docs/decisions/0033): a
+    // random value replaced, in the same write as `password_hash`, by every
+    // password reset. A device key verifies only while its own
+    // `credential_stamp` equals this one, and a bootstrap token registers a
+    // key only if the stamp it was issued under is still current. So the
+    // reset's one write is what kills every older key and bootstrap token;
+    // revoking the keys afterwards only tidies up. Absent (read as empty)
+    // on accounts never reset, matching keys that have none.
+    credential_stamp: String
 }
 
 // A device key (§4.3.2), owned by the account with `handle`. Keys are found
@@ -66,6 +75,10 @@ type DeviceKey {
     created_at: DateTime
     revoked: Bool
     revoked_at: DateTime
+    // The account's `credential_stamp` when the key was registered (absent,
+    // read as empty, on keys registered before the field existed). The key
+    // verifies only while the account's stamp is still this one.
+    credential_stamp: String
 }
 
 // An account invite (§4.1.1, lost-conn/ofscp#18): single-use, time-limited,

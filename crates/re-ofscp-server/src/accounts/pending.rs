@@ -314,6 +314,8 @@ impl AccountStore {
                         password_hash: row.data.password_hash,
                         status: row.data.status,
                         guest: None,
+                        // Never reset: a registration just finished.
+                        credential_stamp: String::new(),
                     });
                 }
                 // A concurrent finisher's write: nothing of ours written.

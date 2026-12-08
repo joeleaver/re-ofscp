@@ -3,7 +3,7 @@
 
 use axum::Json;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use re_ofscp_types::admin::{AdminRole, PasswordResetIssued};
 
@@ -16,8 +16,9 @@ use crate::timefmt::rfc3339;
 
 /// `POST /api/admin/accounts/{handle}/password-reset` (operator): issue a
 /// one-time reset token for the account, superseding any earlier one.
-/// `201` with the token, shown only here and never logged; the admin hands
-/// it to the user, who spends it at `POST /api/auth/recover/confirm`.
+/// `201` with the token (and `Cache-Control: no-store`), shown only here
+/// and never logged; the admin hands it to the user, who spends it at
+/// `POST /api/auth/recover/confirm`.
 /// `404` unknown account, `409` a guest or disabled account.
 pub async fn issue_password_reset(
     State(state): State<AppState>,
@@ -43,7 +44,13 @@ pub async fn issue_password_reset(
                 token: issued.token,
                 expires_at: rfc3339(issued.expires_at),
             };
-            Ok((StatusCode::CREATED, Json(body)).into_response())
+            // The body carries a secret: no cache may keep it.
+            Ok((
+                StatusCode::CREATED,
+                [(header::CACHE_CONTROL, "no-store")],
+                Json(body),
+            )
+                .into_response())
         }
         Err(AdminIssueError::NotFound) => {
             entry.failed("no such account").await;

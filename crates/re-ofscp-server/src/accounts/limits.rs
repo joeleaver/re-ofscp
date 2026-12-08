@@ -121,9 +121,22 @@ impl AuthLimits {
     /// a token from every budget it needs, or none, with the longest wait
     /// among the budgets that refused it.
     pub fn charge(&self, client: &ClientKeys, charge: Charge, now: i64) -> Result<(), Limited> {
+        self.charge_all(client, &[charge], now)
+    }
+
+    /// Charge a request of `client` for every one of `charges` at once: a
+    /// token from every budget of each, or none at all, with the longest
+    /// wait among the budgets that refused it. (Charging them one by one
+    /// would leave the first spent when a later one refuses.)
+    pub fn charge_all(
+        &self,
+        client: &ClientKeys,
+        charges: &[Charge],
+        now: i64,
+    ) -> Result<(), Limited> {
         let _held = self.charging.lock().unwrap_or_else(PoisonError::into_inner);
-        let refused = self
-            .budgets(client, charge)
+        let budgets = || charges.iter().flat_map(|&c| self.budgets(client, c));
+        let refused = budgets()
             .filter_map(|(limiter, key)| limiter.peek(key, now).err())
             .max_by_key(|l| l.retry_after);
         if let Some(l) = refused {
@@ -133,8 +146,9 @@ impl AuthLimits {
         // can take a token, or fill a table, between the peeks above and
         // the takes here: a take cannot fail once its peek succeeded. If it
         // ever did, the error still refuses the request (failing closed),
-        // though the budgets taken before it stay spent.
-        for (limiter, key) in self.budgets(client, charge) {
+        // though the budgets taken before it stay spent. (No two charges
+        // share a budget, so peeking each once is enough.)
+        for (limiter, key) in budgets() {
             let taken = limiter.check(key, now);
             debug_assert!(taken.is_ok(), "a take failed after its peek succeeded");
             taken?;
@@ -272,6 +286,27 @@ mod tests {
             assert_eq!(l.charge(&v6(n), Charge::Recovery, T), Ok(()), "{n}");
         }
         assert!(l.charge(&v6(10), Charge::Recovery, T).is_err());
+    }
+
+    #[test]
+    fn charging_several_at_once_spends_none_when_one_refuses() {
+        let l = AuthLimits::default();
+        let both = [Charge::Auth, Charge::Recovery];
+        for _ in 0..5 {
+            assert_eq!(l.charge_all(&v4(1), &both, T), Ok(()));
+        }
+        // The recovery budget is spent: refused with its wait, and the
+        // auth budget is not charged for the refusals.
+        let refused = l.charge_all(&v4(1), &both, T).unwrap_err();
+        assert_eq!(refused.retry_after, 180);
+        for _ in 0..3 {
+            assert!(l.charge_all(&v4(1), &both, T).is_err());
+        }
+        // Ten auth requests at once, five spent: five remain.
+        for i in 0..5 {
+            assert_eq!(l.charge(&v4(1), Charge::Auth, T), Ok(()), "{i}");
+        }
+        assert!(l.charge(&v4(1), Charge::Auth, T).is_err());
     }
 
     #[test]

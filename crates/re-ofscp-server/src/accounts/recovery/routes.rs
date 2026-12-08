@@ -17,7 +17,7 @@ use super::{ConfirmError, RETRY_SECS, RequestError};
 use crate::AppState;
 use crate::accounts::PasswordError;
 use crate::accounts::limits::Charge;
-use crate::accounts::routes::{busy, charge_client, client_of, internal};
+use crate::accounts::routes::{busy, charge_client, client_of, internal, limited};
 use crate::client::Peer;
 use crate::problem::Problem;
 use crate::secret_body::SecretBody;
@@ -25,33 +25,40 @@ use crate::secret_body::SecretBody;
 /// `POST /api/auth/recover` (§4.1.3): `202 {}` for every valid handle,
 /// whether or not anything is mailed.
 ///
-/// Every check here depends on the request and its client alone, never on
-/// the account: the transport, the handle's syntax, the client's budgets
-/// and the queue. The account is looked at only by the queued work.
+/// The checks run in §4.1.3's order, and each depends on the request and
+/// its client alone, never on the account: the handle's syntax (`400`),
+/// the client's budgets (`429`), then the transport and the queue (`503`).
+/// The account is looked at only by the queued work.
 pub async fn recover(
     State(state): State<AppState>,
     peer: Peer,
     headers: HeaderMap,
     SecretBody(req): SecretBody<RecoverRequest>,
 ) -> Result<Response, Problem> {
-    if !state.recovery.enabled() {
-        return Err(unavailable(RequestError::Unconfigured));
-    }
     if !is_valid_handle(&req.handle) {
         return Err(Problem::bad_request().with_detail("not a valid handle"));
     }
     let now = state.verifier.now();
     let client = client_of(&state, &headers, &peer);
-    charge_client(&state, &client, Charge::Auth, now)?;
-    charge_client(&state, &client, Charge::Recovery, now)?;
+    // Both budgets or neither: a refusal by one must not spend the other.
+    state
+        .accounts
+        .limits
+        .charge_all(&client, &[Charge::Auth, Charge::Recovery], now)
+        .map_err(limited)?;
     state.recovery.request(req.handle).map_err(unavailable)?;
     Ok((StatusCode::ACCEPTED, Json(serde_json::json!({}))).into_response())
 }
 
-/// The interim `503`: no transport configured, or too much in hand. Both
-/// are the same for every handle.
+/// The `503`s, the same for every handle. With no transport configured
+/// waiting will not help, so it carries no `Retry-After` (§4.1.3); a full
+/// queue is temporary, and says when to come back.
 fn unavailable(e: RequestError) -> Problem {
-    Problem::service_unavailable(RETRY_SECS).with_detail(e.to_string())
+    let problem = match e {
+        RequestError::Unconfigured => Problem::service_unavailable_indefinitely(),
+        RequestError::Busy => Problem::service_unavailable(RETRY_SECS),
+    };
+    problem.with_detail(e.to_string())
 }
 
 /// `POST /api/auth/recover/confirm` (§4.1.3): `204` once the password is
@@ -69,6 +76,11 @@ pub async fn confirm(
         Charge::Auth,
         now,
     )?;
+    // Step 1 (§4.1.3): an empty token fails the body's schema, so it is
+    // `bad_request`; `recovery_token_invalid` is for a well-formed token.
+    if req.token.is_empty() {
+        return Err(Problem::bad_request().with_detail("token must not be empty"));
+    }
     match state
         .recovery
         .confirm(&req.token, &req.new_password, now)

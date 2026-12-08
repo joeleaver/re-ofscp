@@ -30,6 +30,10 @@ async fn an_operator_issues_a_reset_token_and_it_is_audited() {
 
     let res = call(&env, Method::POST, &path("alice"), None, &ops).await;
     assert_eq!(res.status, StatusCode::CREATED, "{}", res.json);
+    assert_eq!(
+        res.headers["cache-control"], "no-store",
+        "the body is a secret"
+    );
     assert_eq!(res.json["handle"], "alice");
     let token = res.json["token"].as_str().unwrap().to_owned();
     assert!(token.starts_with("rt_"), "{token}");

@@ -378,6 +378,12 @@ impl Problem {
         Self::new(&SERVICE_UNAVAILABLE).retry_after(retry_after_secs)
     }
 
+    /// 503 `service_unavailable` with no `Retry-After`: waiting will not
+    /// help (for example, a feature this provider has not configured).
+    pub fn service_unavailable_indefinitely() -> Self {
+        Self::new(&SERVICE_UNAVAILABLE)
+    }
+
     fn retry_after(mut self, secs: u64) -> Self {
         self.retry_after = Some(secs);
         self

@@ -22,16 +22,9 @@ async fn a_mailed_token_resets_the_password_and_signs_every_device_out() {
     assert_eq!(s, StatusCode::CREATED);
     let (_, login_boot, _) = login(&env, "alice", "correct horse battery", "10.1.0.2").await;
     let unused_boot = login_boot["bootstrap_token"].as_str().unwrap().to_owned();
-    assert_eq!(
-        env.state
-            .accounts
-            .store
-            .active_keys("alice")
-            .await
-            .unwrap()
-            .len(),
-        1
-    );
+    let store = &env.state.accounts.store;
+    let user = store.find_user("alice").await.unwrap().unwrap();
+    assert_eq!(store.active_keys(&user).await.unwrap().len(), 1);
 
     common::assert_valid(&recover_schema(), &json!({"handle": "alice"}));
     let (s, j, text, _) = recover(&env, "alice", "10.1.0.3").await;
@@ -58,11 +51,14 @@ async fn a_mailed_token_resets_the_password_and_signs_every_device_out() {
     assert_eq!(s, StatusCode::UNAUTHORIZED);
     let (s, j, _) = login(&env, "alice", NEW_PASSWORD, "10.1.0.6").await;
     assert_eq!(s, StatusCode::OK, "{j}");
+    let user = store.find_user("alice").await.unwrap().unwrap();
+    assert!(store.active_keys(&user).await.unwrap().is_empty());
+    // The reset marked the old key's row revoked itself: nothing is left
+    // for a login to tidy.
+    let now = env.state.verifier.now();
     assert!(
-        env.state
-            .accounts
-            .store
-            .active_keys("alice")
+        store
+            .revoke_stale_keys("alice", now)
             .await
             .unwrap()
             .is_empty()
@@ -154,18 +150,35 @@ async fn tokens_are_superseded_expire_and_die_with_the_account() {
     let (s, j, _) = confirm(&env, &third, NEW_PASSWORD, "10.3.2.3").await;
     assert_problem(s, &j, StatusCode::BAD_REQUEST, "recovery_token_invalid");
 
+    // An empty token fails the body's schema: `bad_request` (step 1).
+    let (s, j, _) = confirm(&env, "", NEW_PASSWORD, "10.3.3.0").await;
+    assert_problem(s, &j, StatusCode::BAD_REQUEST, "bad_request");
     for junk in ["rt_", "rt_not-a-token", "nonsense", &"x".repeat(5_000)] {
         let (s, j, _) = confirm(&env, junk, NEW_PASSWORD, "10.3.3.1").await;
         assert_problem(s, &j, StatusCode::BAD_REQUEST, "recovery_token_invalid");
     }
 }
 
-/// Without a transport: `503` for every handle, and discovery leaves the
-/// endpoint out. With one, discovery advertises it.
+/// Without a transport: `503` for every valid handle, with no
+/// `Retry-After`, and discovery leaves the endpoint out. The checks keep
+/// §4.1.3's order: `400` for a bad handle, then `429`, then `503`. With a
+/// transport, discovery advertises the endpoint.
 #[tokio::test]
 async fn recovery_is_only_offered_when_mail_can_be_sent() {
     let off = env().await;
-    for (i, handle) in ["alice", "nobody", "Not A Handle!"].iter().enumerate() {
+    for handle in ["Not A Handle!", "alice@providera.com"] {
+        let (s, j, _, _) = recover(&off, handle, "10.4.1.1").await;
+        assert_problem(s, &j, StatusCode::BAD_REQUEST, "bad_request");
+    }
+    // Five recovery requests per client at once, then 429 ahead of 503.
+    for _ in 0..5 {
+        let (s, _, _, _) = recover(&off, "alice", "10.4.2.1").await;
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let (s, j, _, retry) = recover(&off, "alice", "10.4.2.1").await;
+    assert_problem(s, &j, StatusCode::TOO_MANY_REQUESTS, "too_many_requests");
+    assert!(retry.is_some());
+    for (i, handle) in ["alice", "nobody"].iter().enumerate() {
         let (s, j, _, retry) = recover(&off, handle, &format!("10.4.0.{i}")).await;
         assert_problem(
             s,
@@ -177,7 +190,8 @@ async fn recovery_is_only_offered_when_mail_can_be_sent() {
             j["detail"].as_str().unwrap().contains("no mail transport"),
             "{j}"
         );
-        assert_eq!(retry.as_deref(), Some("60"));
+        // Waiting will not help: no `Retry-After` (§4.1.3).
+        assert_eq!(retry, None);
     }
     let discovery = common::schema("provider-discovery.json");
     let (s, doc, _, _) = send(&off.app, get("/.well-known/ofscp-provider")).await;
