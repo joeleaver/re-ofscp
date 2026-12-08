@@ -67,9 +67,11 @@ fn form(authority: &str, mail: bool) -> String {
          <div class=\"field\">\n\
          <label for=\"password\">New password</label>\n\
          <input id=\"password\" name=\"password\" type=\"password\" required \
-         minlength=\"{min}\" maxlength=\"{max}\" autocomplete=\"new-password\" \
+         data-min-bytes=\"{min}\" data-max-bytes=\"{max}\" \
+         autocomplete=\"new-password\" \
          aria-describedby=\"password-help\">\n\
-         <p class=\"help\" id=\"password-help\">At least {min} characters.</p>\n\
+         <p class=\"help\" id=\"password-help\">At least {min} characters. \
+         Letters outside A–Z may count as more than one.</p>\n\
          </div>\n\
          <div class=\"field\">\n\
          <label for=\"password2\">Repeat new password</label>\n\
@@ -98,6 +100,25 @@ fn form(authority: &str, mail: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The password's bounds are in bytes, as the provider counts them, for
+    /// the script to check; minlength/maxlength would count UTF-16 units.
+    #[test]
+    fn the_password_bounds_are_bytes() {
+        let html = form("social.example", true);
+        let start = html.find("<input id=\"password\"").unwrap();
+        let input = &html[start..start + html[start..].find('>').unwrap()];
+        assert!(
+            input.contains(&format!(
+                "data-min-bytes=\"{MIN_PASSWORD_LEN}\" data-max-bytes=\"{MAX_PASSWORD_LEN}\""
+            )),
+            "{input}"
+        );
+        assert!(
+            !input.contains("minlength") && !input.contains("maxlength"),
+            "{input}"
+        );
+    }
 
     #[test]
     fn every_input_has_a_label() {

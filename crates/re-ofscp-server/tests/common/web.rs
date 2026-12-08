@@ -2,7 +2,7 @@
 //! fetching them, their headers, and capturing the log they write.
 
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use axum::Router;
 use axum::body::Body;
@@ -74,6 +74,7 @@ impl io::Write for Captured {
 /// the guard drops. Use it from a current-thread runtime, so the
 /// thread-local subscriber sees every span and event the requests make.
 pub fn capture_logs() -> (Captured, tracing::subscriber::DefaultGuard) {
+    keep_registrations_locked();
     let logs = Captured::default();
     let writer = logs.clone();
     let subscriber = tracing_subscriber::fmt()
@@ -85,4 +86,21 @@ pub fn capture_logs() -> (Captured, tracing::subscriber::DefaultGuard) {
         .finish();
     let guard = tracing::subscriber::set_default(subscriber);
     (logs, guard)
+}
+
+/// Make every callsite registration consult the whole dispatcher list.
+///
+/// While exactly one dispatcher is registered, tracing-core takes it to be
+/// the only one, and registers a callsite against the default of whichever
+/// thread reaches it first. A capturing test's thread-local subscriber is
+/// then that one dispatcher, so a callsite another test's thread reaches
+/// first is cached as disabled, and this thread's events at it are lost
+/// (an intermittent empty capture). Two no-op dispatchers that are never
+/// dropped keep the list at two or more, so each registration reads the
+/// list, capturing subscribers included, under its lock.
+fn keep_registrations_locked() {
+    static KEEP: OnceLock<[tracing::Dispatch; 2]> = OnceLock::new();
+    KEEP.get_or_init(|| {
+        [(), ()].map(|()| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()))
+    });
 }

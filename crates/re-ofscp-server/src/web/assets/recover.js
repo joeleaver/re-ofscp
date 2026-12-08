@@ -35,7 +35,10 @@
       password2.value === password.value ? "" : "The passwords don't match."
     );
   };
-  password.addEventListener("input", checkRepeat);
+  password.addEventListener("input", function () {
+    page.checkPassword(password);
+    checkRepeat();
+  });
   password2.addEventListener("input", checkRepeat);
 
   // Where a new code comes from: a fresh recovery mail, or (on a provider
@@ -57,6 +60,7 @@
   form.addEventListener("submit", function (event) {
     event.preventDefault();
     page.showError(error, "");
+    page.checkPassword(password);
     checkRepeat();
     if (!form.reportValidity()) {
       if (!tokenInput.validity.valid) {
