@@ -13,22 +13,31 @@
 //! *Structure*). Everything here assumes it runs under that shell's one
 //! lock, so a check and the change it guards are never split.
 
+mod commands;
 pub mod config;
 mod direct;
 mod error;
 mod events;
+mod fanout;
+mod follow;
+pub mod host;
+mod hub;
 pub mod ice;
 mod join;
 mod join_apply;
+pub mod limits;
 pub mod live;
 mod moderation;
 mod policy;
+pub mod routes;
 mod session;
 mod signal;
 mod state;
 
+pub use self::commands::{CALL_COMMANDS, Sender};
 pub use self::error::CallError;
 pub use self::events::{Audience, Effect, RingOutcome};
+pub use self::hub::CallHub;
 pub use self::join::{Admission, ChannelAccess, JoinFlags, JoinRequest, Joined};
 pub use self::join::{JoinKind, JoinPlan};
 pub use self::moderation::{MoveOutcome, MoveRequest, MoveTarget, ServerFlags};

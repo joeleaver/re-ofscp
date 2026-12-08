@@ -33,6 +33,8 @@ use super::lease::{Lease, Outcome, Step};
 use super::message_commands::MESSAGE_COMMANDS;
 use super::protocol::{self, Close, Command, ErrorEvent as _, STANDARD_COMMANDS, WsError, close};
 use super::registry::{ConnId, ConnShared};
+use crate::calls::CALL_COMMANDS;
+use crate::calls::limits::{MAX_SIGNAL_BYTES, SIGNAL_BURST, SIGNAL_FRAME_CEILING, SIGNAL_RATE};
 use crate::signing::{Reconfirmed, Requester, WsVerified};
 
 /// Longest one write to the client may take; a client that does not read
@@ -93,7 +95,36 @@ pub async fn run(conn: Accepted) {
     }
     let ended = shared.closing().unwrap_or(Close::new(close::NORMAL, ""));
     tracing::info!(conn = %id, code = ended.code, reason = ended.reason, "WebSocket closed");
+    // A participation bound to this connection is suspended (§9.7).
+    if let Some(calls) = hub.calls() {
+        calls.disconnect(id);
+    }
     hub.registry.remove(id);
+}
+
+/// Whether `text` is a `call.signal` command. Only the envelope's `type`
+/// is read; a frame that does not parse is not one.
+fn is_signal(text: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Envelope<'a> {
+        #[serde(rename = "type", borrow)]
+        kind: Option<std::borrow::Cow<'a, str>>,
+    }
+    serde_json::from_str::<Envelope<'_>>(text)
+        .ok()
+        .and_then(|e| e.kind)
+        .is_some_and(|k| k == "call.signal")
+}
+
+/// The largest message the transport reads: the configured limit, raised to
+/// [`SIGNAL_FRAME_CEILING`] when calls are hosted so an oversized
+/// `call.signal` can be answered (§9.9). The reader holds every other
+/// command to the configured limit itself.
+pub(super) fn transport_limit(hub: &Hub) -> usize {
+    match hub.calls() {
+        Some(_) => hub.config.max_message_bytes.max(SIGNAL_FRAME_CEILING),
+        None => hub.config.max_message_bytes,
+    }
 }
 
 /// The close for a failed read: `1009` for a message over the size limit,
@@ -203,8 +234,13 @@ impl Reader<'_> {
     async fn run(&self, stream: &mut SplitStream<WebSocket>, verified: WsVerified) {
         let hub = self.hub;
         let config = hub.config;
-        let (commands_tx, commands_rx) =
-            mpsc::channel::<Command>(usize::try_from(config.command_burst).unwrap_or(64).max(1));
+        // Room for a full command burst plus a full signal burst: signals
+        // run on the same worker so they stay behind the join they follow
+        // (0028, *Ordering*).
+        let capacity = usize::try_from(config.command_burst.saturating_add(SIGNAL_BURST))
+            .unwrap_or(64)
+            .max(1);
+        let (commands_tx, commands_rx) = mpsc::channel::<Command>(capacity);
         let worker = tokio::spawn(commands::run(
             Session {
                 hub: hub.clone(),
@@ -228,6 +264,11 @@ impl Reader<'_> {
         };
         let mut lease_at = lease_wake(&lease);
         let mut bucket = Bucket::new(config.command_burst, config.commands_per_sec, start);
+        // `call.signal` has a bucket of its own (§9.9: at least 50 in any
+        // one second), so trickle ICE does not spend the command budget.
+        // One connection is one participation at most, so this is the
+        // per-participant limit.
+        let mut signals = Bucket::new(SIGNAL_BURST, SIGNAL_RATE, start);
         let mut last_seen = start;
         let mut pending: Option<Pending> = None;
         // A remote actor's provider, watched for a federation denial (one
@@ -292,11 +333,26 @@ impl Reader<'_> {
                     last_seen = Instant::now();
                     match frame {
                         Some(Ok(Message::Text(text))) => {
-                            if !bucket.take(last_seen) {
-                                self.refuse_rate(&text, &bucket);
+                            let text = text.as_str();
+                            if self.hub.calls().is_some() && is_signal(text) {
+                                if text.len() > MAX_SIGNAL_BYTES {
+                                    self.refuse_size(text);
+                                } else if !signals.take(last_seen) {
+                                    self.refuse_rate(text, &signals);
+                                } else {
+                                    self.dispatch(text, &commands_tx);
+                                }
                                 continue;
                             }
-                            self.dispatch(text.as_str(), &commands_tx);
+                            if text.len() > config.max_message_bytes {
+                                self.close(close::TOO_BIG, "message too big");
+                                continue;
+                            }
+                            if !bucket.take(last_seen) {
+                                self.refuse_rate(text, &bucket);
+                                continue;
+                            }
+                            self.dispatch(text, &commands_tx);
                         }
                         Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
                         Some(Ok(Message::Binary(_))) => {
@@ -336,6 +392,18 @@ impl Reader<'_> {
         self.error(id.as_deref(), &e);
     }
 
+    /// Answer a `call.signal` over [`MAX_SIGNAL_BYTES`] (§9.9); it is
+    /// dropped.
+    fn refuse_size(&self, text: &str) {
+        let id = protocol::parse_command(text).ok().map(|c| c.id);
+        let e = WsError::new(
+            "payload_too_large",
+            413,
+            format!("a call.signal is at most {MAX_SIGNAL_BYTES} bytes"),
+        );
+        self.error(id.as_deref(), &e);
+    }
+
     /// Handle one text message of an authenticated connection.
     fn dispatch(&self, text: &str, commands: &mpsc::Sender<Command>) {
         let cmd = match protocol::parse_command(text) {
@@ -362,7 +430,8 @@ impl Reader<'_> {
             }
             kind if kind == "subscribe"
                 || kind == "unsubscribe"
-                || (MESSAGE_COMMANDS.contains(&kind) && self.hub.messages().is_some()) =>
+                || (MESSAGE_COMMANDS.contains(&kind) && self.hub.messages().is_some())
+                || (CALL_COMMANDS.contains(&kind) && self.hub.calls().is_some()) =>
             {
                 if let Err(mpsc::error::TrySendError::Full(cmd)) = commands.try_send(cmd) {
                     let e = WsError::too_many_requests("too many commands in progress", 1);

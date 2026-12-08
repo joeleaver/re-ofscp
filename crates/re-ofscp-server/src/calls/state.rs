@@ -352,6 +352,19 @@ impl Calls {
         Some((id.clone(), call.participants[index].wire.session.clone()))
     }
 
+    /// The connections bound to `call`'s live participations (suspended
+    /// ones have none): those its channel events reach directly, whether
+    /// or not they subscribe (0028, *Audience*).
+    pub fn bound_conns(&self, call: &LocalId) -> Vec<ConnId> {
+        self.calls.get(call).map_or_else(Vec::new, |c| {
+            c.participants
+                .iter()
+                .filter(|p| p.suspended.is_none())
+                .map(|p| p.conn)
+                .collect()
+        })
+    }
+
     /// The direct calls ringing `callee`, for the `call.ring` a connection
     /// gets when it authenticates mid-ring (§9.7).
     pub fn rings_for(&self, callee: &Actor) -> Vec<Call> {
@@ -384,6 +397,22 @@ impl Calls {
             })
             .collect();
         out.sort();
+        out
+    }
+
+    /// Every group with a channel call, for a full access sweep (0028,
+    /// *Access*).
+    pub fn groups_with_calls(&self) -> Vec<LocalId> {
+        let mut out: Vec<LocalId> = self
+            .by_scope
+            .keys()
+            .filter_map(|scope| match scope {
+                CallScope::Channel { group_id, .. } => Some(group_id.clone()),
+                CallScope::Direct { .. } => None,
+            })
+            .collect();
+        out.sort();
+        out.dedup();
         out
     }
 

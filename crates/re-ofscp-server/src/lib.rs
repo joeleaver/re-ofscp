@@ -130,6 +130,8 @@ pub struct AppState {
     pub peers: peers::KnownProviders,
     /// The discovery feed (§11.2).
     pub discover: Arc<discover::Discover>,
+    /// Calls (§9), when an ICE provider is configured.
+    pub calls: Option<Arc<calls::CallHub>>,
 }
 
 /// Why [`AppStateBuilder::build`] failed.
@@ -143,6 +145,8 @@ pub enum BuildError {
     /// follower), so it must be built inside a Tokio runtime.
     #[error("the state must be built inside a Tokio runtime")]
     NoRuntime,
+    #[error("setting up calls: {0}")]
+    Calls(#[from] calls::host::SetupError),
 }
 
 /// Builds an [`AppState`]. Defaults: the wall clock, local keys from the
@@ -170,6 +174,7 @@ pub struct AppStateBuilder {
     push_pace: push::Pace,
     push_limits: push::queue::Limits,
     push_allow_hosts: Vec<re_ofscp_types::Authority>,
+    call_grace: Duration,
 }
 
 impl AppStateBuilder {
@@ -287,6 +292,14 @@ impl AppStateBuilder {
         self
     }
 
+    /// Keep a dropped call participant suspended for `grace` instead of
+    /// [`calls::DEFAULT_GRACE`] (§9.7; tests).
+    #[must_use]
+    pub fn call_grace(mut self, grace: Duration) -> Self {
+        self.call_grace = grace;
+        self
+    }
+
     /// Build the state. The replay store starts in its restart warm-up;
     /// [`AppState::restore_replay`] ends it once the ledger is reloaded.
     /// Fails if the outbound HTTP client cannot be set up, the discovery
@@ -356,6 +369,7 @@ impl AppStateBuilder {
         let keys: Arc<dyn KeyResolver> = self.keys.unwrap_or_else(|| accounts.keys.clone());
         let clock = self.clock.clone();
         let push_clock = self.clock.clone();
+        let calls_clock = self.clock.clone();
         // Every remote signer that verifies teaches the list its provider.
         let known = peers::KnownProviders::new(
             db.clone(),
@@ -426,6 +440,14 @@ impl AppStateBuilder {
         accounts.on_revocation(ws.clone());
         // Subscriptions whose access a group change revokes end at once.
         ws::follow_groups(&runtime, &ws, &groups);
+        let calls = calls::host::host(calls::host::Parts {
+            config: &config.calls,
+            grace: self.call_grace,
+            groups: &groups,
+            ws: &ws,
+            clock: calls_clock,
+            runtime: &runtime,
+        })?;
         // Role and nickname changes send `member.updated` from their own
         // tasks, so a client that goes away cannot stop it.
         groups.on_member_events(Arc::new(ws::HubMemberEvents(Arc::downgrade(&ws))));
@@ -480,6 +502,7 @@ impl AppStateBuilder {
             ws,
             peers: known,
             discover,
+            calls,
         })
     }
 }
@@ -504,6 +527,7 @@ impl AppState {
             push_pace: push::Pace::default(),
             push_limits: push::queue::Limits::default(),
             push_allow_hosts: Vec::new(),
+            call_grace: calls::DEFAULT_GRACE,
         }
     }
 

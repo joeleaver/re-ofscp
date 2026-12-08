@@ -82,6 +82,20 @@ pub const CONFLICT: ErrorCode = ErrorCode {
     title: "Conflict",
     description: "The request conflicts with current state, for example a duplicate clientMessageId.",
 };
+/// `call_full` (§9.3, §9.6).
+pub const CALL_FULL: ErrorCode = ErrorCode {
+    code: "call_full",
+    status: 409,
+    title: "Call Full",
+    description: "A call join or move would take the call past its participant limit: the topology's cap, or for a join the channel's callLimit.",
+};
+/// `video_limit` (§9.5).
+pub const VIDEO_LIMIT: ErrorCode = ErrorCode {
+    code: "video_limit",
+    status: 409,
+    title: "Video Limit",
+    description: "A call update would take the call past its limit of camera and screen tracks; turn one off first.",
+};
 /// `subscription_limit`.
 pub const SUBSCRIPTION_LIMIT: ErrorCode = ErrorCode {
     code: "subscription_limit",
@@ -210,6 +224,8 @@ pub const REGISTRY: &[ErrorCode] = &[
     INVITE_REQUIRED,
     NOT_FOUND,
     CONFLICT,
+    CALL_FULL,
+    VIDEO_LIMIT,
     SUBSCRIPTION_LIMIT,
     PAYLOAD_TOO_LARGE,
     TOO_MANY_REQUESTS,
@@ -285,6 +301,14 @@ impl Problem {
     /// 409 `conflict`.
     pub fn conflict() -> Self {
         Self::new(&CONFLICT)
+    }
+    /// 409 `call_full` (§9.3, §9.6).
+    pub fn call_full() -> Self {
+        Self::new(&CALL_FULL)
+    }
+    /// 409 `video_limit` (§9.5).
+    pub fn video_limit() -> Self {
+        Self::new(&VIDEO_LIMIT)
     }
     /// 413 `payload_too_large`.
     pub fn payload_too_large() -> Self {

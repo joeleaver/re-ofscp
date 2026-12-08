@@ -33,6 +33,12 @@ open_enum! {
         NotFound = "not_found",
         /// 409: conflicts with the current state.
         Conflict = "conflict",
+        /// 409: a call join or move would pass the call's participant
+        /// limit (§9.3, §9.6).
+        CallFull = "call_full",
+        /// 409: a call update would pass the call's video-track limit
+        /// (§9.5).
+        VideoLimit = "video_limit",
         /// 409: too many live subscriptions on one socket.
         SubscriptionLimit = "subscription_limit",
         /// 413: over the provider's size limit.
@@ -48,7 +54,7 @@ open_enum! {
 
 impl ErrorCode {
     /// Every code of the §7.3 registry.
-    pub const REGISTRY: [ErrorCode; 13] = [
+    pub const REGISTRY: [ErrorCode; 15] = [
         Self::BadRequest,
         Self::Unauthorized,
         Self::Forbidden,
@@ -57,6 +63,8 @@ impl ErrorCode {
         Self::InviteRequired,
         Self::NotFound,
         Self::Conflict,
+        Self::CallFull,
+        Self::VideoLimit,
         Self::SubscriptionLimit,
         Self::PayloadTooLarge,
         Self::TooManyRequests,
@@ -75,7 +83,7 @@ impl ErrorCode {
             | Self::RegistrationClosed
             | Self::InviteRequired => 403,
             Self::NotFound => 404,
-            Self::Conflict | Self::SubscriptionLimit => 409,
+            Self::Conflict | Self::CallFull | Self::VideoLimit | Self::SubscriptionLimit => 409,
             Self::PayloadTooLarge => 413,
             Self::TooManyRequests => 429,
             Self::InternalError => 500,

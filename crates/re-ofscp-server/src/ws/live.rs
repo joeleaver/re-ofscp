@@ -193,7 +193,7 @@ impl Hub {
 
     /// Which subscribers of channel `channel_id` of `group_id` can read it
     /// now.
-    async fn channel_readers(
+    pub(crate) async fn channel_readers(
         &self,
         groups: &Groups,
         group_id: &str,

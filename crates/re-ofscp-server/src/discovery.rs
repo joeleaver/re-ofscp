@@ -89,9 +89,15 @@ pub fn document(config: &Config) -> DiscoveryDocument {
                 shares_known_providers: Some(config.share_known_providers),
                 discover_feed: Some(true),
             }),
-            // No calls are hosted yet (docs/decisions/0028): the §9.1
-            // refusals apply.
-            calls: None,
+            // Calls are hosted once an ICE provider is configured (§9.1;
+            // `calls::host`). Only `mesh` is advertised, even when the SFU is
+            // configured: the forwarding unit ships later, and §9.1 forbids
+            // offering a topology no join can use (decision 0028,
+            // *Delivery*). Unconfigured, the §9.1 refusals apply.
+            calls: config.calls.capabilities().map(|mut caps| {
+                caps.sfu = None;
+                caps
+            }),
         },
         endpoints: None,
     }
