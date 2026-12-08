@@ -5,6 +5,7 @@
 
 pub mod accounts;
 pub mod admin;
+pub mod calls;
 pub mod client;
 pub mod config;
 pub mod cors;

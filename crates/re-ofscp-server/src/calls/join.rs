@@ -4,16 +4,14 @@
 
 use std::num::NonZeroU32;
 
-use ofscp_core::wire::{
-    Call, CallParticipant, CallRole, CallScope, CallTopology, SessionId, Timestamp, TopologyCaps,
-};
-use ofscp_core::ws::{CallJoin, CallTarget, Event, ParticipantChange, ParticipantLeftReason};
+use ofscp_core::wire::{Call, CallScope, CallTopology, SessionId, Timestamp};
+use ofscp_core::ws::CallJoin;
 use ofscp_core::{Actor, DmId, LocalId};
 
 use super::error::CallError;
-use super::events::{Effect, RingOutcome};
+use super::events::Effect;
 use super::policy::FreshIds;
-use super::state::{Calls, Departure, LiveCall, Parties, Participation};
+use super::state::{Calls, LiveCall};
 use crate::ws::ConnId;
 
 /// A `call.join` as the machine sees it: the decoded command, with the
@@ -100,14 +98,6 @@ impl From<&CallJoin> for JoinFlags {
             camera: join.camera.unwrap_or(false),
             video: join.video,
         }
-    }
-}
-
-impl JoinFlags {
-    /// The flags of a decoded `call.join`, with its target (for the shell
-    /// building an [`Admission`]) and its `resume`.
-    pub fn split(join: &CallJoin) -> (Self, &CallTarget, Option<&SessionId>) {
-        (Self::from(join), &join.target, join.resume.as_ref())
     }
 }
 
@@ -235,7 +225,10 @@ impl Calls {
                 if count >= call.caps.max_participants || over_limit {
                     return Err(CallError::CallFull);
                 }
-                Ok((Step::Fresh(Fresh::Enter(Box::new(call.clone()))), call.topology.clone()))
+                Ok((
+                    Step::Fresh(Fresh::Enter(Box::new(call.clone()))),
+                    call.topology.clone(),
+                ))
             }
             Admission::Direct { dm_id, ring_callee } => {
                 if !self.policy.direct_calls() {
@@ -261,7 +254,10 @@ impl Calls {
                     // callee of a ring: a caller who leaves a ring ends it,
                     // and either party leaving an active call ends it.
                     return if call.is_ringing() && req.actor == parties.callee {
-                        Ok((Step::Fresh(Fresh::Answer(Box::new(call.clone()))), call.topology.clone()))
+                        Ok((
+                            Step::Fresh(Fresh::Answer(Box::new(call.clone()))),
+                            call.topology.clone(),
+                        ))
                     } else {
                         Err(CallError::NotFound)
                     };

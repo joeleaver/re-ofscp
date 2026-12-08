@@ -10,7 +10,7 @@ use ofscp_core::{Actor, LocalId};
 use super::events::{Effect, RingOutcome};
 use super::join::{Admission, ChannelAccess, Fresh, JoinFlags, JoinRequest, Joined, Step};
 use super::policy::FreshIds;
-use super::state::{Calls, Departure, LiveCall, Parties, Participation};
+use super::state::{Calls, Departure, LiveCall, Participation, Parties};
 
 impl Calls {
     /// Commit `step` for `req`.
@@ -57,8 +57,13 @@ impl Calls {
                         call.video = req.flags.video;
                         call.active_since = Some(now);
                         let role = CallRole::Participant;
-                        call.participants
-                            .push(Self::newcomer(&call, role, &req, &ids.session, now));
+                        call.participants.push(Self::newcomer(
+                            &call,
+                            role,
+                            &req,
+                            &ids.session,
+                            now,
+                        ));
                         effects.push(Self::started(&call));
                         let snapshot = call.snapshot();
                         self.insert_call(call);

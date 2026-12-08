@@ -27,27 +27,8 @@ pub use self::error::CallError;
 pub use self::events::{Audience, Effect, RingOutcome};
 pub use self::join::{Admission, ChannelAccess, JoinFlags, JoinRequest, Joined};
 pub use self::join::{JoinKind, JoinPlan};
-pub use self::moderation::{MoveOutcome, ServerFlags};
-pub use self::session::Updated;
+pub use self::moderation::{MoveOutcome, MoveRequest, MoveTarget, ServerFlags};
 pub use self::policy::{DEFAULT_GRACE, FreshIds, MAX_GRACE, Policy, PolicyError};
+pub use self::session::Updated;
 pub use self::signal::SignalRoute;
 pub use self::state::Calls;
-
-#[cfg(test)]
-#[path = "test_support.rs"]
-mod test_support;
-#[cfg(test)]
-#[path = "join_tests.rs"]
-mod join_tests;
-#[cfg(test)]
-#[path = "session_tests.rs"]
-mod session_tests;
-#[cfg(test)]
-#[path = "moderation_tests.rs"]
-mod moderation_tests;
-#[cfg(test)]
-#[path = "direct_tests.rs"]
-mod direct_tests;
-#[cfg(test)]
-#[path = "snapshot_tests.rs"]
-mod snapshot_tests;

@@ -114,7 +114,10 @@ impl Policy {
 enum Topologies {
     Mesh(TopologyCaps),
     Sfu(TopologyCaps),
-    Both { mesh: TopologyCaps, sfu: TopologyCaps },
+    Both {
+        mesh: TopologyCaps,
+        sfu: TopologyCaps,
+    },
 }
 
 /// The ids a step may need, minted by the caller before it takes the lock
