@@ -1,5 +1,6 @@
 [build]
 target = "index.html"
 dist = "dist"
-# Served by jkbase under the `/admin` prefix (`[sites.admin]` in jkbase.toml).
-public_url = "/admin/"
+# Served by jkbase at the root of the console's own host (`[sites.admin]` in
+# jkbase.toml; docs/decisions/0029 *Hosts*).
+public_url = "/"

@@ -31,6 +31,7 @@ use super::commands::{self, Session};
 use super::handshake::Handshake;
 use super::lease::{Lease, Outcome, Step};
 use super::message_commands::MESSAGE_COMMANDS;
+use super::presence_commands::PRESENCE_COMMANDS;
 use super::protocol::{self, Close, Command, ErrorEvent as _, STANDARD_COMMANDS, WsError, close};
 use super::registry::{ConnId, ConnShared};
 use crate::signing::{Reconfirmed, Requester, WsVerified};
@@ -93,7 +94,12 @@ pub async fn run(conn: Accepted) {
     }
     let ended = shared.closing().unwrap_or(Close::new(close::NORMAL, ""));
     tracing::info!(conn = %id, code = ended.code, reason = ended.reason, "WebSocket closed");
-    hub.registry.remove(id);
+    // A local actor's last connection ending takes them offline (§7.5).
+    if let Some((actor, true)) = hub.registry.remove(id)
+        && actor.is_local_to(&hub.local)
+    {
+        hub.last_connection_ended(actor);
+    }
 }
 
 /// The close for a failed read: `1009` for a message over the size limit,
@@ -362,7 +368,8 @@ impl Reader<'_> {
             }
             kind if kind == "subscribe"
                 || kind == "unsubscribe"
-                || (MESSAGE_COMMANDS.contains(&kind) && self.hub.messages().is_some()) =>
+                || (MESSAGE_COMMANDS.contains(&kind) && self.hub.messages().is_some())
+                || (PRESENCE_COMMANDS.contains(&kind) && self.hub.presence_supported()) =>
             {
                 if let Err(mpsc::error::TrySendError::Full(cmd)) = commands.try_send(cmd) {
                     let e = WsError::too_many_requests("too many commands in progress", 1);
