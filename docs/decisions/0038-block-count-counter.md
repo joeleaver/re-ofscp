@@ -64,7 +64,12 @@ One `BlockCount` row per account (`owner` `@unique`, `count`, `rev`),
   only stuck and its delete lands later, the delete misses the row (its
   guard is the old mark), but it then gives a place back that is still
   held: an under-count of one, which the reconcile corrects at the limit
-  like the other operation-stuck-for-minutes cases below.
+  like the other operation-stuck-for-minutes cases below. The cost of
+  the wait: after an unblock that failed just after its mark, the owner's
+  block of that actor answers 409 for up to 120 s (the actor stays
+  blocked all the while), then succeeds. A guest upgrade that meets a
+  marked row deletes it whatever its age, as the unblock would have: the
+  unblock is the owner's last action on it.
 - **Invariant:** every write that adds or removes an owner's row runs
   after that owner's count exists, and moves the count on its safe side:
   up before a row is added, down after one is removed. A crash or a lost
