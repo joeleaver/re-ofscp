@@ -61,6 +61,10 @@ pub struct Authentication {
     /// The registration endpoint (HTTPS), if registration is offered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registration_endpoint: Option<String>,
+    /// The recovery endpoint (HTTPS, §4.1.3), present only when the
+    /// provider can deliver recovery mail; absent means it cannot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_endpoint: Option<String>,
     /// Who may register (§4.1.1). Absent means `open`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registration: Option<RegistrationMode>,

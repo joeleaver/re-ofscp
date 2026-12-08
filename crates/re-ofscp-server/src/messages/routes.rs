@@ -73,7 +73,7 @@ impl From<MessageError> for Problem {
                 }
                 // Other writers kept winning a compare-and-set, or another
                 // process's create is pending on the log
-                // (`ops::foreign_pending`). Usually nothing was written; if
+                // (`scoped_write::foreign_pending`). Usually nothing was written; if
                 // an edit or delete had applied before its event could be
                 // recorded, a retry is still safe (a repeated edit changes
                 // nothing, a repeated delete is already done).
@@ -351,7 +351,7 @@ mod tests {
         let p = Problem::from(MessageError::from(GroupError::Busy));
         assert_eq!(retry_after(p).as_deref(), Some("1"));
         // Another process's pending create (decision 0022): transient.
-        let p = Problem::from(super::super::ops::foreign_pending("chn_1"));
+        let p = Problem::from(super::super::scoped_write::foreign_pending("chn_1"));
         assert_eq!(retry_after(p).as_deref(), Some("1"));
         // A channel being numbered: back once it is.
         let p = Problem::from(MessageError::Numbering("chn_1".into()));

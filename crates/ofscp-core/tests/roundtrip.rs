@@ -79,6 +79,8 @@ rest_samples! {
     "attachment-video.sample.json" => Attachment,
     "auth-bootstrap-response.sample.json" => BootstrapResponse,
     "auth-login-request.sample.json" => LoginRequest,
+    "auth-recover-confirm-request.sample.json" => RecoverConfirmRequest,
+    "auth-recover-request.sample.json" => RecoverRequest,
     "auth-registration-request.sample.json" => RegistrationRequest,
     "block.sample.json" => Block,
     "blocks-response.sample.json" => BlocksResponse,
@@ -165,8 +167,12 @@ rest_samples! {
 
 /// The samples the spec marks invalid, each refused by a test below (the
 /// call samples' in `calls.rs`, the contact events' in `contacts.rs`, the
-/// blocks and DM-consent ones in `blocks_consent.rs`).
+/// blocks and DM-consent ones in `blocks_consent.rs`, the recovery ones in
+/// `recovery.rs`).
 const INVALID: &[&str] = &[
+    "auth-recover-confirm-request.no-token.invalid.json",
+    "auth-recover-request.actor-handle.invalid.json",
+    "auth-recover-request.uppercase-handle.invalid.json",
     "block.no-user.invalid.json",
     "call-participant-update-request.empty.invalid.json",
     "call.channel-ringing.invalid.json",
