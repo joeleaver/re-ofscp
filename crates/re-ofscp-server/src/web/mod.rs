@@ -86,7 +86,9 @@ static ASSETS: [Asset; 4] = [
 /// platform's own 404; `tests/scaffold.rs` checks each of these paths
 /// against that table.
 pub fn paths() -> Vec<String> {
-    std::iter::once(REGISTER_PATH.to_owned())
+    [REGISTER_PATH, RECOVER_PATH]
+        .into_iter()
+        .map(str::to_owned)
         .chain(ASSETS.iter().map(|a| format!("{ASSET_PREFIX}{}", a.name)))
         .collect()
 }
