@@ -153,9 +153,24 @@ fn under(base: &Url, url: &str) -> bool {
     {
         return false;
     }
-    percent_decode_str(u.path())
+    // Repeated slashes are folded, as a front proxy that merges them would
+    // serve `//media/…` as `/media/…`: reading too much as ours only
+    // refuses an avatar, never accepts one it should not.
+    let path = percent_decode_str(u.path())
         .decode_utf8_lossy()
-        .starts_with(base.path())
+        .into_owned();
+    folded_slashes(&path).starts_with(&folded_slashes(base.path()))
+}
+
+/// `path` with each run of `/` made one.
+fn folded_slashes(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for c in path.chars() {
+        if !(c == '/' && out.ends_with('/')) {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Whether a reaction by `author` references upload `up` it names as its
@@ -255,6 +270,8 @@ mod tests {
             "https://social.example/%6Dedia/tok/a.png",
             "https://social.example/x/../media/tok/a.png",
             "https://social.example/media/tok/a.png?x#y",
+            "https://social.example//media/tok/a.png",
+            "https://social.example/media//tok/a.png",
         ] {
             assert!(under(&base(), url), "{url}");
         }
