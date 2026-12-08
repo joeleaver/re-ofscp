@@ -209,3 +209,47 @@ async fn a_move_racing_an_access_change_is_rechecked() {
     let (_, snap) = call(&w.env, Some(&w.alice), "GET", &snap, None).await;
     assert_eq!(snap, json!({"state": "inactive"}));
 }
+
+/// Each move mints the moved session's `iceServers`, so moves draw on the
+/// mover's per-actor bucket, the one its joins use: a moderator moving
+/// someone back and forth is refused with `too_many_requests` before the
+/// ICE provider is asked again (0028, *Rate limits*).
+#[tokio::test]
+async fn moves_are_rate_limited_before_minting() {
+    let peer = RemotePeer::start().await;
+    peer.set(MINT, Reply::json(201, &answer()));
+    let w = World::cloudflare(KEY_ID, TOKEN, stand_in(&peer, |_| {})).await;
+    let two = w.call_channel("two").await;
+    let mut alice = w.connect(&w.alice, "10.4.5.1").await;
+    let mut mia = w.connect(&w.mia, "10.4.5.2").await;
+    w.join_call(&mut alice, json!({})).await;
+    w.join_call(&mut mia, json!({})).await;
+    participant_event(&mut alice).await;
+
+    let mut limited = None;
+    for attempt in 0..30 {
+        // mia moves to `two` and back, so each move starts where the last
+        // one left her.
+        let (from, target) = if attempt % 2 == 0 {
+            (&w.c, &two)
+        } else {
+            (&two, &w.c)
+        };
+        let path = format!(
+            "/api/groups/{}/channels/{from}/call/participants/{}/move",
+            w.g, w.mia.actor
+        );
+        let mints = peer.hits(MINT);
+        let (s, body) = call(&w.env, Some(&w.alice), "POST", &path, Some(to(target))).await;
+        if s == StatusCode::TOO_MANY_REQUESTS {
+            assert_eq!(body["errorCode"], "too_many_requests", "{body}");
+            assert_eq!(peer.hits(MINT), mints, "the refused move minted");
+            limited = Some(attempt);
+            break;
+        }
+        assert_eq!(s, StatusCode::OK, "move {attempt}: {body}");
+        assert_eq!(peer.hits(MINT), mints + 1, "one mint per move");
+    }
+    let attempt = limited.expect("moves were never rate-limited");
+    assert!(attempt <= 12, "limited only after {attempt} moves");
+}

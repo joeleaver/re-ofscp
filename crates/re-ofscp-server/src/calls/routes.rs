@@ -28,6 +28,7 @@ use ofscp_core::wire::{
 };
 use ofscp_core::{Actor, LocalId};
 use serde::de::DeserializeOwned;
+use tokio::time::Instant;
 
 use super::hub::CallHub;
 use super::{CallError, MoveRequest, MoveTarget, ServerFlags};
@@ -277,11 +278,20 @@ async fn move_participant(
     // refused (or is not one: a target the participant cannot enter).
     let ids = super::commands::fresh_ids().map_err(|_| Problem::service_unavailable(1))?;
     let minted = match to {
-        MoveTarget::Allowed { .. } => Some(hub.mint(&ids.session).await.map_err(|e| {
-            tracing::warn!(error = %e, "minting a moved session's iceServers failed");
-            Problem::service_unavailable(super::hub::ICE_RETRY_AFTER_SECS)
-                .with_detail("the call's relay servers are unavailable; retry")
-        })?),
+        MoveTarget::Allowed { .. } => {
+            // A mint costs the ICE provider a request, so the mover's token
+            // is taken first, from the bucket its joins draw on: moving
+            // someone back and forth mints no faster than joining does
+            // (0028, *Rate limits*).
+            hub.actor_limits
+                .take(by, Instant::now())
+                .map_err(Problem::too_many_requests)?;
+            Some(hub.mint(&ids.session).await.map_err(|e| {
+                tracing::warn!(error = %e, "minting a moved session's iceServers failed");
+                Problem::service_unavailable(super::hub::ICE_RETRY_AFTER_SECS)
+                    .with_detail("the call's relay servers are unavailable; retry")
+            })?)
+        }
         _ => None,
     };
     let session = ids.session.clone();
