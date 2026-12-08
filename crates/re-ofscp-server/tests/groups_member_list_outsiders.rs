@@ -1,6 +1,7 @@
 //! The member list for non-members (spec §5.7 MAY, docs/decisions/0020):
-//! a `public` or `discoverable` group lists its owner and the members whose
-//! membership visibility (§6.1, §6.6) admits the viewer; any other group's
+//! a `public` or `discoverable` group lists its owner and the local members
+//! whose membership visibility (§6.1, §6.6) admits the viewer; remote
+//! members, whose setting we cannot know, are omitted. Any other group's
 //! list stays members-only, and the route is never anonymous.
 
 mod common;
@@ -37,7 +38,8 @@ async fn listed(env: &Env, who: &Party, g: &str) -> Vec<String> {
 #[tokio::test]
 async fn non_members_see_the_owner_and_the_members_who_let_them() {
     let bob = remote("bob", "providerb.example");
-    let env = env_with_remotes(&[&bob]).await;
+    let rita = remote("rita", "providerb.example");
+    let env = env_with_remotes(&[&bob, &rita]).await;
     let alice = local(&env, "alice").await;
     let (mia, kim, max) = (
         local(&env, "mia").await,
@@ -46,17 +48,18 @@ async fn non_members_see_the_owner_and_the_members_who_let_them() {
     );
     let (otto, olga) = (local(&env, "otto").await, local(&env, "olga").await);
     // Mia hides her memberships from everyone; Kim from all but Otto; Max
-    // keeps the default (signed-in viewers, local or remote).
+    // keeps the default (signed-in viewers, local or remote). Rita is a
+    // remote member: her provider's setting is unknown here.
     set_privacy(&env, &mia, json!({"membershipVisibility": "nobody"})).await;
     let only_otto = json!({"membershipVisibility": "nobody", "allowList": [otto.actor]});
     set_privacy(&env, &kim, only_otto).await;
     for tier in ["public", "discoverable"] {
         let g = group(&env, &alice, tier, "open").await;
-        for who in [&mia, &kim, &max] {
+        for who in [&mia, &kim, &max, &rita] {
             join(&env, &g, who, "member").await;
         }
         let everyone = listed(&env, &alice, &g).await;
-        assert_eq!(everyone.len(), 4, "members see everyone: {everyone:?}");
+        assert_eq!(everyone.len(), 5, "members see everyone: {everyone:?}");
         let seen = |hidden: &[&Party]| -> Vec<String> {
             let hidden: Vec<&str> = hidden.iter().map(|p| p.actor.as_str()).collect();
             everyone
@@ -66,9 +69,16 @@ async fn non_members_see_the_owner_and_the_members_who_let_them() {
                 .collect()
         };
         assert_eq!(listed(&env, &max, &g).await, everyone, "{tier}");
-        assert_eq!(listed(&env, &olga, &g).await, seen(&[&mia, &kim]), "{tier}");
-        assert_eq!(listed(&env, &otto, &g).await, seen(&[&mia]), "{tier}");
-        assert_eq!(listed(&env, &bob, &g).await, seen(&[&mia, &kim]), "{tier}");
+        assert_eq!(listed(&env, &rita, &g).await, everyone, "{tier}");
+        let olga_sees = seen(&[&mia, &kim, &rita]);
+        assert_eq!(listed(&env, &olga, &g).await, olga_sees, "{tier}");
+        assert_eq!(
+            listed(&env, &otto, &g).await,
+            seen(&[&mia, &rita]),
+            "{tier}"
+        );
+        let bob_sees = seen(&[&mia, &kim, &rita]);
+        assert_eq!(listed(&env, &bob, &g).await, bob_sees, "{tier}");
         // Not an anonymous-reader route (§5.7): unsigned is still 401.
         let (s, _) = members(&env, None, &g, "").await;
         assert_eq!(s, StatusCode::UNAUTHORIZED, "{tier}");
@@ -91,15 +101,27 @@ async fn a_group_or_private_groups_list_stays_members_only() {
 
 #[tokio::test]
 async fn paging_past_hidden_members_is_stable_both_ways() {
-    let env = env_with_remotes(&[]).await;
+    // Runs of omitted members, longer than a page, between shown ones: one
+    // run of remote members (every one omitted for every non-member, all
+    // or none, §5.7 as of lost-conn/ofscp#67), one of local members who
+    // hide their memberships.
+    let remotes: Vec<Party> = (1..=3)
+        .map(|i| remote(&format!("member{i}"), "providerb.example"))
+        .collect();
+    let env = env_with_remotes(&remotes.iter().collect::<Vec<_>>()).await;
     let alice = local(&env, "alice").await;
     let otto = local(&env, "otto").await;
     let g = group(&env, &alice, "public", "open").await;
     let mut hidden = Vec::new();
     for i in 0..9 {
+        if let 1..=3 = i {
+            let p = &remotes[i - 1];
+            hidden.push(p.actor.clone());
+            join(&env, &g, p, "member").await;
+            continue;
+        }
         let p = local(&env, &format!("member{i}")).await;
-        // Runs of hidden members, longer than a page, between shown ones.
-        if !matches!(i, 0 | 4 | 8) {
+        if let 5..=7 = i {
             set_privacy(&env, &p, json!({"membershipVisibility": "nobody"})).await;
             hidden.push(p.actor.clone());
         }

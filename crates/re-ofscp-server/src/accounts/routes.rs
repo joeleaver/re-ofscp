@@ -13,6 +13,7 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use re_ofscp_types::auth::RegistrationMode;
 use re_ofscp_types::auth::{
     BOOTSTRAP_TOKEN_TYPE, BootstrapResponse, DeviceKeyCreated, DeviceKeyInfo,
     DeviceKeyRegistration, DeviceKeysResponse, ED25519, LoginRequest, PublicKey,
@@ -21,11 +22,12 @@ use re_ofscp_types::auth::{
 use re_ofscp_types::wire::KeyAlgorithm;
 use re_ofscp_types::{Actor, is_valid_handle};
 
+use super::limits::Charge;
 use super::{
     BOOTSTRAP_TTL_SECS, IssueError, MAX_DEVICE_KEYS, MAX_DEVICE_NAME_CHARS, RegisterError,
     Revocation,
 };
-use crate::client::{Peer, client_key};
+use crate::client::{Peer, client_keys_by};
 use crate::problem::Problem;
 use crate::ratelimit::Limited;
 use crate::secret_body::SecretBody;
@@ -59,6 +61,23 @@ fn limited(l: Limited) -> Problem {
     Problem::too_many_requests(l.retry_after)
 }
 
+/// Charge the request's client (its address, and its /48 for IPv6) for
+/// `charge`: `429` when any budget it needs is spent.
+fn charge_client(
+    state: &AppState,
+    headers: &HeaderMap,
+    peer: &Peer,
+    charge: Charge,
+    now: i64,
+) -> Result<(), Problem> {
+    let client = client_keys_by(state.config.client_ip_header.as_deref(), headers, peer);
+    state
+        .accounts
+        .limits
+        .charge(&client, charge, now)
+        .map_err(limited)
+}
+
 fn busy() -> Problem {
     Problem::service_unavailable(super::password::BUSY_RETRY_SECS)
         .with_detail("too many sign-ins in progress; retry shortly")
@@ -87,10 +106,13 @@ pub async fn register(
 ) -> Result<Response, Problem> {
     let accounts = &state.accounts;
     let now = state.verifier.now();
-    accounts
-        .per_source
-        .check(&client_key(&state.config, &headers, &peer), now)
-        .map_err(limited)?;
+    // Open mode makes an account on demand, so it is charged to the
+    // creation budgets as well (`limits.rs`).
+    let charge = match accounts.registration {
+        RegistrationMode::Open => Charge::OpenRegistration,
+        _ => Charge::Auth,
+    };
+    charge_client(&state, &headers, &peer, charge, now)?;
     let user = accounts.register(&req, now).await.map_err(|e| match e {
         RegisterError::Closed => Problem::registration_closed(),
         RegisterError::InviteRequired => Problem::invite_required(),
@@ -130,10 +152,7 @@ pub async fn login(
 ) -> Result<Json<BootstrapResponse>, Problem> {
     let accounts = &state.accounts;
     let now = state.verifier.now();
-    accounts
-        .per_source
-        .check(&client_key(&state.config, &headers, &peer), now)
-        .map_err(limited)?;
+    charge_client(&state, &headers, &peer, Charge::Auth, now)?;
     // An invalid handle cannot exist: it is answered exactly like an
     // unknown one (same work, same body) but not tracked for lockout, which
     // also keeps arbitrary strings out of the lockout table.
@@ -200,10 +219,7 @@ pub async fn register_device_key(
 ) -> Result<Response, Problem> {
     let accounts = &state.accounts;
     let now = state.verifier.now();
-    accounts
-        .per_source
-        .check(&client_key(&state.config, &headers, &peer), now)
-        .map_err(limited)?;
+    charge_client(&state, &headers, &peer, Charge::Auth, now)?;
     let unauthorized =
         || Problem::unauthorized().with_detail("a valid bootstrap token is required");
     let token = bearer(&headers).ok_or_else(unauthorized)?;

@@ -49,11 +49,17 @@ transactions and no `ORDER BY`.
      visibility (§6.1, §6.6) admits them.** The owner is always listed:
      the group's `owner` field names them anyway (§5.5). A local member is
      judged by their own `membershipVisibility`, allow and deny lists, as
-     for `GET /api/users/{handle}/memberships` (decision 0009). A remote
-     member's privacy settings live on their own provider and are not
-     federated, so they are judged by this provider's default,
-     `authenticated` (every signed viewer), with no lists. The settings
-     are read in one batched lookup per page (`profiles/memberships.rs`).
+     for `GET /api/users/{handle}/memberships` (decision 0009).
+   - **Remote members are omitted for every non-member viewer.** Their
+     `membershipVisibility` lives on their home provider and is not
+     federated, so we cannot determine it. §5.7 (as clarified by
+     lost-conn/ofscp#67, spec `7aeceec`) lets a provider omit members whose
+     setting it cannot determine, if it decides consistently per viewer:
+     all of them or none. We omit all of them, for every non-member, so
+     paging stays stable and `member.updated` matches the listing.
+   - **Best effort.** A member's authorship in channels a non-member can
+     read still shows that they take part; hiding a membership keeps them
+     out of the list and the member events, not out of the history.
    - **Paging stays stable.** Hidden members are skipped, not counted: a
      non-member's page holds up to `limit` shown members, `nextCursor` is
      present only when another shown member follows, and `prevCursor`
@@ -104,7 +110,9 @@ transactions and no `ORDER BY`.
    read the channel and to whom we would list the member (default 2,
    lost-conn/ofscp#46): every member, and a non-member reading a
    `public` or `discoverable` group's channel only when the member is the
-   owner or their membership visibility admits that non-member. The
+   owner or a local member whose membership visibility admits that
+   non-member; never about a remote member (default 2,
+   lost-conn/ofscp#67). The
    member's own connections always get it. Privacy is judged per event,
    when it is sent: a member who hides their memberships later is not
    retracted from what was already sent, as the list a viewer already

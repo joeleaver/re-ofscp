@@ -197,6 +197,37 @@ async fn a_remote_non_member_is_told_only_of_members_the_list_shows() {
 }
 
 #[tokio::test]
+async fn a_non_member_is_not_told_of_a_remote_member() {
+    // A remote member's own setting is unknown here, so the list omits
+    // them for non-members, and so do the events (docs/decisions/0020).
+    let rita = remote("rita", "providerb.example");
+    let w = World::new("public", &[&rita]).await;
+    join(&w.env, &w.chan.g, &rita, "member").await;
+    let otto = local(&w.env, "otto").await;
+    let max = local(&w.env, "max").await;
+    join(&w.env, &w.chan.g, &max, "member").await;
+    let mut outsider = w.watching(&otto).await;
+    let mut member = w.watching(&max).await;
+    let (s, page) = members(&w.env, Some(&otto), &w.chan.g, "?limit=100").await;
+    assert_eq!(s, StatusCode::OK, "{page}");
+    let rita_id = json!(rita.actor);
+    assert!(
+        !page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["user"] == rita_id)
+    );
+    let (s, m) = set_role(&w.env, &w.alice, &w.chan.g, &rita.actor, "admin").await;
+    assert_eq!(s, StatusCode::OK, "{m}");
+    only_the_message_arrives(&w.env, &w.alice, &w.chan, &mut outsider).await;
+    // A member is told, after the same marker message.
+    let e = member.event().await;
+    assert_eq!(e["type"], "member.updated", "{e}");
+    assert_eq!(e["data"]["member"]["user"], rita_id, "{e}");
+}
+
+#[tokio::test]
 async fn a_non_member_is_told_of_the_owner_whatever_their_privacy() {
     // The owner is always listed: of a transfer between two members who
     // hide their memberships, an outsider learns only of the new owner.

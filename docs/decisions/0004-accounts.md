@@ -23,8 +23,9 @@ spec's optional modes); the default stays `invite`.
   the provider goes back to `invite`. The checks are the handle and
   password rules (`400`), then a taken handle (`409`), then the account
   is created active in one `@unique` write, so of two registrations for
-  one handle exactly one wins. The per-source and per-handle rate limits
-  of "Abuse resistance" apply unchanged.
+  one handle exactly one wins. Because an account is made on demand, open
+  registrations are also charged to the creation budgets of "Abuse
+  resistance".
 - **Admins** create accounts directly through `Accounts::create_account`,
   which the admin API calls, with admin authentication and an audit log
   (0005).
@@ -85,6 +86,25 @@ spec's optional modes); the default stays `invite`.
 
 - **Per source address:** a token bucket of 10 at once, then 20 per minute,
   on registration, login and device-key registration.
+- **Per IPv6 /48:** the same requests also take a token from the /48 their
+  /64 sits in: 20 at once, then 60 per minute. One subscriber usually holds
+  a /48, which is 65 536 /64s, each a fresh per-source budget; without it
+  one site could spend millions of Argon2id hashes a minute and fill the
+  per-source table (100 000 keys, fail closed) so that every new source
+  got `429`.
+- **Open-registration creation budgets** (`REGISTRATION=open` only, where
+  each request can make a permanent account): per source 3 at once, then
+  10 per hour; per IPv6 /48 5 at once, then 20 per hour; and provider-wide
+  50 at once, then 300 per hour, whatever the sources. The provider-wide
+  cap bounds handle squatting and the account table's growth from any
+  number of addresses; its price is that a flood can hold up genuine
+  sign-ups for a while (`429` with `Retry-After`), in which case the
+  operator can switch to `invite`. In invite mode each account needs an
+  admin-issued invite, so these budgets don't apply.
+- **All or nothing:** a request takes a token from every budget it needs or
+  from none (all are peeked, then taken, under one lock,
+  `accounts/limits.rs`). A refusal therefore spends nothing elsewhere and
+  adds no key to a table that refused it.
 - **Choosing the address:** it comes from the **last** entry of
   `CLIENT_IP_HEADER` (the one the trusted proxy appended) when that's
   configured, otherwise the TCP peer. IPv6 addresses are grouped by /64, so

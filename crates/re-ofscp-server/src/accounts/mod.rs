@@ -9,6 +9,7 @@
 pub mod bootstrap;
 pub mod invites;
 pub mod keys;
+pub mod limits;
 pub mod password;
 pub mod pending;
 pub mod recovery_email;
@@ -27,13 +28,14 @@ use crate::person_name::{self, NameError};
 pub use bootstrap::{BOOTSTRAP_TTL_SECS, BootstrapTokens, IssueError};
 pub use invites::{InviteStore, InviteSummary, IssuedInvite, Revoked};
 pub use keys::ProviderKeys;
+pub use limits::{AuthLimits, Charge};
 pub use password::{PasswordError, Passwords};
 pub use pending::{Held, PENDING_LEASE_SECS, PendingAccount, Settlement};
 pub use register::{InviteError, RegisterError};
 pub use store::{AccountStore, AccountSummary, DeviceKey, StoreError, User};
 
 use crate::db::Db;
-use crate::ratelimit::{FailureBackoff, RateLimiter};
+use crate::ratelimit::FailureBackoff;
 use crate::signing::KeyResolver;
 
 /// Most active device keys one account may hold.
@@ -120,8 +122,8 @@ pub struct Accounts {
     pub tokens: BootstrapTokens,
     /// Key resolution (local accounts, then remote).
     pub keys: Arc<ProviderKeys>,
-    /// Per-client-address limiter for the unauthenticated auth endpoints.
-    pub per_source: RateLimiter,
+    /// Rate limits on the unauthenticated auth endpoints.
+    pub limits: AuthLimits,
     /// Per-handle progressive lockout after failed logins.
     pub login_backoff: FailureBackoff,
     /// Serializes device-key registration, so the per-account key cap holds
@@ -150,8 +152,7 @@ impl Accounts {
             passwords: Passwords::new(4),
             tokens: BootstrapTokens::new(100_000),
             keys,
-            // 10 requests at once per source, then 20 per minute.
-            per_source: RateLimiter::new(10, 20, 100_000),
+            limits: AuthLimits::default(),
             // 5 free failures, then 60 s doubling to 1 h.
             login_backoff: FailureBackoff::new(5, 60, 3600, 100_000),
             key_registration: Mutex::new(()),

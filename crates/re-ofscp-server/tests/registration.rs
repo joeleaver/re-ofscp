@@ -427,6 +427,63 @@ async fn an_open_provider_registers_without_an_invite_and_ignores_one() {
     assert!(usable.unwrap().is_some(), "the invite is still usable");
 }
 
+/// Open registrations are charged to stricter budgets per client and per
+/// IPv6 /48 (docs/decisions/0004, "Abuse resistance"): one /48 cannot
+/// mint accounts by cycling through its /64s, and a refused request makes
+/// nothing.
+#[tokio::test]
+async fn open_registration_is_limited_per_client_and_per_48() {
+    let env = env_with(EnvOptions {
+        registration: Some("open"),
+        ..EnvOptions::default()
+    })
+    .await;
+    let body = |handle: &str| json!({"handle": handle, "password": "correct horse battery"});
+    // Three from one address, then 429 with a wait of a tenth of an hour.
+    for i in 0..3 {
+        let (s, j) = register(&env, body(&format!("solo{i}")), "198.51.100.7").await;
+        assert_eq!(s, StatusCode::CREATED, "{j}");
+    }
+    let (s, j, _, retry) = send(
+        &env.app,
+        post_json("/api/auth/register", body("solo3"), "198.51.100.7"),
+    )
+    .await;
+    assert_problem(s, &j, StatusCode::TOO_MANY_REQUESTS, "too_many_requests");
+    assert_eq!(retry.as_deref(), Some("360"));
+    let store = &env.state.accounts.store;
+    assert!(store.find_user("solo3").await.unwrap().is_none());
+
+    // Five from one /48, each from a /64 of its own; the sixth is refused.
+    for i in 0..5 {
+        let ip = format!("2001:db8:7:{i:x}::1");
+        let (s, j) = register(&env, body(&format!("site{i}")), &ip).await;
+        assert_eq!(s, StatusCode::CREATED, "{ip}: {j}");
+    }
+    let (s, j) = register(&env, body("site5"), "2001:db8:7:ff::1").await;
+    assert_problem(s, &j, StatusCode::TOO_MANY_REQUESTS, "too_many_requests");
+    assert!(store.find_user("site5").await.unwrap().is_none());
+    // Another /48 is unaffected.
+    let (s, j) = register(&env, body("other0"), "2001:db8:8:1::1").await;
+    assert_eq!(s, StatusCode::CREATED, "{j}");
+}
+
+/// Login is charged to the client's /48 too, not only its /64.
+#[tokio::test]
+async fn login_is_limited_per_48() {
+    let env = env().await;
+    for i in 0..20 {
+        let ip = format!("2001:db8:9:{i:x}::1");
+        let (s, _, _) = login(&env, &format!("nobody{i}"), "wrong password!", &ip).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "{ip}");
+    }
+    let (s, _, retry) = login(&env, "nobody20", "wrong password!", "2001:db8:9:ff::1").await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
+    assert!(retry.is_some());
+    let (s, _, _) = login(&env, "nobody21", "wrong password!", "2001:db8:a:1::1").await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+}
+
 /// `recoveryEmail` is stored in either mode, never served, and refused
 /// with `400` unless it is a plausible address.
 #[tokio::test]

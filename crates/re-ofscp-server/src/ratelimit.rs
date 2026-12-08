@@ -51,6 +51,17 @@ impl RateLimiter {
         }
     }
 
+    /// `burst` at once, refilled at `per_hour`, tracking at most `capacity`
+    /// keys: for budgets slower than one a minute.
+    pub fn per_hour(burst: u32, per_hour: u32, capacity: usize) -> Self {
+        Self {
+            buckets: Mutex::new(HashMap::new()),
+            burst: f64::from(burst.max(1)),
+            per_sec: f64::from(per_hour.max(1)) / 3600.0,
+            capacity,
+        }
+    }
+
     /// Take one token for `key` at `now` (unix seconds).
     pub fn check(&self, key: &str, now: i64) -> Result<(), Limited> {
         self.take(key, now, true)
