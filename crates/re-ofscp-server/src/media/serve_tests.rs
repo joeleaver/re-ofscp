@@ -1,4 +1,5 @@
 use super::*;
+use axum::http::header::IF_NONE_MATCH;
 
 fn object(mime: &str, filename: &str) -> MediaObject {
     MediaObject {
@@ -89,9 +90,9 @@ fn the_entity_tag_is_the_content_hash() {
     assert!(tag.to_str().unwrap().starts_with('"'));
     let mut h = HeaderMap::new();
     h.insert(IF_NONE_MATCH, tag.clone());
-    assert!(etag_listed(&h, &tag));
+    assert!(crate::etag::not_modified(&tag, &h));
     h.insert(IF_NONE_MATCH, HeaderValue::from_static("\"other\", *"));
-    assert!(etag_listed(&h, &tag));
+    assert!(crate::etag::not_modified(&tag, &h));
     h.insert(IF_NONE_MATCH, HeaderValue::from_static("\"other\""));
-    assert!(!etag_listed(&h, &tag));
+    assert!(!crate::etag::not_modified(&tag, &h));
 }

@@ -5,13 +5,10 @@
 //! Capabilities state only what this provider implements today; each one
 //! grows as its feature lands (docs/decisions/0007).
 
-use axum::body::{Body, Bytes};
+use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, ETAG, IF_NONE_MATCH};
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
-use axum::response::{IntoResponse, Response};
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use axum::http::{HeaderMap, HeaderValue};
+use axum::response::Response;
 use re_ofscp_types::OFSCP_VERSION;
 use re_ofscp_types::auth::RegistrationMode;
 use re_ofscp_types::discovery::{
@@ -20,10 +17,9 @@ use re_ofscp_types::discovery::{
 };
 use re_ofscp_types::groups::Tier;
 use re_ofscp_types::wire::MessageType;
-use sha2::{Digest as _, Sha256};
 
 use crate::messages::validate::CREATABLE_KINDS;
-use crate::{AppState, Config, Problem};
+use crate::{AppState, Config, etag};
 
 /// The discovery path (§3.1).
 pub const PATH: &str = "/.well-known/ofscp-provider";
@@ -120,9 +116,7 @@ impl Published {
     /// Serialize `config`'s document (see [`document`]).
     pub fn new(config: &Config, max_upload_bytes: Option<u64>) -> Result<Self, PublishError> {
         let body = serde_json::to_vec(&document(config, max_upload_bytes))?;
-        let digest = Sha256::digest(&body);
-        let tag = format!("\"{}\"", URL_SAFE_NO_PAD.encode(&digest[..16]));
-        let etag = HeaderValue::from_str(&tag)?;
+        let etag = etag::strong(&body)?;
         Ok(Self {
             body: body.into(),
             etag,
@@ -138,39 +132,17 @@ impl Published {
     pub fn body(&self) -> &[u8] {
         &self.body
     }
-
-    /// Whether `If-None-Match` names this representation (RFC 9110
-    /// §13.1.2: weak comparison; `*` matches any).
-    fn not_modified(&self, headers: &HeaderMap) -> bool {
-        let ours = self.etag.as_bytes();
-        headers
-            .get_all(IF_NONE_MATCH)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .flat_map(|v| v.split(','))
-            .map(str::trim)
-            .any(|tag| tag == "*" || tag.strip_prefix("W/").unwrap_or(tag).as_bytes() == ours)
-    }
 }
 
 /// `GET /.well-known/ofscp-provider`.
 pub async fn get(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let published = &state.discovery;
-    let cache = HeaderValue::from_static(CACHE_CONTROL_VALUE);
-    let etag = published.etag.clone();
-    if published.not_modified(&headers) {
-        return (
-            StatusCode::NOT_MODIFIED,
-            [(CACHE_CONTROL, cache), (ETAG, etag)],
-        )
-            .into_response();
-    }
-    Response::builder()
-        .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
-        .header(CACHE_CONTROL, cache)
-        .header(ETAG, etag)
-        .body(Body::from(published.body.clone()))
-        .unwrap_or_else(|_| Problem::internal().into_response())
+    etag::json_response(
+        &headers,
+        HeaderValue::from_static(CACHE_CONTROL_VALUE),
+        published.etag.clone(),
+        published.body.clone(),
+    )
 }
 
 #[cfg(test)]
@@ -220,6 +192,19 @@ mod tests {
     }
 
     #[test]
+    fn open_provider_advertises_the_endpoint_and_mode() {
+        let doc = document(&config(&[("REGISTRATION", "open")]), None);
+        let auth = &doc.provider.authentication;
+        assert_eq!(
+            auth.registration_endpoint.as_deref(),
+            Some("https://social.example:8443/api/auth/register")
+        );
+        assert_eq!(auth.registration, Some(RegistrationMode::Open));
+        let json = serde_json::to_value(&doc).unwrap();
+        assert_eq!(json["provider"]["authentication"]["registration"], "open");
+    }
+
+    #[test]
     fn closed_provider_omits_the_registration_endpoint() {
         let doc = document(&config(&[("REGISTRATION", "closed")]), None);
         let auth = &doc.provider.authentication;
@@ -247,22 +232,5 @@ mod tests {
         assert_eq!(off.discover_feed, Some(true));
         let on = caps(&[("SHARE_KNOWN_PROVIDERS", "true")]);
         assert_eq!(on.shares_known_providers, Some(true));
-    }
-
-    #[test]
-    fn if_none_match_uses_weak_comparison() {
-        let p = Published::new(&config(&[]), None).unwrap();
-        let tag = p.etag().to_str().unwrap().to_owned();
-        let check = |v: &str| {
-            let mut h = HeaderMap::new();
-            h.insert(IF_NONE_MATCH, HeaderValue::from_str(v).unwrap());
-            p.not_modified(&h)
-        };
-        assert!(check(&tag));
-        assert!(check(&format!("W/{tag}")));
-        assert!(check(&format!("\"other\", {tag}")));
-        assert!(check("*"));
-        assert!(!check("\"other\""));
-        assert!(!p.not_modified(&HeaderMap::new()));
     }
 }

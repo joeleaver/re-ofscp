@@ -18,7 +18,7 @@ use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::header::{
     ACCEPT_RANGES, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE,
-    CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, IF_NONE_MATCH, IF_RANGE, RANGE, REFERRER_POLICY,
+    CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, IF_RANGE, RANGE, REFERRER_POLICY,
     X_CONTENT_TYPE_OPTIONS,
 };
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
@@ -98,7 +98,7 @@ async fn respond(
     let etag = etag(&object);
     let mut out = HeaderMap::new();
     common_headers(&mut out, &object, &etag);
-    if etag_listed(headers, &etag) {
+    if crate::etag::not_modified(&etag, headers) {
         return (StatusCode::NOT_MODIFIED, out).into_response();
     }
     let range = match requested_range(headers, &etag, size) {
@@ -201,17 +201,6 @@ pub fn disposition(o: &MediaObject) -> String {
         let encoded = utf8_percent_encode(filename, FILENAME_STAR);
         format!("{kind}; filename=\"{ascii}\"; filename*=UTF-8''{encoded}")
     }
-}
-
-/// Whether `If-None-Match` lists `etag` (weak comparison; `*` matches).
-fn etag_listed(headers: &HeaderMap, etag: &HeaderValue) -> bool {
-    headers
-        .get_all(IF_NONE_MATCH)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(','))
-        .map(str::trim)
-        .any(|t| t == "*" || t.strip_prefix("W/").unwrap_or(t).as_bytes() == etag.as_bytes())
 }
 
 /// What part of the object to send.

@@ -248,9 +248,17 @@ async fn a_create_meeting_a_pending_create_takes_nothing() {
     stalled_create(&env, &chan, &alice, false).await;
     let before = log::read_counts(&db, &chan.c).await.unwrap().unwrap();
     assert_eq!(
-        log::take_create(&db, &chan.c, "msg_other", &alice.actor)
-            .await
-            .unwrap(),
+        log::take_create(
+            &db,
+            &chan.c,
+            &log::Pending {
+                message_id: "msg_other".to_owned(),
+                author: alice.actor.clone(),
+                parent: None,
+            }
+        )
+        .await
+        .unwrap(),
         log::CreateTake::Unsettled
     );
     assert_eq!(
