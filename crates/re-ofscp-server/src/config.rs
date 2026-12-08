@@ -9,6 +9,7 @@ use std::sync::Arc;
 use re_ofscp_types::Authority;
 use re_ofscp_types::auth::RegistrationMode;
 
+use crate::media::config::MediaConfig;
 use crate::provider_key::ProviderKey;
 use crate::push::vapid::VapidKey;
 use crate::replay::ReplayLimits;
@@ -87,6 +88,9 @@ pub struct Config {
     /// Unset: Web Push is off (docs/decisions/0024). Keep it: browsers'
     /// subscriptions are bound to it, so changing it ends every one.
     pub vapid: Option<Arc<VapidKey>>,
+    /// Media uploads and attachment serving (`MEDIA_*`,
+    /// docs/decisions/0029).
+    pub media: MediaConfig,
     /// Whether `GET /api/providers` shares the known-providers list
     /// (`SHARE_KNOWN_PROVIDERS`: `true` or `false`, default `false`; §8.6,
     /// docs/decisions/0034). Off, the endpoint answers `403`. Sharing
@@ -283,9 +287,11 @@ impl Config {
                     })?,
             )),
         };
+        let media = MediaConfig::from_lookup(&get, &domain)?;
         Ok(Self {
             domain,
             vapid,
+            media,
             provider_key,
             contact,
             outbound_allow_hosts,
@@ -341,7 +347,7 @@ fn decode_key(v: &str) -> Option<[u8; 32]> {
 }
 
 /// A positive integer variable, or `default` when unset.
-fn positive(
+pub(crate) fn positive(
     get: &impl Fn(&str) -> Option<String>,
     name: &'static str,
     default: usize,

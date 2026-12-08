@@ -712,6 +712,47 @@ type PushSubscription {
     updated_at: i64
 }
 
+// An upload (§5.8, docs/decisions/0029). `doc` is the hosted `Attachment`
+// JSON. `target` is the canonical authority the upload is for; `local` is
+// whether that is this provider. `state` is "storing" (bytes being
+// written), "live" or "removing". `bytes` is what it charges to its
+// uploader's `MediaUsage`. A local upload nothing has referenced may be
+// swept after `sweep_at` (unix seconds; 0 never).
+type Upload {
+    upload_id: String @unique
+    uploader: String @indexed
+    target: String
+    local: Bool
+    doc: String
+    state: String
+    bytes: i64
+    sweep_at: i64 @indexed
+    created_at: i64
+}
+
+// A servable object of an upload: its file ("file") or thumbnail ("thumb").
+// `token` is the capability in its URL; `name` the URL's last segment. The
+// row exists only while the object may be served.
+type MediaObject {
+    token: String @unique
+    upload_id: String @indexed
+    role: String
+    object_key: String
+    mime: String
+    size: i64
+    filename: String
+    name: String
+    hash: String
+}
+
+// Bytes an account's uploads hold (docs/decisions/0029), updated
+// compare-and-set on `bytes`. Charged before an upload's bytes are written
+// and credited after they are deleted, so it never under-counts.
+type MediaUsage {
+    owner: String @unique
+    bytes: i64
+}
+
 // A contact relationship (§6.7, docs/decisions/0030), one row per pair of
 // actors this provider knows. `key` is "{lo} {hi}", the two canonical
 // actors sorted; `a` and `b` are the same two, sorted. When both are local

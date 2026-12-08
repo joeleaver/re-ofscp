@@ -1,0 +1,267 @@
+//! Media rows in rhypedb (`Upload`, `MediaObject`, `MediaUsage` in
+//! `schema.rhype`; docs/decisions/0029).
+
+use std::sync::Arc;
+
+use serde::Deserialize;
+
+use crate::db::{Db, DbError, Ql};
+
+/// Tries at a compare-and-set on a `MediaUsage` row that others write
+/// meanwhile.
+const USAGE_ATTEMPTS: usize = 16;
+
+/// `Upload.state` while its bytes are being written.
+pub const STORING: &str = "storing";
+/// `Upload.state` once it can be used and served.
+pub const LIVE: &str = "live";
+
+/// `MediaObject.role` of an upload's file.
+pub const ROLE_FILE: &str = "file";
+/// `MediaObject.role` of an upload's thumbnail.
+pub const ROLE_THUMB: &str = "thumb";
+
+/// A new `Upload` row.
+#[derive(Debug, Clone)]
+pub struct NewUpload<'a> {
+    pub upload_id: &'a str,
+    pub uploader: &'a str,
+    pub target: &'a str,
+    pub local: bool,
+    /// The hosted `Attachment`, JSON.
+    pub doc: &'a str,
+    pub bytes: u64,
+    /// Unix seconds after which a pending local upload may be swept; 0
+    /// never.
+    pub sweep_at: i64,
+    pub created_at: i64,
+}
+
+/// A servable object (`MediaObject`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct MediaObject {
+    /// The capability token in its URL.
+    pub token: String,
+    /// The upload it belongs to.
+    pub upload_id: String,
+    /// [`ROLE_FILE`] or [`ROLE_THUMB`].
+    pub role: String,
+    /// Where its bytes are in the object store.
+    pub object_key: String,
+    /// Its recorded media type.
+    pub mime: String,
+    /// Its size in bytes.
+    pub size: i64,
+    /// The client's file name, or empty.
+    pub filename: String,
+    /// The URL's last segment.
+    pub name: String,
+    /// Its `hash` (`sha-256:…`).
+    pub hash: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct Usage {
+    bytes: i64,
+}
+
+/// The outcome of [`MediaRows::charge`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Charge {
+    /// Charged.
+    Charged,
+    /// The charge would take the owner past their quota; nothing charged.
+    OverQuota,
+}
+
+/// Media rows.
+pub struct MediaRows {
+    db: Arc<Db>,
+}
+
+fn usage_of(owner: &str) -> Ql {
+    Ql::new("MediaUsage.filter(.owner == ").str(owner)
+}
+
+fn upload(upload_id: &str) -> Ql {
+    Ql::new("Upload.filter(.upload_id == ").str(upload_id)
+}
+
+fn to_i64(n: u64) -> i64 {
+    i64::try_from(n).unwrap_or(i64::MAX)
+}
+
+impl MediaRows {
+    /// Rows in `db`.
+    pub fn new(db: Arc<Db>) -> Self {
+        Self { db }
+    }
+
+    /// Add `bytes` to `owner`'s usage, unless that takes it past `quota`.
+    pub async fn charge(&self, owner: &str, bytes: u64, quota: u64) -> Result<Charge, DbError> {
+        let bytes = to_i64(bytes);
+        let quota = to_i64(quota);
+        for _ in 0..USAGE_ATTEMPTS {
+            let current = self.usage(owner).await?;
+            let next = current.unwrap_or(0).saturating_add(bytes);
+            if next > quota {
+                return Ok(Charge::OverQuota);
+            }
+            if self.swap_usage(owner, current, next).await? {
+                return Ok(Charge::Charged);
+            }
+        }
+        Err(DbError::Contended("media usage".to_owned()))
+    }
+
+    /// Take `bytes` off `owner`'s usage (not below zero).
+    pub async fn credit(&self, owner: &str, bytes: u64) -> Result<(), DbError> {
+        let bytes = to_i64(bytes);
+        for _ in 0..USAGE_ATTEMPTS {
+            let Some(current) = self.usage(owner).await? else {
+                return Ok(());
+            };
+            let next = current.saturating_sub(bytes).max(0);
+            if self.swap_usage(owner, Some(current), next).await? {
+                return Ok(());
+            }
+        }
+        Err(DbError::Contended("media usage".to_owned()))
+    }
+
+    /// `owner`'s usage, `None` if they have no row.
+    pub async fn usage(&self, owner: &str) -> Result<Option<i64>, DbError> {
+        let q = usage_of(owner).raw(")");
+        Ok(self
+            .db
+            .fetch::<Usage>(&q)
+            .await?
+            .pop()
+            .map(|r| r.data.bytes))
+    }
+
+    /// Set `owner`'s usage to `next` if it is still `current` (`None`: no
+    /// row). Whether it was set.
+    async fn swap_usage(
+        &self,
+        owner: &str,
+        current: Option<i64>,
+        next: i64,
+    ) -> Result<bool, DbError> {
+        let Some(current) = current else {
+            let q = Ql::new("MediaUsage.create({ owner: ")
+                .str(owner)
+                .raw(", bytes: ")
+                .int(next)
+                .raw(" })");
+            return match self.db.write_one_object(&q).await {
+                Ok(_) => Ok(true),
+                Err(DbError::Conflict(_)) => Ok(false),
+                Err(e) => Err(e),
+            };
+        };
+        let q = usage_of(owner)
+            .raw(" && .bytes == ")
+            .int(current)
+            .raw(").update({ bytes: ")
+            .int(next)
+            .raw(" })");
+        Ok(!self
+            .db
+            .write_one_object(&q)
+            .await?
+            .into_objects()
+            .is_empty())
+    }
+
+    /// Create an `Upload` row in state [`STORING`].
+    pub async fn create_upload(&self, u: &NewUpload<'_>) -> Result<(), DbError> {
+        let q = Ql::new("Upload.create({ upload_id: ")
+            .str(u.upload_id)
+            .raw(", uploader: ")
+            .str(u.uploader)
+            .raw(", target: ")
+            .str(u.target)
+            .raw(", local: ")
+            .bool(u.local)
+            .raw(", doc: ")
+            .str(u.doc)
+            .raw(", state: ")
+            .str(STORING)
+            .raw(", bytes: ")
+            .int(to_i64(u.bytes))
+            .raw(", sweep_at: ")
+            .int(u.sweep_at)
+            .raw(", created_at: ")
+            .int(u.created_at)
+            .raw(" })");
+        self.db.write_one_object(&q).await.map(|_| ())
+    }
+
+    /// Move upload `upload_id` from state `from` to `to`. Whether it was in
+    /// state `from`.
+    pub async fn set_state(&self, upload_id: &str, from: &str, to: &str) -> Result<bool, DbError> {
+        let q = upload(upload_id)
+            .raw(" && .state == ")
+            .str(from)
+            .raw(").update({ state: ")
+            .str(to)
+            .raw(" })");
+        Ok(!self
+            .db
+            .write_one_object(&q)
+            .await?
+            .into_objects()
+            .is_empty())
+    }
+
+    /// Delete upload `upload_id`'s row.
+    pub async fn delete_upload(&self, upload_id: &str) -> Result<(), DbError> {
+        let q = upload(upload_id).raw(").delete()");
+        self.db.write_one_object(&q).await.map(|_| ())
+    }
+
+    /// Create a `MediaObject` row: from then on it is served.
+    pub async fn create_object(&self, o: &MediaObject) -> Result<(), DbError> {
+        let q = Ql::new("MediaObject.create({ token: ")
+            .str(&o.token)
+            .raw(", upload_id: ")
+            .str(&o.upload_id)
+            .raw(", role: ")
+            .str(&o.role)
+            .raw(", object_key: ")
+            .str(&o.object_key)
+            .raw(", mime: ")
+            .str(&o.mime)
+            .raw(", size: ")
+            .int(o.size)
+            .raw(", filename: ")
+            .str(&o.filename)
+            .raw(", name: ")
+            .str(&o.name)
+            .raw(", hash: ")
+            .str(&o.hash)
+            .raw(" })");
+        self.db.write_one_object(&q).await.map(|_| ())
+    }
+
+    /// The object whose capability token is `token`.
+    pub async fn object(&self, token: &str) -> Result<Option<MediaObject>, DbError> {
+        let q = Ql::new("MediaObject.filter(.token == ").str(token).raw(")");
+        Ok(self
+            .db
+            .fetch::<MediaObject>(&q)
+            .await?
+            .pop()
+            .map(|r| r.data))
+    }
+
+    /// Delete the object whose capability token is `token`: from then on it
+    /// is not served.
+    pub async fn delete_object(&self, token: &str) -> Result<(), DbError> {
+        let q = Ql::new("MediaObject.filter(.token == ")
+            .str(token)
+            .raw(").delete()");
+        self.db.write_one_object(&q).await.map(|_| ())
+    }
+}
