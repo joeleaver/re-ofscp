@@ -267,7 +267,7 @@ async fn a_removal_that_keeps_failing_backs_off_and_never_starves_newer_uploads(
     );
     let left = row(&env, id(&stuck)).await.unwrap();
     assert_eq!(left.state, "removing");
-    assert_eq!(left.removal_failures, 1);
+    assert_eq!(left.removal_failures, Some(1));
     assert_eq!(left.sweep_at, unix(25 * HOUR + 2 + 60));
 
     // Put off by a minute, it no longer comes first: the next passes
@@ -285,7 +285,7 @@ async fn a_removal_that_keeps_failing_backs_off_and_never_starves_newer_uploads(
     let swept = sweep_at(&env, 25 * HOUR + 62).await;
     assert_eq!((swept.visited, swept.failed), (1, 1), "{swept:?}");
     let left = row(&env, id(&stuck)).await.unwrap();
-    assert_eq!(left.removal_failures, 2);
+    assert_eq!(left.removal_failures, Some(2));
     assert_eq!(left.sweep_at, unix(25 * HOUR + 62 + 120));
 
     // The backoff's write is guarded: one based on a row read before
@@ -305,7 +305,7 @@ async fn a_removal_that_keeps_failing_backs_off_and_never_starves_newer_uploads(
     let now = row(&env, id(&stuck)).await.unwrap();
     assert_eq!(
         (now.sweep_at, now.removal_failures),
-        (unix(25 * HOUR + 100), 2)
+        (unix(25 * HOUR + 100), Some(2))
     );
 
     // Once the store recovers, the retry removes it.

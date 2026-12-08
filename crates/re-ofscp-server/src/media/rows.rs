@@ -84,10 +84,10 @@ pub struct UploadRow {
     pub sweep_at: i64,
     pub claims: i64,
     /// How many times the object store failed to delete its objects while
-    /// it was `removing` (`media/due.rs`). Absent, on rows written before
-    /// the field existed, is none.
+    /// it was `removing` (`media/due.rs`). Absent or null, on rows written
+    /// before the field existed, is none.
     #[serde(default)]
-    pub removal_failures: i64,
+    pub removal_failures: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]

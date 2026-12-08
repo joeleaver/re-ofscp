@@ -120,11 +120,12 @@ impl MediaRows {
     /// Put off upload `row`, whose objects the store failed to delete, by
     /// [`retry_delay`] from `now`, counting the failure. Guarded on the
     /// upload still being `removing` with the `claims` and `sweep_at` read
-    /// in `row`, so it never undoes a write that landed since (a release
-    /// lowering `sweep_at`, another pass finishing the removal). Whether it
-    /// was written.
+    /// in `row`, so it never undoes a write that landed since: another
+    /// pass's own deferral or removal. (Claims and releases only touch
+    /// `live` uploads; the `claims` guard is a safety net.) Whether it was
+    /// written.
     pub async fn defer_removal(&self, row: &UploadRow, now: i64) -> Result<bool, DbError> {
-        let failures = row.removal_failures.max(0).saturating_add(1);
+        let failures = row.removal_failures.unwrap_or(0).max(0).saturating_add(1);
         let q = rows::upload(&row.upload_id)
             .raw(" && .state == ")
             .str(REMOVING)

@@ -113,7 +113,7 @@ impl Media {
                     let deferred = self.rows.defer_removal(&row, now).await?;
                     tracing::warn!(
                         upload_id = due.upload_id,
-                        failures = row.removal_failures.saturating_add(1),
+                        failures = row.removal_failures.unwrap_or(0).saturating_add(1),
                         deferred,
                         error = %e,
                         "removing an upload's objects failed; retried later"

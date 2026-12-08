@@ -851,9 +851,9 @@ type UpgradedGuest {
 //
 // `removal_failures` counts the times the object store failed to delete a
 // `removing` upload's objects; each failure puts its next try off for
-// longer (media/due.rs). Rows written before it existed (only on
-// `develop`, never deployed) lack it, which reads as none; nothing
-// filters on it.
+// longer (media/due.rs). Rows written before it existed (media PR 1's,
+// which production holds) lack it, which reads as none; nothing filters
+// on it.
 type Upload {
     upload_id: String @unique
     uploader: String @indexed
