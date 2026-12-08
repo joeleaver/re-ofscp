@@ -11,11 +11,14 @@
 //! * [`hosted`]: uploads as attachments, avatars and reaction images.
 //! * [`refs`], [`holders`] and [`sweep`]: the references that hold an
 //!   upload, and the sweeper that removes one nothing holds.
+//! * [`recount`]: the background task that corrects usage that drifted
+//!   from the uploads.
 
 pub mod config;
 pub mod form;
 pub mod holders;
 pub mod hosted;
+pub mod recount;
 pub mod refs;
 pub mod routes;
 pub mod rows;
@@ -36,6 +39,7 @@ use re_ofscp_types::Authority;
 use url::Url;
 
 use self::config::MediaConfig;
+use self::recount::Recount;
 use self::rows::MediaRows;
 use self::store::ObjectStore;
 use crate::db::Db;
@@ -58,6 +62,7 @@ pub struct Media {
     store: Arc<dyn ObjectStore>,
     rows: MediaRows,
     clock: Arc<dyn Clock>,
+    recount: Recount,
 }
 
 impl std::fmt::Debug for Media {
@@ -88,6 +93,7 @@ impl Media {
             store,
             rows: MediaRows::new(db),
             clock,
+            recount: Recount::default(),
         }
     }
 

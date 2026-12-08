@@ -116,6 +116,11 @@ async fn main() -> anyhow::Result<()> {
     let sweep_messages = tokio::spawn(state.messages.clone().sweep_forever());
     // Uploads nothing references any more (docs/decisions/0029).
     let sweep_media = state.media.clone().map(|m| tokio::spawn(m.sweep_forever()));
+    // Media usage corrected from the uploads (docs/decisions/0029 *Quota*).
+    let recount_media = state
+        .media
+        .clone()
+        .map(|media| tokio::spawn(media.recount_forever()));
     // Channels from before message ordinals, numbered in the background
     // (docs/decisions/0022).
     let number_messages = tokio::spawn(state.messages.clone().number_forever());
@@ -197,6 +202,9 @@ async fn main() -> anyhow::Result<()> {
     sweep_guests.abort();
     sweep_messages.abort();
     if let Some(task) = sweep_media {
+        task.abort();
+    }
+    if let Some(task) = recount_media {
         task.abort();
     }
     number_messages.abort();

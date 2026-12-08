@@ -1,5 +1,5 @@
-//! Building an [`AppState`]: its defaults, the seams tests replace, and
-//! the wiring of every store and service it holds.
+//! Building an [`AppState`]: the [`AppStateBuilder`], its seams for tests,
+//! and the errors [`AppStateBuilder::build`] can return.
 
 use std::sync::Arc;
 

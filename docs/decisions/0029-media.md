@@ -150,6 +150,32 @@ refuses to start, naming what is missing.
   the process dies, the `storing` row stays, comes due after 24 hours, and
   the sweeper finishes the removal, so no object is ever left without a
   row naming it.
+- **Recount (`media/recount.rs`).** Usage that a crash or a half-done
+  write left too high would otherwise wait for that account's next
+  give-back, so a background task also sets each account's usage to the
+  bytes of its `Upload` rows, in every state. One look cannot tell drift
+  from work in flight (an upload whose row exists but is not yet charged,
+  a removal whose row is gone but not yet recounted, a guest merge between
+  moving the uploads and recounting, decision 0032), so an account is corrected only when two looks at least ten
+  minutes apart find the same usage and the same row total, by a
+  compare-and-set on that usage. Work in flight changes one of the two
+  well inside that time; drift does not. A step that stalled for longer
+  leaves a new difference, corrected in turn, so it converges both ways.
+  Each pass visits up to 500 accounts not visited since the current cycle
+  began (`MediaUsage.recounted_at`, indexed), every ten minutes; the looks
+  seen once are kept in memory, so a restart only delays a correction.
+  So the invariant holds whatever a caller does, each pass also reads the
+  next 2,000 `Upload` rows (wrapping round the table) and gives any
+  uploader with no `MediaUsage` row one of zero, which is then corrected
+  like any other; a caller that writes `Upload` rows need not charge first
+  for the usage to come right, though it should, to be charged at once.
+  An account whose recount fails is marked visited all the same, so it is
+  retried next cycle rather than blocking the accounts behind it; a look
+  that a whole cycle passed by (its account gone) is forgotten. `MediaUsage`
+  rows written by `develop`'s media code before `recounted_at` existed have
+  no such field, and a filter never matches an absent field, so the recount
+  would never visit them. None exist anywhere that matters: media has not
+  reached `main`, and `develop` is never deployed.
 
 ## Serving: capability URLs on our own server
 
