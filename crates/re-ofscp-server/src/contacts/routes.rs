@@ -6,7 +6,7 @@
 //! | `POST /api/me/contacts` | signed, local actor | `201`, `200`, `400`, `403`, `404`, `409`, `429`, `503` |
 //! | `POST /api/me/contacts/{userRef}/accept` | signed, local actor | `200`, `400`, `403`, `404`, `429`, `503` |
 //! | `DELETE /api/me/contacts/{userRef}` | signed, local actor | `204`, `400` |
-//! | `POST /api/federation/contacts` | user-signed, local or remote | `200`, `204`, `400`, `403`, `404`, `409`, `429` |
+//! | `POST /api/federation/contacts` | user-signed, local or remote | `201`, `200`, `204`, `400`, `403`, `404`, `409`, `429` |
 //!
 //! On the `/api/me` routes remote signers are refused with `403` before
 //! anything else (security requirement 1).
@@ -147,8 +147,9 @@ pub async fn remove(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// `POST /api/federation/contacts`: `request` and `accept` answer `200`
-/// with `to`'s `Contact`, `remove` `204` (spec Q108–Q111).
+/// `POST /api/federation/contacts` (§6.7 *Answers*): a `request` answers
+/// `201` when it records a new entry and `200` when crossed or repeated,
+/// an `accept` `200`, each with `to`'s `Contact`; a `remove` `204`.
 pub async fn federation(
     State(state): State<AppState>,
     auth: Authenticated,
@@ -165,7 +166,15 @@ pub async fn federation(
     // `to` exist).
     state.contacts.throttle(signer, now)?;
     match state.contacts.federated(signer, &event, now).await? {
-        Some(row) => Ok(Json(state.contacts.view_of(&row, &event.to)?).into_response()),
+        Some((row, created)) => {
+            let status = if created {
+                StatusCode::CREATED
+            } else {
+                StatusCode::OK
+            };
+            let contact = state.contacts.view_of(&row, &event.to)?;
+            Ok((status, Json(contact)).into_response())
+        }
         None => Ok(StatusCode::NO_CONTENT.into_response()),
     }
 }
