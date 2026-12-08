@@ -17,10 +17,14 @@
 //!
 //! The queue holds at most [`FANOUT_QUEUE`] events. The worker awaits a
 //! database read for each, so a slow database must not grow it without
-//! bound. Queueing never waits (it runs under the call lock): an event that
-//! finds the queue full is dropped for the subscribers only, with a
-//! warning. The participants already have it, and a subscriber that misses
-//! one re-reads the summary or the snapshot, as above.
+//! bound. Queueing never waits (it runs under the call lock). An event that
+//! finds the queue full cannot reach the subscribers, and §9.8 gives a
+//! connected client no way to learn it missed one (it re-reads only after
+//! connecting or a `truncated` subscribe), so the hub closes those
+//! subscribers' connections with `1013` instead ([`Pushed::Full`]), as a
+//! connection that falls behind is closed (`ws/registry.rs`). They
+//! reconnect and re-read the summary or the snapshot. The participants
+//! already have the event.
 
 use std::collections::HashSet;
 use std::sync::{Arc, Weak};
@@ -50,26 +54,36 @@ impl FanOutQueue {
         (Self(tx), rx)
     }
 
-    /// Queue `job` without waiting. `false` if it was dropped: the queue is
-    /// full (logged as a warning) or the worker is gone, which happens only
-    /// while the hub is being dropped.
-    pub fn push(&self, job: FanOut) -> bool {
+    /// Queue `job` without waiting.
+    pub fn push(&self, job: FanOut) -> Pushed {
         match self.0.try_send(job) {
-            Ok(()) => true,
+            Ok(()) => Pushed::Queued,
             Err(TrySendError::Full(job)) => {
                 tracing::warn!(
                     channel = job.channel_id.as_str(),
                     kind = job.kind,
-                    "the call fan-out queue is full; event not sent to subscribers"
+                    "the call fan-out queue is full; closing the channel's subscribers"
                 );
-                false
+                Pushed::Full(job)
             }
             Err(TrySendError::Closed(_)) => {
                 tracing::debug!("call fan-out worker gone; event not sent to subscribers");
-                false
+                Pushed::Gone
             }
         }
     }
+}
+
+/// What became of a job offered to the queue.
+#[derive(Debug)]
+pub enum Pushed {
+    /// Queued for the worker.
+    Queued,
+    /// Refused: the queue is full. The job comes back so its subscribers
+    /// can be closed.
+    Full(FanOut),
+    /// The worker is gone, which happens only while the hub is dropped.
+    Gone,
 }
 
 /// One channel event for the channel's subscribers.
@@ -157,13 +171,20 @@ mod tests {
         let (queue, mut rx) = FanOutQueue::new();
         assert_eq!(rx.max_capacity(), FANOUT_QUEUE);
         for n in 0..FANOUT_QUEUE {
-            assert!(queue.push(job(n)), "{n} fits");
+            assert!(matches!(queue.push(job(n)), Pushed::Queued), "{n} fits");
         }
-        assert!(!queue.push(job(FANOUT_QUEUE)), "past the bound is dropped");
+        let refused = queue.push(job(FANOUT_QUEUE));
+        assert!(
+            matches!(&refused, Pushed::Full(j) if *j.text == *FANOUT_QUEUE.to_string()),
+            "past the bound is handed back"
+        );
         assert_eq!(rx.len(), FANOUT_QUEUE);
         // The queued ones keep their order; the dropped one is not among them.
         assert_eq!(&*rx.try_recv().unwrap().text, "0");
-        assert!(queue.push(job(FANOUT_QUEUE + 1)), "room again once drained");
+        assert!(
+            matches!(queue.push(job(FANOUT_QUEUE + 1)), Pushed::Queued),
+            "room again once drained"
+        );
         let rest: Vec<String> = std::iter::from_fn(|| rx.try_recv().ok())
             .map(|j| j.text.to_string())
             .collect();
@@ -176,6 +197,6 @@ mod tests {
     fn a_gone_worker_drops_without_waiting() {
         let (queue, rx) = FanOutQueue::with_capacity(1);
         drop(rx);
-        assert!(!queue.push(job(0)));
+        assert!(matches!(queue.push(job(0)), Pushed::Gone));
     }
 }

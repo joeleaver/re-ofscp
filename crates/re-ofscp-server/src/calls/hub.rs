@@ -30,14 +30,14 @@ use ofscp_core::wire::{IceServer, SessionId, Timestamp};
 use ofscp_core::ws::{Body as _, Event, ParticipantChange};
 use tokio::runtime::Handle;
 
-use super::fanout::{self, FanOut, FanOutQueue};
+use super::fanout::{self, FanOut, FanOutQueue, Pushed};
 use super::ice::IceProvider;
 use super::limits::{ACTOR_BURST, ACTOR_RATE, ActorBuckets};
 use super::live::CallBook;
 use super::{Audience, CallError, Effect};
 use crate::groups::Groups;
 use crate::signing::Clock;
-use crate::ws::protocol::{self, ErrorEvent as _, WsError};
+use crate::ws::protocol::{self, Close, ErrorEvent as _, WsError, close};
 use crate::ws::{ConnId, Hub};
 
 /// How long a client is told to wait after the ICE provider failed.
@@ -296,9 +296,18 @@ impl CallHub {
                     text,
                     skip: participants,
                 };
-                // Never waits (this runs under the lock): a full queue drops
-                // the event for the subscribers only (`fanout.rs`).
-                self.fanout.push(job);
+                // Never waits (this runs under the lock). An event the full
+                // queue refuses closes the subscribers it would have reached,
+                // so they reconnect and re-read (`fanout.rs`).
+                if let Pushed::Full(job) = self.fanout.push(job) {
+                    let close = Close::abandon(close::TRY_AGAIN, "call events backed up");
+                    ws.registry().close_subscribers(
+                        job.channel_id.as_str(),
+                        &job.kind,
+                        |id| job.skip.contains(&id),
+                        close,
+                    );
+                }
             }
         }
     }

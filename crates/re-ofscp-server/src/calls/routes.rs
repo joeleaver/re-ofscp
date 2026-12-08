@@ -19,7 +19,7 @@ use std::collections::HashMap;
 
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::Response;
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
@@ -175,11 +175,35 @@ async fn authorize(state: &AppState, t: &Target, needed: &[&str]) -> Result<(), 
 
 /// A moderation body, read only once the caller is authorized (decision
 /// 0014: a malformed body must not tell an outsider anything), or the
-/// `400` saying why it is malformed.
-fn body<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Problem> {
+/// problem saying why it is malformed: `415` if it is not JSON, as the
+/// other JSON routes answer, else `400`.
+fn body<T: DeserializeOwned>(headers: &HeaderMap, bytes: &[u8]) -> Result<T, Problem> {
+    if !is_json(headers) {
+        return Err(Problem::unsupported_media_type()
+            .with_detail("the request body must be `application/json`"));
+    }
     serde_json::from_slice::<Object<T>>(bytes)
         .map(|Object(body)| body)
         .map_err(|e| Problem::bad_request().with_detail(format!("invalid request body: {e}")))
+}
+
+/// Whether the request says its body is JSON: `application/json` or an
+/// `application/*+json` type, parameters aside (what axum's `Json`
+/// extractor takes).
+fn is_json(headers: &HeaderMap) -> bool {
+    let Some(value) = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    let essence = value.split(';').next().unwrap_or_default().trim();
+    let Some((kind, subtype)) = essence.split_once('/') else {
+        return false;
+    };
+    let subtype = subtype.trim().to_ascii_lowercase();
+    kind.trim().eq_ignore_ascii_case("application")
+        && (subtype == "json" || (subtype.len() > 5 && subtype.ends_with("+json")))
 }
 
 /// `PATCH …/call/participants/{userRef}` (§9.6). The body is read after
@@ -189,12 +213,13 @@ async fn moderate(
     State(state): State<AppState>,
     auth: Authenticated,
     Path((g, c, user)): Path<(String, String, String)>,
+    headers: HeaderMap,
     bytes: Bytes,
 ) -> Result<Json<CallParticipant>, Problem> {
     let hub = hub(&state)?;
     let by = auth.actor();
     let t = target(&state, hub, by, (&g, &c, &user)).await?;
-    let body: CallParticipantUpdate = match body(&bytes) {
+    let body: CallParticipantUpdate = match body(&headers, &bytes) {
         Ok(body) => body,
         Err(invalid) => {
             if !t.channel.grants(actions::CALL_MUTE) && !t.channel.grants(actions::CALL_DEAFEN) {
@@ -253,6 +278,7 @@ async fn move_participant(
     State(state): State<AppState>,
     auth: Authenticated,
     Path((g, c, user)): Path<(String, String, String)>,
+    headers: HeaderMap,
     bytes: Bytes,
 ) -> Result<Json<CallParticipant>, Problem> {
     let hub = hub(&state)?;
@@ -265,7 +291,7 @@ async fn move_participant(
     let by = auth.actor();
     let t = target(&state, hub, by, (&g, &c, &user)).await?;
     authorize(&state, &t, &[actions::CALL_MOVE]).await?;
-    let body: CallMoveRequest = body(&bytes)?;
+    let body: CallMoveRequest = body(&headers, &bytes)?;
     // Registered before the target is read: a `callLimit` change that lands
     // after the read is kept for this move (`call_limit.rs`).
     let limit_read = hub.book().read_limit(&t.group_id, &body.channel_id);

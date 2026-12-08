@@ -262,6 +262,39 @@ impl Registry {
             .collect()
     }
 
+    /// Close, with `close`, every connection that a [`Registry::publish`] of
+    /// a `kind` event on `topic` would reach, except those `spare` keeps:
+    /// for an event that could not be delivered and has no replay, so the
+    /// client reconnects and re-reads rather than miss it unaware.
+    pub fn close_subscribers(
+        &self,
+        topic: &str,
+        kind: &str,
+        spare: impl Fn(ConnId) -> bool,
+        close: Close,
+    ) {
+        let s = self.lock();
+        let Some(ids) = s.by_topic.get(topic) else {
+            return;
+        };
+        for id in ids {
+            if spare(*id) {
+                continue;
+            }
+            let Some(conn) = s.conns.get(id) else {
+                continue;
+            };
+            let filtered = conn
+                .subs
+                .get(topic)
+                .and_then(|sub| sub.include.as_ref())
+                .is_some_and(|inc| !inc.contains(kind));
+            if !filtered {
+                conn.shared.close(close);
+            }
+        }
+    }
+
     /// [`Registry::publish`] to those subscribers `admit` lets through, and
     /// `origin`'s own copy to its connection in place of the plain one,
     /// whether or not it is subscribed or admitted (the command that caused
