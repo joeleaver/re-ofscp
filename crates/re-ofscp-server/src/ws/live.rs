@@ -221,7 +221,7 @@ impl Hub {
     /// so who can read it is unknown. A caller with no other way to bring a
     /// subscriber up to date (the call fan-out) must not take that as
     /// "nobody".
-    pub(crate) async fn channel_readers(
+    pub async fn channel_readers(
         &self,
         groups: &Groups,
         group_id: &str,

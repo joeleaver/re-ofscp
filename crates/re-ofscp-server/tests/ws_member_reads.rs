@@ -313,6 +313,29 @@ async fn a_group_that_keeps_changing_is_checked_five_times_then_told_to_no_one()
     }
 }
 
+/// The same never-settling group, read for a caller that cannot treat it
+/// as "nobody can read" (the call fan-out, decision 0028 *Audience*):
+/// after five checks the readers are reported unknown, not empty.
+#[tokio::test]
+async fn a_group_that_keeps_changing_reports_its_readers_unknown() {
+    let w = World::new("group").await;
+    let _mia = w.watching(&w.mia).await;
+    let mut gated = Gated::new(&w.env, ROLES_READ).await;
+    let (hub, groups) = (w.env.state.ws.clone(), gated.groups.clone());
+    let (g, c) = (w.g.clone(), w.c.clone());
+    let reading = tokio::spawn(async move { hub.channel_readers(&groups, &g, &c).await });
+    for name in ["A", "B", "C", "D", "E"] {
+        let roles = gated.held().await;
+        let body = json!({ "displayNameOverride": name });
+        let (s, m) = nickname(&w.env, &w.alice, &w.g, "alice", body).await;
+        assert_eq!(s, StatusCode::OK, "{m}");
+        drop(roles);
+    }
+    let readers = reading.await.unwrap().unwrap();
+    assert!(gated.none_held(), "no sixth check");
+    assert_eq!(readers, None, "unknown, not nobody");
+}
+
 /// An event's id is unique within a connection (§7.1), also for a member
 /// who is told of themselves and watches several channels.
 #[tokio::test]

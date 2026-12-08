@@ -186,7 +186,6 @@ impl CallHub {
             CallScope::Channel { group_id, .. } => Some(group_id.clone()),
             CallScope::Direct { .. } => None,
         };
-        self.snapshot_sent(from.conn, &joined.call);
         if let Some(ws) = self.ws() {
             let ack = Event::CallJoined(CallSession {
                 call: joined.call,

@@ -211,7 +211,12 @@ fn move_starts_or_joins_the_target_call_on_the_same_connection() {
         .unwrap();
     assert_eq!(
         describe(&moved.effects),
-        ["left jane@a.com moved", "started", "moved"]
+        [
+            "left jane@a.com moved",
+            "started",
+            "covered ConnId(1)",
+            "moved"
+        ]
     );
     let Event::CallParticipant(left) = events(&moved.effects)[0] else {
         panic!()
@@ -222,7 +227,7 @@ fn move_starts_or_joins_the_target_call_on_the_same_connection() {
         conn: c,
         call,
         session,
-    } = &moved.effects[2]
+    } = &moved.effects[3]
     else {
         panic!()
     };
@@ -246,6 +251,7 @@ fn move_starts_or_joins_the_target_call_on_the_same_connection() {
             "left bob@a.com moved",
             "ended empty",
             "joined bob@a.com",
+            "covered ConnId(2)",
             "moved"
         ]
     );

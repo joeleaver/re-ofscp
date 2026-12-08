@@ -198,7 +198,15 @@ async fn deliver(hub: &CallHub, job: FanOut) {
     };
     let (group_id, channel_id) = (job.group_id.as_str(), job.channel_id.as_str());
     let readers = match access(ws.channel_readers(&hub.groups, group_id, channel_id).await) {
-        Access::Nobody => return,
+        Access::Nobody => {
+            // Nothing to deliver, but the step is dealt with: the
+            // snapshots that cover no later one can go (lock order: book,
+            // then snapshots).
+            let calls = hub.book().lock();
+            hub.snapshots().delivered(job.step);
+            drop(calls);
+            return;
+        }
         Access::Readers(readers) => Some(readers),
         Access::Unknown(why) => {
             tracing::warn!(
@@ -252,7 +260,7 @@ fn finish(
         None => job.missed(
             registry,
             |id| skip.contains(&id),
-            "call event access check failed",
+            "call event audience unknown",
         ),
     }
 }

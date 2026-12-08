@@ -75,6 +75,12 @@ impl Calls {
                 (call, ids.session)
             }
         };
+        if let CallScope::Channel { channel_id, .. } = &call.scope {
+            effects.push(Effect::Covered {
+                conn: req.conn,
+                channel_id: channel_id.clone(),
+            });
+        }
         Joined {
             call,
             session,

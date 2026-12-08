@@ -22,7 +22,11 @@ fn refused(h: &mut Harness, req: super::JoinRequest, want: CallError) {
 fn the_first_join_starts_the_call_with_the_joiner() {
     let mut h = Harness::new();
     let joined = h.enter("jane@a.com", 1, VOICE, t(0));
-    assert_eq!(describe(&joined.effects), ["started"]);
+    assert_eq!(
+        describe(&joined.effects),
+        ["started", "covered ConnId(1)"],
+        "the joiner's snapshot covers the queued events"
+    );
     let call = &joined.call;
     assert_eq!(call.state, CallState::Active);
     assert_eq!(call.topology, CallTopology::Mesh);
@@ -44,7 +48,10 @@ fn a_second_join_enters_and_announces_to_everyone() {
     let first = h.enter("jane@a.com", 1, VOICE, t(0));
     let second = h.enter("bob@b.com", 2, VOICE, t(5));
     assert_eq!(second.call.id, first.call.id);
-    assert_eq!(describe(&second.effects), ["joined bob@b.com"]);
+    assert_eq!(
+        describe(&second.effects),
+        ["joined bob@b.com", "covered ConnId(2)"]
+    );
     assert_eq!(conns(audience(&second.effects, 0)), [1, 2]);
     let users: Vec<_> = second
         .call
@@ -161,7 +168,11 @@ fn call_full_leaves_out_the_joiners_own_participation() {
     let swapped = h.enter("jane@a.com", 3, VOICE, t(2));
     assert_eq!(
         describe(&swapped.effects),
-        ["left jane@a.com switched", "joined jane@a.com"]
+        [
+            "left jane@a.com switched",
+            "joined jane@a.com",
+            "covered ConnId(3)"
+        ]
     );
     assert_eq!(swapped.call.participants.len(), 2);
     // Also while suspended.
@@ -289,7 +300,7 @@ fn joining_another_call_ends_the_old_participation_switched() {
     let lounge = h.enter("jane@a.com", 1, LOUNGE, t(2));
     assert_eq!(
         describe(&lounge.effects),
-        ["left jane@a.com switched", "started"]
+        ["left jane@a.com switched", "started", "covered ConnId(1)"]
     );
     // The old call goes on without her.
     let voice = h.calls.call_for(&scope(VOICE)).unwrap();
@@ -298,7 +309,12 @@ fn joining_another_call_ends_the_old_participation_switched() {
     let bob = h.enter("bob@a.com", 2, LOUNGE, t(3));
     assert_eq!(
         describe(&bob.effects),
-        ["left bob@a.com switched", "ended empty", "joined bob@a.com"]
+        [
+            "left bob@a.com switched",
+            "ended empty",
+            "joined bob@a.com",
+            "covered ConnId(2)"
+        ]
     );
     assert!(h.calls.call_for(&scope(VOICE)).is_none());
     assert_eq!(
@@ -323,7 +339,11 @@ fn the_same_call_swaps_in_place_keeping_role_and_audio_flags() {
     let new = h.enter("jane@a.com", 3, VOICE, t(9));
     assert_eq!(
         describe(&new.effects),
-        ["left jane@a.com switched", "joined jane@a.com"]
+        [
+            "left jane@a.com switched",
+            "joined jane@a.com",
+            "covered ConnId(3)"
+        ]
     );
     // The old connection hears its own `left`.
     assert_eq!(conns(audience(&new.effects, 0)), [1, 2]);
@@ -381,7 +401,10 @@ fn resume_rebinds_the_actors_own_suspended_session() {
     req.resume = Some(jane.session.clone());
     let resumed = h.join(req, t(5)).unwrap();
     assert_eq!(resumed.session, jane.session);
-    assert_eq!(describe(&resumed.effects), ["updated jane@a.com"]);
+    assert_eq!(
+        describe(&resumed.effects),
+        ["updated jane@a.com", "covered ConnId(7)"]
+    );
     let me = &resumed.call.participants[0];
     assert_eq!(me.joined_at, t(0), "joinedAt kept");
     assert_eq!(conns(audience(&resumed.effects, 0)), [2, 7]);
@@ -432,7 +455,11 @@ fn any_other_resume_is_ignored_and_the_join_proceeds_as_new() {
     assert_ne!(joined.session, jane.session);
     assert_eq!(
         describe(&joined.effects),
-        ["left jane@a.com switched", "joined jane@a.com"]
+        [
+            "left jane@a.com switched",
+            "joined jane@a.com",
+            "covered ConnId(3)"
+        ]
     );
     // An ended session: a new participation.
     let mut req = channel_req("jane@a.com", 4, VOICE, allowed(None, false));
@@ -446,7 +473,12 @@ fn any_other_resume_is_ignored_and_the_join_proceeds_as_new() {
     let moved = h.join(req, t(5)).unwrap();
     assert_eq!(
         describe(&moved.effects),
-        ["left cat@a.com switched", "ended empty", "joined cat@a.com"]
+        [
+            "left cat@a.com switched",
+            "ended empty",
+            "joined cat@a.com",
+            "covered ConnId(6)"
+        ]
     );
 }
 
@@ -455,7 +487,11 @@ fn a_remote_actor_is_never_its_local_namesake() {
     let mut h = Harness::with(machine_with(caps(2, 4)));
     let local = h.enter("alice@a.com", 1, VOICE, t(0));
     let remote = h.enter("alice@b.com", 2, VOICE, t(1));
-    assert_eq!(describe(&remote.effects), ["joined alice@b.com"], "no swap");
+    assert_eq!(
+        describe(&remote.effects),
+        ["joined alice@b.com", "covered ConnId(2)"],
+        "no swap"
+    );
     assert_eq!(remote.call.participants.len(), 2);
     // A third alice is refused as full: neither participation is hers.
     let other = channel_req("alice@c.com", 3, VOICE, allowed(None, false));

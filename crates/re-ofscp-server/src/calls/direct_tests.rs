@@ -308,7 +308,8 @@ fn a_caller_switching_to_another_call_cancels_the_ring() {
             "left jane@a.com switched",
             "ended cancelled",
             "ring-ended cancelled",
-            "started"
+            "started",
+            "covered ConnId(1)"
         ]
     );
 }

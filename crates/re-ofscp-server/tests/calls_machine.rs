@@ -81,7 +81,9 @@ impl Run {
                 Effect::ScheduleRing { generation, .. } => {
                     self.ring_generation = Some(generation);
                 }
-                Effect::ScheduleGrace { .. } | Effect::RingEnded { .. } => {}
+                Effect::ScheduleGrace { .. }
+                | Effect::RingEnded { .. }
+                | Effect::Covered { .. } => {}
             }
         }
     }
