@@ -223,6 +223,9 @@ A local user may block any actor, local or remote. Discovery advertises
   with the new `Block`.
 - `DELETE /api/me/blocks/{userRef}` → **`204`**, idempotent, never
   refused for an unknown or disabled actor.
+- A guest merge carries every block over, even past `MAX_BLOCKS` (0032,
+  *Caps*): the account then makes no new block until it is under the
+  limit, and `GET` still lists every block.
 - Signed local-account endpoints, as above. Stored as `Block` rows keyed
   `"{owner} {blocked}"` (`@unique`), `owner` and `blocked` `@indexed`.
 - `PUT` and `DELETE` define no body and ignore one (§2.5).

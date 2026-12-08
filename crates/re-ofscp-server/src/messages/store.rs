@@ -205,7 +205,7 @@ impl MessageStore {
             .raw(", client_key: ")
             .str(&key)
             .raw(", author: ")
-            .str(&m.author.to_string())
+            .actor(&m.author.to_string())
             .raw(", kind: ")
             .str(m.kind.as_str())
             .raw(", parent_id: ")

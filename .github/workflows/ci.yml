@@ -15,12 +15,16 @@ on:
   pull_request:
     branches: [develop, main]
 
-# A newer push supersedes a run in progress: on `develop` the newer landing
-# run covers the older commits too, and a PR's newer head replaces its old
-# one. A cancelled landing run posts no `landing` status.
+# A PR's newer head cancels the run on its old one. A push to `develop` never
+# cancels a landing run in progress: it waits as the one pending run, and a
+# still newer push replaces it there. So while merges keep arriving, each run
+# finishes and the next covers every merge since, and `develop` cannot starve
+# of a `landing` status. (Cancelling in progress did starve it: on 2026-12-08
+# merges came faster than the ~15-minute run, and runs were cancelled for an
+# hour.) A cancelled or superseded run posts no `landing` status.
 concurrency:
   group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read

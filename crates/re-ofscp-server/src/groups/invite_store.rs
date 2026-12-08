@@ -168,7 +168,7 @@ impl GroupStore {
                 .raw(", grants_guest: ")
                 .bool(terms.grants_guest)
                 .raw(", uses: 0, created_by: ")
-                .str(&creator.to_string())
+                .actor(&creator.to_string())
                 .raw(", created_at: ")
                 .unix_seconds(now);
             if let Some(c) = &terms.channel_id {
@@ -341,7 +341,7 @@ impl GroupStore {
                 .raw(", group_id: ")
                 .str(&invite.group_id)
                 .raw(", actor: ")
-                .str(&actor.to_string())
+                .actor(&actor.to_string())
                 .raw(", used_at: ")
                 .unix_seconds(now)
                 .raw(" })");

@@ -1,5 +1,12 @@
 // re-ofscp database schema (rhypedb SDL). Deployed by jkbase via `[database]`.
-// Starter types only — the build grows this to the full OFSCP data model.
+//
+// One file by necessity: the pinned rhypedb server takes a single `--schema`
+// file and its SDL has no include, and jkbase's `[database] schema` is one
+// path. It is therefore exempt from the ~700-line source-file limit
+// (docs/decisions/0003). Keep it navigable instead: every type sits under a
+// `// ---- Section ----` heading for its area of the spec.
+
+// ---- Accounts and device keys (spec §4, §5.1; docs/decisions/0004) ----
 
 // An OFSCP account on this provider (spec §5.1). Admins are a separate
 // identity system (CLAUDE.md) and are not stored here. Accounts are created
@@ -50,6 +57,12 @@ type User {
     guest: Bool
     guest_group: String
     guest_expires_at: DateTime @indexed
+    // The guest whose claim (§4.8.1; docs/decisions/0032) holds this handle:
+    // set only on a `pending: true` row the claim made, which has no
+    // `pending_key`, so no registration can settle, join or discard it. The
+    // claim alone makes it the account (clearing `pending`) or deletes it.
+    // Absent on every other row.
+    claim_of: String
 }
 
 // A device key (§4.3.2), owned by the account with `handle`. Keys are found
@@ -111,6 +124,8 @@ type AccountSettlement {
     settled_at: DateTime
 }
 
+// ---- Replay protection (spec §4.4, §4.5; docs/decisions/0001) ----
+
 // The persistent replay ledger (spec §4.5 "Restarts"; docs/decisions/0001).
 // One row per accepted nonce, written before the request is accepted and
 // purged once expired. `key` is SHA-256 over (signer kind, key id, nonce).
@@ -137,6 +152,8 @@ type ReplayClock {
     name: String @unique
     high_water: DateTime
 }
+
+// ---- Admin console: admins, sessions and audit (docs/decisions/0005) ----
 
 // An admin of this provider (docs/decisions/0005). Admins are a separate
 // identity system from `User`: they are not OFSCP actors, are never
@@ -208,6 +225,8 @@ type AdminAudit {
     source: String
     detail: String
 }
+
+// ---- Groups, channels, memberships and invites (spec §5.2, §5.6, §5.7; docs/decisions/0014, 0019, 0020) ----
 
 // A group (spec §5.2), hosted here. Channels and memberships refer to it by
 // `group_id` (its local id), not by a relation field: rhypedb at the pinned
@@ -363,6 +382,8 @@ type GroupClaim {
     expires_at: DateTime @indexed
 }
 
+// ---- Federation policy and known providers (spec §8, §8.6; docs/decisions/0008, 0034) ----
+
 // The federation policy's mode (spec §8 Authorization,
 // docs/decisions/0008). One row, "federation"; absent means "open".
 type FederationSetting {
@@ -414,6 +435,8 @@ type KnownProvider {
     // or when it was added.
     last_seen_at: DateTime
 }
+
+// ---- Privacy and presence (spec §6.1, §7.5; docs/decisions/0009) ----
 
 // A user's privacy settings (§6.1, §6.6; docs/decisions/0009). One row per
 // account, created on its first `PUT /api/me/privacy`; an account without
@@ -613,6 +636,8 @@ type Reaction {
     created_at: DateTime
 }
 
+// ---- Pointers, follows and read markers (spec §7.6, §7.7; docs/decisions/0018, 0022) ----
+
 // A membership pointer (§5.7 *My groups*, docs/decisions/0018): a remote
 // group one of the owner's clients recorded. Never written for a group this
 // provider hosts. `key` is "{owner} {group}"; `group` is the canonical
@@ -655,6 +680,8 @@ type ReadMarker {
     own: i64
     updated_at: DateTime
 }
+
+// ---- Notifications and Web Push (spec §10; docs/decisions/0023, 0024) ----
 
 // The notification feed (§10.1, docs/decisions/0023). Each local user's
 // entries are numbered 1, 2, 3… by a compare-and-set on
@@ -723,6 +750,59 @@ type PushSubscription {
     updated_at: i64
 }
 
+// ---- Guest upgrades: claim and merge (spec §4.8.1; docs/decisions/0032) ----
+
+// A guest upgrade in progress (§4.8.1 claim and merge; docs/decisions/0032).
+// rhypedb has no multi-object transactions, so an upgrade re-keys its
+// records one idempotent step at a time, and this row, `@unique` on the
+// guest's handle, is what makes a crash midway recoverable: a retry or the
+// upgrade sweeper resumes it from `stage`. One upgrade per guest at a time.
+// Deleted once the upgrade has settled or its refusal is undone. A fence
+// pass for a late write (`UpgradedGuest`) makes it again, settling, and
+// leaves it for one more sweeper pass once idle (docs/decisions/0032).
+type GuestUpgrade {
+    // The guest's handle.
+    guest: String @unique
+    // "claim" or "merge".
+    kind: String
+    // The account it becomes (claim: the new handle, held by a `claim_of`
+    // row) or folds into (merge).
+    target: String
+    // "starting", "reserving", "redeeming", "rekeying", "finishing",
+    // "settling" or "refused:…" (upgrade/record.rs).
+    stage: String
+    // Claim only (empty for a merge): the new password's Argon2id hash, the
+    // display name and the account invite's hash ("" when none).
+    password_hash: String
+    display_name: String
+    invite_hash: String
+    // Replaced whenever the fence owes a settling upgrade one more pass
+    // ("" until then): the sweeper deletes the row only if it is unchanged
+    // since its final pass began (upgrade/record.rs).
+    rev: String
+    started_at: DateTime
+    // Touched at every stage; the sweeper resumes rows left untouched for
+    // `upgrade::RESUME_AFTER_SECS`.
+    updated_at: DateTime @indexed
+}
+
+// A guest that was claimed or merged (§4.8.1; docs/decisions/0032, *Writes
+// that land late*): kept for good, so a write that names the guest after
+// its upgrade (by a request or job that began before the freeze) is
+// re-keyed to the account it became, and so no new guest is ever given
+// its handle. Written before the guest's row is deleted.
+type UpgradedGuest {
+    // The guest's handle.
+    guest: String @unique
+    // "claim" or "merge".
+    kind: String
+    // The account it became or was merged into.
+    target: String
+    finished_at: DateTime
+}
+
+// ---- Media (spec §5.8; docs/decisions/0029) ----
+
 // An upload (§5.8, docs/decisions/0029). `doc` is the hosted `Attachment`
 // JSON. `target` is the canonical authority the upload is for; `local` is
 // whether that is this provider. `state` is "storing" (bytes being
@@ -763,6 +843,8 @@ type MediaUsage {
     owner: String @unique
     bytes: i64
 }
+
+// ---- Contacts, blocks and DM preferences (spec §6.7; docs/decisions/0030) ----
 
 // A contact relationship (§6.7, docs/decisions/0030), one row per pair of
 // actors this provider knows. `key` is "{lo} {hi}", the two canonical

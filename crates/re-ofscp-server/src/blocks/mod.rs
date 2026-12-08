@@ -27,7 +27,11 @@ use crate::timefmt;
 pub use prefs::DmSettings;
 use store::{BlockStore, Created, StoredBlock};
 
-/// Most actors one user may block (`409` past it).
+/// Most actors one user may block: a new block past it is refused
+/// (`409`). A guest merge carries every block of the guest over, even past
+/// it (docs/decisions/0032, *Caps*): blocks are safety data the user
+/// chose, so only new ones are refused while the account is over, and
+/// listing reads them all.
 pub const MAX_BLOCKS: usize = 10_000;
 /// How often a block reads again when a concurrent unblock removed the
 /// block it met, before answering `409`.
@@ -45,10 +49,6 @@ pub enum BlockError {
     /// The block kept changing under the write (`409`).
     #[error("the block kept changing; retry")]
     Contended,
-    /// The owner holds more blocks than [`MAX_BLOCKS`] (`500`): blocking
-    /// refuses the writes that would do it.
-    #[error("{0} holds more blocks than this provider allows")]
-    TooMany(Actor),
     /// The database failed (`500`).
     #[error(transparent)]
     Db(#[from] DbError),
@@ -68,12 +68,10 @@ impl BlockList {
         Self { store, pairs }
     }
 
-    /// `GET /api/me/blocks`: `owner`'s blocks, newest first.
+    /// `GET /api/me/blocks`: `owner`'s blocks, newest first: every one,
+    /// even past [`MAX_BLOCKS`], which a merge may leave.
     pub async fn list(&self, owner: &Actor) -> Result<Vec<Block>, BlockError> {
-        let mut rows = self.store.list(owner, MAX_BLOCKS + 1).await?;
-        if rows.len() > MAX_BLOCKS {
-            return Err(BlockError::TooMany(owner.clone()));
-        }
+        let mut rows = self.store.list_all(owner).await?;
         rows.sort_by(|x, y| {
             let at = |b: &StoredBlock| timefmt::unix(&b.created_at).unwrap_or(i64::MIN);
             at(y).cmp(&at(x)).then_with(|| x.blocked.cmp(&y.blocked))
@@ -108,7 +106,8 @@ impl BlockList {
                 Created::Written(row) => {
                     // Counted after the create, this block included: of
                     // concurrent blocks over the limit each takes its own
-                    // back, so the limit is never exceeded.
+                    // back, so blocking never exceeds the limit, and an
+                    // owner a merge left past it is refused until under.
                     if self.store.list(owner, MAX_BLOCKS + 1).await?.len() > MAX_BLOCKS {
                         self.store.delete_exact(&row).await?;
                         return Err(BlockError::Limit);

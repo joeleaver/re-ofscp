@@ -132,6 +132,21 @@ impl GroupStore {
             .next())
     }
 
+    /// Up to `limit` of `actor`'s rows, of any group and in any status:
+    /// what a guest upgrade re-keys (§4.8.1).
+    pub(crate) async fn rows_of(
+        &self,
+        actor: &Actor,
+        limit: u64,
+    ) -> Result<Vec<StoredMember>, DbError> {
+        let q = Ql::new("Membership.filter(.actor == ")
+            .str(&actor.to_string())
+            .raw(").limit(")
+            .uint(limit)
+            .raw(")");
+        decode_all(self.db.fetch::<MemberRow>(&q).await?)
+    }
+
     /// `actor`'s role in `group_id`, if they are an active (non-owner)
     /// member.
     pub async fn role_of(&self, group_id: &str, actor: &Actor) -> Result<Option<String>, DbError> {

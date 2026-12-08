@@ -231,6 +231,13 @@ fn actors_from(json: &str) -> Result<Vec<Actor>, DbError> {
         .collect()
 }
 
+/// `q`, declaring that it stores each of `actors` ([`Ql::names`]), so a
+/// guest put on a list after its upgrade re-keyed the lists is re-keyed
+/// again (docs/decisions/0032, *Writes that land late*).
+fn naming_all(q: Ql, actors: &[Actor]) -> Ql {
+    actors.iter().fold(q, |q, a| q.names(&a.to_string()))
+}
+
 fn actors_json(actors: &[Actor]) -> String {
     let list: Vec<String> = actors.iter().map(ToString::to_string).collect();
     serde_json::to_string(&list).unwrap_or_else(|_| "[]".to_owned())
@@ -434,6 +441,7 @@ impl ProfileStore {
                 .str(&actors_json(allow))
                 .raw(", deny_list: ")
                 .str(&actors_json(deny));
+            q = naming_all(naming_all(q, allow), deny);
         }
         if let Some(metadata) = &changes.metadata {
             q = q.raw(", metadata: ").str(&metadata_json(metadata));
@@ -444,7 +452,7 @@ impl ProfileStore {
         }
         let new = changes.apply(seen.clone());
         let q = Ql::new("PrivacySettings.create({ handle: ")
-            .str(handle)
+            .actor(handle)
             .raw(", presence_visibility: ")
             .str(new.presence.as_str())
             .raw(", profile_visibility: ")
@@ -460,6 +468,7 @@ impl ProfileStore {
             .raw(", updated_at: ")
             .unix_seconds(now)
             .raw(" })");
+        let q = naming_all(naming_all(q, &new.allow), &new.deny);
         match self.db.write_one_object_as::<PrivacyRow>(&q).await {
             Ok(mut rows) => match rows.pop() {
                 Some(row) => row.data.into_privacy(handle).map(Some),
@@ -515,7 +524,7 @@ impl ProfileStore {
                 return row.data.into_presence(handle);
             }
             let q = Ql::new("Presence.create({ handle: ")
-                .str(handle)
+                .actor(handle)
                 .raw(", availability: ")
                 .str(availability.as_str())
                 .raw(", status: ")
@@ -530,6 +539,51 @@ impl ProfileStore {
                     Some(row) => return row.data.into_presence(handle),
                     None => return Err(DbError::Decode("create returned nothing".to_owned())),
                 },
+                Err(DbError::Conflict(_)) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(DbError::Query(
+            "presence row neither updatable nor creatable".to_owned(),
+        ))
+    }
+
+    /// Record that `handle`'s last connection ended at `now` (§7.5): set
+    /// `last_seen`, keeping the explicit availability, status and metadata.
+    /// A user who never set their presence gets a row holding the defaults
+    /// (`online`, no status, no metadata), which reads exactly as no row
+    /// does, plus `last_seen`. Retries as an update if a concurrent first
+    /// write wins the `@unique` race.
+    pub async fn record_last_seen(&self, handle: &str, now: i64) -> Result<(), DbError> {
+        for _ in 0..2 {
+            let q = Ql::new("Presence.filter(.handle == ")
+                .str(handle)
+                .raw(").update({ last_seen: ")
+                .unix_seconds(now)
+                .raw(" })");
+            if !self
+                .db
+                .write_one_object_as::<PresenceRow>(&q)
+                .await?
+                .is_empty()
+            {
+                return Ok(());
+            }
+            let q = Ql::new("Presence.create({ handle: ")
+                .actor(handle)
+                .raw(", availability: ")
+                .str(SetAvailability::Online.as_str())
+                .raw(", status: ")
+                .str("")
+                .raw(", metadata: ")
+                .str(&metadata_json(&[]))
+                .raw(", last_seen: ")
+                .unix_seconds(now)
+                .raw(", updated_at: ")
+                .unix_seconds(now)
+                .raw(" })");
+            match self.db.write_one_object_as::<PresenceRow>(&q).await {
+                Ok(_) => return Ok(()),
                 Err(DbError::Conflict(_)) => continue,
                 Err(e) => return Err(e),
             }

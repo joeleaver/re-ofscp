@@ -50,7 +50,7 @@ Each question should include:
 - `crates/re-ofscp-server` is the provider. `lib.rs` holds the router and everything testable; `main.rs` only wires config, logging and shutdown. The binary is `re-ofscp`, and jkbase's Rust buildpack launches it.
 - `crates/ofscp-core` is the shared OFSCP protocol core: actors and authorities, auth/device-key and discovery payloads, `dmId`, and the byte-exact signing primitives. Postrinch's OFSCP client pins it as a git dependency, so treat its public API as published. **No I/O, no tokio, no clock reads (pass time in), wasm-safe.** Pure protocol code goes here; anything needing server state (replay store, clock, key lookup, policy) stays in the server. See `docs/decisions/0011-ofscp-core.md`.
 - `crates/re-ofscp-types` holds the re-ofscp-specific wire types shared with the admin UI (admin API, federation policy, `Health`), and re-exports `ofscp-core`'s modules at their old paths. **It must have no I/O and no tokio**, because it also compiles for `wasm32-unknown-unknown`.
-- `admin-web` is the rinch admin UI. It is **not** a root-workspace member: it has its own empty `[workspace]` and is built with `trunk`. jkbase builds it with `context = "."` so it can path-depend on `crates/re-ofscp-types`. It is served under `/admin` (`public_url = "/admin/"`).
+- `admin-web` is the rinch admin UI. It is **not** a root-workspace member: it has its own empty `[workspace]` and is built with `trunk`. jkbase builds it with `context = "."` so it can path-depend on `crates/re-ofscp-types`. It is served at `/` on its own host (`[sites.admin] domain`, `public_url = "/"`), which the server also confines to `/api/admin` (`ADMIN_BASE_URL`; docs/decisions/0029 *Hosts*).
 - `schema.rhype` is the rhypedb schema; jkbase applies it on deploy. `tests/scaffold.rs` parses it with rhypedb's own parser, so a bad schema fails CI rather than the deploy.
 - **Data layer:** `crates/re-ofscp-server/src/db/` (see `docs/decisions/0003-data-layer.md`). Build every query with `db::Ql`, which only takes static text plus escaped typed literals. **Never format runtime values into query text by any other means.**
 - **Integration tests need the real `rhypedb-server`** at the pinned commit. Run `export RHYPEDB_SERVER_BIN=$(scripts/install-rhypedb.sh)` once; tests fail, not skip, without it.
@@ -79,11 +79,12 @@ Each question should include:
 - **Checks:**
   - `cargo fmt`, `cargo clippy --all-targets -- -D warnings` and `cargo test` must pass. CI runs them plus `trunk build`.
   - No `unwrap`/`expect` outside tests and startup.
+  - `schema.rhype` is exempt from the ~700-line source-file limit (Joe, 2026-12-08). The pinned rhypedb takes one `--schema` file with no include, and jkbase's `[database] schema` is one path (decision 0003). Keep it organized by its `// ---- Section ----` headings.
   - Errors are RFC 7807 problem+json (§2.6).
 - **Conformance:**
   - Validate real responses against the spec's own JSON Schemas, referenced from the sibling `../ofscp` checkout. CI should clone `lost-conn/ofscp` beside the repo, as Forumall's CI does.
   - Reproduce the signing, WebSocket-auth and `dmId` vectors byte-for-byte.
-  - Track coverage against the spec's §12 checklist, the way Forumall's `CONFORMANCE.md` does.
+  - `CONFORMANCE.md` maps every item of the spec's §12 checklist to its status and evidence. **Every PR keeps it true:** a change that finishes, starts or breaks a §12 item updates that row in the same PR. `crates/re-ofscp-server/tests/conformance_doc.rs` fails when a §12 item has no row, a row's text no longer matches the spec, or cited evidence is missing. When the spec adds or rewords an item, update the file.
 - **Operations:**
   - Structured JSON logs (`tracing`), `/api/health`, graceful shutdown, and rate limits on auth and federation ingest.
   - An audit log for admin actions.
@@ -95,7 +96,7 @@ Each question should include:
     - An admin managing OFSCP users does not need, and should not use, an OFSCP account.
     - Suggested defaults, to confirm while building:
       - Argon2id password hashing.
-      - A server-side session (HttpOnly, Secure, SameSite=Strict cookie scoped to `/api/admin` and `/admin`), with CSRF protection on mutations.
+      - A server-side session (an HttpOnly, Secure, SameSite=Strict `__Host-` cookie on the console's own host, `ADMIN_BASE_URL`), with CSRF protection on mutations. See `docs/decisions/0005-admin.md` and 0029 *Hosts*.
       - TOTP or WebAuthn second factor.
       - Login rate-limiting and lockout.
       - A bootstrap path for the first admin (e.g. a one-time setup token from a jkbase secret).
@@ -130,7 +131,7 @@ Each of these was a real bug, or a gap a by-the-letter implementation would ship
 Work lands on `develop`, and only commits whose full suite passed are promoted to `main` (`~/.claude/rules/batched-ci.md`). `.github/workflows/ci.yml` runs two jobs, `server (fmt, clippy, test)` and `admin-web (fmt, clippy, test, trunk build)`, in one of two tiers:
 
 - **Per PR** (pull requests to `develop`, roughly 6–12 minutes): everything except the sampled stall suites. That is fmt, clippy, the wasm32 check and clippy of `ofscp-core` and `re-ofscp-types`, `scripts/check-landing-status.sh`, every unit, conformance and integration test against a built rhypedb (`scripts/ci-test.sh per-pr`), and the whole admin-web job. The two job names are `develop`'s required checks, so a PR merges on them.
-- **Per landing** (every push to `develop`): the same jobs with the full suite (`scripts/ci-test.sh landing`), which adds `tests/protocol_one_stall.rs` and `tests/protocol_two_stalls.rs`, the sampled model checks of the membership protocol (decision 0020, about 9 minutes of run time). A newer push cancels a run in progress, and the newer run covers both. When both jobs succeed, the `landing gate` job posts the commit status **`landing`** = success on that `develop` commit; otherwise it posts failure. A cancelled run posts nothing.
+- **Per landing** (every push to `develop`): the same jobs with the full suite (`scripts/ci-test.sh landing`), which adds `tests/protocol_one_stall.rs` and `tests/protocol_two_stalls.rs`, the sampled model checks of the membership protocol (decision 0020, about 9 minutes of run time). A newer push never cancels a run in progress: it waits as the one pending run (a still newer push replaces it), so every run finishes and the next covers all merges since. (Cancelling starved `develop` of a `landing` status while merges kept coming.) When both jobs succeed, the `landing gate` job posts the commit status **`landing`** = success on that `develop` commit; otherwise it posts failure. A cancelled run posts nothing.
 - **Per release:** nothing automated yet. The long by-name runs of the stall suites (`#[ignore = "long: run by name"]`) are run by hand (`cargo test --test protocol_one_stall -- --ignored <name>`).
 - **Not covered by CI:** doctests. If you touch one, run `cargo test --doc` locally.
 

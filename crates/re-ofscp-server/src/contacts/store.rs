@@ -26,7 +26,7 @@ use re_ofscp_types::Actor;
 use serde::Deserialize;
 
 use super::decide::View;
-use crate::db::{Db, DbError, Ql, doc};
+use crate::db::{Db, DbError, Ql, Rekeyed, doc};
 
 /// The stored `state` values.
 pub mod state {
@@ -239,11 +239,11 @@ impl PairStore {
         let q = Ql::new("ContactPair.create({ key: ")
             .str(&key)
             .raw(", a: ")
-            .str(&lo)
+            .actor(&lo)
             .raw(", b: ")
-            .str(&hi)
+            .actor(&hi)
             .raw(", requester: ")
-            .str(&requester.to_string())
+            .actor(&requester.to_string())
             .raw(", state: ")
             .str(state::PENDING)
             .raw(", rev: ")
@@ -291,6 +291,68 @@ impl PairStore {
             .into_iter()
             .next()
             .map(|r| r.data.decode(r.id)))
+    }
+
+    /// Re-key `pair`, while it is still that same row (its `rev`), from
+    /// `from` to `to`, with a new `rev` and its state, requester (as
+    /// re-keyed) and times kept: a guest upgrade's (§4.8.1). The other
+    /// party stays; the key is sorted again. [`Rekeyed::Taken`] when `to`
+    /// and the other party have a row already; [`Rekeyed::Changed`] too
+    /// when `pair` does not name `from`.
+    pub async fn rekey(
+        &self,
+        pair: &StoredPair,
+        from: &str,
+        to: &str,
+    ) -> Result<Rekeyed<StoredPair>, DbError> {
+        let Some(other) = pair.other(from) else {
+            return Ok(Rekeyed::Changed);
+        };
+        let (lo, hi) = if to <= other {
+            (to, other)
+        } else {
+            (other, to)
+        };
+        let requester = if pair.requester == from {
+            to
+        } else {
+            pair.requester.as_str()
+        };
+        let rev = doc::new_id("rev_")?;
+        let q = Ql::new("ContactPair.filter(.key == ")
+            .str(&pair.key)
+            .raw(" && .rev == ")
+            .str(&pair.rev)
+            .raw(").update({ key: ")
+            .str(&format!("{lo} {hi}"))
+            .raw(", a: ")
+            .actor(lo)
+            .raw(", b: ")
+            .actor(hi)
+            .raw(", requester: ")
+            .actor(requester)
+            .raw(", rev: ")
+            .str(&rev)
+            .raw(" })");
+        match self.db.write_one_object_as::<PairRow>(&q).await {
+            Ok(rows) => Ok(rows
+                .into_iter()
+                .next()
+                .map_or(Rekeyed::Changed, |r| Rekeyed::Moved(r.data.decode(r.id)))),
+            Err(DbError::Conflict(_)) => Ok(Rekeyed::Taken),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Delete `pair` if it is still that same row (its `rev`), whatever
+    /// its state. Idempotent.
+    pub async fn delete_exact(&self, pair: &StoredPair) -> Result<(), DbError> {
+        let q = Ql::new("ContactPair.filter(.key == ")
+            .str(&pair.key)
+            .raw(" && .rev == ")
+            .str(&pair.rev)
+            .raw(").delete()");
+        self.db.write_one_object(&q).await.map(|_| ())
     }
 
     /// Delete the row of the pair `x`, `y`, whatever it holds. Idempotent.

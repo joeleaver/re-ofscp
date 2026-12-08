@@ -15,7 +15,8 @@ use re_ofscp_server::outbound::OutboundClient;
 use re_ofscp_server::privacy::{GroupMemberships, Liveness};
 use re_ofscp_server::push::Pace;
 use re_ofscp_server::push::queue::Limits;
-use re_ofscp_server::signing::StaticKeys;
+use re_ofscp_server::signing::{KeyResolver, StaticKeys};
+use re_ofscp_server::ws::WsConfig;
 use re_ofscp_server::{AppState, Config, router};
 use re_ofscp_types::Authority;
 use serde_json::{Value, json};
@@ -65,12 +66,16 @@ pub struct EnvOptions {
     pub push_bounds: Option<(Pace, Limits)>,
     /// `AppStateBuilder::push_allow_hosts`.
     pub push_allow_hosts: Vec<Authority>,
+    /// The WebSocket timings and limits, if not the defaults.
+    pub ws_config: Option<WsConfig>,
     /// `AppStateBuilder::media_store` (media is off without one).
     pub media_store: Option<Arc<dyn ObjectStore>>,
     /// More configuration variables.
     pub vars: Vec<(&'static str, String)>,
     /// `SHARE_KNOWN_PROVIDERS=true`.
     pub share_known_providers: bool,
+    /// Resolves every signing key (`AppStateBuilder::keys`).
+    pub keys: Option<Arc<dyn KeyResolver>>,
 }
 
 /// `ADMIN_SETUP_TOKEN` in tests.
@@ -104,6 +109,9 @@ fn config(
             "REGISTRATION" => registration.map(str::to_owned),
             "ADMIN_SECRET_KEY" if admin => Some(ADMIN_SECRET_KEY.into()),
             "ADMIN_SETUP_TOKEN" => Some(SETUP_TOKEN.into()),
+            // The console on the provider's own host, unless a test names
+            // one of its own (tests/hosts.rs).
+            "ADMIN_BASE_URL" => Some("https://providera.com".into()),
             _ => None,
         }
     })
@@ -138,6 +146,9 @@ pub async fn env_with(opts: EnvOptions) -> Env {
     if let Some(r) = opts.remote {
         b = b.remote_keys(Arc::new(r));
     }
+    if let Some(k) = opts.keys {
+        b = b.keys(k);
+    }
     if let Some(g) = opts.groups {
         b = b.group_memberships(g);
     }
@@ -146,6 +157,9 @@ pub async fn env_with(opts: EnvOptions) -> Env {
     }
     if let Some(n) = opts.group_list_backlog {
         b = b.group_list_backlog(n);
+    }
+    if let Some(c) = opts.ws_config {
+        b = b.ws_config(c);
     }
     let state = b.build().unwrap();
     state.restore_replay().await.unwrap();

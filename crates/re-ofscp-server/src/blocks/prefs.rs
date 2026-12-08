@@ -9,7 +9,7 @@ use re_ofscp_types::Actor;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::db::{Db, DbError, Ql};
+use crate::db::{Db, DbError, Ql, Rekeyed};
 use crate::privacy::RelError;
 use crate::privacy::dm_prefs::DmPreferences;
 use crate::privacy::seams::{DmPreferencesSource, RelFuture};
@@ -99,7 +99,7 @@ impl DmSettings {
                 return Ok(());
             }
             let create = Ql::new("DmPreferences.create({ owner: ")
-                .str(&me)
+                .actor(&me)
                 .raw(", allow: ")
                 .str(prefs.allow.as_str())
                 .raw(", others: ")
@@ -117,6 +117,38 @@ impl DmSettings {
         Err(DbError::Contended(format!(
             "dm preferences of {me}: no write after {PUT_ATTEMPTS} attempts"
         )))
+    }
+}
+
+impl DmSettings {
+    /// Give `from`'s preferences, if any, to `to`: a guest claim's
+    /// (§4.8.1). [`Rekeyed::Taken`] when `to` has its own already;
+    /// [`Rekeyed::Changed`] when `from` has none.
+    pub async fn rename(&self, from: &Actor, to: &Actor) -> Result<Rekeyed<()>, DbError> {
+        let q = Ql::new("DmPreferences.filter(.owner == ")
+            .str(&from.to_string())
+            .raw(").update({ owner: ")
+            .actor(&to.to_string())
+            .raw(" })");
+        match self
+            .db
+            .write_one_object(&q)
+            .await
+            .map(|r| r.into_objects().is_empty())
+        {
+            Ok(true) => Ok(Rekeyed::Changed),
+            Ok(false) => Ok(Rekeyed::Moved(())),
+            Err(DbError::Conflict(_)) => Ok(Rekeyed::Taken),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Delete `owner`'s preferences, if any. Idempotent.
+    pub async fn delete(&self, owner: &Actor) -> Result<(), DbError> {
+        let q = Ql::new("DmPreferences.filter(.owner == ")
+            .str(&owner.to_string())
+            .raw(").delete()");
+        self.db.write_one_object(&q).await.map(|_| ())
     }
 }
 

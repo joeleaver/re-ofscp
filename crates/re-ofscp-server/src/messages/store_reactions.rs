@@ -105,7 +105,7 @@ impl MessageStore {
             .raw(", group_id: ")
             .str(r.group_id)
             .raw(", author: ")
-            .str(&r.author.to_string())
+            .actor(&r.author.to_string())
             .raw(", rkey: ")
             .str(r.key)
             .raw(", unicode: ")

@@ -6,10 +6,11 @@ use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router, extract::State, middleware};
 use re_ofscp_types::{Health, OFSCP_VERSION};
 
+use crate::hosts::{self, Hosts};
 use crate::problem::{self, Problem, ProblemBase};
 use crate::{
     AppState, accounts, admin, blocks, contacts, cors, discover, discovery, follows, groups, media,
-    messages, my_groups, notifications, peers, profiles, push, read_markers, signing, ws,
+    messages, my_groups, notifications, peers, profiles, push, read_markers, signing, upgrade, ws,
 };
 
 /// Build the HTTP router.
@@ -18,7 +19,7 @@ use crate::{
 /// answered before anything else, and every response, problems included,
 /// gets the headers; the admin paths are excluded by path), problem
 /// rendering (so every [`Problem`], including the signature layer's and
-/// extractors' rejections, gets its body), the attachment-host split,
+/// extractors' rejections, gets its body), the host split (src/hosts.rs),
 /// signature verification (OFSCP routes only), routes.
 pub fn router(state: AppState) -> Router {
     Router::new()
@@ -147,6 +148,18 @@ pub fn router(state: AppState) -> Router {
             "/api/users/{user_ref}/groups",
             get(profiles::routes::user_groups),
         )
+        .route(
+            "/api/me/claim",
+            post(upgrade::routes::claim).layer(axum::extract::DefaultBodyLimit::max(
+                upgrade::routes::BODY_LIMIT,
+            )),
+        )
+        .route(
+            "/api/me/merge",
+            post(upgrade::routes::merge).layer(axum::extract::DefaultBodyLimit::max(
+                upgrade::routes::BODY_LIMIT,
+            )),
+        )
         .route(discovery::PATH, get(discovery::get))
         .route("/problems/{code}", get(problem::describe))
         .merge(push::routes::router(state.push.as_ref()))
@@ -181,11 +194,12 @@ pub fn router(state: AppState) -> Router {
         } else {
             media::routes::unavailable_router()
         })
-        // A separate attachment host serves attachments only, and the
-        // domain none (§5.8; docs/decisions/0029).
+        // Each host only its own surfaces: a console host the admin API,
+        // an attachment host attachments, and the domain neither once they
+        // have hosts of their own (§5.8; docs/decisions/0029 *Hosts*).
         .layer(middleware::from_fn_with_state(
-            media::host::HostSplit::new(state.config.media.separate_host.clone()),
-            media::host::confine,
+            Hosts::from_config(&state.config),
+            hosts::confine,
         ))
         .layer(middleware::map_response_with_state(
             ProblemBase::new(&state.config.domain),

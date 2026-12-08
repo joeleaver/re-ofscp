@@ -60,7 +60,7 @@ impl From<BlockError> for Problem {
         let p = match e {
             BlockError::SelfBlock => Problem::bad_request(),
             BlockError::Limit | BlockError::Contended => Problem::conflict(),
-            BlockError::TooMany(_) | BlockError::Db(_) => {
+            BlockError::Db(_) => {
                 tracing::error!(error = %detail, "block operation failed");
                 return Problem::internal();
             }

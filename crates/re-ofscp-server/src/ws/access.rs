@@ -44,18 +44,24 @@ const RECHECK_BACKOFF: [Duration; 2] = [Duration::from_secs(1), Duration::from_s
 
 impl Hub {
     /// The access epoch: it moves whenever a local key or account
-    /// revocation is applied.
-    pub(super) fn access_epoch(&self) -> u64 {
+    /// revocation is applied, so a handshake that was verifying meanwhile
+    /// checks its key again once registered.
+    pub fn access_epoch(&self) -> u64 {
         self.epoch.load(Ordering::SeqCst)
     }
 
-    fn bump_epoch(&self) {
+    pub(super) fn bump_epoch(&self) {
         self.epoch.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Effective read access changed for what `change` names (a channel's
     /// tier or `view`, a membership or role, a group-wide setting):
     /// re-check the subscriptions it concerns, in the background.
+    ///
+    /// Presence is not re-sent from here: membership changes reach it in
+    /// full through the [`crate::groups::MembershipListener`] it registers
+    /// ([`super::HubPresence`]), which, unlike this bounded broadcast,
+    /// also names every member of a deleted group.
     pub fn access_changed(self: &Arc<Self>, change: AccessChange) {
         let held = self.registry.hold_matching(&change);
         if held.is_empty() {
@@ -65,12 +71,15 @@ impl Hub {
         tokio::spawn(async move { hub.recheck(held).await });
     }
 
-    /// Re-check every subscription every `recheck_interval`, forever.
+    /// Re-check every subscription every `recheck_interval`, forever, and
+    /// re-evaluate every presence subscription (a backstop for visibility
+    /// changes nobody reported, such as contacts, §6.1).
     pub async fn recheck_forever(self: Arc<Self>) {
         let period = self.config.recheck_interval;
         let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         loop {
             tick.tick().await;
+            self.presence_recheck_all();
             let held = self.registry.hold_matching(&AccessChange::All);
             self.recheck(held).await;
         }
@@ -133,10 +142,10 @@ impl Hub {
     }
 }
 
-/// Presence derives online/offline from live connections (§7.5).
+/// Presence derives online/offline from confirmed connections (§7.5).
 impl Liveness for Hub {
     fn is_connected(&self, actor: &Actor) -> bool {
-        self.registry.is_connected(actor)
+        self.registry.is_online(actor)
     }
 }
 
