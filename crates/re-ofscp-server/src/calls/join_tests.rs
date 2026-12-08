@@ -408,6 +408,10 @@ fn resume_rebinds_the_actors_own_suspended_session() {
     let me = &resumed.call.participants[0];
     assert_eq!(me.joined_at, t(0), "joinedAt kept");
     assert_eq!(conns(audience(&resumed.effects, 0)), [2, 7]);
+    let Some(Event::CallParticipant(e)) = events(&resumed.effects).first().copied() else {
+        panic!("{:?}", describe(&resumed.effects))
+    };
+    assert!(e.resumed, "the resume's `updated` says so (ofscp#74)");
     // The old grace timer is stale now.
     let super::Effect::ScheduleGrace {
         call,
