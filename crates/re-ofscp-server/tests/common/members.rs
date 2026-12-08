@@ -184,3 +184,10 @@ pub async fn set_row_role(env: &Env, group: &str, actor: &Actor, role: &str) {
 fn row_key(group: &str, actor: &Actor) -> String {
     format!("{group} {actor}")
 }
+
+/// Save `who`'s privacy settings (`PUT /api/me/privacy`, §6.6) with the
+/// fields of `body`; panics unless `200`.
+pub async fn set_privacy(env: &Env, who: &Party, body: Value) {
+    let (s, saved) = call(env, Some(who), "PUT", "/api/me/privacy", Some(body)).await;
+    assert_eq!(s, StatusCode::OK, "{saved}");
+}

@@ -212,17 +212,24 @@ async fn mutations_need_a_user_signature() {
 }
 
 #[tokio::test]
-async fn the_member_list_is_for_members_and_includes_the_owner() {
+async fn the_member_list_includes_the_owner_and_is_closed_by_tier() {
     let bob = remote("bob", "providerb.example");
     let env = env_with_remotes(&[&bob]).await;
     let alice = local(&env, "alice").await;
     let g = group(&env, &alice, "public", "open").await;
     let outsider = local(&env, "olga").await;
-    let (s, _) = members(&env, Some(&outsider), &g, "").await;
+    let (s, page) = members(&env, Some(&outsider), &g, "").await;
+    assert_eq!(
+        s,
+        StatusCode::OK,
+        "a public group's list is open to non-members (decision 0020): {page}"
+    );
+    let closed = group(&env, &alice, "group", "open").await;
+    let (s, _) = members(&env, Some(&outsider), &closed, "").await;
     assert_eq!(
         s,
         StatusCode::FORBIDDEN,
-        "even a public group's list is members-only"
+        "a group-tier group's list is members-only"
     );
     let (s, _) = members(&env, None, &g, "").await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);

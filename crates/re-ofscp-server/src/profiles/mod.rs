@@ -6,6 +6,7 @@
 //! the WebSocket fan-out (§7.5), so the REST and real-time surfaces filter
 //! identically, as §7.5 requires.
 
+pub mod memberships;
 pub mod presence;
 pub mod routes;
 pub mod store;

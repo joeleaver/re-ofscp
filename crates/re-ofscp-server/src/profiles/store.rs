@@ -6,6 +6,7 @@
 //! fields: written by `serde_json` and escaped by [`Ql::str`], they never
 //! become query syntax.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use re_ofscp_types::Actor;
@@ -16,6 +17,7 @@ use serde::Deserialize;
 use crate::accounts::GuestBinding;
 use crate::accounts::guests::GuestFields;
 use crate::accounts::store::status;
+use crate::db::lookup::lookup;
 use crate::db::stored_json::list_column;
 use crate::db::unreadable;
 use crate::db::{Db, DbError, Ql};
@@ -210,6 +212,14 @@ struct PrivacyRow {
     metadata: String,
 }
 
+/// A [`PrivacyRow`] with the handle it belongs to, for batched reads.
+#[derive(Deserialize)]
+struct HandledPrivacyRow {
+    handle: String,
+    #[serde(flatten)]
+    row: PrivacyRow,
+}
+
 fn visibility(s: &str) -> Result<Visibility, DbError> {
     Visibility::parse(s).ok_or_else(|| decode("visibility"))
 }
@@ -355,6 +365,30 @@ impl ProfileStore {
             Some(row) => row.data.into_privacy(handle),
             None => Ok(StoredPrivacy::default()),
         }
+    }
+
+    /// The privacy settings of each of `handles`, by handle, in batched
+    /// point lookups by the `@unique` handle; the defaults for one never
+    /// saved.
+    pub async fn privacies(
+        &self,
+        handles: &[String],
+    ) -> Result<HashMap<String, StoredPrivacy>, DbError> {
+        let rows: Vec<HandledPrivacyRow> =
+            lookup(&self.db, "PrivacySettings.filter(", ".handle == ", handles).await?;
+        let mut found = HashMap::with_capacity(handles.len());
+        for r in rows {
+            let handle = r.handle;
+            let privacy = r.row.into_privacy(&handle)?;
+            found.insert(handle, privacy);
+        }
+        Ok(handles
+            .iter()
+            .map(|h| {
+                let p = found.remove(h).unwrap_or_default();
+                (h.clone(), p)
+            })
+            .collect())
     }
 
     /// Apply `changes` to `handle`'s privacy settings, which were `seen`

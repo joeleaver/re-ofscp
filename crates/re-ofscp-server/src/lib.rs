@@ -5,12 +5,15 @@
 
 pub mod accounts;
 pub mod admin;
+pub mod blocks;
 pub mod client;
 pub mod config;
+pub mod contacts;
 pub mod cors;
 pub mod db;
 pub mod discover;
 pub mod discovery;
+pub mod etag;
 pub mod federation;
 pub mod follows;
 pub mod groups;
@@ -116,6 +119,12 @@ pub struct AppState {
     pub my_groups: Arc<my_groups::MyGroups>,
     /// Followed channels (§7.6).
     pub follows: Arc<follows::Follows>,
+    /// Contacts (§6.7).
+    pub contacts: Arc<contacts::ContactBook>,
+    /// Blocks (docs/decisions/0030).
+    pub blocks: Arc<blocks::BlockList>,
+    /// DM preferences (docs/decisions/0030).
+    pub dm_settings: Arc<blocks::DmSettings>,
     /// Read markers and unread counts (§7.7).
     pub read_markers: Arc<read_markers::ReadMarkers>,
     /// The notification feed and its settings (§10.1, §10.2).
@@ -161,6 +170,7 @@ pub struct AppStateBuilder {
     clock: Arc<dyn Clock>,
     relationships: Relationships,
     group_memberships: Option<Arc<dyn GroupMemberships>>,
+    contacts: Option<Arc<dyn Contacts>>,
     liveness: Option<Arc<dyn Liveness>>,
     ws_config: WsConfig,
     ws_seams: Option<Seams>,
@@ -212,11 +222,11 @@ impl AppStateBuilder {
         self
     }
 
-    /// Answer the `contacts` tier (§6.1) from `contacts` instead of
-    /// [`privacy::NoContacts`].
+    /// Answer the `contacts` tier (§6.1) from `contacts` instead of this
+    /// provider's own contacts (tests).
     #[must_use]
     pub fn contacts(mut self, contacts: Arc<dyn Contacts>) -> Self {
-        self.relationships.contacts = contacts;
+        self.contacts = Some(contacts);
         self
     }
 
@@ -347,11 +357,29 @@ impl AppStateBuilder {
             db.clone(),
             self.clock.clone(),
         ));
+        let block_list = Arc::new(blocks::BlockList::new(
+            blocks::store::BlockStore::new(db.clone()),
+            contacts::store::PairStore::new(db.clone()),
+        ));
+        let dm_settings = Arc::new(blocks::DmSettings::new(db.clone()));
+        let contact_book = Arc::new(contacts::ContactBook::new(
+            contacts::store::PairStore::new(db.clone()),
+            config.domain.clone(),
+            accounts.store.clone(),
+            block_list.clone(),
+            federation.policy().clone(),
+        ));
         let mut relationships = self.relationships;
         relationships.groups = match self.group_memberships {
             Some(g) => g,
             None => groups.clone(),
         };
+        relationships.contacts = match self.contacts {
+            Some(c) => c,
+            None => contact_book.clone(),
+        };
+        relationships.blocks = block_list.clone();
+        relationships.dm_preferences = dm_settings.clone();
         let keys: Arc<dyn KeyResolver> = self.keys.unwrap_or_else(|| accounts.keys.clone());
         let clock = self.clock.clone();
         let push_clock = self.clock.clone();
@@ -381,8 +409,12 @@ impl AppStateBuilder {
             .with_peers(Arc::new(known.clone())),
         );
         let fanout = Arc::new(HubFanout::new(groups.clone()));
-        let notifications =
-            notifications::Notifications::new(db.clone(), groups.clone(), accounts.store.clone());
+        let notifications = notifications::Notifications::new(
+            db.clone(),
+            groups.clone(),
+            accounts.store.clone(),
+            block_list.clone(),
+        );
         let messages = Arc::new(Messages::new(
             db.clone(),
             groups.clone(),
@@ -430,9 +462,6 @@ impl AppStateBuilder {
         groups.on_membership(hub_presence.clone());
         // Subscriptions whose access a group change revokes end at once.
         ws::follow_groups(&runtime, &ws, &groups);
-        // Role and nickname changes send `member.updated` from their own
-        // tasks, so a client that goes away cannot stop it.
-        groups.on_member_events(Arc::new(ws::HubMemberEvents(Arc::downgrade(&ws))));
         // Hosted membership changes reach the member's group list (§5.7).
         my_groups::events::follow(&runtime, &ws, &groups, self.group_list_backlog);
         let my_groups = Arc::new(my_groups::MyGroups::new(
@@ -469,6 +498,13 @@ impl AppStateBuilder {
         // Presence commands and the `presence.update` fan-out (§7.5) read
         // and filter presence through the profiles.
         ws.attach_profiles(&profiles);
+        // Role and nickname changes send `member.updated` from their own
+        // tasks, so a client that goes away cannot stop it. Who of the
+        // non-members is told depends on the member's privacy (§5.7).
+        groups.on_member_events(Arc::new(ws::HubMemberEvents {
+            hub: Arc::downgrade(&ws),
+            privacy: profiles.clone(),
+        }));
         Ok(AppState {
             config: Arc::new(config),
             db,
@@ -482,6 +518,9 @@ impl AppStateBuilder {
             profiles,
             my_groups,
             follows,
+            contacts: contact_book,
+            blocks: block_list,
+            dm_settings,
             read_markers,
             notifications,
             push,
@@ -504,6 +543,7 @@ impl AppState {
             clock: Arc::new(SystemClock),
             relationships: Relationships::default(),
             group_memberships: None,
+            contacts: None,
             liveness: None,
             ws_config: WsConfig::default(),
             ws_seams: None,
