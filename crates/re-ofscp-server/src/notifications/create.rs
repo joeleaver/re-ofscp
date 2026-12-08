@@ -97,9 +97,9 @@ impl Notifications {
     /// Make the entries `want` names for `m`, for the candidates every
     /// rule allows, and announce them.
     async fn make(&self, m: &StoredMessage, want: Candidates) -> Result<(), MakeError> {
-        let channel_id = m.channel_id.as_str();
+        let channel_id = m.scope.log_key();
         let work = self
-            .permitted(channel_id, m.group_id.as_str(), &want)
+            .permitted(channel_id, m.scope.group_key(), &want)
             .await?;
         let made = self.insert_all(m, work).await;
         self.announce(channel_id, made).await
@@ -181,8 +181,8 @@ impl Notifications {
             owner: &owner,
             kind,
             message_id: m.id.as_str(),
-            channel_id: m.channel_id.as_str(),
-            group_id: m.group_id.as_str(),
+            channel_id: m.scope.log_key(),
+            group_id: m.scope.group_key(),
             author: &author,
             now: m.created_at.as_second(),
         };

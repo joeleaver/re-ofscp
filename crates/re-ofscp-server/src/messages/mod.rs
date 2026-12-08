@@ -8,12 +8,18 @@
 //!   (§7.7; docs/decisions/0022);
 //!   `numbering.rs`: numbering channels from before them.
 //! * `validate.rs`, `sanitize.rs`: checking bodies before storing them.
-//! * `ops.rs`, `reactions.rs`: the operations, with §7.1's order of checks.
+//! * `scope.rs`: which log a message belongs to, a channel's or a direct
+//!   conversation's (docs/decisions/0029).
+//! * `scoped.rs`, `scoped_write.rs`, `scoped_reactions.rs`,
+//!   `scoped_read.rs`: the log of one scope, with no access checks:
+//!   writes, reactions, reads and replay, shared by every scope.
+//! * `ops.rs`, `reactions.rs`: the channel operations, with §7.1's order of
+//!   checks, calling the scoped log.
 //! * `pager.rs`: paging over timeline, reply and reaction positions.
 //! * `routes.rs`: the REST endpoints.
 //! * `fanout.rs`: the seam live delivery plugs into.
 //! * `notify.rs`: the seam the notification feed (§10.1) plugs into.
-//! * `timeline.rs`: replaying the timeline after a resume cursor.
+//! * `timeline.rs`: replaying a channel's timeline after a resume cursor.
 //! * `typing.rs`: typing indicators.
 
 use std::sync::Arc;
@@ -39,6 +45,11 @@ pub mod pager;
 mod reactions;
 pub mod routes;
 pub mod sanitize;
+pub mod scope;
+mod scoped;
+mod scoped_reactions;
+mod scoped_read;
+mod scoped_write;
 pub mod store;
 mod store_reactions;
 pub mod tally;
@@ -51,8 +62,11 @@ pub use error::{DbOutcome, MessageError, db_outcome};
 pub use fanout::{Fanout, Live, Origin};
 use locks::ChannelLocks;
 pub use notify::{Notify, NotifyFuture};
-pub use ops::{Created, Deleted, channel_message, message_deleted};
 pub use reactions::Added;
+pub use scope::{DM_GROUP, Scope};
+pub use scoped::{Draft, Parent, ScopedLog};
+pub use scoped_read::{ReplayKind, Replayed};
+pub use scoped_write::{Created, Deleted};
 use store::MessageStore;
 pub use timeline::{MAX_REPLAY, MessageTimeline};
 use uploads::Uploads;

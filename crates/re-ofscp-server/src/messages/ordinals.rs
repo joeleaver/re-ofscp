@@ -5,7 +5,7 @@
 //! messages, and `author_n`, its ordinal among its author's messages there
 //! (`Message.apos` finds it by that). The channel's log counts its messages
 //! (`log.rs`) and each author's tally counts theirs (`tally.rs`). A create
-//! takes all three under the channel's lock (`ops.rs`), so ordinals are
+//! takes all three under the log's lock (`scoped_write.rs`), so ordinals are
 //! dense and in creation order, and a reader's unread count is
 //! `(messages − marker.n) − (own tally − marker.own)` from a few point
 //! lookups, however long the channel.

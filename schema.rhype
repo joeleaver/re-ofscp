@@ -415,6 +415,12 @@ type Presence {
 // resume replay is a set of exact lookups (no ordered scan is needed), and
 // a REST cursor and a live event's cursor are the same kind of value.
 // A position whose write failed is simply a gap.
+//
+// A direct conversation's messages (docs/decisions/0029) are a log in the
+// same tables: in every type below, `channel_id` holds a channel id or a
+// dmId ("dm_" + 64 hex), and `group_id` is the channel's group, or "" for
+// a DM. A dmId is never a channel id and no group has an empty id, so no
+// channel or group query meets a DM's rows. DM logs are never closed.
 
 // The next free position of a channel's timeline. Created with the
 // channel's first message; advanced by a compare-and-set on `last_seq`
@@ -439,6 +445,7 @@ type Presence {
 // more, catching a write that took its position before the close, and
 // deletes the log (docs/decisions/0017).
 type ChannelLog {
+    // A channel id or a dmId; `group_id` is "" for a DM.
     channel_id: String @unique
     group_id: String @indexed
     last_seq: i64
@@ -461,6 +468,7 @@ type ChannelLog {
 // `deleted_at` is set and `doc` is emptied (§7.1).
 type Message {
     message_id: String @unique
+    // A channel id or a dmId; `group_id` is "" for a DM.
     channel_id: String @indexed
     group_id: String @indexed
     // Creation position: "{channel_id}:{seq}".
@@ -512,6 +520,7 @@ type Message {
 // failed. Purged with the channel's messages.
 type MessageTally {
     key: String @unique
+    // A channel id or a dmId.
     channel_id: String @indexed
     count: i64
 }
@@ -521,6 +530,7 @@ type MessageTally {
 // the message as it now stands.
 type TimelineEvent {
     pos: String @unique
+    // A channel id or a dmId; `group_id` is "" for a DM.
     channel_id: String @indexed
     group_id: String @indexed
     seq: i64
@@ -539,6 +549,7 @@ type Reaction {
     rpos: String @unique
     reaction_id: String @unique
     message_id: String @indexed
+    // A channel id or a dmId; `group_id` is "" for a DM.
     channel_id: String @indexed
     group_id: String @indexed
     author: String

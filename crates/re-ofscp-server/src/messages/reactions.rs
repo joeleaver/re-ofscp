@@ -1,20 +1,18 @@
-//! Reactions on channel messages (§7.1 *Reactions*): adding, removing and
-//! listing them. A user holds at most one reaction per `key` per message,
-//! and adding it again is idempotent.
+//! Reactions (§7.1 *Reactions*): the key and body rules every log shares,
+//! and the channel-facing add, remove and listing, which check the channel
+//! and hand the rest to its [`super::ScopedLog`] (`scoped_reactions.rs`).
+//! A user holds at most one reaction per `key` per message, and adding it
+//! again is idempotent.
 
 use ofscp_core::Actor;
 use ofscp_core::wire::{Paged, Reaction, ReactionPut};
-use ofscp_core::ws::{ReactionAdded, ReactionRemoved};
 
 use super::Messages;
 use super::error::MessageError;
-use super::fanout::{Live, Origin};
+use super::fanout::Origin;
 use super::model::StoredReaction;
-use super::pager::{self, CursorKind, PageRequest};
-use super::store::Counter;
-use super::store_reactions::NewReaction;
+use super::ops::channel_scope;
 use super::validate::Invalid;
-use crate::db::DbError;
 use crate::groups::Caller;
 use crate::groups::access;
 use crate::query::QueryParams;
@@ -26,7 +24,6 @@ pub const MAX_UNICODE_BYTES: usize = 64;
 /// Longest `image` URL, in bytes.
 pub const MAX_IMAGE_BYTES: usize = 2048;
 
-const NO_MESSAGE: &str = "no such message";
 const MAY_NOT_REACT: &str = "you may not react in this channel";
 
 /// How an add was answered.
@@ -90,9 +87,8 @@ pub fn check_put(put: &ReactionPut) -> Result<(), Invalid> {
 
 impl Messages {
     /// `PUT …/reactions/{key}` and `reaction.add`, in §7.1's order of
-    /// checks. `put` is the body as read, or why it is malformed: that is
-    /// answered only at the last step, so it tells a caller refused by an
-    /// earlier one nothing.
+    /// checks: the channel's (visibility, then `react`), then the log's
+    /// ([`ScopedLog::add_reaction`]).
     #[allow(clippy::too_many_arguments)]
     pub async fn add_reaction(
         &self,
@@ -109,54 +105,10 @@ impl Messages {
         if !access::may_react(&g.standing, &g.group.policy(), &channel.policy()) {
             return Err(MessageError::Forbidden(MAY_NOT_REACT));
         }
-        let message = self.existing(channel_id, message_id).await?;
-        // A tombstone takes no new reactions (decision 0017).
-        if message.is_deleted() {
-            return Err(MessageError::NotFound(NO_MESSAGE));
-        }
-        check_new_key(key)?;
-        let put = put?;
-        check_put(put)?;
-        if let Some(r) = self.store.reaction(&message.id, actor, key).await? {
-            return Ok(Added::Existing(r));
-        }
-        let _turn = self.locks.lock(channel_id).await;
-        let n = self
-            .store
-            .take_counter(&message.id, Counter::Reactions)
-            .await?
-            .ok_or(MessageError::NotFound(NO_MESSAGE))?;
-        let new = NewReaction {
-            message_id: &message.id,
-            channel_id,
-            group_id,
-            n,
-            author: actor,
-            key,
-            unicode: put.unicode.as_deref(),
-            image: put.image.as_deref(),
-            now: self.now(),
-        };
-        let reaction = match self.store.insert_reaction(&new).await {
-            Ok(r) => r,
-            // Added meanwhile by another process.
-            Err(DbError::Conflict(e)) => {
-                return match self.store.reaction(&message.id, actor, key).await? {
-                    Some(r) => Ok(Added::Existing(r)),
-                    None => Err(DbError::Conflict(e).into()),
-                };
-            }
-            Err(e) => return Err(e.into()),
-        };
-        let live = Live::ReactionAdded(ReactionAdded {
-            group_id: message.group_id.clone(),
-            channel_id: message.channel_id.clone(),
-            reaction: reaction.to_wire(),
-        });
-        self.fanout
-            .deliver(group_id, channel_id, live, origin)
-            .await;
-        Ok(Added::New(reaction))
+        let scope = channel_scope(group_id, channel_id)?;
+        self.in_scope(&scope)
+            .add_reaction(actor, message_id, key, put, origin)
+            .await
     }
 
     /// `DELETE …/reactions/{key}` and `reaction.remove`. Removing a
@@ -174,23 +126,10 @@ impl Messages {
     ) -> Result<bool, MessageError> {
         let caller = Caller::Actor(actor.clone());
         self.readable(&caller, group_id, channel_id).await?;
-        let message = self.existing(channel_id, message_id).await?;
-        check_key(key)?;
-        let _turn = self.locks.lock(channel_id).await;
-        if !self.store.remove_reaction(&message.id, actor, key).await? {
-            return Ok(false);
-        }
-        let live = Live::ReactionRemoved(ReactionRemoved {
-            group_id: message.group_id.clone(),
-            channel_id: message.channel_id.clone(),
-            message_id: message.id.clone(),
-            key: key.to_owned(),
-            author: actor.clone(),
-        });
-        self.fanout
-            .deliver(group_id, channel_id, live, origin)
-            .await;
-        Ok(true)
+        let scope = channel_scope(group_id, channel_id)?;
+        self.in_scope(&scope)
+            .remove_reaction(actor, message_id, key, origin)
+            .await
     }
 
     /// `GET …/messages/{messageId}/reactions`: one page of the message's
@@ -204,22 +143,8 @@ impl Messages {
         query: &QueryParams,
     ) -> Result<Paged<Reaction>, MessageError> {
         self.readable(caller, group_id, channel_id).await?;
-        let message = self.existing(channel_id, message_id).await?;
-        // The parameters are checked after any `404` (§2.5).
-        let req = PageRequest::from_query(CursorKind::Reactions, query)?;
-        let store = &self.store;
-        let id = &message.id;
-        let walked = pager::walk(
-            CursorKind::Reactions,
-            req,
-            message.reaction_seq,
-            |ns| async move { store.reactions_at(id, &ns).await },
-        )
-        .await?;
-        Ok(Paged {
-            items: walked.items.into_iter().map(|(_, r)| r.to_wire()).collect(),
-            page: walked.page,
-        })
+        let scope = channel_scope(group_id, channel_id)?;
+        self.in_scope(&scope).reactions(message_id, query).await
     }
 }
 

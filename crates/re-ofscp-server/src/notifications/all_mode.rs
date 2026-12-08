@@ -40,8 +40,8 @@ impl Notifications {
         }
         self.background
             .enqueue(Job {
-                channel_id: m.channel_id.to_string(),
-                group_id: m.group_id.to_string(),
+                channel_id: m.scope.log_key().to_owned(),
+                group_id: m.scope.group_key().to_owned(),
                 message_id: m.id.to_string(),
             })
             .await;
@@ -50,11 +50,11 @@ impl Notifications {
     async fn any_all_mode(&self, m: &StoredMessage) -> Result<bool, MakeError> {
         Ok(self
             .settings
-            .has_all_mode(scope::CHANNEL, m.channel_id.as_str())
+            .has_all_mode(scope::CHANNEL, m.scope.log_key())
             .await?
             || self
                 .settings
-                .has_all_mode(scope::GROUP, m.group_id.as_str())
+                .has_all_mode(scope::GROUP, m.scope.group_key())
                 .await?)
     }
 
@@ -80,7 +80,7 @@ impl Notifications {
             return Ok(());
         }
         let mut messages = self.messages.by_ids(&batch.message_ids).await?;
-        messages.retain(|m| !m.is_deleted() && m.channel_id.as_str() == channel_id);
+        messages.retain(|m| !m.is_deleted() && m.scope.log_key() == channel_id);
         messages.sort_by_key(|m| m.seq);
         for m in &messages {
             if let Err(e) = self.message_entries(m, &eligible).await {
@@ -139,6 +139,6 @@ impl Notifications {
         want.retain(|a| !have.contains(&a.to_string()));
         let work = want.into_iter().map(|a| (a, kind::MESSAGE)).collect();
         let made = self.insert_all(m, work).await;
-        self.announce(m.channel_id.as_str(), made).await
+        self.announce(m.scope.log_key(), made).await
     }
 }
