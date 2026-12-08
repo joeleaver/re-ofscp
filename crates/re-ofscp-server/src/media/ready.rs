@@ -20,6 +20,7 @@
 //! A run whose caller is dropped part way (a request that went away) is
 //! not counted as a failure: the next caller may start it again at once.
 
+use std::future::Future;
 use std::time::Duration;
 
 use tokio::sync::watch;
@@ -104,7 +105,9 @@ impl Media {
     /// Wait, briefly, until the backfill has run in this process (see the
     /// module docs). [`DbError::Unavailable`] if it has not run by then.
     pub async fn ready(&self) -> Result<(), DbError> {
-        self.await_backfill(Caller::Request).await
+        self.readiness
+            .wait(Caller::Request, || self.now(), || self.backfill_logged())
+            .await
     }
 
     /// Run the backfill if it has not run and its backoff is up, or wait
@@ -112,19 +115,43 @@ impl Media {
     /// tasks (see the module docs). [`DbError::Unavailable`] while a failed
     /// run's backoff lasts.
     pub async fn run_backfill(&self) -> Result<(), DbError> {
-        self.await_backfill(Caller::Background).await
+        self.readiness
+            .wait(Caller::Background, || self.now(), || self.backfill_logged())
+            .await
     }
 
-    async fn await_backfill(&self, caller: Caller) -> Result<(), DbError> {
+    /// [`Media::backfill`], logging what it mended.
+    async fn backfill_logged(&self) -> Result<(), DbError> {
+        let done = self.backfill().await?;
+        if done != Backfilled::default() {
+            tracing::info!(
+                uploads = done.uploads,
+                reactions = done.reactions,
+                "made uploads from media PR 1 whole"
+            );
+        }
+        Ok(())
+    }
+}
+
+impl Readiness {
+    /// Wait as `caller` until `run` has succeeded once, starting it when
+    /// this caller may (see the module docs). `now` is the clock, in unix
+    /// seconds, that backoffs are measured on.
+    async fn wait<N, R, Fut>(&self, caller: Caller, now: N, run: R) -> Result<(), DbError>
+    where
+        N: Fn() -> i64,
+        R: FnOnce() -> Fut,
+        Fut: Future<Output = Result<(), DbError>>,
+    {
         let deadline = tokio::time::Instant::now() + READY_WAIT;
-        let phase = &self.readiness.phase;
-        let mut changes = phase.subscribe();
+        let mut changes = self.phase.subscribe();
         loop {
-            let now = self.now();
+            let at = now();
             let mut taken_after = None;
-            phase.send_if_modified(|p| match *p {
+            self.phase.send_if_modified(|p| match *p {
                 Phase::Pending { failures, retry_at }
-                    if now >= retry_at && (caller == Caller::Background || failures == 0) =>
+                    if at >= retry_at && (caller == Caller::Background || failures == 0) =>
                 {
                     *p = Phase::Running { failures };
                     taken_after = Some(failures);
@@ -137,7 +164,7 @@ impl Media {
                 // request: there is no one else to finish it. In a server
                 // that is never a request, as `main` takes the first run
                 // before serving and only the background takes a retry.
-                return self.run(failures).await;
+                return self.run(failures, &now, run()).await;
             }
             let seen = *changes.borrow_and_update();
             match seen {
@@ -168,26 +195,23 @@ impl Media {
         }
     }
 
-    /// Run the backfill, this caller having taken it from pending after
+    /// Await `run`, this caller having taken it from pending after
     /// `failures` failures in a row, and record how it went.
-    async fn run(&self, failures: u32) -> Result<(), DbError> {
+    async fn run<N, Fut>(&self, failures: u32, now: &N, run: Fut) -> Result<(), DbError>
+    where
+        N: Fn() -> i64,
+        Fut: Future<Output = Result<(), DbError>>,
+    {
         let mut guard = RunGuard {
-            phase: &self.readiness.phase,
+            phase: &self.phase,
             failures,
             finished: false,
         };
-        let outcome = self.backfill().await;
+        let outcome = run.await;
         guard.finished = true;
         match outcome {
-            Ok(done) => {
-                if done != Backfilled::default() {
-                    tracing::info!(
-                        uploads = done.uploads,
-                        reactions = done.reactions,
-                        "made uploads from media PR 1 whole"
-                    );
-                }
-                self.readiness.phase.send_replace(Phase::Done);
+            Ok(()) => {
+                self.phase.send_replace(Phase::Done);
                 Ok(())
             }
             Err(e) => {
@@ -199,9 +223,9 @@ impl Media {
                     retry_in_secs = wait,
                     "making uploads from media PR 1 whole failed"
                 );
-                self.readiness.phase.send_replace(Phase::Pending {
+                self.phase.send_replace(Phase::Pending {
                     failures,
-                    retry_at: self.now().saturating_add(wait),
+                    retry_at: now().saturating_add(wait),
                 });
                 Err(e)
             }
@@ -210,15 +234,5 @@ impl Media {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_backoff_doubles_up_to_its_cap() {
-        assert_eq!(backoff_secs(1), 60);
-        assert_eq!(backoff_secs(2), 120);
-        assert_eq!(backoff_secs(4), 480);
-        assert_eq!(backoff_secs(5), RETRY_MAX_SECS);
-        assert_eq!(backoff_secs(u32::MAX), RETRY_MAX_SECS);
-    }
-}
+#[path = "ready_tests.rs"]
+mod tests;
