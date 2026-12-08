@@ -132,7 +132,7 @@ impl Calls {
         let session = wire.session.clone();
         effects.push(Effect::Emit {
             audience: call.audience(None),
-            event: call.participant_event(ParticipantChange::Updated, wire, None, None, None),
+            event: call.resumed_event(wire),
         });
         session
     }

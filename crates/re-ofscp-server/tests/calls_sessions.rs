@@ -20,13 +20,17 @@ fn str_of(v: &Value) -> String {
 
 /// A dropped connection suspends the participation silently; a `resume`
 /// from a new connection within the grace rebinds it, keeping the session
-/// and the TURN credentials it was given (§9.3, *Reconnecting*).
+/// and the TURN credentials it was given, and the others hear it as
+/// `updated` with `resumed: true` before any signal from it, even one sent
+/// without waiting for the ack (§9.3, *Reconnecting*; lost-conn/ofscp#74).
 #[tokio::test]
 async fn a_resume_within_the_grace_keeps_the_session() {
     let w = World::new().await;
     let mut alice = w.connect(&w.alice, "10.1.0.1").await;
     let mut mia = w.connect(&w.mia, "10.1.0.2").await;
-    w.join_call(&mut alice, json!({})).await;
+    let own = w.join_call(&mut alice, json!({})).await;
+    let call_id = str_of(&own["data"]["call"]["id"]);
+    let alice_session = str_of(&own["data"]["session"]);
     let first = w.join_call(&mut mia, json!({})).await;
     let session = str_of(&first["data"]["session"]);
     participant_event(&mut alice).await;
@@ -44,15 +48,36 @@ async fn a_resume_within_the_grace_keeps_the_session() {
     );
 
     let mut back = w.connect(&w.mia, "10.1.0.3").await;
-    let ack = w.join_call(&mut back, json!({"resume": session})).await;
+    // The resume and a signal go out back to back.
+    let join = back
+        .command("call.join", w.join_data(json!({"resume": session})))
+        .await;
+    back.command("call.signal", ice_signal(&call_id, &alice_session))
+        .await;
+    let e = alice
+        .next_of_any(&["call.participant", "call.signal"])
+        .await;
+    assert_eq!(e["type"], "call.participant", "{e}");
+    assert_valid(&schema("ws/call-participant.json"), &e);
+    assert_eq!(e["data"]["state"], "updated");
+    assert_eq!(e["data"]["resumed"], true, "{e}");
+    assert_eq!(e["data"]["participant"]["session"], session.as_str());
+    let signal = alice.next_of("call.signal").await;
+    assert_eq!(signal["data"]["from"], session.as_str());
+    let ack = back.next_of("call.joined").await;
+    assert_eq!(ack["correlationId"], join);
+    assert_valid(&schema("ws/call-joined.json"), &ack);
     assert_eq!(ack["data"]["session"], session.as_str(), "the same session");
     assert_eq!(
         ack["data"]["iceServers"], first["data"]["iceServers"],
         "the credentials it already holds"
     );
+    // Any other `updated` carries no `resumed`.
+    back.command("call.update", json!({"call": call_id, "muted": true}))
+        .await;
     let e = participant_event(&mut alice).await;
     assert_eq!(e["data"]["state"], "updated");
-    assert_eq!(e["data"]["participant"]["session"], session.as_str());
+    assert!(e["data"].get("resumed").is_none(), "{e}");
 
     // Past the old grace, nothing ends: the resume cancelled it.
     tokio::time::sleep(GRACE + QUIET).await;
