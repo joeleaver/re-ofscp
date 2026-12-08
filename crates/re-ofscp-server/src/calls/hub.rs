@@ -28,14 +28,15 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 use ofscp_core::LocalId;
-use ofscp_core::wire::{IceServer, SessionId, Timestamp};
-use ofscp_core::ws::{Body as _, Event, ParticipantChange};
+use ofscp_core::wire::{IceServer, SessionId, Signal, SignalPeer, Timestamp};
+use ofscp_core::ws::{Body as _, CallSignalEvent, Event, ParticipantChange};
 use tokio::runtime::Handle;
 
 use super::fanout::{self, FanOut, FanOutQueue};
 use super::ice::IceProvider;
 use super::limits::{ACTOR_BURST, ACTOR_RATE, ActorBuckets};
 use super::live::CallBook;
+use super::sfu::{Sfu, SfuListen};
 use super::snapshots::Snapshots;
 use super::{Audience, CallError, Effect};
 use crate::groups::Groups;
@@ -70,6 +71,8 @@ pub struct CallHub {
     /// order: the book, then this, then the registry (the worker holds it
     /// while it publishes); never the other way round.
     snapshots: Mutex<Snapshots>,
+    /// The forwarding unit, when channel calls are hosted in `sfu`.
+    sfu: Option<Sfu>,
 }
 
 impl std::fmt::Debug for CallHub {
@@ -80,19 +83,24 @@ impl std::fmt::Debug for CallHub {
 
 impl CallHub {
     /// A hub over `book`, minting `iceServers` from `ice`, reading access
-    /// from `groups` and the time from `clock`. Its tasks (the fan-out
-    /// worker and the timers) run on `runtime` and hold it only weakly.
+    /// from `groups` and the time from `clock`, with the forwarding unit
+    /// listening on `sfu` when there is one. Its tasks (the fan-out worker,
+    /// the timers and the media loop) run on `runtime` and hold it only
+    /// weakly.
     pub fn new(
         book: Arc<CallBook>,
         ice: IceProvider,
         groups: Arc<Groups>,
         clock: Arc<dyn Clock>,
         runtime: Handle,
+        sfu: Option<SfuListen>,
     ) -> Arc<Self> {
         Arc::new_cyclic(|me: &Weak<Self>| {
             let (fanout, jobs) = FanOutQueue::new();
             runtime.spawn(fanout::run(me.clone(), jobs));
+            let sfu = sfu.map(|listen| Sfu::start(listen, me.clone(), &runtime));
             Self {
+                sfu,
                 book,
                 ice,
                 groups,
@@ -220,6 +228,9 @@ impl CallHub {
             match effect {
                 Effect::Emit { audience, event } => {
                     self.ended_session(&event);
+                    if let Some(sfu) = &self.sfu {
+                        sfu.observe(&event);
+                    }
                     if let Some(ws) = &ws {
                         self.emit(ws, audience, &event);
                     }
@@ -327,6 +338,39 @@ impl CallHub {
                 self.fanout.offer(ws.registry(), job);
             }
         }
+    }
+
+    /// The forwarding unit, when there is one.
+    pub(super) fn sfu(&self) -> Option<&Sfu> {
+        self.sfu.as_ref()
+    }
+
+    /// Deliver the forwarding unit's `signal` to `session` of `call` as a
+    /// `call.signal` with `from: "sfu"` (§9.4), under the call lock, so it
+    /// follows every event already queued for that connection. `false` if
+    /// the participation has ended or is suspended: it is dropped.
+    pub(super) fn deliver_sfu_signal(
+        &self,
+        call: &LocalId,
+        session: &SessionId,
+        signal: Signal,
+    ) -> bool {
+        let calls = self.book.lock();
+        let Some(conn) = calls.sfu_addressee(call, session) else {
+            return false;
+        };
+        let Some(ws) = self.ws() else {
+            return false;
+        };
+        let event = Event::CallSignal(CallSignalEvent {
+            call: call.clone(),
+            from: SignalPeer::Sfu,
+            from_user: None,
+            signal,
+        });
+        self.send(&ws, conn, &event, None);
+        drop(calls);
+        true
     }
 
     /// Send `event` to the one connection `conn`, with `correlation`.

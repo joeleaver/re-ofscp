@@ -74,6 +74,7 @@ pub struct AppStateBuilder {
     push_limits: push::queue::Limits,
     push_allow_hosts: Vec<re_ofscp_types::Authority>,
     call_grace: Duration,
+    sfu_bind: Option<std::net::SocketAddr>,
     cloudflare_client: Option<outbound::service::ServiceClient>,
     mail_sender: Option<Arc<dyn mail::MailSender>>,
 }
@@ -207,6 +208,17 @@ impl AppStateBuilder {
     #[must_use]
     pub fn call_grace(mut self, grace: Duration) -> Self {
         self.call_grace = grace;
+        self
+    }
+
+    /// Host channel calls in `sfu`, with the forwarding unit's media socket
+    /// bound at `bind` (port 0 picks one), when calls are hosted at all.
+    /// The internal switch for the forwarding unit while it is being built
+    /// (docs/decisions/0028, *Delivery*): discovery still advertises only
+    /// `mesh`, and nothing in production sets it (tests).
+    #[must_use]
+    pub fn sfu_topology(mut self, bind: std::net::SocketAddr) -> Self {
+        self.sfu_bind = Some(bind);
         self
     }
 
@@ -438,6 +450,7 @@ impl AppStateBuilder {
         let calls = calls::host::host(calls::host::Parts {
             config: &config.calls,
             grace: self.call_grace,
+            sfu_bind: self.sfu_bind,
             cloudflare_client: self.cloudflare_client,
             groups: &groups,
             ws: &ws,
@@ -540,6 +553,7 @@ impl AppState {
             push_limits: push::queue::Limits::default(),
             push_allow_hosts: Vec::new(),
             call_grace: calls::DEFAULT_GRACE,
+            sfu_bind: None,
             cloudflare_client: None,
             mail_sender: None,
         }

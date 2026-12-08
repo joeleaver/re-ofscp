@@ -61,6 +61,20 @@ impl World {
         .await
     }
 
+    /// A world whose channel calls are `sfu`: the forwarding unit runs on a
+    /// fresh loopback UDP port (`AppStateBuilder::sfu_topology`).
+    pub async fn sfu() -> Self {
+        Self::build(
+            EnvOptions {
+                calls: true,
+                sfu: Some(std::net::SocketAddr::from(([127, 0, 0, 1], 0))),
+                ..EnvOptions::default()
+            },
+            true,
+        )
+        .await
+    }
+
     /// A world whose provider has an ICE provider (coturn) but calls are
     /// not switched on (`CALLS_ENABLED` unset), so it hosts none (0028,
     /// *Capability gate*).
