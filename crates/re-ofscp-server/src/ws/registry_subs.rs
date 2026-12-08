@@ -318,7 +318,25 @@ impl Registry {
         admit: impl Fn(ConnId) -> bool,
         origin: Option<(ConnId, &Arc<str>)>,
     ) {
-        self.publish_where(topic, kind, text, |id, _| admit(id), origin);
+        self.publish_where(topic, kind, text, |id, _| admit(id), origin, None);
+    }
+
+    /// [`Registry::publish_to`] every subscriber of `topic`, and to every
+    /// authenticated connection of `actor` besides, subscribed or not: a
+    /// direct conversation's implicit delivery to its recipient (§7.4
+    /// *Real-time*). A connection of `actor` that the topic reached gets
+    /// that one copy, held with its subscription's other events when the
+    /// subscription is held; the rest get theirs at once, all under one
+    /// lock, so none is missed or reached twice.
+    pub fn publish_to_and_actor(
+        &self,
+        topic: &str,
+        kind: &str,
+        text: &Arc<str>,
+        actor: &Actor,
+        origin: Option<(ConnId, &Arc<str>)>,
+    ) {
+        self.publish_where(topic, kind, text, |_, _| true, origin, Some(actor));
     }
 
     /// [`Registry::publish_to`], with no origin, of an event that happened
@@ -340,6 +358,7 @@ impl Registry {
             text,
             |id, sub| sub.before(mark) && admit(id),
             None,
+            None,
         );
     }
 
@@ -350,10 +369,13 @@ impl Registry {
         text: &Arc<str>,
         admit: impl Fn(ConnId, &Sub) -> bool,
         origin: Option<(ConnId, &Arc<str>)>,
+        also: Option<&Actor>,
     ) {
         let mut s = self.lock();
         let s = &mut *s;
         let mut origin_sent = false;
+        // The connections the topic reached, when `also`'s others follow.
+        let mut reached = HashSet::new();
         if let Some(ids) = s.by_topic.get(topic) {
             for id in ids {
                 let own = origin.filter(|(o, _)| o == id).map(|(_, t)| t);
@@ -367,6 +389,9 @@ impl Registry {
                     continue;
                 }
                 origin_sent |= own.is_some();
+                if also.is_some() {
+                    reached.insert(*id);
+                }
                 let text = own.unwrap_or(text);
                 if sub.holds == 0 {
                     conn.shared.deliver(text.clone());
@@ -383,6 +408,15 @@ impl Registry {
             && let Some(conn) = s.conns.get(&id)
         {
             conn.shared.deliver(own.clone());
+            reached.insert(id);
+        }
+        let others = also.and_then(|a| s.by_actor.get(a)).into_iter().flatten();
+        for id in others {
+            if !reached.contains(id)
+                && let Some(conn) = s.conns.get(id)
+            {
+                conn.shared.deliver(text.clone());
+            }
         }
     }
 }

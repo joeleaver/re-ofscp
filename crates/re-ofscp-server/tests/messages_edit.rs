@@ -363,6 +363,7 @@ async fn a_deleted_channels_messages_404_at_once_and_the_sweeper_purges_them_twi
             author: &alice,
             kind: &MessageType::Message,
             reply: None,
+            foreign_parent: None,
             doc: &MessageDoc::default(),
             now,
             edit_until: None,

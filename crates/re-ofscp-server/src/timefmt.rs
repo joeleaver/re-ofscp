@@ -22,6 +22,16 @@ pub fn timestamp(unix: i64) -> Timestamp {
     Timestamp::from_second(unix).unwrap_or(Timestamp::UNIX_EPOCH)
 }
 
+/// `micros` (unix microseconds) as a wire timestamp, as [`timestamp`].
+pub fn timestamp_micros(micros: i64) -> Timestamp {
+    Timestamp::from_microsecond(micros).unwrap_or(Timestamp::UNIX_EPOCH)
+}
+
+/// `t` in unix microseconds (saturating far outside any real clock).
+pub fn unix_micros(t: OffsetDateTime) -> i64 {
+    i64::try_from(t.unix_timestamp_nanos() / 1000).unwrap_or(i64::MAX)
+}
+
 /// A wire timestamp from RFC 3339 (as rhypedb returns it), if it parses.
 pub fn parse_timestamp(rfc3339: &str) -> Option<Timestamp> {
     rfc3339.parse().ok()

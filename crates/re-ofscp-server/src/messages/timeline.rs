@@ -97,7 +97,7 @@ impl Messages {
         let now = self.now();
         let events = replayed
             .iter()
-            .filter_map(Replayed::live)
+            .map(Replayed::live)
             .map(|live| protocol::event(live.kind(), None, live.data(), now))
             .collect();
         Ok(Replay {

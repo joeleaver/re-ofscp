@@ -80,6 +80,12 @@ const FIELDS: &[ActorField] = &[
     field("ContactPair", "b", Whole),
     field("ContactPair", "requester", Whole),
     field("DmPreferences", "owner", Whole),
+    // dms::rekey: `key` is "{owner} {dmId}"
+    field("DmPair", "a", Whole),
+    field("DmPair", "b", Whole),
+    field("DmEntry", "key", Words(&[0])),
+    field("DmEntry", "owner", Whole),
+    field("DmEntry", "peer", Whole),
     // steps_media
     field("Upload", "uploader", Whole),
     field("MediaUsage", "owner", Whole),
@@ -129,6 +135,14 @@ const NOT_ACTORS: &[(&str, &[&str])] = &[
     ),
     // Enumerations ("sharedGroups", "requests", ...).
     ("DmPreferences", &["allow", "others"]),
+    // A `dmId` is derived from the pair, re-derived rather than re-keyed;
+    // `sent_doc` is a message document (as `Message.doc`), `received_id`
+    // a message id, `consent` an enumeration.
+    ("DmPair", &["dm_id"]),
+    (
+        "DmEntry",
+        &["dm_id", "received_id", "sent_doc", "consent", "rev"],
+    ),
     ("Follow", &["channel"]),
     (
         "Group",
@@ -163,7 +177,9 @@ const NOT_ACTORS: &[(&str, &[&str])] = &[
         ],
     ),
     // `pos`: "{channel_id}:{seq}"; `reply_pos`: "{parent_id}:{n}" or
-    // "m {message_id}".
+    // "m {message_id}"; `foreign_parent`: "{dmId} {provider} {messageId}",
+    // a DM reply's parent on another provider (a `dmId` is re-derived with
+    // `channel_id`, never re-keyed as an actor).
     (
         "Message",
         &[
@@ -174,6 +190,7 @@ const NOT_ACTORS: &[(&str, &[&str])] = &[
             "kind",
             "parent_id",
             "reply_pos",
+            "foreign_parent",
             "doc",
         ],
     ),
