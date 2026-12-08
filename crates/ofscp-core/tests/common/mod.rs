@@ -2,17 +2,11 @@
 //! checkout `../ofscp` (`OFSCP_SPEC_DIR` overrides). A missing spec fails
 //! the tests that use this; they never silently skip.
 
-use std::path::PathBuf;
-
 use serde_json::Value;
 
-/// The spec checkout.
-pub fn spec_dir() -> PathBuf {
-    std::env::var_os("OFSCP_SPEC_DIR").map_or_else(
-        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../ofscp"),
-        PathBuf::from,
-    )
-}
+mod spec_dir;
+
+pub use spec_dir::spec_dir;
 
 /// The `$id` prefix of the spec's schemas, which their relative `$ref`s
 /// resolve against.
