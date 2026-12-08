@@ -211,7 +211,8 @@ impl Messages {
         });
         if !removed {
             if let Some(origin) = origin {
-                self.fanout.answer(channel_id, live, origin);
+                self.fanout
+                    .answer(message.channel_id.as_str(), live, origin);
             }
             return Ok(false);
         }

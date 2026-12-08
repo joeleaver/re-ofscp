@@ -144,7 +144,8 @@ Replaces `NoRemoteKeys` behind `ProviderKeys`' `remote` slot.
   not exactly `"Ed25519"` (§4.3.3), or whose `public_key` does not decode
   to 32 bytes (§4.3.2), is ignored on its own: it counts as absent from the
   list, and the document and its other keys stay valid (spec 682e3a1 §4.6;
-  this replaced an earlier reading that rejected the whole document). User-key entries also need `created_at` (RFC 3339);
+  this replaced an earlier reading that rejected the whole document).
+  User-key entries also need `created_at` (RFC 3339);
   discovery entries may omit it, but when present it must be an RFC 3339
   string (`null` is not "absent": it is invalid). A
   `key_id` that appears twice makes the whole document invalid. Anything
