@@ -217,7 +217,12 @@ impl RecoveryTokens {
             .raw(" && .used == false && .expires_at > ")
             .unix_seconds(now)
             .raw(").update({ used: true })");
-        Ok(!self.db.write_one_object(&q).await?.into_objects().is_empty())
+        Ok(!self
+            .db
+            .write_one_object(&q)
+            .await?
+            .into_objects()
+            .is_empty())
     }
 
     /// Mark every unused token of `handle` used (superseded, or a reset).

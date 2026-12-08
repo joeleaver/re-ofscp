@@ -140,10 +140,10 @@ impl Recovery {
         };
         match delivery.enqueue(handle) {
             Enqueued::Queued => Ok(()),
-            Enqueued::Full => Err(Problem::service_unavailable(
-                delivery::QUEUE_FULL_RETRY_SECS,
-            )
-            .with_detail("too many recovery requests in progress; retry later")),
+            Enqueued::Full => Err(
+                Problem::service_unavailable(delivery::QUEUE_FULL_RETRY_SECS)
+                    .with_detail("too many recovery requests in progress; retry later"),
+            ),
         }
     }
 

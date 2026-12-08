@@ -27,7 +27,13 @@ async fn a_mailed_token_resets_the_password_and_ends_every_old_credential() {
     // password but not yet used.
     let (s, j, _) = login(&env, "alice", OLD, "198.51.100.1").await;
     assert_eq!(s, StatusCode::OK, "{j}");
-    let (s, j) = register_key(&env, j["bootstrap_token"].as_str().unwrap(), &new_key(), "198.51.100.1").await;
+    let (s, j) = register_key(
+        &env,
+        j["bootstrap_token"].as_str().unwrap(),
+        &new_key(),
+        "198.51.100.1",
+    )
+    .await;
     assert_eq!(s, StatusCode::CREATED, "{j}");
     let (_, j, _) = login(&env, "alice", OLD, "198.51.100.1").await;
     let stale_bootstrap = j["bootstrap_token"].as_str().unwrap().to_owned();
@@ -42,13 +48,21 @@ async fn a_mailed_token_resets_the_password_and_ends_every_old_credential() {
     assert_eq!(sent[0].subject, "Reset your password on providera.com");
     let token = token_of(&sent[0]);
     assert!(token.starts_with("rt_") && token.len() >= 40, "{token}");
-    assert!(sent[0].body.contains(&format!("https://providera.com/recover?token={token}\n")));
+    assert!(
+        sent[0]
+            .body
+            .contains(&format!("https://providera.com/recover?token={token}\n"))
+    );
 
     // A password breaking the rules is `400 bad_request` and spends
     // nothing (#71 steps 1 and 2); length is counted in characters too.
     for weak in ["short", "ééééééé"] {
         let (s, j, _) = confirm(&env, &token, weak, "198.51.100.3").await;
-        assert_eq!((s, j["errorCode"].as_str()), (StatusCode::BAD_REQUEST, Some("bad_request")), "{j}");
+        assert_eq!(
+            (s, j["errorCode"].as_str()),
+            (StatusCode::BAD_REQUEST, Some("bad_request")),
+            "{j}"
+        );
         assert_valid(&schema("problem-details.json"), &j);
     }
 
@@ -67,14 +81,23 @@ async fn a_mailed_token_resets_the_password_and_ends_every_old_credential() {
     assert_eq!(s, StatusCode::UNAUTHORIZED);
     let (s, j, _) = login(&env, "alice", NEW, "198.51.100.4").await;
     assert_eq!(s, StatusCode::OK, "{j}");
-    let (s, j) = register_key(&env, j["bootstrap_token"].as_str().unwrap(), &new_key(), "198.51.100.4").await;
+    let (s, j) = register_key(
+        &env,
+        j["bootstrap_token"].as_str().unwrap(),
+        &new_key(),
+        "198.51.100.4",
+    )
+    .await;
     assert_eq!(s, StatusCode::CREATED, "{j}");
 
     // The token works once.
     let (s, j, _) = confirm(&env, &token, "another password 3", "198.51.100.5").await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{j}");
     assert_eq!(j["errorCode"], "recovery_token_invalid");
-    assert_eq!(j["type"], "https://providera.com/problems/recovery_token_invalid");
+    assert_eq!(
+        j["type"],
+        "https://providera.com/problems/recovery_token_invalid"
+    );
     assert_valid(&schema("problem-details.json"), &j);
 }
 
@@ -88,10 +111,20 @@ async fn a_token_expires_and_unknown_tokens_get_the_same_code() {
 
     common::admin::advance(&env, 15 * 60);
     let expired = confirm(&env, &token, NEW, "198.51.100.2").await;
-    let unknown = confirm(&env, "rt_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", NEW, "198.51.100.2").await;
+    let unknown = confirm(
+        &env,
+        "rt_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        NEW,
+        "198.51.100.2",
+    )
+    .await;
     let foreign = confirm(&env, "not-one-of-ours", NEW, "198.51.100.2").await;
     for (s, j, _) in [&expired, &unknown, &foreign] {
-        assert_eq!((*s, j["errorCode"].as_str()), (StatusCode::BAD_REQUEST, Some("recovery_token_invalid")), "{j}");
+        assert_eq!(
+            (*s, j["errorCode"].as_str()),
+            (StatusCode::BAD_REQUEST, Some("recovery_token_invalid")),
+            "{j}"
+        );
     }
     // One code, one text: nothing says which case it was.
     assert_eq!(expired.1["detail"], unknown.1["detail"]);
@@ -111,7 +144,10 @@ async fn a_new_token_supersedes_the_last_one() {
     assert_ne!(first, second);
 
     let (s, j, _) = confirm(&env, &first, NEW, "198.51.100.3").await;
-    assert_eq!((s, j["errorCode"].as_str()), (StatusCode::BAD_REQUEST, Some("recovery_token_invalid")));
+    assert_eq!(
+        (s, j["errorCode"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("recovery_token_invalid"))
+    );
     let (s, _, _) = confirm(&env, &second, NEW, "198.51.100.3").await;
     assert_eq!(s, StatusCode::NO_CONTENT);
 }
@@ -124,10 +160,24 @@ async fn a_disabled_account_cannot_redeem_its_token() {
     recover(&env, "alice", "198.51.100.1").await;
     let token = token_of(&mail.wait_for(1).await[0]);
 
-    let user = env.state.accounts.store.find_user("alice").await.unwrap().unwrap();
-    env.state.accounts.disable_account(&user, env.state.verifier.now()).await.unwrap();
+    let user = env
+        .state
+        .accounts
+        .store
+        .find_user("alice")
+        .await
+        .unwrap()
+        .unwrap();
+    env.state
+        .accounts
+        .disable_account(&user, env.state.verifier.now())
+        .await
+        .unwrap();
     let (s, j, _) = confirm(&env, &token, NEW, "198.51.100.2").await;
-    assert_eq!((s, j["errorCode"].as_str()), (StatusCode::BAD_REQUEST, Some("recovery_token_invalid")));
+    assert_eq!(
+        (s, j["errorCode"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("recovery_token_invalid"))
+    );
 }
 
 #[tokio::test]
@@ -145,7 +195,10 @@ async fn a_failed_send_leaves_no_usable_token() {
     let sent = mail.wait_for(1).await;
     assert_eq!(sent.len(), 1);
     let (s, j, _) = confirm(&env, &unsent, NEW, "198.51.100.3").await;
-    assert_eq!((s, j["errorCode"].as_str()), (StatusCode::BAD_REQUEST, Some("recovery_token_invalid")));
+    assert_eq!(
+        (s, j["errorCode"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("recovery_token_invalid"))
+    );
     let (s, _, _) = confirm(&env, &token_of(&sent[0]), NEW, "198.51.100.3").await;
     assert_eq!(s, StatusCode::NO_CONTENT);
 }
@@ -161,9 +214,14 @@ async fn confirm_rejects_bodies_that_fail_the_schema() {
         json!({ "token": "rt_x" }),
         json!({ "token": "rt_x", "newPassword": "seven77" }),
     ] {
-        let req = common::accounts::post_json("/api/auth/recover/confirm", body.clone(), "198.51.100.1");
+        let req =
+            common::accounts::post_json("/api/auth/recover/confirm", body.clone(), "198.51.100.1");
         let (s, j, text, _) = send(&env.app, req).await;
-        assert_eq!((s, j["errorCode"].as_str()), (StatusCode::BAD_REQUEST, Some("bad_request")), "{body}");
+        assert_eq!(
+            (s, j["errorCode"].as_str()),
+            (StatusCode::BAD_REQUEST, Some("bad_request")),
+            "{body}"
+        );
         // Nothing presented is echoed back.
         assert!(!text.contains("rt_x") && !text.contains(NEW), "{text}");
     }

@@ -65,7 +65,11 @@ impl MailConfig {
     /// Read the mail configuration through `get`: `None` when
     /// `MAIL_TRANSPORT` is unset or empty.
     pub fn from_lookup(get: &impl Fn(&str) -> Option<String>) -> Result<Option<Self>, ConfigError> {
-        let set = |name: &str| get(name).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+        let set = |name: &str| {
+            get(name)
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        };
         let Some(transport) = set("MAIL_TRANSPORT") else {
             return Ok(None);
         };
@@ -222,7 +226,10 @@ mod tests {
         assert_eq!(user, "mailer");
         assert_eq!(pass.0, " p@ss word ");
         assert_eq!(format!("{pass:?}"), "<redacted>");
-        assert_eq!(invalid(&with(&[("SMTP_USERNAME", "mailer")])), "SMTP_PASSWORD");
+        assert_eq!(
+            invalid(&with(&[("SMTP_USERNAME", "mailer")])),
+            "SMTP_PASSWORD"
+        );
         assert_eq!(invalid(&with(&[("SMTP_PASSWORD", "x")])), "SMTP_USERNAME");
     }
 
@@ -240,20 +247,40 @@ mod tests {
         assert_eq!(invalid(&[("MAIL_TRANSPORT", "sendgrid")]), "MAIL_TRANSPORT");
         assert_eq!(invalid(&[("MAIL_TRANSPORT", "SMTP")]), "MAIL_TRANSPORT");
         assert_eq!(
-            invalid(&[("MAIL_TRANSPORT", "smtp"), ("SMTP_HOST", "smtp.example.com")]),
+            invalid(&[
+                ("MAIL_TRANSPORT", "smtp"),
+                ("SMTP_HOST", "smtp.example.com")
+            ]),
             "MAIL_FROM"
         );
-        assert_eq!(invalid(&with(&[("MAIL_FROM", "not an address")])), "MAIL_FROM");
+        assert_eq!(
+            invalid(&with(&[("MAIL_FROM", "not an address")])),
+            "MAIL_FROM"
+        );
         assert_eq!(
             invalid(&[("MAIL_TRANSPORT", "smtp"), ("MAIL_FROM", "a@b.example")]),
             "SMTP_HOST"
         );
-        for host in ["smtp.example.com:25", "-bad.example", "192.0.2.1", "a..b", "[::1]"] {
-            assert_eq!(invalid(&with(&[("SMTP_HOST", host)])), "SMTP_HOST", "{host}");
+        for host in [
+            "smtp.example.com:25",
+            "-bad.example",
+            "192.0.2.1",
+            "a..b",
+            "[::1]",
+        ] {
+            assert_eq!(
+                invalid(&with(&[("SMTP_HOST", host)])),
+                "SMTP_HOST",
+                "{host}"
+            );
         }
         assert_eq!(invalid(&with(&[("SMTP_TLS", "none")])), "SMTP_TLS");
         for port in ["0", "65536", "smtp", "-1"] {
-            assert_eq!(invalid(&with(&[("SMTP_PORT", port)])), "SMTP_PORT", "{port}");
+            assert_eq!(
+                invalid(&with(&[("SMTP_PORT", port)])),
+                "SMTP_PORT",
+                "{port}"
+            );
         }
     }
 }

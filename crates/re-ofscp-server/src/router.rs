@@ -8,7 +8,7 @@ use re_ofscp_types::{Health, OFSCP_VERSION};
 
 use crate::problem::{self, Problem, ProblemBase};
 use crate::{
-    AppState, accounts, admin, blocks, contacts, cors, discover, discovery, follows, groups,
+    AppState, accounts, admin, blocks, contacts, cors, discover, discovery, follows, groups, media,
     messages, my_groups, notifications, peers, profiles, push, read_markers, recovery, signing, ws,
 };
 
@@ -18,8 +18,8 @@ use crate::{
 /// answered before anything else, and every response, problems included,
 /// gets the headers; the admin paths are excluded by path), problem
 /// rendering (so every [`Problem`], including the signature layer's and
-/// extractors' rejections, gets its body), signature verification (OFSCP
-/// routes only), routes.
+/// extractors' rejections, gets its body), the attachment-host split,
+/// signature verification (OFSCP routes only), routes.
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/api/health", get(health))
@@ -161,6 +161,11 @@ pub fn router(state: AppState) -> Router {
         .route("/problems/{code}", get(problem::describe))
         .merge(push::routes::router(state.push.as_ref()))
         .merge(messages::routes::router())
+        // Inside the signature layer: on our own authority a signed request
+        // to a media route is verified like any other (§5.8 *Serving
+        // attachments*); the layer ignores the signing headers of an
+        // attachment request to another host.
+        .merge(media::routes::router(state.media.is_some()))
         // The upgrade is normally unsigned, and the `authenticate` handshake
         // inside the socket authenticates (§7.1). It sits inside the
         // signature layer all the same: an upgrade that carries `X-OFSCP-*`
@@ -172,16 +177,26 @@ pub fn router(state: AppState) -> Router {
         .fallback(|| async { Problem::not_found() })
         .method_not_allowed_fallback(|| async { Problem::method_not_allowed() })
         .layer(middleware::from_fn_with_state(
-            signing::SignatureLayer::new(
-                state.verifier.clone(),
-                state.config.client_ip_header.clone(),
-            ),
+            signature_layer(&state),
             signing::authenticate,
         ))
         // Added after the signature layer, so it does not wrap them: admin
         // requests are authenticated by the admin session, never by OFSCP
         // signatures (docs/decisions/0005).
         .merge(admin::routes::router())
+        // Without storage, uploads are refused before the signature layer
+        // could read a body.
+        .merge(if state.media.is_some() {
+            Router::new()
+        } else {
+            media::routes::unavailable_router()
+        })
+        // A separate attachment host serves attachments only, and the
+        // domain none (§5.8; docs/decisions/0029).
+        .layer(middleware::from_fn_with_state(
+            media::host::HostSplit::new(state.config.media.separate_host.clone()),
+            media::host::confine,
+        ))
         .layer(middleware::map_response_with_state(
             ProblemBase::new(&state.config.domain),
             problem::render,
@@ -203,6 +218,26 @@ pub fn router(state: AppState) -> Router {
             ),
         )
         .with_state(state)
+}
+
+/// The signature layer: `POST /api/media` bodies up to the upload limit,
+/// charged to `MEDIA_BUFFER_BYTES`, and attachments served under
+/// `/media/`.
+fn signature_layer(state: &AppState) -> signing::SignatureLayer {
+    let layer = signing::SignatureLayer::new(
+        state.verifier.clone(),
+        state.config.client_ip_header.clone(),
+    )
+    .attachments(media::serve::PREFIX);
+    match &state.media {
+        Some(m) => layer.large_body(signing::LargeBodyRoute::new(
+            axum::http::Method::POST,
+            media::routes::UPLOAD_PATH,
+            m.max_body_bytes(),
+            state.config.media.buffer_bytes,
+        )),
+        None => layer,
+    }
 }
 
 /// Body limit for the unauthenticated auth endpoints, whose bodies are a

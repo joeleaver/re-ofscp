@@ -25,8 +25,13 @@ pub async fn issue_token(
     ctx: AdminCtx,
     Path(handle): Path<String>,
 ) -> Result<Response, Problem> {
-    ctx.require(&state, AdminRole::Operator, "account.recovery_token", &handle)
-        .await?;
+    ctx.require(
+        &state,
+        AdminRole::Operator,
+        "account.recovery_token",
+        &handle,
+    )
+    .await?;
     let entry = ctx
         .begin(&state, "account.recovery_token", &handle, "")
         .await?;
@@ -55,9 +60,10 @@ pub async fn issue_token(
                     e.to_string(),
                     Problem::not_found().with_detail("no such account"),
                 ),
-                AdminIssueError::Guest | AdminIssueError::Disabled => {
-                    (e.to_string(), Problem::conflict().with_detail(e.to_string()))
-                }
+                AdminIssueError::Guest | AdminIssueError::Disabled => (
+                    e.to_string(),
+                    Problem::conflict().with_detail(e.to_string()),
+                ),
                 AdminIssueError::Store(_) | AdminIssueError::Db(_) => {
                     (SERVER_ERROR.to_owned(), internal(&e))
                 }

@@ -183,9 +183,9 @@ fn issue_bootstrap(
         .tokens
         .issue(&user.handle, &user.password_hash, now)
         .map_err(|e| match e {
-        IssueError::Full => Problem::service_unavailable(BOOTSTRAP_TTL_SECS.unsigned_abs()),
-        IssueError::Random(e) => internal(e),
-    })?;
+            IssueError::Full => Problem::service_unavailable(BOOTSTRAP_TTL_SECS.unsigned_abs()),
+            IssueError::Random(e) => internal(e),
+        })?;
     Ok(BootstrapResponse {
         bootstrap_token: token,
         token_type: BOOTSTRAP_TOKEN_TYPE.to_owned(),

@@ -9,8 +9,8 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use re_ofscp_types::auth::{RecoveryConfirmRequest, RecoveryRequest};
 use re_ofscp_types::is_valid_handle;
+use re_ofscp_types::wire::{RecoverConfirmRequest, RecoverRequest};
 
 use crate::AppState;
 use crate::accounts::Charge;
@@ -28,7 +28,7 @@ pub async fn recover(
     State(state): State<AppState>,
     peer: Peer,
     headers: HeaderMap,
-    SecretBody(req): SecretBody<RecoveryRequest>,
+    SecretBody(req): SecretBody<RecoverRequest>,
 ) -> Result<Response, Problem> {
     if !is_valid_handle(&req.handle) {
         return Err(Problem::bad_request().with_detail("handle is not a valid handle (§2.2.1)"));
@@ -48,7 +48,7 @@ pub async fn confirm(
     State(state): State<AppState>,
     peer: Peer,
     headers: HeaderMap,
-    SecretBody(req): SecretBody<RecoveryConfirmRequest>,
+    SecretBody(req): SecretBody<RecoverConfirmRequest>,
 ) -> Result<StatusCode, Problem> {
     let now = state.verifier.now();
     charge_client(

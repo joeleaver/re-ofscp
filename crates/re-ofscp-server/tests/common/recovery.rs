@@ -83,7 +83,13 @@ pub async fn account(env: &Env, handle: &str, password: &str, email: Option<&str
     env.state
         .accounts
         .store
-        .create_user(handle, "Some Name", &hash, email, SIGNED_AT.unix_timestamp())
+        .create_user(
+            handle,
+            "Some Name",
+            &hash,
+            email,
+            SIGNED_AT.unix_timestamp(),
+        )
         .await
         .unwrap();
 }

@@ -19,8 +19,13 @@ use tower::ServiceExt;
 
 /// The status, headers (but `date`) and body of `POST /api/auth/recover`
 /// for `handle`: everything a caller sees.
-async fn seen(env: &common::accounts::Env, handle: &str, ip: &str) -> (StatusCode, Vec<String>, Vec<u8>) {
-    let req: Request<Body> = common::accounts::post_json("/api/auth/recover", json!({ "handle": handle }), ip);
+async fn seen(
+    env: &common::accounts::Env,
+    handle: &str,
+    ip: &str,
+) -> (StatusCode, Vec<String>, Vec<u8>) {
+    let req: Request<Body> =
+        common::accounts::post_json("/api/auth/recover", json!({ "handle": handle }), ip);
     let res = env.app.clone().oneshot(req).await.unwrap();
     let status = res.status();
     let mut headers: Vec<String> = res
@@ -30,7 +35,11 @@ async fn seen(env: &common::accounts::Env, handle: &str, ip: &str) -> (StatusCod
         .map(|(k, v)| format!("{k}: {}", v.to_str().unwrap()))
         .collect();
     headers.sort();
-    let body = http_body_util::BodyExt::collect(res.into_body()).await.unwrap().to_bytes().to_vec();
+    let body = http_body_util::BodyExt::collect(res.into_body())
+        .await
+        .unwrap()
+        .to_bytes()
+        .to_vec();
     (status, headers, body)
 }
 
@@ -41,8 +50,19 @@ async fn every_valid_handle_gets_the_same_answer_and_only_a_recoverable_account_
     account(&env, "alice", "alice password", Some("alice@mail.example")).await;
     account(&env, "bob", "bob password", None).await;
     account(&env, "carol", "carol password", Some("carol@mail.example")).await;
-    let carol = env.state.accounts.store.find_user("carol").await.unwrap().unwrap();
-    env.state.accounts.disable_account(&carol, env.state.verifier.now()).await.unwrap();
+    let carol = env
+        .state
+        .accounts
+        .store
+        .find_user("carol")
+        .await
+        .unwrap()
+        .unwrap();
+    env.state
+        .accounts
+        .disable_account(&carol, env.state.verifier.now())
+        .await
+        .unwrap();
     let guest = local_guest(&env).await;
     let guest_handle = guest.actor.split_once('@').unwrap().0.to_owned();
 
@@ -76,13 +96,25 @@ async fn a_handle_that_names_no_possible_account_is_a_bad_request() {
         json!({ "handle": "alice@providera.com" }),
         json!({ "handle": "alice@remote.example" }),
     ] {
-        assert!(!schema("auth-recover-request.json").is_valid(&body), "{body}");
+        assert!(
+            !schema("auth-recover-request.json").is_valid(&body),
+            "{body}"
+        );
         let (s, j, _, _) = recover_body(&env, body.clone(), "198.51.100.1").await;
-        assert_eq!((s, j["errorCode"].as_str()), (StatusCode::BAD_REQUEST, Some("bad_request")), "{body}");
+        assert_eq!(
+            (s, j["errorCode"].as_str()),
+            (StatusCode::BAD_REQUEST, Some("bad_request")),
+            "{body}"
+        );
         assert_valid(&schema("problem-details.json"), &j);
     }
     // Unknown fields are ignored.
-    let (s, j, _, _) = recover_body(&env, json!({ "handle": "nobody", "future": true }), "198.51.100.2").await;
+    let (s, j, _, _) = recover_body(
+        &env,
+        json!({ "handle": "nobody", "future": true }),
+        "198.51.100.2",
+    )
+    .await;
     assert_eq!((s, j), (StatusCode::ACCEPTED, json!({})));
     recover(&env, "alice", "198.51.100.3").await;
     let sent = mail.wait_for(1).await;
@@ -99,7 +131,10 @@ async fn the_client_limit_depends_on_the_client_alone() {
     }
     for handle in ["user9", "alice"] {
         let (s, j, retry) = recover(&env, handle, "198.51.100.1").await;
-        assert_eq!((s, j["errorCode"].as_str()), (StatusCode::TOO_MANY_REQUESTS, Some("too_many_requests")));
+        assert_eq!(
+            (s, j["errorCode"].as_str()),
+            (StatusCode::TOO_MANY_REQUESTS, Some("too_many_requests"))
+        );
         assert!(retry.is_some_and(|r| r.parse::<u64>().unwrap() > 0));
     }
     // An invalid handle is refused before any budget is consulted.
@@ -122,11 +157,20 @@ async fn past_the_account_limit_requests_change_nothing() {
     }
     recover(&env, "dave", "198.51.100.9").await;
     let sent = mail.wait_for(4).await;
-    let to_alice: Vec<_> = sent.iter().filter(|m| m.to == "alice@mail.example").collect();
+    let to_alice: Vec<_> = sent
+        .iter()
+        .filter(|m| m.to == "alice@mail.example")
+        .collect();
     assert_eq!(to_alice.len(), 3);
     // The refused requests minted nothing and invalidated nothing: the
     // last mailed link still works.
-    let (s, _, _) = confirm(&env, &token_of(to_alice[2]), "new password 2", "198.51.100.10").await;
+    let (s, _, _) = confirm(
+        &env,
+        &token_of(to_alice[2]),
+        "new password 2",
+        "198.51.100.10",
+    )
+    .await;
     assert_eq!(s, StatusCode::NO_CONTENT);
 }
 
@@ -145,7 +189,12 @@ async fn discovery_advertises_recovery_only_with_a_sender() {
     let without = env().await;
     let (_, doc, _, _) = send(&without.app, get("/.well-known/ofscp-provider")).await;
     assert_valid(&schema("provider-discovery.json"), &doc);
-    assert!(doc["provider"]["authentication"].get("recovery_endpoint").is_none(), "{doc}");
+    assert!(
+        doc["provider"]["authentication"]
+            .get("recovery_endpoint")
+            .is_none(),
+        "{doc}"
+    );
 }
 
 #[tokio::test]
@@ -154,7 +203,10 @@ async fn without_a_sender_recover_is_unavailable_with_no_retry_after() {
     account(&env, "alice", "alice password", Some("alice@mail.example")).await;
     for handle in ["alice", "nobody"] {
         let (s, j, retry) = recover(&env, handle, "198.51.100.1").await;
-        assert_eq!((s, j["errorCode"].as_str()), (StatusCode::SERVICE_UNAVAILABLE, Some("service_unavailable")));
+        assert_eq!(
+            (s, j["errorCode"].as_str()),
+            (StatusCode::SERVICE_UNAVAILABLE, Some("service_unavailable"))
+        );
         assert_eq!(retry, None);
         assert_valid(&schema("problem-details.json"), &j);
     }

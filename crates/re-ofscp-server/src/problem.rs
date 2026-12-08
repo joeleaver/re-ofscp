@@ -47,6 +47,13 @@ pub const BAD_REQUEST: ErrorCode = ErrorCode {
     title: "Bad Request",
     description: "The request was malformed, failed schema validation, or its body did not match X-OFSCP-Content-Digest.",
 };
+/// `recovery_token_invalid` (§4.1.3): one code for every unusable token.
+pub const RECOVERY_TOKEN_INVALID: ErrorCode = ErrorCode {
+    code: "recovery_token_invalid",
+    status: 400,
+    title: "Recovery Token Invalid",
+    description: "The account-recovery token is unknown, expired, already used, superseded, or for an account since disabled or deleted. Request a new recovery mail.",
+};
 /// `unauthorized`.
 pub const UNAUTHORIZED: ErrorCode = ErrorCode {
     code: "unauthorized",
@@ -157,6 +164,14 @@ pub const UNSUPPORTED_MEDIA_TYPE: ErrorCode = ErrorCode {
     description: "The request body's Content-Type is not accepted by this endpoint (usually application/json is required).",
 };
 
+/// Extension code: a `Range` request names no byte of the representation.
+pub const RANGE_NOT_SATISFIABLE: ErrorCode = ErrorCode {
+    code: "range_not_satisfiable",
+    status: 416,
+    title: "Range Not Satisfiable",
+    description: "The requested byte range lies outside the resource; Content-Range gives its length.",
+};
+
 /// Extension code: the resource existed and is gone for good.
 pub const GONE: ErrorCode = ErrorCode {
     code: "gone",
@@ -225,6 +240,7 @@ pub const EXTENSIONS: &[ErrorCode] = &[
     REQUEST_TIMEOUT,
     GONE,
     UNSUPPORTED_MEDIA_TYPE,
+    RANGE_NOT_SATISFIABLE,
     NOT_IMPLEMENTED,
     BAD_GATEWAY,
     GATEWAY_TIMEOUT,
@@ -236,6 +252,7 @@ pub const EXTENSIONS: &[ErrorCode] = &[
 /// Every registered code (§7.3).
 pub const REGISTRY: &[ErrorCode] = &[
     BAD_REQUEST,
+    RECOVERY_TOKEN_INVALID,
     UNAUTHORIZED,
     FORBIDDEN,
     FEDERATION_DENIED,
@@ -330,6 +347,11 @@ impl Problem {
     /// 415 `unsupported_media_type` (extension code).
     pub fn unsupported_media_type() -> Self {
         Self::new(&UNSUPPORTED_MEDIA_TYPE)
+    }
+    /// 416 `range_not_satisfiable` (extension code). Add the
+    /// `Content-Range: bytes */{length}` header.
+    pub fn range_not_satisfiable() -> Self {
+        Self::new(&RANGE_NOT_SATISFIABLE)
     }
     /// 409 `conflict`.
     pub fn conflict() -> Self {
@@ -495,6 +517,7 @@ fn from_status(status: StatusCode) -> Problem {
         410 => Problem::new(&GONE),
         413 => Problem::payload_too_large(),
         415 => Problem::unsupported_media_type(),
+        416 => Problem::range_not_satisfiable(),
         // Rate limits and unavailability without a known wait: a short one.
         429 => Problem::too_many_requests(1),
         501 => Problem::new(&NOT_IMPLEMENTED),
@@ -559,6 +582,7 @@ mod tests {
             Problem::method_not_allowed(),
             Problem::request_timeout(),
             Problem::unsupported_media_type(),
+            Problem::range_not_satisfiable(),
             Problem::conflict(),
             Problem::payload_too_large(),
             Problem::too_many_requests(1),

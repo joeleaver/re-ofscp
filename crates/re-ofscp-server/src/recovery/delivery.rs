@@ -86,7 +86,11 @@ pub const PER_ACCOUNT_CAPACITY: usize = 100_000;
 
 /// The per-account limit on recovery mail.
 pub fn per_account_limit() -> RateLimiter {
-    RateLimiter::per_hour(PER_ACCOUNT_BURST, PER_ACCOUNT_PER_HOUR, PER_ACCOUNT_CAPACITY)
+    RateLimiter::per_hour(
+        PER_ACCOUNT_BURST,
+        PER_ACCOUNT_PER_HOUR,
+        PER_ACCOUNT_CAPACITY,
+    )
 }
 
 /// What the worker needs.
@@ -207,7 +211,10 @@ mod tests {
         let m = message(&domain, "alice", "alice@mail.example", "rt_abc");
         assert_eq!(m.to, "alice@mail.example");
         assert_eq!(m.subject, "Reset your password on social.example");
-        assert!(m.body.contains("https://social.example/recover?token=rt_abc\n"));
+        assert!(
+            m.body
+                .contains("https://social.example/recover?token=rt_abc\n")
+        );
         assert!(m.body.contains("\nrt_abc\n"));
         assert!(m.body.contains("within 15 minutes"));
         assert!(m.body.contains("alice"));
