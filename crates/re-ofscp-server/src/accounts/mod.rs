@@ -20,6 +20,7 @@ pub mod register;
 pub mod revocation;
 pub mod routes;
 pub mod store;
+pub mod upgrades;
 
 use std::sync::{Arc, RwLock};
 
@@ -92,6 +93,17 @@ pub fn check_new_handle(handle: &str) -> Result<(), CreateError> {
         return Err(CreateError::ReservedHandle);
     }
     Ok(())
+}
+
+/// What [`Accounts::disable_account`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Disabled {
+    /// The account is disabled and its keys revoked.
+    Done,
+    /// Nothing: the account is a guest being upgraded.
+    Upgrading,
+    /// Nothing: the account no longer exists.
+    Gone,
 }
 
 /// Account services shared by the routes and the admin API.

@@ -1,7 +1,8 @@
 //! The writes of a `Group` row that concern its owner (docs/decisions/0020):
-//! the commit of an ownership transfer, the fence, the owner's nickname, and
-//! settling a transfer the old release left unfinished. Nothing else changes
-//! `owner` (a test greps; creating a group sets it first, in `store.rs`).
+//! the commit of an ownership transfer, the fence, the owner's nickname,
+//! settling a transfer the old release left unfinished, and a guest
+//! upgrade's re-key of the owner (§4.8.1). Nothing else changes `owner` (a
+//! test greps; creating a group sets it first, in `store.rs`).
 //!
 //! Each is one compare-and-set of the group, guarded on its status, its
 //! revision as read (and the owner, or the old transfer's id), and moves the
@@ -13,6 +14,7 @@
 
 use re_ofscp_types::Actor;
 
+use super::member_ops::joined_unix;
 use super::members::StoredMember;
 use super::model::StoredGroup;
 use super::store::{GroupRow, GroupStore, decode_updated, status};
@@ -36,6 +38,20 @@ fn guarded(group: &StoredGroup) -> Ql {
         .str(&group.id)
         .raw(" && .status == ")
         .str(status::ACTIVE)
+        .raw(" && .revision == ")
+        .int(group.revision)
+        .raw(" && .owner == ")
+        .str(&group.owner.to_string())
+        .raw(").update({ revision: ")
+        .int(group.revision.saturating_add(1))
+}
+
+/// The open update of `group` as read, whatever its status: at its
+/// revision, owned by its owner as read; moving the revision first. A
+/// guest upgrade's (§4.8.1), which re-keys a group being deleted too.
+fn rekey_guarded(group: &StoredGroup) -> Ql {
+    Ql::new("Group.filter(.group_id == ")
+        .str(&group.id)
         .raw(" && .revision == ")
         .int(group.revision)
         .raw(" && .owner == ")
@@ -69,7 +85,7 @@ impl GroupStore {
     ) -> Result<Option<StoredGroup>, DbError> {
         let q = guarded(group)
             .raw(", owner: ")
-            .str(&to.to_string())
+            .actor(&to.to_string())
             .raw(", owner_joined_at: ")
             .unix_seconds(joined_at)
             .raw(", owner_since: ")
@@ -125,6 +141,89 @@ impl GroupStore {
             None => q,
         };
         self.write_group(&q.raw(" })")).await
+    }
+
+    /// Up to `limit` groups `owner` owns, whatever their status: what a
+    /// guest upgrade re-keys (§4.8.1).
+    pub(crate) async fn owned_any_status(
+        &self,
+        owner: &Actor,
+        limit: u64,
+    ) -> Result<Vec<StoredGroup>, DbError> {
+        let q = Ql::new("Group.filter(.owner == ")
+            .str(&owner.to_string())
+            .raw(").limit(")
+            .uint(limit)
+            .raw(")");
+        self.decode_rows(&q).await
+    }
+
+    /// Up to `limit` groups whose old-release transfer names `from` as the
+    /// former owner, whatever their status: what a guest upgrade re-keys.
+    pub(crate) async fn transferred_from(
+        &self,
+        from: &Actor,
+        limit: u64,
+    ) -> Result<Vec<StoredGroup>, DbError> {
+        let q = Ql::new("Group.filter(.transfer_from == ")
+            .str(&from.to_string())
+            .raw(").limit(")
+            .uint(limit)
+            .raw(")");
+        self.decode_rows(&q).await
+    }
+
+    async fn decode_rows(&self, q: &Ql) -> Result<Vec<StoredGroup>, DbError> {
+        let rows = self.db.fetch::<GroupRow>(q).await?;
+        rows.into_iter().map(|r| r.data.decode()).collect()
+    }
+
+    /// **R**, a guest upgrade's (§4.8.1): hand `group` (as read, whatever
+    /// its status) from its owner to `to`, as its next revision. A merge
+    /// into a member passes `row`, `to`'s membership row: its nickname and
+    /// `joinedAt` become the owner's (*Merging a guest owner*), and the row
+    /// stays, dormant (`members.rs`). Otherwise the owner's nickname,
+    /// `joinedAt` and `owner_since` are kept: an upgrade is no transfer.
+    pub(crate) async fn rekey_owner(
+        &self,
+        group: &StoredGroup,
+        to: &Actor,
+        row: Option<&StoredMember>,
+    ) -> Result<Option<StoredGroup>, DbError> {
+        let mut q = rekey_guarded(group).raw(", owner: ").actor(&to.to_string());
+        if let Some(row) = row {
+            q = str_or_null(q.raw(", owner_display_name: "), row.display_name.as_deref())
+                .raw(", owner_joined_at: ")
+                .unix_seconds(joined_unix(row)?);
+        }
+        self.write_group(&q.raw(" })")).await
+    }
+
+    /// **R**, a guest upgrade's (§4.8.1): make `to` the former owner of
+    /// `group`'s unfinished old-release transfer (as read, whatever its
+    /// status), as its next revision. `None` when it has none, or changed.
+    pub(crate) async fn rekey_transfer_from(
+        &self,
+        group: &StoredGroup,
+        to: &Actor,
+    ) -> Result<Option<StoredGroup>, DbError> {
+        let Some(transfer) = &group.transfer else {
+            return Ok(None);
+        };
+        let q = Ql::new("Group.filter(.group_id == ")
+            .str(&group.id)
+            .raw(" && .revision == ")
+            .int(group.revision)
+            .raw(" && .transfer_id == ")
+            .str(&transfer.id)
+            .raw(" && .transfer_from == ")
+            .str(&transfer.from.to_string())
+            .raw(").update({ revision: ")
+            .int(group.revision.saturating_add(1))
+            .raw(", transfer_from: ")
+            .actor(&to.to_string())
+            .raw(" })");
+        self.write_group(&q).await
     }
 
     /// Active groups with an unfinished transfer of the old release, a

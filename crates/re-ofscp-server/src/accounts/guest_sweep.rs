@@ -51,8 +51,9 @@ impl Accounts {
         if !(user.is_active() && user.guest.as_ref().is_some_and(|g| g.expired(now))) {
             return Ok(false);
         }
-        self.disable_account(&user, now).await?;
-        Ok(true)
+        // A guest being upgraded meanwhile is left to its upgrade; if that
+        // is refused, the next pass revokes it.
+        Ok(self.disable_account(&user, now).await? == super::Disabled::Done)
     }
 
     /// Run [`Self::revoke_expired_guests`] now and every

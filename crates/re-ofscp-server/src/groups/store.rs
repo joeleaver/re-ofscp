@@ -24,7 +24,7 @@ use crate::db::lookup::lookup;
 use crate::db::{Db, DbError, Ql};
 
 /// `status` values (`Group`, `Channel`, `Membership`).
-pub(super) mod status {
+pub(crate) mod status {
     /// Visible and usable.
     pub const ACTIVE: &str = "active";
     /// A group being deleted: invisible everywhere, children being removed.
@@ -231,7 +231,7 @@ impl GroupStore {
             let q = Ql::new("Group.create({ group_id: ")
                 .str(&new_id("grp_")?)
                 .raw(", owner: ")
-                .str(&owner.to_string())
+                .actor(&owner.to_string())
                 .raw(", name: ")
                 .str(&fields.name)
                 .raw(", tier: ")

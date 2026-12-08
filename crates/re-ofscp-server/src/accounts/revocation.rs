@@ -22,8 +22,8 @@
 use std::future::Future;
 use std::sync::{Arc, PoisonError};
 
-use super::Accounts;
-use super::store::{self, StoreError, User};
+use super::store::{StoreError, User};
+use super::{Accounts, Disabled};
 use crate::db::DbError;
 
 /// A key was revoked (or all of an account's keys were). WebSocket
@@ -96,15 +96,25 @@ impl Accounts {
     /// the revocation whether or not the write answered with an error, and
     /// before the fallible bulk revocation: a failure there leaves the keys
     /// marked active but unusable, and calling this again finishes the job.
+    ///
+    /// A guest being claimed or merged (§4.8.1) is not disabled:
+    /// [`Disabled::Upgrading`]. Its upgrade either finishes, and the account
+    /// it became is the one to disable, or is refused, and the guest can be
+    /// disabled again (docs/decisions/0032, *Revoked guests*). Nothing is
+    /// revoked then, nor for [`Disabled::Gone`].
     pub async fn disable_account(
         self: &Arc<Self>,
         user: &User,
         now: i64,
-    ) -> Result<(), StoreError> {
+    ) -> Result<Disabled, StoreError> {
         let this = self.clone();
         let user = user.clone();
         detached(async move {
-            let stored = this.store.set_status(&user, store::status::DISABLED).await;
+            let stored = this.store.disable(&user).await;
+            match stored {
+                Ok(Disabled::Done) | Err(_) => {}
+                Ok(other) => return Ok(other),
+            }
             this.revoke_in_process(&user.handle);
             stored?;
             this.store.revoke_all_keys(&user.handle, now).await?;
@@ -112,7 +122,7 @@ impl Accounts {
             // active account); spending it keeps it dead whatever happens
             // later.
             this.resets.invalidate(&user.handle, now).await?;
-            Ok(())
+            Ok(Disabled::Done)
         })
         .await
     }
