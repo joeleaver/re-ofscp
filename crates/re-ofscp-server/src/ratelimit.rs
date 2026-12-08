@@ -74,6 +74,19 @@ impl RateLimiter {
         self.take(key, now, false)
     }
 
+    /// Give back a token taken for `key`, as of `now`: the bucket refills
+    /// to `now`, then gains one token, never past `burst`. A key the table
+    /// does not hold has a full bucket (an absent key is fresh, and only
+    /// full buckets are dropped), so there is nothing to give back.
+    pub fn refund(&self, key: &str, now: i64) {
+        let mut map = self.buckets.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(b) = map.get_mut(key) {
+            let elapsed = (now - b.updated).max(0) as f64;
+            b.tokens = (b.tokens + elapsed * self.per_sec + 1.0).min(self.burst);
+            b.updated = b.updated.max(now);
+        }
+    }
+
     fn take(&self, key: &str, now: i64, consume: bool) -> Result<(), Limited> {
         let mut map = self.buckets.lock().unwrap_or_else(PoisonError::into_inner);
         if !map.contains_key(key) && map.len() >= self.capacity {
@@ -257,6 +270,31 @@ mod tests {
         let full = RateLimiter::new(1, 60, 1);
         full.check("a", T).unwrap();
         assert!(full.peek("b", T).is_err());
+    }
+
+    #[test]
+    fn a_refund_gives_back_one_token_up_to_the_burst() {
+        let r = RateLimiter::new(2, 6, 100);
+        r.check("a", T).unwrap();
+        r.check("a", T).unwrap();
+        assert!(r.peek("a", T).is_err());
+        r.refund("a", T);
+        assert_eq!(r.check("a", T), Ok(()), "the refunded token");
+        assert!(r.peek("a", T).is_err(), "and only one");
+        // Refunds never fill a bucket past its burst.
+        r.refund("a", T);
+        for _ in 0..5 {
+            r.refund("a", T);
+        }
+        r.check("a", T).unwrap();
+        r.check("a", T).unwrap();
+        assert!(
+            r.check("a", T).is_err(),
+            "two at once, however many refunds"
+        );
+        // A key never charged has nothing to give back, and stays untracked.
+        r.refund("b", T);
+        assert_eq!(r.buckets.lock().unwrap().len(), 1);
     }
 
     #[test]

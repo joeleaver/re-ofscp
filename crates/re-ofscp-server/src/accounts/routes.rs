@@ -27,7 +27,7 @@ use super::{
     BOOTSTRAP_TTL_SECS, IssueError, MAX_DEVICE_KEYS, MAX_DEVICE_NAME_CHARS, RegisterError,
     Revocation,
 };
-use crate::client::{Peer, client_keys_by};
+use crate::client::{ClientKeys, Peer, client_keys_by};
 use crate::problem::Problem;
 use crate::ratelimit::Limited;
 use crate::secret_body::SecretBody;
@@ -61,20 +61,23 @@ fn limited(l: Limited) -> Problem {
     Problem::too_many_requests(l.retry_after)
 }
 
-/// Charge the request's client (its address, and its /48 for IPv6) for
-/// `charge`: `429` when any budget it needs is spent.
+/// The budgets of the request's client (its address, and its /48 for
+/// IPv6).
+fn client_of(state: &AppState, headers: &HeaderMap, peer: &Peer) -> ClientKeys {
+    client_keys_by(state.config.client_ip_header.as_deref(), headers, peer)
+}
+
+/// Charge `client` for `charge`: `429` when any budget it needs is spent.
 fn charge_client(
     state: &AppState,
-    headers: &HeaderMap,
-    peer: &Peer,
+    client: &ClientKeys,
     charge: Charge,
     now: i64,
 ) -> Result<(), Problem> {
-    let client = client_keys_by(state.config.client_ip_header.as_deref(), headers, peer);
     state
         .accounts
         .limits
-        .charge(&client, charge, now)
+        .charge(client, charge, now)
         .map_err(limited)
 }
 
@@ -106,14 +109,31 @@ pub async fn register(
 ) -> Result<Response, Problem> {
     let accounts = &state.accounts;
     let now = state.verifier.now();
-    // Open mode makes an account on demand, so it is charged to the
-    // creation budgets as well (`limits.rs`).
-    let charge = match accounts.registration {
-        RegistrationMode::Open => Charge::OpenRegistration,
-        _ => Charge::Auth,
-    };
-    charge_client(&state, &headers, &peer, charge, now)?;
-    let user = accounts.register(&req, now).await.map_err(|e| match e {
+    let client = client_of(&state, &headers, &peer);
+    charge_client(&state, &client, Charge::Auth, now)?;
+    // Open mode makes an account on demand, so it is also charged to the
+    // creation budgets (`limits.rs`), but only for a request that can make
+    // one: the checks that need no state come first, and a creation that
+    // fails after the charge is refunded. The account exists once
+    // `register` returns it, so a failure to issue its token keeps the
+    // charge.
+    let creating = matches!(accounts.registration, RegistrationMode::Open);
+    if creating {
+        super::Accounts::check_request(&req).map_err(register_problem)?;
+        charge_client(&state, &client, Charge::Creation, now)?;
+    }
+    let user = accounts.register(&req, now).await.map_err(|e| {
+        if creating {
+            accounts.limits.refund(&client, Charge::Creation, now);
+        }
+        register_problem(e)
+    })?;
+    let token = issue_bootstrap(accounts, &user.handle, now)?;
+    Ok((StatusCode::CREATED, Json(token)).into_response())
+}
+
+fn register_problem(e: RegisterError) -> Problem {
+    match e {
         RegisterError::Closed => Problem::registration_closed(),
         RegisterError::InviteRequired => Problem::invite_required(),
         RegisterError::Invalid(e) => Problem::bad_request().with_detail(e.to_string()),
@@ -122,9 +142,7 @@ pub async fn register(
         }
         RegisterError::Busy => busy(),
         RegisterError::Internal(e) => internal(e),
-    })?;
-    let token = issue_bootstrap(accounts, &user.handle, now)?;
-    Ok((StatusCode::CREATED, Json(token)).into_response())
+    }
 }
 
 fn issue_bootstrap(
@@ -152,7 +170,12 @@ pub async fn login(
 ) -> Result<Json<BootstrapResponse>, Problem> {
     let accounts = &state.accounts;
     let now = state.verifier.now();
-    charge_client(&state, &headers, &peer, Charge::Auth, now)?;
+    charge_client(
+        &state,
+        &client_of(&state, &headers, &peer),
+        Charge::Auth,
+        now,
+    )?;
     // An invalid handle cannot exist: it is answered exactly like an
     // unknown one (same work, same body) but not tracked for lockout, which
     // also keeps arbitrary strings out of the lockout table.
@@ -219,7 +242,12 @@ pub async fn register_device_key(
 ) -> Result<Response, Problem> {
     let accounts = &state.accounts;
     let now = state.verifier.now();
-    charge_client(&state, &headers, &peer, Charge::Auth, now)?;
+    charge_client(
+        &state,
+        &client_of(&state, &headers, &peer),
+        Charge::Auth,
+        now,
+    )?;
     let unauthorized =
         || Problem::unauthorized().with_detail("a valid bootstrap token is required");
     let token = bearer(&headers).ok_or_else(unauthorized)?;

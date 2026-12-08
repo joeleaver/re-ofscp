@@ -101,10 +101,29 @@ spec's optional modes); the default stays `invite`.
   sign-ups for a while (`429` with `Retry-After`), in which case the
   operator can switch to `invite`. In invite mode each account needs an
   admin-issued invite, so these budgets don't apply.
+  - **IPv4 has no network grouping.** An IPv4 address is its own client
+    with nothing above it, since no prefix length reliably marks one
+    subscriber. So an attacker holding many IPv4 addresses gets fresh
+    per-source budgets from each, and only the provider-wide cap holds
+    them back.
+  - **Only requests that can succeed are charged.** The creation budgets
+    are charged after the per-source request budgets and after every check
+    that needs no state (handle grammar, password length, recovery
+    address), so a malformed or invalid request never spends them. A
+    request that fails after the charge, for a taken handle, a `503` or a
+    server error, is refunded: a token goes back to every creation budget
+    it was charged to, under the same lock as the charge, and never lifts
+    a budget past its burst. Without this, a few dozen addresses sending
+    junk could keep the provider-wide budget empty and refuse open
+    registration to everyone without making a single account. The
+    per-source request budgets are never refunded: they meter attempts,
+    not accounts. A charge is kept once the account exists, even if
+    issuing its bootstrap token then fails.
 - **All or nothing:** a request takes a token from every budget it needs or
   from none (all are peeked, then taken, under one lock,
   `accounts/limits.rs`). A refusal therefore spends nothing elsewhere and
-  adds no key to a table that refused it.
+  adds no key to a table that refused it. Every access to these budgets
+  holds that lock, so a take cannot fail once its peek succeeded.
 - **Choosing the address:** it comes from the **last** entry of
   `CLIENT_IP_HEADER` (the one the trusted proxy appended) when that's
   configured, otherwise the TCP peer. IPv6 addresses are grouped by /64, so

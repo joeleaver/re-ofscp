@@ -468,6 +468,64 @@ async fn open_registration_is_limited_per_client_and_per_48() {
     assert_eq!(s, StatusCode::CREATED, "{j}");
 }
 
+/// Only a registration that can make an account spends the creation
+/// budgets (docs/decisions/0004, "Abuse resistance"): requests that fail
+/// the stateless checks are never charged, and ones refused for a taken
+/// handle are refunded, so neither can hold open registration shut for
+/// everyone, however many addresses send them. The provider-wide budget
+/// is 50 at once.
+#[tokio::test]
+async fn failed_open_registrations_spend_no_creation_budget() {
+    let env = env_with(EnvOptions {
+        registration: Some("open"),
+        ..EnvOptions::default()
+    })
+    .await;
+    let (s, j) = register(
+        &env,
+        json!({"handle": "carol", "password": "correct horse battery"}),
+        "10.4.0.1",
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{j}");
+    let bad = [
+        json!({"handle": "x", "password": "correct horse battery"}),
+        json!({"handle": "fine", "password": "short"}),
+        json!({"handle": "fine", "password": "correct horse battery", "recoveryEmail": "a@b"}),
+    ];
+    // 60 invalid requests and 60 for the taken handle, each address
+    // staying within its per-client request budget of 10.
+    for i in 0..60usize {
+        let ip = format!("10.4.1.{}", i / 6);
+        let (s, j) = register_unchecked(&env, bad[i % 3].clone(), &ip).await;
+        assert_problem(s, &j, StatusCode::BAD_REQUEST, "bad_request");
+        let ip = format!("10.4.2.{}", i / 6);
+        let taken = json!({"handle": "carol", "password": "another long password"});
+        let (s, j) = register(&env, taken, &ip).await;
+        assert_problem(s, &j, StatusCode::CONFLICT, "conflict");
+    }
+    // A taken handle refunds the address's own creation budget too (3 at
+    // once): one address can still create after more refusals than that.
+    for _ in 0..5 {
+        let taken = json!({"handle": "carol", "password": "another long password"});
+        let (s, j) = register(&env, taken, "10.4.3.1").await;
+        assert_problem(s, &j, StatusCode::CONFLICT, "conflict");
+    }
+    let body = json!({"handle": "dave", "password": "correct horse battery"});
+    let (s, j) = register(&env, body, "10.4.3.1").await;
+    assert_eq!(s, StatusCode::CREATED, "{j}");
+    // And the provider-wide budget is whole but for the two accounts made:
+    // 48 more creations, from 16 addresses, then 429.
+    for i in 0..48 {
+        let body = json!({"handle": format!("new{i}"), "password": "correct horse battery"});
+        let (s, j) = register(&env, body, &format!("10.4.4.{}", i / 3)).await;
+        assert_eq!(s, StatusCode::CREATED, "{i}: {j}");
+    }
+    let body = json!({"handle": "late", "password": "correct horse battery"});
+    let (s, j) = register(&env, body, "10.4.5.1").await;
+    assert_problem(s, &j, StatusCode::TOO_MANY_REQUESTS, "too_many_requests");
+}
+
 /// Login is charged to the client's /48 too, not only its /64.
 #[tokio::test]
 async fn login_is_limited_per_48() {

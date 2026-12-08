@@ -10,7 +10,8 @@
 //! are checked **before** anything reveals whether a handle exists or costs
 //! a password hash, so a caller without a usable invite learns nothing and
 //! cannot make the provider hash. The per-source rate limit (§4.1.5)
-//! applies in every mode (`routes.rs`).
+//! applies in every mode, and open mode's creation budgets only to a
+//! request that passes `Accounts::check_request` (`routes.rs`, `limits.rs`).
 
 use re_ofscp_types::auth::{RegistrationMode, RegistrationRequest};
 
@@ -150,8 +151,11 @@ impl Accounts {
         }
     }
 
-    /// Check the handle, password and recovery address of `req`.
-    fn check_request(req: &RegistrationRequest) -> Result<(), RegisterError> {
+    /// Check the handle, password and recovery address of `req`: the
+    /// checks that need no state. Open mode runs them before charging the
+    /// creation budgets (`routes.rs`), so a request that cannot make an
+    /// account never spends them; `register` runs them again regardless.
+    pub(super) fn check_request(req: &RegistrationRequest) -> Result<(), RegisterError> {
         check_new_handle(&req.handle).map_err(RegisterError::Invalid)?;
         check_length(&req.password)?;
         if let Some(e) = &req.recovery_email {

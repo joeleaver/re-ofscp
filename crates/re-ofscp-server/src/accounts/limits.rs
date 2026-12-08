@@ -2,19 +2,23 @@
 //! docs/decisions/0004, "Abuse resistance").
 //!
 //! Every request to `POST /api/auth/login`, `POST /api/auth/device-keys`
-//! and `POST /api/auth/register` takes a token for its client (an IPv4
-//! address or IPv6 /64) and, for an IPv6 client, for the /48 that /64 sits
-//! in, so one subscriber cannot mint fresh budgets by cycling through the
-//! 65 536 /64s of its own /48 (`client::ClientKeys`). A registration in
-//! open mode, which needs no invite and so creates an account on demand,
-//! also takes a token from stricter creation budgets per client and per
-//! /48, and from one provider-wide budget that caps account creations per
-//! hour whatever the sources.
+//! and `POST /api/auth/register` is charged for [`Charge::Auth`]: a token
+//! for its client (an IPv4 address or IPv6 /64) and, for an IPv6 client,
+//! for the /48 that /64 sits in, so one subscriber cannot mint fresh
+//! budgets by cycling through the 65 536 /64s of its own /48
+//! (`client::ClientKeys`). A registration in open mode, which needs no
+//! invite and so creates an account on demand, is also charged for
+//! [`Charge::Creation`] once it has passed the checks that need no state:
+//! stricter budgets per client and per /48, and one provider-wide budget
+//! that caps account creations per hour whatever the sources. A creation
+//! that then fails (a taken handle, a `503`, a server error) is refunded,
+//! so only requests that make an account spend those budgets.
 //!
-//! A request is charged to every budget it needs or to none: all are
+//! A request is charged to every budget of a charge or to none: all are
 //! peeked, then all are taken, under one lock, so a refusal by one budget
 //! spends nothing from the others, and never adds a key to a table it was
-//! refused for.
+//! refused for. A refund gives a token back to every budget of the charge
+//! under the same lock, never past a budget's burst.
 
 use std::sync::{Mutex, PoisonError};
 
@@ -29,11 +33,13 @@ const PROVIDER: &str = "provider";
 /// What a request is charged for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Charge {
-    /// Login, device-key registration, or a registration that an invite
-    /// gates (or that closed mode refuses).
+    /// Every request to the unauthenticated account endpoints: the
+    /// per-client and per-/48 request budgets.
     Auth,
-    /// A registration in open mode: an account made on demand.
-    OpenRegistration,
+    /// An account made on demand by an open-mode registration, on top of
+    /// [`Charge::Auth`]: the creation budgets per client, per /48 and
+    /// provider-wide.
+    Creation,
 }
 
 /// The budgets of the unauthenticated account endpoints.
@@ -49,7 +55,8 @@ pub struct AuthLimits {
     create_network: RateLimiter,
     /// Open registrations provider-wide: 50 at once, then 300 per hour.
     create_provider: RateLimiter,
-    /// Held from the peeks to the takes, so the charge is all or nothing.
+    /// Held around every access to the limiters above (from the peeks to
+    /// the takes, and for a refund), so a charge is all or nothing.
     charging: Mutex<()>,
 }
 
@@ -67,34 +74,62 @@ impl Default for AuthLimits {
 }
 
 impl AuthLimits {
+    /// The budgets `charge` takes from for `client`, with each one's key.
+    fn budgets<'a>(
+        &'a self,
+        client: &'a ClientKeys,
+        charge: Charge,
+    ) -> impl Iterator<Item = (&'a RateLimiter, &'a str)> {
+        let network = client.network.as_deref();
+        let source = client.key.as_str();
+        let budgets: [Option<(&RateLimiter, &str)>; 3] = match charge {
+            Charge::Auth => [
+                Some((&self.source, source)),
+                network.map(|n| (&self.network, n)),
+                None,
+            ],
+            Charge::Creation => [
+                Some((&self.create_source, source)),
+                network.map(|n| (&self.create_network, n)),
+                Some((&self.create_provider, PROVIDER)),
+            ],
+        };
+        budgets.into_iter().flatten()
+    }
+
     /// Charge a request of `client` for `charge` at `now` (unix seconds):
     /// a token from every budget it needs, or none, with the longest wait
     /// among the budgets that refused it.
     pub fn charge(&self, client: &ClientKeys, charge: Charge, now: i64) -> Result<(), Limited> {
-        let network = client.network.as_deref();
-        let creating = charge == Charge::OpenRegistration;
-        let budgets: [Option<(&RateLimiter, &str)>; 5] = [
-            Some((&self.source, client.key.as_str())),
-            network.map(|n| (&self.network, n)),
-            creating.then_some((&self.create_source, client.key.as_str())),
-            network
-                .filter(|_| creating)
-                .map(|n| (&self.create_network, n)),
-            creating.then_some((&self.create_provider, PROVIDER)),
-        ];
         let _held = self.charging.lock().unwrap_or_else(PoisonError::into_inner);
-        let refused = budgets
-            .iter()
-            .flatten()
+        let refused = self
+            .budgets(client, charge)
             .filter_map(|(limiter, key)| limiter.peek(key, now).err())
             .max_by_key(|l| l.retry_after);
         if let Some(l) = refused {
             return Err(l);
         }
-        for (limiter, key) in budgets.iter().flatten() {
-            limiter.check(key, now)?;
+        // Every access to these limiters runs under `charging`, so nothing
+        // can take a token, or fill a table, between the peeks above and
+        // the takes here: a take cannot fail once its peek succeeded. If it
+        // ever did, the error still refuses the request (failing closed),
+        // though the budgets taken before it stay spent.
+        for (limiter, key) in self.budgets(client, charge) {
+            let taken = limiter.check(key, now);
+            debug_assert!(taken.is_ok(), "a take failed after its peek succeeded");
+            taken?;
         }
         Ok(())
+    }
+
+    /// Give back a charge of `client` for `charge` that bought nothing: a
+    /// token to every budget of the charge, at `now`, never past a budget's
+    /// burst.
+    pub fn refund(&self, client: &ClientKeys, charge: Charge, now: i64) {
+        let _held = self.charging.lock().unwrap_or_else(PoisonError::into_inner);
+        for (limiter, key) in self.budgets(client, charge) {
+            limiter.refund(key, now);
+        }
     }
 }
 
@@ -153,17 +188,17 @@ mod tests {
     fn open_registrations_have_stricter_budgets() {
         let l = AuthLimits::default();
         for _ in 0..3 {
-            assert_eq!(l.charge(&v4(1), Charge::OpenRegistration, T), Ok(()));
+            assert_eq!(l.charge(&v4(1), Charge::Creation, T), Ok(()));
         }
-        let refused = l.charge(&v4(1), Charge::OpenRegistration, T).unwrap_err();
+        let refused = l.charge(&v4(1), Charge::Creation, T).unwrap_err();
         assert_eq!(refused.retry_after, 360, "10 per hour");
         // Logins from that address are still fine.
         assert_eq!(l.charge(&v4(1), Charge::Auth, T), Ok(()));
         // Per /48: five creations, whichever /64s they come from.
         for n in 0..5 {
-            assert_eq!(l.charge(&v6(n), Charge::OpenRegistration, T), Ok(()));
+            assert_eq!(l.charge(&v6(n), Charge::Creation, T), Ok(()));
         }
-        assert!(l.charge(&v6(5), Charge::OpenRegistration, T).is_err());
+        assert!(l.charge(&v6(5), Charge::Creation, T).is_err());
     }
 
     #[test]
@@ -173,14 +208,70 @@ mod tests {
         let mut made = 0;
         for last in 0..50u8 {
             for _ in 0..3 {
-                if l.charge(&v4(last), Charge::OpenRegistration, T).is_ok() {
+                if l.charge(&v4(last), Charge::Creation, T).is_ok() {
                     made += 1;
                 }
             }
         }
         assert_eq!(made, 50);
-        assert!(l.charge(&v4(200), Charge::OpenRegistration, T).is_err());
+        assert!(l.charge(&v4(200), Charge::Creation, T).is_err());
         // It refills at 300 an hour: one every 12 s.
-        assert_eq!(l.charge(&v4(200), Charge::OpenRegistration, T + 12), Ok(()));
+        assert_eq!(l.charge(&v4(200), Charge::Creation, T + 12), Ok(()));
+    }
+
+    #[test]
+    fn creation_is_charged_apart_from_auth() {
+        let l = AuthLimits::default();
+        for _ in 0..3 {
+            assert_eq!(l.charge(&v6(1), Charge::Creation, T), Ok(()));
+        }
+        // Creation took nothing from the request budgets.
+        assert!(l.source.peek(&v6(1).key, T).is_ok());
+        assert_eq!(l.charge(&v6(1), Charge::Auth, T), Ok(()));
+        // Nor does a request charge the creation budgets.
+        let fresh = AuthLimits::default();
+        for _ in 0..10 {
+            assert_eq!(fresh.charge(&v4(1), Charge::Auth, T), Ok(()));
+        }
+        assert!(fresh.create_source.peek(&v4(1).key, T).is_ok());
+    }
+
+    #[test]
+    fn refunded_creations_spend_no_budget() {
+        let l = AuthLimits::default();
+        // 1000 creations that bought nothing, from 20 addresses of one /48
+        // and from IPv4: every budget is whole again after each.
+        for i in 0..1000u16 {
+            let client = if i % 2 == 0 { v6(i % 20) } else { v4(1) };
+            assert_eq!(l.charge(&client, Charge::Creation, T), Ok(()), "{i}");
+            l.refund(&client, Charge::Creation, T);
+        }
+        assert_eq!(l.create_provider.peek(PROVIDER, T), Ok(()));
+        let made = (0..50u8)
+            .flat_map(|last| [last; 3])
+            .filter(|&last| l.charge(&v4(last), Charge::Creation, T).is_ok())
+            .count();
+        assert_eq!(made, 50, "the provider-wide budget is whole");
+    }
+
+    #[test]
+    fn a_refund_never_lifts_a_budget_past_its_burst() {
+        let l = AuthLimits::default();
+        // Refunds with nothing charged.
+        for _ in 0..10 {
+            l.refund(&v6(1), Charge::Creation, T);
+        }
+        for _ in 0..3 {
+            assert_eq!(l.charge(&v6(1), Charge::Creation, T), Ok(()));
+        }
+        assert!(l.charge(&v6(1), Charge::Creation, T).is_err());
+        // One refund gives back one creation, to the /64, the /48 and the
+        // provider alike.
+        l.refund(&v6(1), Charge::Creation, T);
+        assert_eq!(l.charge(&v6(1), Charge::Creation, T), Ok(()));
+        assert!(l.charge(&v6(1), Charge::Creation, T).is_err());
+        assert_eq!(l.charge(&v6(2), Charge::Creation, T), Ok(()));
+        assert_eq!(l.charge(&v6(3), Charge::Creation, T), Ok(()));
+        assert!(l.charge(&v6(4), Charge::Creation, T).is_err(), "/48: five");
     }
 }
