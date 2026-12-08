@@ -7,6 +7,9 @@ mod common;
 
 use std::time::Duration;
 
+use axum::http::StatusCode;
+use common::calls::{QUIET, World, error_for};
+use common::groups::call;
 use common::remote_peer::{RemotePeer, Reply};
 use common::schema_value;
 use ofscp_core::wire::{IceServer, SessionId};
@@ -39,21 +42,25 @@ fn cloudflare_config() -> CallsConfig {
     ])
 }
 
-/// A Cloudflare provider pointed at `peer`, with `tweak` applied to the
-/// client settings.
-fn cloudflare(peer: &RemotePeer, tweak: impl FnOnce(&mut ServiceConfig)) -> IceProvider {
+/// A client for `peer`, standing in for Cloudflare's origin, with `tweak`
+/// applied to its settings.
+fn stand_in(peer: &RemotePeer, tweak: impl FnOnce(&mut ServiceConfig)) -> ServiceClient {
     let mut service = ServiceConfig {
         extra_roots: vec![peer.ca_der.clone()],
         public_only: false,
         ..ServiceConfig::new()
     };
     tweak(&mut service);
-    let origin = format!("https://localhost:{}", peer.port);
-    IceProvider::with_cloudflare_client(&cloudflare_config(), || {
-        ServiceClient::new(&origin, &service)
-    })
-    .unwrap()
-    .unwrap()
+    ServiceClient::new(&format!("https://localhost:{}", peer.port), &service).unwrap()
+}
+
+/// A Cloudflare provider pointed at `peer`, with `tweak` applied to the
+/// client settings.
+fn cloudflare(peer: &RemotePeer, tweak: impl FnOnce(&mut ServiceConfig)) -> IceProvider {
+    let client = stand_in(peer, tweak);
+    IceProvider::with_cloudflare_client(&cloudflare_config(), || Ok(client))
+        .unwrap()
+        .unwrap()
 }
 
 fn answer() -> Value {
@@ -220,6 +227,55 @@ async fn cloudflare_on_a_loopback_address_is_refused_by_default() {
         "{err:?}"
     );
     assert_eq!(peer.total_hits(), 0);
+}
+
+/// When the ICE provider fails, `call.join` answers `service_unavailable`
+/// and changes nothing: no call starts, nobody hears of one, and the joiner
+/// holds no participation (0028, *ICE servers and TURN*; §9.3: a refusal
+/// changes nothing).
+#[tokio::test]
+async fn a_join_whose_ice_servers_cannot_be_minted_changes_nothing() {
+    let peer = RemotePeer::start().await;
+    peer.set(MINT, Reply::json(500, &json!({ "error": TOKEN })));
+    let w = World::cloudflare(KEY_ID, TOKEN, stand_in(&peer, |_| {})).await;
+    let mut alice = w.watching(&w.alice, "10.0.9.1").await;
+    let mut mia = w.connect(&w.mia, "10.0.9.2").await;
+
+    let id = mia.command("call.join", w.join_data(json!({}))).await;
+    let e = error_for(&mut mia, &id).await;
+    assert_eq!(
+        (&e["data"]["code"], &e["data"]["status"]),
+        (&json!("service_unavailable"), &json!(503)),
+        "{e}"
+    );
+    assert_secret_free(&e.to_string());
+    assert_eq!(peer.hits(MINT), 1, "one mint, for the one join");
+    assert!(
+        alice.silent_for(QUIET).await,
+        "a subscriber heard of a call"
+    );
+    assert!(
+        mia.silent_for(QUIET).await,
+        "the joiner got more than the error"
+    );
+    assert_eq!(w.snapshot(&w.max).await, json!({"state": "inactive"}));
+    let (s, channel) = call(&w.env, Some(&w.max), "GET", &w.path(""), None).await;
+    assert_eq!(s, StatusCode::OK, "{channel}");
+    assert_eq!(channel["call"], json!({"state": "inactive"}), "{channel}");
+
+    // Once Cloudflare answers, mia's join starts a new call that holds only
+    // her: the refused join left nothing behind.
+    peer.set(MINT, Reply::json(201, &answer()));
+    let ack = w.join_call(&mut mia, json!({})).await;
+    let participants = ack["data"]["call"]["participants"].as_array().unwrap();
+    assert_eq!(participants.len(), 1, "{ack}");
+    assert_eq!(participants[0]["user"], w.mia.actor.as_str());
+    assert_eq!(
+        serde_json::to_value(&ack["data"]["iceServers"]).unwrap(),
+        answer()["iceServers"]
+    );
+    let started = alice.next_of("call.started").await;
+    assert_eq!(started["data"]["call"]["id"], ack["data"]["call"]["id"]);
 }
 
 #[tokio::test]

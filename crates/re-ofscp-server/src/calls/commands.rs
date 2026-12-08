@@ -70,7 +70,16 @@ impl CallHub {
         // re-check may not see this participant yet, so the join asks for
         // one (§9.3, security requirement 5).
         let epoch = self.access_epoch();
-        let admission = match &join.target {
+        // Registered before the channel is read: a `callLimit` change that
+        // lands after the read is kept for this join (`call_limit.rs`).
+        let limit_read = match &join.target {
+            CallTarget::Channel {
+                group_id,
+                channel_id,
+            } => Some(self.book().read_limit(group_id, channel_id)),
+            CallTarget::Direct { .. } => None,
+        };
+        let mut admission = match &join.target {
             CallTarget::Channel {
                 group_id,
                 channel_id,
@@ -111,6 +120,18 @@ impl CallHub {
         let kept = resume
             .as_ref()
             .and_then(|s| Some((s.clone(), self.servers_of(s)?)));
+        let now = self.now();
+        let mut calls = self.book().lock();
+        if let (
+            Some(read),
+            Admission::Channel {
+                access: ChannelAccess::Allowed { call_limit, .. },
+                ..
+            },
+        ) = (&limit_read, &mut admission)
+        {
+            *call_limit = read.resolve(*call_limit);
+        }
         let req = JoinRequest {
             actor: from.actor.clone(),
             conn: from.conn,
@@ -118,8 +139,6 @@ impl CallHub {
             flags: (&join).into(),
             resume,
         };
-        let now = self.now();
-        let mut calls = self.book().lock();
         let joined = calls.join(req, ids, now, |plan| {
             self.actor_limits
                 .take(from.actor, Instant::now())

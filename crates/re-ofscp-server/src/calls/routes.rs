@@ -231,6 +231,9 @@ async fn move_participant(
     let by = auth.actor();
     let t = target(&state, hub, by, (&g, &c, &user)).await?;
     authorize(&state, &t, &[actions::CALL_MOVE]).await?;
+    // Registered before the target is read: a `callLimit` change that lands
+    // after the read is kept for this move (`call_limit.rs`).
+    let limit_read = hub.book().read_limit(&t.group_id, &body.channel_id);
     let to = state
         .groups
         .move_target(by, &t.participant, &g, body.channel_id.as_str())
@@ -247,7 +250,7 @@ async fn move_participant(
         _ => None,
     };
     let session = ids.session.clone();
-    let req = MoveRequest {
+    let mut req = MoveRequest {
         group_id: t.group_id.clone(),
         channel_id: t.channel_id.clone(),
         target: t.participant.clone(),
@@ -257,6 +260,9 @@ async fn move_participant(
     };
     let now = hub.now();
     let mut calls = hub.book().lock();
+    if let MoveTarget::Allowed { call_limit } = &mut req.to {
+        *call_limit = limit_read.resolve(*call_limit);
+    }
     let moved = match calls.move_participant(&req, ids, now) {
         Ok(moved) => moved,
         Err(e) => {

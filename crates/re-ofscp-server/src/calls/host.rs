@@ -18,6 +18,7 @@ use super::ice::{IceProvider, IceSetupError};
 use super::live::CallBook;
 use super::{Policy, PolicyError, follow};
 use crate::groups::Groups;
+use crate::outbound::service::ServiceClient;
 use crate::signing::Clock;
 use crate::ws::Hub;
 
@@ -38,6 +39,9 @@ pub struct Parts<'a> {
     pub config: &'a CallsConfig,
     /// How long a dropped participant stays suspended (§9.7).
     pub grace: Duration,
+    /// The client Cloudflare's API is reached through, in place of one
+    /// pinned to its real origin (a local stand-in, in tests).
+    pub cloudflare_client: Option<ServiceClient>,
     /// Groups, channels and access.
     pub groups: &'a Arc<Groups>,
     /// The WebSocket hub.
@@ -55,7 +59,11 @@ pub struct Parts<'a> {
 /// break §9.1 (0028, *Delivery*: mesh ships first). No ringing either:
 /// `directCalls` is not advertised, so a direct call never rings.
 pub fn host(parts: Parts<'_>) -> Result<Option<Arc<CallHub>>, SetupError> {
-    let Some(ice) = IceProvider::from_config(parts.config)? else {
+    let ice = match parts.cloudflare_client {
+        Some(client) => IceProvider::with_cloudflare_client(parts.config, || Ok(client))?,
+        None => IceProvider::from_config(parts.config)?,
+    };
+    let Some(ice) = ice else {
         return Ok(None);
     };
     let policy = Policy::new(Some(MESH_CAPS), None, None, parts.grace)?;

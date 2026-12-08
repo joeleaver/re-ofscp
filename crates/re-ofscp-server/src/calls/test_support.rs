@@ -9,6 +9,7 @@ use ofscp_core::wire::{CallScope, SessionId, Timestamp, TopologyCaps};
 use ofscp_core::ws::Event;
 use ofscp_core::{Actor, DmId, LocalId};
 
+use super::call_limit::CallLimitAt;
 use super::events::{Audience, Effect};
 use super::join::{Admission, ChannelAccess, JoinFlags, JoinRequest, Joined};
 use super::policy::{DEFAULT_GRACE, FreshIds, Policy};
@@ -87,12 +88,23 @@ impl Ids {
     }
 }
 
-/// Channel access that admits, with an optional `callLimit`.
+/// Channel access that admits, with an optional `callLimit` read at the
+/// channel's first revision.
 pub fn allowed(call_limit: Option<u32>, exceed: bool) -> ChannelAccess {
+    allowed_at(call_limit, exceed, 0)
+}
+
+/// [`allowed`], with the limit read at channel revision `revision`.
+pub fn allowed_at(call_limit: Option<u32>, exceed: bool, revision: i64) -> ChannelAccess {
     ChannelAccess::Allowed {
         exceed_call_limit: exceed,
-        call_limit: call_limit.and_then(NonZeroU32::new),
+        call_limit: limit_at(call_limit, revision),
     }
+}
+
+/// A `callLimit` as of channel revision `revision`.
+pub fn limit_at(call_limit: Option<u32>, revision: i64) -> CallLimitAt {
+    CallLimitAt::new(call_limit.and_then(NonZeroU32::new), revision)
 }
 
 /// The scope of a channel of `GROUP`.

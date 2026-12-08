@@ -3,7 +3,7 @@
 use ofscp_core::ws::Event;
 
 use super::test_support::*;
-use super::{CallError, Effect, MoveRequest, MoveTarget, ServerFlags};
+use super::{CallError, CallLimitAt, Effect, MoveRequest, MoveTarget, ServerFlags};
 
 const MODERATOR: &str = "mod@a.com";
 
@@ -26,7 +26,9 @@ fn move_req(target: &str, to: MoveTarget) -> MoveRequest {
 }
 
 fn open() -> MoveTarget {
-    MoveTarget::Allowed { call_limit: None }
+    MoveTarget::Allowed {
+        call_limit: CallLimitAt::default(),
+    }
 }
 
 /// The `by` of the participant event at `index`.
@@ -329,7 +331,7 @@ fn move_ignores_call_limit_but_refuses_a_suspended_participant() {
     )
     .unwrap();
     let limited = MoveTarget::Allowed {
-        call_limit: std::num::NonZeroU32::new(1),
+        call_limit: limit_at(Some(1), 0),
     };
     h.calls.disconnect(conn(1));
     let before = h.fingerprint();

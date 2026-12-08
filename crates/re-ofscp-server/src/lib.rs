@@ -191,6 +191,7 @@ pub struct AppStateBuilder {
     push_limits: push::queue::Limits,
     push_allow_hosts: Vec<re_ofscp_types::Authority>,
     call_grace: Duration,
+    cloudflare_client: Option<outbound::service::ServiceClient>,
 }
 
 impl AppStateBuilder {
@@ -321,6 +322,15 @@ impl AppStateBuilder {
     #[must_use]
     pub fn call_grace(mut self, grace: Duration) -> Self {
         self.call_grace = grace;
+        self
+    }
+
+    /// Reach Cloudflare's TURN API through `client` instead of its real
+    /// origin, when the configuration names Cloudflare as the ICE provider
+    /// (tests, against a local stand-in; docs/decisions/0028).
+    #[must_use]
+    pub fn cloudflare_client(mut self, client: outbound::service::ServiceClient) -> Self {
+        self.cloudflare_client = Some(client);
         self
     }
 
@@ -507,6 +517,7 @@ impl AppStateBuilder {
         let calls = calls::host::host(calls::host::Parts {
             config: &config.calls,
             grace: self.call_grace,
+            cloudflare_client: self.cloudflare_client,
             groups: &groups,
             ws: &ws,
             clock: calls_clock,
@@ -602,6 +613,7 @@ impl AppState {
             push_limits: push::queue::Limits::default(),
             push_allow_hosts: Vec::new(),
             call_grace: calls::DEFAULT_GRACE,
+            cloudflare_client: None,
         }
     }
 

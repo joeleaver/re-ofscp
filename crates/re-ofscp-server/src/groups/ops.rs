@@ -456,7 +456,7 @@ impl Groups {
             let written = self.store.update_channel(&channel, &fields, now).await;
             guard.settle(&written, Option::is_none);
             if let Some(updated) = written? {
-                self.call_limit_changed(&channel, updated.call_limit);
+                self.call_limit_changed(&channel, &updated);
                 return Ok(self.channel_wire(&updated));
             }
             self.store.release(&next, claimed_at).await?;

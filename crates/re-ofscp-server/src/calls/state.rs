@@ -3,7 +3,6 @@
 //! (§9.3, §9.8).
 
 use std::collections::HashMap;
-use std::num::NonZeroU32;
 
 use ofscp_core::wire::{
     Call, CallLimits, CallParticipant, CallScope, CallScopeIds, CallState, CallSummary,
@@ -15,6 +14,7 @@ use ofscp_core::ws::{
 };
 use ofscp_core::{Actor, LocalId};
 
+use super::call_limit::CallLimitAt;
 use super::events::{Audience, Effect, RingOutcome};
 use super::policy::Policy;
 use crate::ws::ConnId;
@@ -42,8 +42,9 @@ pub(super) struct LiveCall {
     pub topology: CallTopology,
     /// The topology's caps, from the policy when the call started.
     pub caps: TopologyCaps,
-    /// A channel call's `callLimit` as last reported (§9.6).
-    pub call_limit: Option<NonZeroU32>,
+    /// A channel call's `callLimit`, from the newest channel revision
+    /// reported to it (§9.6; `call_limit.rs`).
+    pub call_limit: CallLimitAt,
     pub video: Option<bool>,
     pub started_by: Actor,
     pub started_at: Timestamp,
@@ -112,7 +113,7 @@ impl LiveCall {
             scope,
             topology,
             caps,
-            call_limit: None,
+            call_limit: CallLimitAt::default(),
             video: None,
             started_by: started_by.clone(),
             started_at: now,
@@ -139,7 +140,7 @@ impl LiveCall {
     /// The limits the call object reports (§9.2): the topology's caps, with
     /// a lower `maxParticipants` when the channel's `callLimit` is lower.
     pub fn limits(&self) -> CallLimits {
-        let max_participants = match self.call_limit {
+        let max_participants = match self.call_limit.limit {
             Some(limit) => self.caps.max_participants.min(limit.get()),
             None => self.caps.max_participants,
         };
@@ -416,15 +417,11 @@ impl Calls {
         out
     }
 
-    /// Record a channel's new `callLimit` (§9.6, `PATCH` on the channel).
-    /// Lowering it removes no one; the call's `limits` report it from now
-    /// on, and it applies to later joins.
-    pub fn set_call_limit(
-        &mut self,
-        group_id: &LocalId,
-        channel_id: &LocalId,
-        limit: Option<NonZeroU32>,
-    ) {
+    /// Record a channel's `callLimit` as written in a channel revision
+    /// (§9.6, `PATCH` on the channel). A revision older than the call's is
+    /// ignored. Lowering it removes no one; the call's `limits` report it
+    /// from now on, and it applies to later joins.
+    pub fn set_call_limit(&mut self, group_id: &LocalId, channel_id: &LocalId, at: CallLimitAt) {
         let scope = CallScope::Channel {
             group_id: group_id.clone(),
             channel_id: channel_id.clone(),
@@ -432,7 +429,7 @@ impl Calls {
         if let Some(id) = self.by_scope.get(&scope)
             && let Some(call) = self.calls.get_mut(id)
         {
-            call.call_limit = limit;
+            call.call_limit = call.call_limit.newest(at);
         }
     }
 

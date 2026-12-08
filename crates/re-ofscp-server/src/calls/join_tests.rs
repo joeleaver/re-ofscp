@@ -233,7 +233,7 @@ fn lowering_call_limit_removes_no_one_and_never_refuses_a_rejoin() {
     h.enter("bob@a.com", 2, VOICE, t(1));
     h.enter("cat@a.com", 3, VOICE, t(2));
     h.calls
-        .set_call_limit(&id(GROUP), &id(VOICE), std::num::NonZeroU32::new(1));
+        .set_call_limit(&id(GROUP), &id(VOICE), limit_at(Some(1), 1));
     let call = h.calls.call_for(&scope(VOICE)).unwrap();
     assert_eq!(call.participants.len(), 3);
     assert_eq!(call.limits.max_participants, 1);
@@ -244,6 +244,41 @@ fn lowering_call_limit_removes_no_one_and_never_refuses_a_rejoin() {
     assert_eq!(rejoin.unwrap().call.participants.len(), 3);
     let newcomer = channel_req("eve@a.com", 5, VOICE, allowed(Some(1), false));
     refused(&mut h, newcomer, CallError::CallFull);
+}
+
+/// A join that read the channel before a `PATCH` changed `callLimit`, and
+/// reached the machine after the change was reported, neither writes the
+/// old limit back nor is admitted by it (§9.6).
+#[test]
+fn a_join_that_read_an_older_revision_keeps_the_newer_limit() {
+    let mut h = Harness::new();
+    h.join(
+        channel_req("jane@a.com", 1, VOICE, allowed_at(Some(5), false, 1)),
+        t(0),
+    )
+    .unwrap();
+    h.calls
+        .set_call_limit(&id(GROUP), &id(VOICE), limit_at(Some(1), 2));
+    // Bob's read (revision 1, limit 5) would admit him; the newer one does
+    // not, and the refusal leaves the call as it was.
+    let stale = channel_req("bob@a.com", 2, VOICE, allowed_at(Some(5), false, 1));
+    refused(&mut h, stale, CallError::CallFull);
+    // Moving the limit up in revision 3, then a join that read revision 1,
+    // still reports revision 3's limit.
+    h.calls
+        .set_call_limit(&id(GROUP), &id(VOICE), limit_at(Some(4), 3));
+    let bob = h
+        .join(
+            channel_req("bob@a.com", 2, VOICE, allowed_at(Some(5), false, 1)),
+            t(1),
+        )
+        .unwrap();
+    assert_eq!(bob.call.limits.max_participants, 4);
+    // A late report of an older write changes nothing either.
+    h.calls
+        .set_call_limit(&id(GROUP), &id(VOICE), limit_at(Some(7), 2));
+    let call = h.calls.call_for(&scope(VOICE)).unwrap();
+    assert_eq!(call.limits.max_participants, 4);
 }
 
 #[test]

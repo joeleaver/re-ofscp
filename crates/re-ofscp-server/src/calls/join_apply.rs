@@ -1,12 +1,11 @@
 //! Applying an admitted `call.join` (§9.3, §9.6, §9.7): the plan made in
 //! `join.rs` is committed here, after the caller's last check passed.
 
-use std::num::NonZeroU32;
-
 use ofscp_core::wire::{Call, CallParticipant, CallRole, CallScope, SessionId, Timestamp};
 use ofscp_core::ws::{CallEvent, Event, ParticipantChange, ParticipantLeftReason};
 use ofscp_core::{Actor, LocalId};
 
+use super::call_limit::CallLimitAt;
 use super::events::{Effect, RingOutcome};
 use super::join::{Admission, ChannelAccess, Fresh, JoinFlags, JoinRequest, Joined, Step};
 use super::policy::FreshIds;
@@ -25,7 +24,7 @@ impl Calls {
         let call_limit = channel_call_limit(&req.admission);
         let (call, session) = match step {
             Step::Resume(mut call, index) => {
-                call.call_limit = call_limit;
+                call.call_limit = call.call_limit.newest(call_limit);
                 let session = Self::resume(&mut call, index, &req, &mut effects);
                 (self.store(*call), session)
             }
@@ -33,12 +32,12 @@ impl Calls {
                 self.leave_elsewhere(&req.actor, fresh.call_id(), now, &mut effects);
                 let call = match fresh {
                     Fresh::Swap(mut call, index) => {
-                        call.call_limit = call_limit;
+                        call.call_limit = call.call_limit.newest(call_limit);
                         Self::swap(&mut call, index, &req, &ids.session, now, &mut effects);
                         self.store(*call)
                     }
                     Fresh::Enter(mut call) => {
-                        call.call_limit = call_limit;
+                        call.call_limit = call.call_limit.newest(call_limit);
                         let role = CallRole::Participant;
                         Self::enter(&mut call, role, &req, &ids.session, now, &mut effects);
                         self.by_actor.insert(req.actor.clone(), call.id.clone());
@@ -298,13 +297,14 @@ impl Fresh {
     }
 }
 
-/// The channel's current `callLimit`, as the join's access check read it.
-fn channel_call_limit(admission: &Admission) -> Option<NonZeroU32> {
+/// The channel's `callLimit`, as the join's access check read it (and the
+/// shell brought up to date: `LimitRead::resolve`).
+fn channel_call_limit(admission: &Admission) -> CallLimitAt {
     match admission {
         Admission::Channel {
             access: ChannelAccess::Allowed { call_limit, .. },
             ..
         } => *call_limit,
-        _ => None,
+        _ => CallLimitAt::default(),
     }
 }

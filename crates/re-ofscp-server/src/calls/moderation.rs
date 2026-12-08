@@ -7,12 +7,11 @@
 //! answers what only the live state can: whether the channel has a call,
 //! whether the target is in it, room, and whether it is suspended.
 
-use std::num::NonZeroU32;
-
 use ofscp_core::wire::{CallParticipant, CallRole, CallScope, Timestamp};
 use ofscp_core::ws::{CallEndReason, ParticipantChange, ParticipantLeftReason};
 use ofscp_core::{Actor, LocalId};
 
+use super::call_limit::CallLimitAt;
 use super::error::CallError;
 use super::events::Effect;
 use super::policy::FreshIds;
@@ -41,9 +40,9 @@ pub enum MoveTarget {
     Denied,
     /// The participant may be moved there.
     Allowed {
-        /// The target's `callLimit`, which a move does not check but the
-        /// target's call reports (§9.2 `limits`).
-        call_limit: Option<NonZeroU32>,
+        /// The target's `callLimit` as of the revision read, which a move
+        /// does not check but the target's call reports (§9.2 `limits`).
+        call_limit: CallLimitAt,
     },
 }
 
@@ -224,7 +223,7 @@ impl Calls {
                 call
             }
         };
-        dest.call_limit = call_limit;
+        dest.call_limit = dest.call_limit.newest(call_limit);
         let starts = dest.participants.is_empty();
         let others = dest.video_tracks_without(None);
         let camera = old.wire.camera && others < dest.caps.max_video_tracks;

@@ -13,6 +13,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use ed25519_dalek::SigningKey;
 use re_ofscp_server::media::store::ObjectStore;
 use re_ofscp_server::outbound::OutboundClient;
+use re_ofscp_server::outbound::service::ServiceClient;
 use re_ofscp_server::privacy::{GroupMemberships, Liveness};
 use re_ofscp_server::push::Pace;
 use re_ofscp_server::push::queue::Limits;
@@ -75,6 +76,9 @@ pub struct EnvOptions {
     pub share_known_providers: bool,
     /// Configure a coturn ICE provider, so the provider hosts calls (§9.1).
     pub calls: bool,
+    /// `AppStateBuilder::cloudflare_client`: where a Cloudflare ICE provider
+    /// (named in [`EnvOptions::vars`]) mints.
+    pub cloudflare_client: Option<ServiceClient>,
     /// The call suspend grace (`AppStateBuilder::call_grace`).
     pub call_grace: Option<Duration>,
     /// The WebSocket configuration (`AppStateBuilder::ws_config`).
@@ -166,6 +170,9 @@ pub async fn env_with(opts: EnvOptions) -> Env {
     }
     if let Some(grace) = opts.call_grace {
         b = b.call_grace(grace);
+    }
+    if let Some(client) = opts.cloudflare_client {
+        b = b.cloudflare_client(client);
     }
     if let Some(ws) = opts.ws_config {
         b = b.ws_config(ws);

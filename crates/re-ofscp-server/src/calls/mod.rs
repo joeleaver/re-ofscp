@@ -13,6 +13,7 @@
 //! *Structure*). Everything here assumes it runs under that shell's one
 //! lock, so a check and the change it guards are never split.
 
+mod call_limit;
 mod commands;
 pub mod config;
 mod direct;
@@ -34,6 +35,7 @@ mod session;
 mod signal;
 mod state;
 
+pub use self::call_limit::CallLimitAt;
 pub use self::commands::{CALL_COMMANDS, Sender};
 pub use self::error::CallError;
 pub use self::events::{Audience, Effect, RingOutcome};
@@ -52,6 +54,9 @@ mod direct_tests;
 #[cfg(test)]
 #[path = "join_tests.rs"]
 mod join_tests;
+#[cfg(test)]
+#[path = "live_tests.rs"]
+mod live_tests;
 #[cfg(test)]
 #[path = "moderation_tests.rs"]
 mod moderation_tests;

@@ -4,6 +4,7 @@
 use std::time::Duration;
 
 use axum::http::StatusCode;
+use re_ofscp_server::outbound::service::ServiceClient;
 use re_ofscp_server::ws::WsConfig;
 use serde_json::{Value, json};
 
@@ -47,17 +48,47 @@ impl World {
         Self::with(true).await
     }
 
-    /// A world whose provider hosts calls only if `calls`.
+    /// A world whose provider hosts calls only if `calls`, with coturn as
+    /// its ICE provider.
     pub async fn with(calls: bool) -> Self {
+        Self::build(
+            EnvOptions {
+                calls,
+                ..EnvOptions::default()
+            },
+            calls,
+        )
+        .await
+    }
+
+    /// A world whose provider hosts calls with Cloudflare as its ICE
+    /// provider, reached through `client` (a local stand-in).
+    pub async fn cloudflare(key_id: &str, api_token: &str, client: ServiceClient) -> Self {
+        let vars = vec![
+            ("CALLS_TURN_CLOUDFLARE_KEY_ID", key_id.to_owned()),
+            ("CALLS_TURN_CLOUDFLARE_API_TOKEN", api_token.to_owned()),
+        ];
+        Self::build(
+            EnvOptions {
+                vars,
+                cloudflare_client: Some(client),
+                ..EnvOptions::default()
+            },
+            true,
+        )
+        .await
+    }
+
+    /// A world from `opts`, whose provider hosts calls if `calls`.
+    async fn build(opts: EnvOptions, calls: bool) -> Self {
         // The production outbound queue, so a peer's full signal burst
         // (§9.9) fits while the test is not reading.
         let mut ws = fast_config();
         ws.limits.outbound_queue = WsConfig::default().limits.outbound_queue;
         let env = env_with(EnvOptions {
-            calls,
             call_grace: Some(GRACE),
             ws_config: Some(ws),
-            ..EnvOptions::default()
+            ..opts
         })
         .await;
         let alice = local(&env, "alice").await;

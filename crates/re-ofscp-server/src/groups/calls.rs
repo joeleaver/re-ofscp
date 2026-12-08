@@ -8,7 +8,6 @@
 //!   moderate it ([`access::may_call_action`] for the grant), each answered
 //!   in the order §9.3 and §9.6 give, so the first failure is the answer.
 
-use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use re_ofscp_types::Actor;
@@ -19,7 +18,7 @@ use super::model::StoredChannel;
 use super::ops::{GroupError, ReadableGroup};
 use super::{Caller, Groups};
 use crate::calls::live::CallBook;
-use crate::calls::{ChannelAccess, MoveTarget};
+use crate::calls::{CallLimitAt, ChannelAccess, MoveTarget};
 use crate::db::DbError;
 
 /// A `call` channel the caller can read, for a moderation route (§9.6).
@@ -78,11 +77,12 @@ impl Groups {
 
     /// Tell the live call of a channel whose `callLimit` was just written
     /// (§9.6: it applies to later joins and to the call's `limits`).
-    pub(super) fn call_limit_changed(&self, before: &StoredChannel, limit: Option<NonZeroU32>) {
-        if before.call_limit != limit
+    pub(super) fn call_limit_changed(&self, before: &StoredChannel, after: &StoredChannel) {
+        if before.call_limit != after.call_limit
             && let Some(book) = self.calls.get()
         {
-            book.set_call_limit(&before.group_id, &before.id, limit);
+            let at = CallLimitAt::new(after.call_limit, after.revision);
+            book.set_call_limit(&before.group_id, &before.id, at);
         }
     }
 
@@ -114,7 +114,7 @@ impl Groups {
                 &cpolicy,
                 actions::CALL_MOVE,
             ),
-            call_limit: channel.call_limit,
+            call_limit: CallLimitAt::new(channel.call_limit, channel.revision),
         })
     }
 
@@ -205,7 +205,7 @@ impl Groups {
             return Ok(MoveTarget::Denied);
         }
         Ok(MoveTarget::Allowed {
-            call_limit: channel.call_limit,
+            call_limit: CallLimitAt::new(channel.call_limit, channel.revision),
         })
     }
 }

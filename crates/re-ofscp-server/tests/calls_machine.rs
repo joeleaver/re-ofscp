@@ -15,8 +15,8 @@ use ofscp_core::wire::{
 use ofscp_core::ws::{CallUpdate, CallUpdated, Envelope, Event};
 use ofscp_core::{Actor, DmId, LocalId};
 use re_ofscp_server::calls::{
-    Admission, Calls, ChannelAccess, DEFAULT_GRACE, Effect, FreshIds, JoinFlags, JoinRequest,
-    MoveRequest, MoveTarget, Policy, ServerFlags,
+    Admission, CallLimitAt, Calls, ChannelAccess, DEFAULT_GRACE, Effect, FreshIds, JoinFlags,
+    JoinRequest, MoveRequest, MoveTarget, Policy, ServerFlags,
 };
 use re_ofscp_server::ws::ConnId;
 use serde_json::{Value, json};
@@ -125,7 +125,7 @@ impl Run {
                     channel_id: lid(channel),
                     access: ChannelAccess::Allowed {
                         exceed_call_limit: false,
-                        call_limit: NonZeroU32::new(6),
+                        call_limit: CallLimitAt::new(NonZeroU32::new(6), 0),
                     },
                 },
                 flags,
@@ -239,7 +239,9 @@ fn a_channel_calls_snapshots_summaries_and_events_match_the_schemas() {
         channel_id: voice.clone(),
         target: actor("bob@b.com"),
         to_channel: lounge.clone(),
-        to: MoveTarget::Allowed { call_limit: None },
+        to: MoveTarget::Allowed {
+            call_limit: CallLimitAt::default(),
+        },
         by: m.clone(),
     };
     let ids = run.ids();

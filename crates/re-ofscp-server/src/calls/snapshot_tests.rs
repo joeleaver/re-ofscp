@@ -137,7 +137,8 @@ fn limits_report_the_lower_of_the_cap_and_call_limit() {
         .unwrap();
     assert_eq!(high.call.limits.max_participants, 4);
     // Lifting the limit restores the cap.
-    h.calls.set_call_limit(&id(GROUP), &id(VOICE), None);
+    h.calls
+        .set_call_limit(&id(GROUP), &id(VOICE), limit_at(None, 1));
     assert_eq!(
         h.calls
             .call_for(&scope(VOICE))
@@ -152,13 +153,13 @@ fn limits_report_the_lower_of_the_cap_and_call_limit() {
 fn a_join_refreshes_the_call_limit_the_shell_read() {
     let mut h = Harness::new();
     h.join(
-        channel_req("jane@a.com", 1, VOICE, allowed(Some(5), false)),
+        channel_req("jane@a.com", 1, VOICE, allowed_at(Some(5), false, 1)),
         t(0),
     )
     .unwrap();
     let bob = h
         .join(
-            channel_req("bob@a.com", 2, VOICE, allowed(Some(3), false)),
+            channel_req("bob@a.com", 2, VOICE, allowed_at(Some(3), false, 2)),
             t(1),
         )
         .unwrap();

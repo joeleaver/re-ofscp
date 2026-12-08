@@ -2,12 +2,11 @@
 //! same-call swap, resume, starting a channel call and ringing a direct
 //! one (§9.6, §9.7).
 
-use std::num::NonZeroU32;
-
 use ofscp_core::wire::{Call, CallScope, CallTopology, SessionId, Timestamp};
 use ofscp_core::ws::CallJoin;
 use ofscp_core::{Actor, DmId, LocalId};
 
+use super::call_limit::CallLimitAt;
 use super::error::CallError;
 use super::events::Effect;
 use super::policy::FreshIds;
@@ -72,8 +71,8 @@ pub enum ChannelAccess {
         /// The actor holds `call:move`, so may join past `callLimit`
         /// (§9.6).
         exceed_call_limit: bool,
-        /// The channel's `callLimit`.
-        call_limit: Option<NonZeroU32>,
+        /// The channel's `callLimit`, as of the revision read.
+        call_limit: CallLimitAt,
     },
 }
 
@@ -221,7 +220,9 @@ impl Calls {
                 // channel's `callLimit` binds all but `call:move` holders
                 // (§9.6).
                 let count = call.count_without(&req.actor);
-                let over_limit = call_limit.is_some_and(|l| count >= l.get()) && !exceed;
+                // A newer limit than the one read (a `PATCH` since) binds.
+                let limit = call.call_limit.newest(call_limit).limit;
+                let over_limit = limit.is_some_and(|l| count >= l.get()) && !exceed;
                 if count >= call.caps.max_participants || over_limit {
                     return Err(CallError::CallFull);
                 }
