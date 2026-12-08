@@ -59,8 +59,9 @@ pub enum Effect {
         /// Who hears it.
         audience: Audience,
         /// What (`call.started`, `call.participant`, `call.ended`,
-        /// `call.ring`).
-        event: Event,
+        /// `call.ring`), boxed because events are large and effects are
+        /// moved around in vectors.
+        event: Box<Event>,
     },
     /// Start the suspend grace: after `after`, call
     /// [`super::Calls::grace_expired`] with these values (§9.3).

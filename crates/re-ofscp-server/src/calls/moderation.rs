@@ -193,10 +193,10 @@ impl Calls {
             MoveTarget::Allowed { call_limit } => call_limit,
         };
         let to_scope = channel_scope(group_id, to_channel);
-        if let Some(dest) = self.live_for(&to_scope) {
-            if dest.count_without(target) >= dest.caps.max_participants {
-                return Err(CallError::CallFull);
-            }
+        if let Some(dest) = self.live_for(&to_scope)
+            && dest.count_without(target) >= dest.caps.max_participants
+        {
+            return Err(CallError::CallFull);
         }
         let old = self
             .calls

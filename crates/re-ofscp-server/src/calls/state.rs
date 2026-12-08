@@ -247,8 +247,8 @@ impl LiveCall {
         reason: Option<ParticipantLeftReason>,
         moved_to: Option<LocalId>,
         by: Option<Actor>,
-    ) -> Event {
-        Event::CallParticipant(CallParticipantEvent {
+    ) -> Box<Event> {
+        Box::new(Event::CallParticipant(CallParticipantEvent {
             call_id: self.id.clone(),
             scope: self.scope_ids(),
             state,
@@ -256,7 +256,7 @@ impl LiveCall {
             reason,
             moved_to,
             by,
-        })
+        }))
     }
 
     /// Whole seconds the call has been `active`, absent if it never was
@@ -499,14 +499,14 @@ impl Calls {
         }
         effects.push(Effect::Emit {
             audience,
-            event: Event::CallEnded(CallEnded {
+            event: Box::new(Event::CallEnded(CallEnded {
                 call_id: call.id.clone(),
                 scope: call.scope_ids(),
                 ended_at: now,
                 reason: reason.clone(),
                 ended_by,
                 duration: call.duration(now),
-            }),
+            })),
         });
         let outcome = match reason {
             CallEndReason::Declined => Some(RingOutcome::Declined),
@@ -531,9 +531,9 @@ impl Calls {
     pub(super) fn started(call: &LiveCall) -> Effect {
         Effect::Emit {
             audience: call.audience(None),
-            event: Event::CallStarted(CallEvent {
+            event: Box::new(Event::CallStarted(CallEvent {
                 call: call.snapshot(),
-            }),
+            })),
         }
     }
 }

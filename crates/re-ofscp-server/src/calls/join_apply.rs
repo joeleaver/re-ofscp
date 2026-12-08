@@ -228,9 +228,9 @@ impl Calls {
         let snapshot = call.snapshot();
         effects.push(Effect::Emit {
             audience: super::events::Audience::Actors(vec![callee]),
-            event: Event::CallRing(CallEvent {
+            event: Box::new(Event::CallRing(CallEvent {
                 call: snapshot.clone(),
-            }),
+            })),
         });
         if let Some(after) = self.policy.ring() {
             effects.push(Effect::ScheduleRing {
