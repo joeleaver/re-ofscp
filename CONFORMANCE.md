@@ -31,8 +31,8 @@ re-ofscp means to implement the whole spec, optional parts included, so no item 
 
 | Section | Items | Done | In progress | Partial | Missing | N/A |
 |---|---|---|---|---|---|---|
-| Provider MUST | 75 | 56 | 19 | 0 | 0 | 0 |
-| Provider SHOULD | 4 | 2 | 2 | 0 | 0 | 0 |
+| Provider MUST | 75 | 57 | 18 | 0 | 0 | 0 |
+| Provider SHOULD | 4 | 3 | 1 | 0 | 0 | 0 |
 | Provider MAY (optional) | 20 | 6 | 14 | 0 | 0 | 0 |
 | Client MUST | 21 | 0 | 0 | 0 | 0 | 21 |
 | Client SHOULD | 12 | 0 | 0 | 0 | 0 | 12 |
@@ -107,7 +107,7 @@ re-ofscp means to implement the whole spec, optional parts included, so no item 
 | M62 | Accept direct-WS connections from remote actors — resolve remote keys… | Done | `src/ws/handshake.rs`, `src/discovery.rs`; `tests/ws_remote.rs` | `cd705052e9ae` |
 | M63 | Support the follow list (`GET`/`POST`/`DELETE /api/me/follows`) as pointers only —… | Done | `src/follows/`; `tests/follows.rs`; decision 0022 | `f2257d8e4044` |
 | M64 | Support WebSocket resume (`since` replay with per-message cursors, each edit… | In progress | Channel resume done (`src/messages/timeline.rs`, `src/ws/wire.rs`; `tests/messages_live.rs`); DM resume comes with DMs (session `dms-contacts`) | `e5dad5b6ef18` |
-| M65 | Support real-time presence over WebSocket: `presence.subscribe`/`set`, `presence.update` fan-out, connection-derived online/offline,… | In progress | Session `conformance-fixes`: WebSocket presence commands. REST presence already derives online/offline from WebSocket liveness (`src/lib.rs`) | `626a9a4bb05c` |
+| M65 | Support real-time presence over WebSocket: `presence.subscribe`/`set`, `presence.update` fan-out, connection-derived online/offline,… | Done | `src/ws/presence.rs`, `src/ws/presence_commands.rs`, `src/profiles/presence.rs`; `tests/ws_presence.rs`, `tests/ws_presence_privacy.rs`, `tests/ws_presence_lifecycle.rs`; decision 0037 (cap: lost-conn/ofscp#66) | `626a9a4bb05c` |
 | M66 | Support message fan-out + notification endpoints | Done | `src/messages/fanout.rs`, `src/notifications/`; `tests/notifications.rs`; decision 0023 | `413e3ccb51bb` |
 | M67 | Enforce tiers per channel and group, using the single effective-read-access… | Done | `src/groups/access.rs`, `src/ws/access.rs`; `tests/ws_access.rs`, `tests/groups_access.rs` | `d96a803dcfb4` |
 | M68 | Answer a channel the caller may not read (any §11.3… | Done | `src/groups/readable.rs`; `tests/groups_access.rs` | `c82b227ef81e` |
@@ -125,7 +125,7 @@ re-ofscp means to implement the whole spec, optional parts included, so no item 
 |---|---|---|---|---|
 | S1 | Include the caller's `membership` in `GET /api/groups/{groupId}` for a signed… | Done | `src/groups/routes.rs` (`private, no-cache`); `tests/groups.rs` | `503014fe7d3e` |
 | S2 | Not mark attachments publicly cacheable unless all their messages are… | In progress | Attachments are served `Cache-Control: private` (`src/media/`; `tests/media_serve.rs::an_attachment_is_served_unsigned_with_every_required_header`; decision 0029). Stopping service of unreferenced uploads comes with the media sweeper (session `media`) | `27a9d35edfc9` |
-| S3 | Serve attachments from an origin other than that of the… | In progress | A separate attachment origin (`MEDIA_BASE_URL`) is supported: `tests/media_serve.rs::a_separate_media_host_serves_attachments_and_nothing_else`; decision 0029. Without it, attachments share `DOMAIN` with the admin console until the host split lands (PR #80) | `0e680a4fdb6d` |
+| S3 | Serve attachments from an origin other than that of the… | Done | Attachments come from a host that serves no client: the console has its own host (`ADMIN_BASE_URL`), `src/hosts.rs` keeps each host to its own surfaces, and `MEDIA_BASE_URL` can give attachments a host of their own (`tests/hosts.rs::the_domain_serves_the_api_and_moves_the_old_console`, `tests/media_serve.rs::a_separate_media_host_serves_attachments_and_nothing_else`; decisions 0005, 0029). A single-host setup (console on `DOMAIN`) is for local development only | `0e680a4fdb6d` |
 | S4 | Give `article` messages a longer edit window than chat, or… | Done | `edit_window` in `src/messages/mod.rs` (articles have none); `tests/messages_edit.rs` | `e0c65820ebf5` |
 
 ### Provider MAY (optional)
