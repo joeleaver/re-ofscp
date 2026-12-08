@@ -118,6 +118,8 @@ async fn main() -> anyhow::Result<()> {
     // (docs/decisions/0022).
     let number_messages = tokio::spawn(state.messages.clone().number_forever());
     let ws_recheck = tokio::spawn(state.ws.clone().recheck_forever());
+    // Known providers' discovery feeds (docs/decisions/0034).
+    let peer_feeds = tokio::spawn(state.discover.feeds().clone().refresh_forever());
     let hub = state.ws.clone();
     let groups = state.groups.clone();
     let notifications = state.notifications.clone();
@@ -164,6 +166,7 @@ async fn main() -> anyhow::Result<()> {
         );
     }
     ws_recheck.abort();
+    peer_feeds.abort();
     stop_replay.abort();
     if let Some(task) = load_policy {
         task.abort();

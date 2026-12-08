@@ -19,17 +19,18 @@
 //! answered `401`, without a discovery fetch, a signature check or a
 //! recorded nonce. Only actors are ever verified.
 
-use std::borrow::Cow;
 use std::sync::Arc;
 
-use axum::http::{HeaderMap, Method, Uri, header};
+use axum::http::{HeaderMap, Method, Uri};
 use ofscp_core::signing::target;
 use re_ofscp_types::{Actor, Authority};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
+use super::PeerSink;
 use super::canonical::{self, CanonicalRequest};
 use super::keys::{KeyError, KeyResolver, Requester, Resolved};
+use super::parse::{parse_headers, request_host, request_target};
 use crate::federation::{Decision, FederationPolicy, UNKNOWN_RETRY_SECS};
 use crate::problem::Problem;
 use crate::replay::{
@@ -193,6 +194,8 @@ pub struct Verifier {
     pub(super) keys: Arc<dyn KeyResolver>,
     pub(super) policy: Arc<FederationPolicy>,
     pub(super) clock: Arc<dyn Clock>,
+    /// Told of every remote provider whose actor's signature verified.
+    peers: Option<Arc<dyn PeerSink>>,
 }
 
 /// The parts of an HTTP request the verifier reads.
@@ -277,6 +280,25 @@ impl Verifier {
             keys,
             policy,
             clock,
+            peers: None,
+        }
+    }
+
+    /// Tell `peers` the provider of every remote actor whose signature
+    /// verifies from now on (the known-providers list, §8.6).
+    #[must_use]
+    pub fn with_peers(mut self, peers: Arc<dyn PeerSink>) -> Self {
+        self.peers = Some(peers);
+        self
+    }
+
+    /// A remote actor of `provider` was verified: tell the peer sink. This
+    /// provider is never its own peer.
+    pub(super) fn note_peer(&self, provider: &Authority) {
+        if let Some(peers) = &self.peers
+            && *provider != self.authority
+        {
+            peers.verified(provider);
         }
     }
 
@@ -483,6 +505,7 @@ impl Verifier {
             }
         }
 
+        self.note_peer(actor.domain());
         Ok(Verified {
             actor,
             key_id: pre.key_id,
@@ -571,16 +594,6 @@ impl KeyFailure {
     }
 }
 
-/// Borrowed signing headers, straight from the request.
-struct SigHeaders<'a> {
-    signer: Signer,
-    key_id: &'a str,
-    timestamp: &'a str,
-    nonce: &'a str,
-    digest: &'a str,
-    signature: &'a str,
-}
-
 pub(super) fn replay_error(e: ReplayError) -> VerifyError {
     match e {
         ReplayError::Replayed => VerifyError::Replayed,
@@ -591,93 +604,4 @@ pub(super) fn replay_error(e: ReplayError) -> VerifyError {
         ReplayError::WarmingUp { retry_after } => VerifyError::WarmingUp { retry_after },
         ReplayError::RateLimited { retry_after } => VerifyError::RateLimited { retry_after },
     }
-}
-
-/// The request-target from the path on (§4.4.2 *Targets*): the path and
-/// query as received, an empty path counting as `/` (as `uri.path()`, which
-/// the canonical string uses, already does). An absolute-form
-/// request-target contributes only these; an authority-form or
-/// asterisk-form one has none and is `""`, which is never conforming.
-fn request_target(uri: &Uri) -> Cow<'_, str> {
-    match uri.path_and_query().map(|pq| pq.as_str()) {
-        Some(t) if t.starts_with('?') => Cow::Owned(format!("/{t}")),
-        Some("") if uri.authority().is_some() => Cow::Borrowed("/"),
-        Some(t) => Cow::Borrowed(t),
-        None if uri.authority().is_some() && uri.scheme().is_some() => Cow::Borrowed("/"),
-        None => Cow::Borrowed(""),
-    }
-}
-
-/// The host the client addressed: the `Host` header, or the URI authority
-/// (HTTP/2 `:authority`). Forwarding headers are never trusted.
-fn request_host<'a>(req: RequestParts<'a>) -> Option<&'a str> {
-    let mut hosts = req.headers.get_all(header::HOST).iter();
-    match (hosts.next(), hosts.next()) {
-        (Some(h), None) => h.to_str().ok(),
-        (None, None) => req.uri.authority().map(|a| a.as_str()),
-        _ => None,
-    }
-}
-
-/// Exactly one value of `name`, as visible ASCII.
-fn single<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>, VerifyError> {
-    let mut values = headers.get_all(name).iter();
-    match (values.next(), values.next()) {
-        (None, _) => Ok(None),
-        (Some(v), None) => v
-            .to_str()
-            .map(Some)
-            .map_err(|_| VerifyError::Headers("signing header is not visible ASCII")),
-        (Some(_), Some(_)) => Err(VerifyError::Headers("signing header repeated")),
-    }
-}
-
-fn required<'a>(headers: &'a HeaderMap, name: &'static str) -> Result<&'a str, VerifyError> {
-    single(headers, name)?.ok_or(VerifyError::Headers("missing X-OFSCP-* signing header"))
-}
-
-fn parse_headers(headers: &HeaderMap) -> Result<SigHeaders<'_>, VerifyError> {
-    let actor = single(headers, headers::ACTOR)?;
-    let provider = single(headers, headers::PROVIDER)?;
-    let key_id = required(headers, headers::KEY_ID)?;
-    let timestamp = required(headers, headers::TIMESTAMP)?;
-    let nonce = required(headers, headers::NONCE)?;
-    let digest = required(headers, headers::CONTENT_DIGEST)?;
-    let signature = required(headers, headers::SIGNATURE)?;
-
-    let signer =
-        match (actor, provider) {
-            (Some(a), None) => Signer::Actor(
-                Actor::parse_canonical(a)
-                    .map_err(|_| VerifyError::Headers("X-OFSCP-Actor is not a canonical actor"))?,
-            ),
-            (None, Some(p)) => Signer::Provider(Authority::parse_canonical(p).map_err(|_| {
-                VerifyError::Headers("X-OFSCP-Provider is not a canonical authority")
-            })?),
-            (Some(_), Some(_)) => {
-                return Err(VerifyError::Headers(
-                    "send exactly one of X-OFSCP-Actor and X-OFSCP-Provider",
-                ));
-            }
-            (None, None) => {
-                return Err(VerifyError::Headers(
-                    "missing X-OFSCP-Actor or X-OFSCP-Provider",
-                ));
-            }
-        };
-    for v in [key_id, nonce] {
-        if v.is_empty() || v.len() > MAX_TOKEN_LEN {
-            return Err(VerifyError::Headers(
-                "key id or nonce has an invalid length",
-            ));
-        }
-    }
-    Ok(SigHeaders {
-        signer,
-        key_id,
-        timestamp,
-        nonce,
-        digest,
-        signature,
-    })
 }

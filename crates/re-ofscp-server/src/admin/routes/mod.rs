@@ -25,6 +25,9 @@
 //! | `PUT /api/admin/federation/mode` | owner | `federation.mode` |
 //! | `POST /api/admin/federation/rules` | operator | `federation.rule_add` |
 //! | `DELETE /api/admin/federation/rules/{id}` | operator | `federation.rule_remove` |
+//! | `GET /api/admin/known-providers` | read_only | — |
+//! | `POST /api/admin/known-providers` | operator | `known_provider.add` |
+//! | `DELETE /api/admin/known-providers/{domain}` | operator | `known_provider.remove` |
 //!
 //! "Any session" includes sessions still finishing setup; every other
 //! route needs a full one. Refusals (role, CSRF, restricted session) are
@@ -33,6 +36,7 @@
 mod accounts;
 mod admins;
 mod federation;
+mod peers;
 mod session;
 
 use axum::Router;
@@ -89,6 +93,11 @@ pub fn router() -> Router<AppState> {
             "/api/admin/federation/rules/{id}",
             delete(federation::remove_rule),
         )
+        .route(
+            "/api/admin/known-providers",
+            get(peers::list).post(peers::add),
+        )
+        .route("/api/admin/known-providers/{domain}", delete(peers::remove))
         .layer(axum::extract::DefaultBodyLimit::max(ADMIN_BODY_LIMIT))
 }
 

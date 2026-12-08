@@ -87,6 +87,12 @@ pub struct Config {
     /// Unset: Web Push is off (docs/decisions/0024). Keep it: browsers'
     /// subscriptions are bound to it, so changing it ends every one.
     pub vapid: Option<Arc<VapidKey>>,
+    /// Whether `GET /api/providers` shares the known-providers list
+    /// (`SHARE_KNOWN_PROVIDERS`: `true` or `false`, default `false`; §8.6,
+    /// docs/decisions/0034). Off, the endpoint answers `403`. Sharing
+    /// exposes part of the federation graph, so it is opt-in, and it is
+    /// advertised in discovery as `capabilities.discovery.sharesKnownProviders`.
+    pub share_known_providers: bool,
 }
 
 /// A secret configuration value: `Debug` never prints it.
@@ -218,6 +224,16 @@ impl Config {
                 });
             }
         };
+        let share_known_providers = match get("SHARE_KNOWN_PROVIDERS").as_deref().map(str::trim) {
+            None | Some("false") => false,
+            Some("true") => true,
+            Some(other) => {
+                return Err(ConfigError::Invalid {
+                    name: "SHARE_KNOWN_PROVIDERS",
+                    reason: format!("{other:?} is not \"true\" or \"false\""),
+                });
+            }
+        };
         let outbound_allow_hosts = match get("OUTBOUND_ALLOW_HOSTS") {
             None => Vec::new(),
             Some(v) => v
@@ -282,6 +298,7 @@ impl Config {
             registration,
             guest_lifetime_secs,
             replay,
+            share_known_providers,
         })
     }
 }
@@ -572,6 +589,27 @@ mod tests {
                 "{name}={value}"
             );
         }
+    }
+
+    #[test]
+    fn sharing_known_providers_is_opt_in() {
+        let lookup = |flag: Option<&str>| {
+            let mut pairs = vec![("DOMAIN", "a.example")];
+            if let Some(f) = flag {
+                pairs.push(("SHARE_KNOWN_PROVIDERS", f));
+            }
+            Config::from_lookup(env(&pairs)).map(|c| c.share_known_providers)
+        };
+        assert!(!lookup(None).unwrap());
+        assert!(!lookup(Some("false")).unwrap());
+        assert!(lookup(Some(" true ")).unwrap());
+        assert!(matches!(
+            lookup(Some("yes")),
+            Err(ConfigError::Invalid {
+                name: "SHARE_KNOWN_PROVIDERS",
+                ..
+            })
+        ));
     }
 
     #[test]
