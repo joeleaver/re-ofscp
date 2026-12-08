@@ -13,6 +13,10 @@ use common::groups::{Env, Party, env_with_remotes, local, remote};
 use common::harness::SIGNED_AT;
 use common::schema;
 use common::ws::{Client, serve};
+use ofscp_core::DmId;
+use re_ofscp_server::dms::inline::INLINE_REACTIONS;
+use re_ofscp_server::messages::Scope;
+use re_ofscp_types::wire::ReactionPut;
 use serde_json::{Value, json};
 
 const FORBIDDEN: StatusCode = StatusCode::FORBIDDEN;
@@ -269,4 +273,44 @@ async fn history_carries_each_message_s_reactions_by_time() {
     assert_eq!(item(&m1)["reactions"], json!([bobs, alices]));
     // None: omitted.
     assert!(item(&m2).get("reactions").is_none(), "{page}");
+}
+
+#[tokio::test]
+async fn history_inlines_reactions_by_what_is_held_not_by_the_counter() {
+    let env = env_with_remotes(&[]).await;
+    let alice = local(&env, "alice").await;
+    let bob = local(&env, "bob").await;
+    let ab = dm(&alice, &bob);
+    let m = sent(&env, &bob, &alice, "c1", "react away").await;
+    let scope = Scope::dm(DmId::parse(&ab).unwrap());
+    let log = env.state.messages.in_scope(&scope);
+    let put = ReactionPut::default();
+    // One more reaction than is inlined: the message's counter is past
+    // the cap, and so is what it holds.
+    for k in 0..=INLINE_REACTIONS {
+        log.add_reaction(&alice.id(), id(&m), &format!("k{k}"), Ok(&put), None)
+            .await
+            .unwrap();
+    }
+    let inlined = |page: &Value| {
+        page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == m["id"])
+            .unwrap()
+            .get("reactions")
+            .map(|r| r.as_array().unwrap().len())
+    };
+    let (s, page) = read(&env, Some(&alice), &ab, "").await;
+    assert_eq!(s, StatusCode::OK, "{page}");
+    assert_eq!(inlined(&page), None, "{page}");
+    // One removed: the counter stays past the cap, but the message holds
+    // only as many as are inlined, so they are read and inlined.
+    log.remove_reaction(&alice.id(), id(&m), "k0", None)
+        .await
+        .unwrap();
+    let (s, page) = read(&env, Some(&alice), &ab, "").await;
+    assert_eq!(s, StatusCode::OK, "{page}");
+    assert_eq!(inlined(&page), Some(INLINE_REACTIONS), "{page}");
 }
