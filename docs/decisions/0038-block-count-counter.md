@@ -80,7 +80,10 @@ One `BlockCount` row per account (`owner` `@unique`, `count`, `rev`),
   from an exact count of the rows
   (`BlockStore::list_all`). No row of that owner is added or removed
   while it has no count, since every such write makes the count first,
-  so the rows counted are what it must start from; concurrent makers
+  so the rows counted are what it must start from. The one exception is
+  the guest upgrade below, which moves a guest's own rows out without
+  making the guest's count; it deletes that count last, and a count made
+  meanwhile counted rows that only go away, so it errs over. Concurrent makers
   race on `owner` `@unique` and the losers read the winner's. An unblock
   that finds no block writes nothing, so it returns without making the
   count: a no-op unblock never lists the owner's rows.

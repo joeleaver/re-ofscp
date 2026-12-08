@@ -204,8 +204,8 @@ impl BlockList {
     /// An unblock that finds no block writes nothing and returns at once,
     /// so it never makes the count (which can mean listing up to
     /// `MAX_BLOCKS` rows). One that finds a block makes the owner's count
-    /// first if it has none, then the block is
-    /// marked as being unblocked, deleted, and its place given back. Of
+    /// first if it has none; then the block is marked as being unblocked,
+    /// deleted, and its place given back. Of
     /// concurrent unblocks only the one whose mark won gives it back; one
     /// that meets a block another has marked deletes it and gives nothing
     /// back (if that other crashed, an over-count). A crash after the
