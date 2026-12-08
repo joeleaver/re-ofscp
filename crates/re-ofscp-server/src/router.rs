@@ -10,7 +10,7 @@ use crate::hosts::{self, Hosts};
 use crate::problem::{self, Problem, ProblemBase};
 use crate::{
     AppState, accounts, admin, blocks, contacts, cors, discover, discovery, follows, groups, media,
-    messages, my_groups, notifications, peers, profiles, push, read_markers, signing, ws,
+    messages, my_groups, notifications, peers, profiles, push, read_markers, signing, upgrade, ws,
 };
 
 /// Build the HTTP router.
@@ -147,6 +147,18 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/users/{user_ref}/groups",
             get(profiles::routes::user_groups),
+        )
+        .route(
+            "/api/me/claim",
+            post(upgrade::routes::claim).layer(axum::extract::DefaultBodyLimit::max(
+                upgrade::routes::BODY_LIMIT,
+            )),
+        )
+        .route(
+            "/api/me/merge",
+            post(upgrade::routes::merge).layer(axum::extract::DefaultBodyLimit::max(
+                upgrade::routes::BODY_LIMIT,
+            )),
         )
         .route(discovery::PATH, get(discovery::get))
         .route("/problems/{code}", get(problem::describe))

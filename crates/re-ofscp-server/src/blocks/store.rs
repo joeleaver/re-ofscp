@@ -9,7 +9,10 @@ use std::sync::Arc;
 use re_ofscp_types::Actor;
 use serde::Deserialize;
 
-use crate::db::{Db, DbError, Ql, doc, lookup};
+use crate::db::{Db, DbError, Ql, Rekeyed, doc, key_range, lookup};
+
+/// Rows [`BlockStore::list_all`] reads per query.
+const SCAN_PAGE: usize = 1000;
 
 /// A stored block.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,6 +108,43 @@ impl BlockStore {
         self.rows(&q).await
     }
 
+    /// Every block of `owner`, however many, in no particular order. A
+    /// merge may leave an owner past [`super::MAX_BLOCKS`] (docs/decisions/0032,
+    /// *Caps*), so this is read in ranges of the `@unique` key
+    /// ([`key_range::read_all`]): each range whole in one query, and every
+    /// block that exists throughout the read found exactly once.
+    pub async fn list_all(&self, owner: &Actor) -> Result<Vec<StoredBlock>, DbError> {
+        let owner = owner.to_string();
+        let owner = owner.as_str();
+        key_range::read_all(
+            SCAN_PAGE,
+            |b: &StoredBlock| b.key.as_str(),
+            |after, through, limit| async move {
+                let q = Ql::new("Block.filter(.owner == ")
+                    .str(owner)
+                    .raw(" && .key > ")
+                    .str(&after);
+                let q = match through {
+                    Some(t) => q.raw(" && .key <= ").str(&t),
+                    None => q,
+                };
+                self.rows(&q.raw(").limit(").uint(limit).raw(")")).await
+            },
+        )
+        .await
+    }
+
+    /// The blocks of `blocked` (whoever made them), at most `cap`, in no
+    /// particular order.
+    pub async fn blocking(&self, blocked: &Actor, cap: usize) -> Result<Vec<StoredBlock>, DbError> {
+        let q = Ql::new("Block.filter(.blocked == ")
+            .str(&blocked.to_string())
+            .raw(").limit(")
+            .uint(cap as u64)
+            .raw(")");
+        self.rows(&q).await
+    }
+
     /// Those of `owners` who blocked `blocked`, in batched point lookups by
     /// the `@unique` key.
     pub async fn owners_blocking(
@@ -132,9 +172,9 @@ impl BlockStore {
         let q = Ql::new("Block.create({ key: ")
             .str(&key(owner, blocked))
             .raw(", owner: ")
-            .str(&owner.to_string())
+            .actor(&owner.to_string())
             .raw(", blocked: ")
-            .str(&blocked.to_string())
+            .actor(&blocked.to_string())
             .raw(", rev: ")
             .str(&rev)
             .raw(", created_at: ")
@@ -147,6 +187,40 @@ impl BlockStore {
             },
             // The block exists, or another create of it won at commit.
             Err(DbError::Conflict(_) | DbError::Contended(_)) => Ok(Created::Taken),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Re-key `block`, while it is still that same row (its `rev`), to be
+    /// `owner`'s block of `blocked`, with a new `rev` and its `created_at`
+    /// kept: a guest upgrade's (§4.8.1), where one of the two is the
+    /// guest's target. [`Rekeyed::Taken`] when that block exists already.
+    pub async fn rekey(
+        &self,
+        block: &StoredBlock,
+        owner: &str,
+        blocked: &str,
+    ) -> Result<Rekeyed<StoredBlock>, DbError> {
+        let rev = doc::new_id("rev_")?;
+        let q = Ql::new("Block.filter(.key == ")
+            .str(&block.key)
+            .raw(" && .rev == ")
+            .str(&block.rev)
+            .raw(").update({ key: ")
+            .str(&format!("{owner} {blocked}"))
+            .raw(", owner: ")
+            .actor(owner)
+            .raw(", blocked: ")
+            .actor(blocked)
+            .raw(", rev: ")
+            .str(&rev)
+            .raw(" })");
+        match self.db.write_one_object_as::<BlockRow>(&q).await {
+            Ok(rows) => Ok(rows
+                .into_iter()
+                .next()
+                .map_or(Rekeyed::Changed, |r| Rekeyed::Moved(r.data.decode()))),
+            Err(DbError::Conflict(_)) => Ok(Rekeyed::Taken),
             Err(e) => Err(e),
         }
     }

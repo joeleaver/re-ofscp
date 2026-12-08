@@ -133,7 +133,7 @@ impl FollowStore {
             .raw(", slot: ")
             .str(&slot_key(owner, slot))
             .raw(", owner: ")
-            .str(&owner.to_string())
+            .actor(&owner.to_string())
             .raw(", channel: ")
             .str(channel)
             .raw(", created_at: ")

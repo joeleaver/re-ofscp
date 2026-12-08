@@ -134,6 +134,62 @@ impl Accounts {
         })
     }
 
+    /// What the registration mode asks of `handle` being registered at
+    /// `now` with `token`: what a registration (§4.1.1) and a guest claim
+    /// (§4.8.1) check first, before anything reveals whether a handle
+    /// exists. `Closed` when registration is closed; `None` when it is
+    /// open (a token is ignored); otherwise the invite's hash, as
+    /// [`Self::invite_for`] checks it.
+    pub(crate) async fn usable_invite(
+        &self,
+        token: Option<&str>,
+        handle: &str,
+        now: i64,
+    ) -> Result<Option<String>, RegisterError> {
+        match self.registration {
+            // The configuration only holds known modes; an unknown one
+            // fails closed.
+            RegistrationMode::Closed | RegistrationMode::Other(_) => Err(RegisterError::Closed),
+            RegistrationMode::Open => Ok(None),
+            RegistrationMode::Invite => self.invite_for(token, handle, now).await.map(Some),
+        }
+    }
+
+    /// The hash of `token`, if it lets `handle` be registered at `now` on
+    /// an `invite` provider: `InviteRequired` for no token, or one unknown,
+    /// expired, pinned to another handle, or used by another handle or for
+    /// a handle that is already an account.
+    async fn invite_for(
+        &self,
+        token: Option<&str>,
+        handle: &str,
+        now: i64,
+    ) -> Result<String, RegisterError> {
+        let hash = token
+            .and_then(token_hash)
+            .ok_or(RegisterError::InviteRequired)?;
+        let invite = self
+            .invites
+            .find_live(&hash, now)
+            .await?
+            .ok_or(RegisterError::InviteRequired)?;
+        if invite.handle.as_deref().is_some_and(|h| h != handle) {
+            return Err(RegisterError::InviteRequired);
+        }
+        // A used invite is spent, except to resume its own handle's
+        // registration (or claim) when that never made the account (its
+        // request crashed or failed after redeeming; docs/decisions/0012):
+        // a pending registration is not an account, so `find_user` does not
+        // see it. The lookup only answers a caller holding this invite, for
+        // the handle it was redeemed for.
+        if let Some(by) = &invite.used_by
+            && (by != handle || self.store.find_user(handle).await?.is_some())
+        {
+            return Err(RegisterError::InviteRequired);
+        }
+        Ok(hash)
+    }
+
     /// Register a full account (§4.1.1). The display name starts as the
     /// handle (the registration request carries none).
     pub async fn register(
@@ -199,30 +255,9 @@ impl Accounts {
         req: &RegistrationRequest,
         now: i64,
     ) -> Result<User, RegisterError> {
-        let hash = req
-            .invite_token
-            .as_deref()
-            .and_then(token_hash)
-            .ok_or(RegisterError::InviteRequired)?;
-        let invite = self
-            .invites
-            .find_live(&hash, now)
-            .await?
-            .ok_or(RegisterError::InviteRequired)?;
-        if invite.handle.as_deref().is_some_and(|h| h != req.handle) {
-            return Err(RegisterError::InviteRequired);
-        }
-        // A used invite is spent, except to resume its own handle's
-        // registration when that never made the account (its request
-        // crashed or failed after redeeming; docs/decisions/0012): a
-        // pending registration is not an account, so `find_user` does not
-        // see it. The lookup only answers a caller holding this invite, for
-        // the handle it was redeemed for.
-        if let Some(by) = &invite.used_by
-            && (by != &req.handle || self.store.find_user(&req.handle).await?.is_some())
-        {
-            return Err(RegisterError::InviteRequired);
-        }
+        let hash = self
+            .invite_for(req.invite_token.as_deref(), &req.handle, now)
+            .await?;
 
         // 2. The handle, password and recovery address, then hash. The
         // lookup only spares a hash for a handle that is plainly taken: it

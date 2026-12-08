@@ -44,12 +44,13 @@ const RECHECK_BACKOFF: [Duration; 2] = [Duration::from_secs(1), Duration::from_s
 
 impl Hub {
     /// The access epoch: it moves whenever a local key or account
-    /// revocation is applied.
-    pub(super) fn access_epoch(&self) -> u64 {
+    /// revocation is applied, so a handshake that was verifying meanwhile
+    /// checks its key again once registered.
+    pub fn access_epoch(&self) -> u64 {
         self.epoch.load(Ordering::SeqCst)
     }
 
-    fn bump_epoch(&self) {
+    pub(super) fn bump_epoch(&self) {
         self.epoch.fetch_add(1, Ordering::SeqCst);
     }
 

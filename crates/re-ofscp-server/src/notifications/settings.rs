@@ -170,7 +170,7 @@ impl SettingStore {
             let create = Ql::new("NotificationSetting.create({ key: ")
                 .str(&k)
                 .raw(", owner: ")
-                .str(owner)
+                .actor(owner)
                 .raw(", scope_type: ")
                 .str(scope_type)
                 .raw(", scope_id: ")
