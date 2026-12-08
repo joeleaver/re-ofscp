@@ -319,9 +319,9 @@ Guest accounts (§4.8) are never federated:
   guest were not local; a remote party never learns a guest exists.
 - Between local users, guests ask, accept, remove and block like anyone.
 
-Until the guest-accounts work lands, `accounts::is_guest(actor, home)`
-decides who is a guest (a local handle with the guest prefix); that
-function is the seam the guest-accounts PR replaces.
+The account decides who is a guest (`AccountStore::is_local_guest`, or
+the `is_guest` flag of the user row already read): a remote actor is never
+one here, whatever its handle.
 
 ## What names an actor
 

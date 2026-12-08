@@ -8,8 +8,8 @@ use re_ofscp_types::{Health, OFSCP_VERSION};
 
 use crate::problem::{self, Problem, ProblemBase};
 use crate::{
-    AppState, accounts, admin, blocks, contacts, cors, discovery, follows, groups, messages,
-    my_groups, notifications, profiles, push, read_markers, signing, ws,
+    AppState, accounts, admin, blocks, contacts, cors, discover, discovery, follows, groups,
+    messages, my_groups, notifications, peers, profiles, push, read_markers, signing, ws,
 };
 
 /// Build the HTTP router.
@@ -63,6 +63,8 @@ pub fn router(state: AppState) -> Router {
                 .delete(groups::routes::delete_channel),
         )
         .route("/api/tiers", get(groups::routes::tiers))
+        .route("/api/providers", get(peers::routes::list))
+        .route("/api/discover", get(discover::routes::feed))
         .merge(groups::member_routes::routes())
         .merge(groups::invite_routes::routes())
         .route("/api/me", get(profiles::routes::me))

@@ -13,6 +13,8 @@ use re_ofscp_types::profile::{MetadataObject, SetAvailability, Visibility};
 use re_ofscp_types::wire::Timestamp;
 use serde::Deserialize;
 
+use crate::accounts::GuestBinding;
+use crate::accounts::guests::GuestFields;
 use crate::accounts::store::status;
 use crate::db::stored_json::list_column;
 use crate::db::unreadable;
@@ -43,6 +45,8 @@ pub struct StoredProfile {
     /// Unix seconds of the last profile change (the account's creation
     /// before its first change).
     pub updated_at: i64,
+    /// Set for a guest account (§4.8).
+    pub guest: Option<GuestBinding>,
 }
 
 #[derive(Deserialize)]
@@ -63,6 +67,8 @@ struct ProfileRow {
     // A registration in flight (docs/decisions/0012): not an account yet.
     #[serde(default)]
     pending: Option<bool>,
+    #[serde(flatten)]
+    guest: GuestFields,
 }
 
 fn decode(what: &str) -> DbError {
@@ -115,6 +121,7 @@ impl ProfileRow {
             display_name: self.display_name,
             avatar: non_empty(self.avatar),
             bio: non_empty(self.bio),
+            guest: self.guest.binding(),
         }))
     }
 }

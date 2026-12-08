@@ -7,6 +7,7 @@ pub mod contacts;
 pub mod follows;
 pub mod gated;
 pub mod groups;
+pub mod guests;
 pub mod harness;
 pub mod invites;
 pub mod joins;

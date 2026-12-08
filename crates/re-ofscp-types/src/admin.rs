@@ -153,6 +153,24 @@ pub struct AccountView {
     pub status: String,
     /// RFC 3339 creation time.
     pub created_at: String,
+    /// Set for a guest account (§4.8): what it is bound to and when it
+    /// expires. Absent for every other account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest: Option<GuestView>,
+}
+
+/// What makes an account a guest, as admins see it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GuestView {
+    /// The group it is bound to; absent when none is recorded (it then
+    /// joins nothing).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
+    /// RFC 3339 time after which it is expired and is revoked; absent for
+    /// one that never expires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
 }
 
 /// `GET /api/admin/accounts` response.

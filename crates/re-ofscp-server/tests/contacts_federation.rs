@@ -9,7 +9,7 @@ mod common;
 
 use axum::http::StatusCode;
 use common::contacts::{FEDERATION, accept, ask, entry, event, list, states};
-use common::groups::{call, env_with_remotes, local, remote};
+use common::groups::{call, env_with_remotes, local, local_guest, remote};
 use common::ws::denying;
 use re_ofscp_types::Authority;
 use serde_json::{Value, json};
@@ -195,12 +195,13 @@ async fn requests_are_rate_limited_per_actor() {
 async fn guests_are_never_federated() {
     let bob = remote("bob", "b.example");
     let env = env_with_remotes(&[&bob]).await;
-    let guest = local(&env, "guest_7f3a").await;
+    let guest = local_guest(&env).await;
     let alice = local(&env, "alice").await;
-    const GUEST: &str = "guest_7f3a@providera.com";
+    let guest_actor = guest.actor.clone();
+    let guest_ref = guest_actor.as_str();
 
     // A remote party cannot reach a local guest: as if not local.
-    let (s, b) = event(&env, &bob, "request", BOB, GUEST).await;
+    let (s, b) = event(&env, &bob, "request", BOB, guest_ref).await;
     assert_problem(s, &b, StatusCode::NOT_FOUND, "not_found");
     // A guest cannot ask a remote user.
     let (s, b) = ask(&env, &guest, BOB).await;
@@ -213,7 +214,7 @@ async fn guests_are_never_federated() {
 
     // Between local users, guests are like anyone.
     assert_eq!(ask(&env, &guest, ALICE).await.0, StatusCode::CREATED);
-    let (s, c) = accept(&env, &alice, GUEST).await;
+    let (s, c) = accept(&env, &alice, guest_ref).await;
     assert_eq!((s, c["state"].as_str()), (StatusCode::OK, Some("accepted")));
     assert_eq!(states(&env, &guest).await, [entry(ALICE, "accepted", "-")]);
     let (s, b) = common::contacts::block(&env, &guest, ALICE).await;

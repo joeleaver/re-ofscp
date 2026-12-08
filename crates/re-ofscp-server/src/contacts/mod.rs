@@ -28,7 +28,7 @@ use std::sync::Arc;
 use ofscp_core::wire::{Contact, ContactDirection, ContactState};
 use re_ofscp_types::{Actor, Authority};
 
-use crate::accounts::{self, AccountStore, StoreError};
+use crate::accounts::{AccountStore, StoreError};
 use crate::db::DbError;
 use crate::federation::{Decision, FederationPolicy};
 use crate::privacy::RelError;
@@ -216,14 +216,12 @@ impl ContactBook {
         if !actor.is_local_to(&self.home) {
             return Ok(false);
         }
-        if accounts::is_guest(actor, &self.home) && !other.is_local_to(&self.home) {
-            return Ok(false);
-        }
+        let remote_other = !other.is_local_to(&self.home);
         Ok(self
             .accounts
             .find_user(actor.handle())
             .await?
-            .is_some_and(|u| u.is_active()))
+            .is_some_and(|u| u.is_active() && !(remote_other && u.is_guest())))
     }
 
     /// Whether this provider may take up a relationship with `other`
@@ -256,7 +254,8 @@ impl ContactBook {
                 "you cannot be your own contact".to_owned(),
             ));
         }
-        if accounts::is_guest(caller, &self.home) && !user.is_local_to(&self.home) {
+        if !user.is_local_to(&self.home) && self.accounts.is_local_guest(caller, &self.home).await?
+        {
             return Err(ContactError::Forbidden("guest accounts are not federated"));
         }
         self.permitted(user)?;
