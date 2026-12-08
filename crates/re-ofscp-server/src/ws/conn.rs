@@ -372,7 +372,12 @@ impl Reader<'_> {
                 }
             }
         }
+        // Wait for the worker to stop: a command past its last await (a
+        // `call.join` that has minted) runs to its end, and it must end
+        // before `run` suspends this connection's participation (§9.3), or
+        // the join would bind to a connection already gone.
         worker.abort();
+        let _ = worker.await;
     }
 
     fn send(&self, text: String) {

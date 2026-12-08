@@ -83,6 +83,7 @@ fn turn_urls_are_checked() {
         "turn:192.0.2.7:3478?transport=udp",
         "turn:[2001:db8::1]:3478?transport=tcp",
         "turns:[2001:db8::1]",
+        "turns:turn.example.com:443?transport=tcp",
     ] {
         assert_eq!(url(good).as_str(), good);
     }
@@ -103,6 +104,7 @@ fn turn_urls_are_checked() {
         "turn:[not-v6]:3478",
         "turn:[2001:db8::1]3478",
         "turn:turn example.com",
+        "turns:turn.example.com:443?transport=udp",
     ] {
         assert!(TurnUrl::parse(bad).is_err(), "{bad:?}");
     }

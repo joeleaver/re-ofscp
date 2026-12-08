@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 
-use ofscp_core::wire::{CallScope, CallSession, SessionId, SignalPeer};
+use ofscp_core::wire::{CallScope, CallSession, IceServer, SessionId, SignalPeer};
 use ofscp_core::ws::{
     CallJoin, CallRef, CallSignal, CallSignalEvent, CallTarget, CallUpdate, CallUpdated, Event,
 };
@@ -110,11 +110,19 @@ impl CallHub {
                 ..
             }
         );
-        let minted = if admissible {
-            Some(self.mint(&ids.session).await)
-        } else {
-            None
-        };
+        // A mint costs the ICE provider a request, so the actor's token is
+        // taken before it: a rate-limited actor mints nothing, and a join
+        // refused after minting has still spent its token. The outcome is
+        // reported in the last check, in the spec's order (0028, *Rate
+        // limits*).
+        let early_token = admissible.then(|| self.actor_limits.take(from.actor, Instant::now()));
+        let mut minted = Unkept::new(self);
+        if let Some(Ok(())) = early_token {
+            match self.mint(&ids.session).await {
+                Ok(servers) => minted.arm(servers),
+                Err(e) => tracing::warn!(error = %e, "minting a call session's iceServers failed"),
+            }
+        }
         let resume = join.resume.clone();
         // The credentials of the session a resume names, if it is live.
         let kept = resume
@@ -139,12 +147,13 @@ impl CallHub {
             flags: (&join).into(),
             resume,
         };
+        let has_minted = minted.is_armed();
         let joined = calls.join(req, ids, now, |plan| {
-            self.actor_limits
-                .take(from.actor, Instant::now())
+            early_token
+                .unwrap_or_else(|| self.actor_limits.take(from.actor, Instant::now()))
                 .map_err(|retry_after_secs| CallError::TooManyRequests { retry_after_secs })?;
             let resumes_kept = plan.kind == JoinKind::Resume && kept.is_some();
-            if resumes_kept || matches!(minted, Some(Ok(_))) {
+            if resumes_kept || has_minted {
                 Ok(())
             } else {
                 Err(CallError::ServiceUnavailable {
@@ -152,35 +161,21 @@ impl CallHub {
                 })
             }
         });
-        let fresh = match minted {
-            Some(Ok(servers)) => Some(servers),
-            Some(Err(e)) => {
-                tracing::warn!(error = %e, "minting a call session's iceServers failed");
-                None
-            }
-            None => None,
-        };
         let joined = match joined {
             Ok(joined) => joined,
             Err(e) => {
                 drop(calls);
-                if let Some(servers) = fresh {
-                    self.revoke(servers);
-                }
+                // `minted` revokes what it holds as it drops.
                 return Err(ws_error(e, join_refusal(e)));
             }
         };
         // A resume keeps its session and the credentials it already holds;
-        // the ones minted for a fresh session go back.
+        // the ones minted for a fresh session go back (`minted` revokes
+        // them as it drops).
         let ice_servers = match kept.filter(|(s, _)| *s == joined.session) {
-            Some((_, kept)) => {
-                if let Some(servers) = fresh {
-                    self.revoke(servers);
-                }
-                kept
-            }
+            Some((_, kept)) => kept,
             None => {
-                let servers = fresh.unwrap_or_default();
+                let servers = minted.disarm();
                 self.keep_servers(joined.session.clone(), servers.clone());
                 servers
             }
@@ -358,5 +353,40 @@ fn update_refusal(e: CallError) -> &'static str {
         CallError::NotFound => "you are not in that call on this connection",
         CallError::VideoLimit => "the call is at its video-track limit",
         _ => "the update was refused",
+    }
+}
+
+/// Credentials minted for a join and not yet kept: revoked when dropped,
+/// so a join refused, superseded by a resume, or cancelled with its
+/// connection (the worker aborted mid-join) leaves none live (§9.9).
+struct Unkept<'a> {
+    hub: &'a CallHub,
+    servers: Option<Vec<IceServer>>,
+}
+
+impl<'a> Unkept<'a> {
+    fn new(hub: &'a CallHub) -> Self {
+        Self { hub, servers: None }
+    }
+
+    fn arm(&mut self, servers: Vec<IceServer>) {
+        self.servers = Some(servers);
+    }
+
+    fn is_armed(&self) -> bool {
+        self.servers.is_some()
+    }
+
+    /// Hand the credentials over to be kept; none, if nothing was minted.
+    fn disarm(&mut self) -> Vec<IceServer> {
+        self.servers.take().unwrap_or_default()
+    }
+}
+
+impl Drop for Unkept<'_> {
+    fn drop(&mut self) {
+        if let Some(servers) = self.servers.take() {
+            self.hub.revoke(servers);
+        }
     }
 }

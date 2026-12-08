@@ -278,6 +278,41 @@ async fn a_join_whose_ice_servers_cannot_be_minted_changes_nothing() {
     assert_eq!(started["data"]["call"]["id"], ack["data"]["call"]["id"]);
 }
 
+/// A join takes the actor's rate-limit token before it asks the ICE
+/// provider for credentials, so a rate-limited actor costs Cloudflare
+/// nothing (0028, *Rate limits*).
+#[tokio::test]
+async fn a_rate_limited_join_mints_nothing() {
+    let peer = RemotePeer::start().await;
+    peer.set(MINT, Reply::json(201, &answer()));
+    let w = World::cloudflare(KEY_ID, TOKEN, stand_in(&peer, |_| {})).await;
+    let mut mia = w.connect(&w.mia, "10.0.9.3").await;
+    let ack = w.join_call(&mut mia, json!({})).await;
+    let call_id = ack["data"]["call"]["id"].clone();
+    assert_eq!(peer.hits(MINT), 1, "one mint, for the one join");
+
+    // Spend the rest of mia's bucket on updates, which mint nothing.
+    let mut spent = false;
+    for i in 0..12 {
+        let id = mia
+            .command("call.update", json!({"call": call_id, "muted": i % 2 == 0}))
+            .await;
+        let e = mia.next_of_any(&["call.updated", "error"]).await;
+        assert_eq!(e["correlationId"], id);
+        if e["type"] == "error" {
+            assert_eq!(e["data"]["code"], "too_many_requests", "{e}");
+            spent = true;
+            break;
+        }
+    }
+    assert!(spent, "the bucket ran out");
+
+    let id = mia.command("call.join", w.join_data(json!({}))).await;
+    let e = error_for(&mut mia, &id).await;
+    assert_eq!(e["data"]["code"], "too_many_requests", "{e}");
+    assert_eq!(peer.hits(MINT), 1, "the refused join minted");
+}
+
 #[tokio::test]
 async fn coturn_lists_validate_and_need_no_network() {
     let c = config(&[

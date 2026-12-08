@@ -30,19 +30,23 @@ impl TurnUrl {
     /// Accept `s` if it is a well-formed `turn:`/`turns:` URL.
     pub fn parse(s: &str) -> Result<Self, InvalidTurnUrl> {
         let bad = |why| InvalidTurnUrl(s.to_owned(), why);
-        let rest = s
-            .strip_prefix("turn:")
-            .or_else(|| s.strip_prefix("turns:"))
-            .ok_or_else(|| bad("the scheme must be turn or turns"))?;
+        let (secure, rest) = match (s.strip_prefix("turn:"), s.strip_prefix("turns:")) {
+            (Some(rest), _) => (false, rest),
+            (_, Some(rest)) => (true, rest),
+            _ => return Err(bad("the scheme must be turn or turns")),
+        };
         let (authority, query) = match rest.split_once('?') {
             Some((a, q)) => (a, Some(q)),
             None => (rest, None),
         };
-        if let Some(q) = query
-            && q != "transport=udp"
-            && q != "transport=tcp"
-        {
-            return Err(bad("the only query is transport=udp or transport=tcp"));
+        match query {
+            None | Some("transport=tcp") => {}
+            // RFC 7065 has no TLS over UDP: browsers refuse `turns:` with it.
+            Some("transport=udp") if secure => {
+                return Err(bad("turns runs over TCP, never transport=udp"));
+            }
+            Some("transport=udp") => {}
+            Some(_) => return Err(bad("the only query is transport=udp or transport=tcp")),
         }
         let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
             let (ip, after) = v6

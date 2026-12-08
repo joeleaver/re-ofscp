@@ -37,7 +37,7 @@ pub enum SetupError {
 pub struct Parts<'a> {
     /// The calls configuration.
     pub config: &'a CallsConfig,
-    /// How long a dropped participant stays suspended (§9.7).
+    /// How long a dropped participant stays suspended (§9.3).
     pub grace: Duration,
     /// The client Cloudflare's API is reached through, in place of one
     /// pinned to its real origin (a local stand-in, in tests).

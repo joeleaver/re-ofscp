@@ -37,9 +37,10 @@ impl CallBook {
         }
     }
 
-    /// The machine, locked. A panic while it was held leaves no half-made
-    /// change behind (each step decides before it mutates), so a poisoned
-    /// lock is taken over rather than failing every later call.
+    /// The machine, locked. A panic while it was held leaves its indexes
+    /// consistent (each step decides before it mutates, and each mutation
+    /// keeps the indexes in step), so a poisoned lock is taken over rather
+    /// than failing every later call.
     pub fn lock(&self) -> MutexGuard<'_, Calls> {
         self.calls.lock().unwrap_or_else(PoisonError::into_inner)
     }
