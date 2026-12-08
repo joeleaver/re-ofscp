@@ -11,8 +11,14 @@
 //! so a guarded write decided about one state of a row never applies to
 //! another: not to a later row of the same pair, and not to the same row
 //! once it has changed. A row's object id names that row for its life,
-//! accepted since or not: rhypedb never reuses an id, so a delete by id
-//! (guarded on the pair's key) never reaches a later row of the pair.
+//! accepted since or not, so a delete by id (guarded on the pair's key)
+//! does not reach a later row of the pair. rhypedb hands out ids from a
+//! counter that only moves forward while the database runs; on reopen it
+//! is re-seeded past the highest id still present, so the id of a row
+//! deleted while it was the highest can be handed out again after a
+//! restart. A late delete by id could then reach a new row of the same
+//! pair only if that row was created, after a restart, while the delete
+//! was still in flight (decision 0030, *One row per pair*).
 
 use std::sync::Arc;
 
@@ -46,7 +52,8 @@ pub struct StoredPair {
     /// New on every write.
     pub rev: String,
     /// The row's object id: it names this row, as against a later row of
-    /// the same pair, for its life (rhypedb never reuses an id).
+    /// the same pair, for its life (see the module docs for the one case,
+    /// across a database restart, where rhypedb may hand it out again).
     pub id: u64,
     /// RFC 3339.
     pub created_at: String,
@@ -297,8 +304,9 @@ impl PairStore {
 
     /// Delete `pair`, the row as read, if it is still there: by its object
     /// id, guarded on its key, so it applies whether or not the row was
-    /// accepted since, and never to a later row of the pair (one made after
-    /// an unblock, or after a removal; rhypedb never reuses an id), nor to
+    /// accepted since, and not to a later row of the pair (one made after
+    /// an unblock, or after a removal; but see the module docs on ids
+    /// across a restart), nor to
     /// the row if it was ever re-keyed to another pair. Idempotent. What a
     /// block deletes (§6.8 item 1).
     pub async fn delete_instance(&self, pair: &StoredPair) -> Result<(), DbError> {

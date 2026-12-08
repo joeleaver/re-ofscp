@@ -103,7 +103,7 @@ mod tests {
             (Request, Some(View::Incoming), Step::Accept),
             (Request, Some(View::Accepted), Step::Keep),
             // …/accept, federation `accept`: an incoming request, and an
-            // outgoing one only towards a remote user (spec #64).
+            // outgoing one only towards a remote user (lost-conn/ofscp#64).
             (Accept, Some(View::Incoming), Step::Accept),
             (Accept, None, Step::NotFound),
             (Accept, Some(View::Accepted), Step::NotFound),

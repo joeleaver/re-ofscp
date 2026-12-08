@@ -34,8 +34,14 @@ A `ContactPair` row holds one relationship this provider knows, keyed
 and `b` (`@indexed`, sorted), `requester` (who sent the request),
 `state` (`pending` or `accepted`), `created_at` and `updated_at`.
 A row's rhypedb object id names that row for its life, accepted since or
-not: rhypedb never reuses an id, so a later row of the same pair always
-has another. The deletes a block makes go by it (*Blocking*), so the
+not, so a later row of the same pair has another, with one exception.
+rhypedb's id counter only moves forward while the database runs, but on
+reopen it is re-seeded past the highest id still present
+(rhypedb `schema.md`). An id deleted while it was the highest can
+therefore be handed out again after a restart. A late delete by id
+could reach a new row of the same pair only if that row was created,
+after a restart, while the delete was still in flight. A stronger guard
+than the id is a planned follow-up. The deletes a block makes go by it (*Blocking*), so the
 schema needs no field of its own for that and no migration.
 
 - When both users are local, the one row *is* both users' entries, so
@@ -239,7 +245,12 @@ reads its block again, and deletes the row only if that is still the same
 block (its `rev`; an unblock and a new block make another). The block
 then stood all the while, so the row read stood beside it. If the block
 is gone, the blocker deletes nothing, since a row read after an unblock
-may be one a request made since. A request's delete needs no second
+may be one a request made since. That is decided at the second read: if the
+owner unblocks after it, while their own block request is still in
+flight, the delete still goes ahead and removes the row read, even if it
+was accepted in between. The owner raced their own unblock against their
+own block, so the block's effect wins. The old delete by pair did the
+same. A request's delete needs no second
 read: the row it made existed when its check saw the block. Neither
 delete can remove a row of the pair created after an unblock; the
 interleavings are forced in `tests/blocks_races.rs`. An

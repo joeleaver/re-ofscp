@@ -258,4 +258,14 @@ mod tests {
         assert_eq!(caps.blocking, Some(true));
         assert_eq!(caps.dm_consent, DM_CONSENT.then_some(true));
     }
+
+    /// DM consent stays off until DMs and message requests enforce it
+    /// (decision 0030, *DM consent*): advertising it earlier would claim a
+    /// guarantee the server does not keep. The DM-consent work turns
+    /// `DM_CONSENT` on and removes this test with it.
+    #[test]
+    #[allow(clippy::assertions_on_constants)]
+    fn dm_consent_stays_off_until_dms_enforce_it() {
+        assert!(!DM_CONSENT);
+    }
 }
