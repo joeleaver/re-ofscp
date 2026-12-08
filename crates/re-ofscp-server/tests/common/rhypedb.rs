@@ -5,6 +5,7 @@
 //! `PATH`; install the pinned version with `scripts/install-rhypedb.sh`. A
 //! missing binary fails the test with instructions; it never skips.
 
+use std::fs::{File, TryLockError};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -15,8 +16,8 @@ pub struct RhypeServer {
     child: Option<Child>,
     dir: tempfile::TempDir,
     schema: PathBuf,
-    http_port: u16,
-    tcp_port: u16,
+    http_port: PortLease,
+    tcp_port: PortLease,
 }
 
 fn binary() -> PathBuf {
@@ -72,14 +73,59 @@ fn listener_is_ours(pid: u32, port: u16) -> bool {
     })
 }
 
-fn free_port() -> u16 {
-    loop {
+/// A port reserved for one server, across every test process, for as long
+/// as this lease lives: an exclusive lock on `<tmp>/re-ofscp-test-ports/
+/// <port>.lock`, which the OS drops when the process ends.
+///
+/// rhypedb-server takes listen addresses, not an inherited socket, so a
+/// port has to be chosen before the server binds it. Probing with a bind
+/// alone left a gap: `restart` stops the server and binds the same ports
+/// again, and in between another test's probe found them free and took
+/// them ("address already in use"). Every harness takes a port only under
+/// its lock, so a leased port stays ours while our server is down.
+struct PortLease {
+    port: u16,
+    _lock: File,
+}
+
+impl PortLease {
+    /// Lease a random free port; `None` for this draw when another test
+    /// holds its lock or something else is bound to it.
+    fn try_take() -> Option<Self> {
         let n = getrandom::u32().expect("random source");
         let port = (PORTS.start + n % (PORTS.end - PORTS.start)) as u16;
-        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            return port;
+        let dir = std::env::temp_dir().join("re-ofscp-test-ports");
+        std::fs::create_dir_all(&dir).expect("port lock directory");
+        let lock = File::create(dir.join(format!("{port}.lock"))).expect("port lock file");
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return None,
+            Err(TryLockError::Error(e)) => panic!("cannot lock port {port} ({e})"),
+        }
+        // A port outside the harness's reach (another program) is skipped.
+        TcpListener::bind(("127.0.0.1", port)).ok()?;
+        Some(Self { port, _lock: lock })
+    }
+
+    /// Lease a free port, drawing until one is.
+    fn take() -> Self {
+        loop {
+            if let Some(lease) = Self::try_take() {
+                return lease;
+            }
         }
     }
+}
+
+/// Whether some test holds the lease on `port` (see [`PortLease`]).
+pub fn port_is_leased(port: u16) -> bool {
+    let path = std::env::temp_dir()
+        .join("re-ofscp-test-ports")
+        .join(format!("{port}.lock"));
+    let Ok(lock) = File::create(path) else {
+        return false;
+    };
+    matches!(lock.try_lock(), Err(TryLockError::WouldBlock))
 }
 
 impl RhypeServer {
@@ -94,19 +140,19 @@ impl RhypeServer {
             child: None,
             schema,
             dir: tempfile::tempdir().expect("tempdir"),
-            http_port: 0,
-            tcp_port: 0,
+            http_port: PortLease::take(),
+            tcp_port: PortLease::take(),
         };
-        for _ in 0..START_ATTEMPTS {
-            s.http_port = free_port();
-            s.tcp_port = free_port();
-            if s.tcp_port == s.http_port {
-                continue;
+        for attempt in 0..START_ATTEMPTS {
+            if attempt > 0 {
+                s.http_port = PortLease::take();
+                s.tcp_port = PortLease::take();
             }
             if s.spawn() {
                 return s;
             }
-            // Lost a port to a concurrent test; nothing was written.
+            // Lost a port to a program outside the harness (no lease
+            // covers those); nothing was written.
             s.stop();
         }
         panic!("rhypedb-server would not start:\n{}", s.log());
@@ -122,7 +168,7 @@ impl RhypeServer {
             .arg("--data-dir")
             .arg(self.dir.path().join("data"))
             .arg("--listen")
-            .arg(format!("127.0.0.1:{}", self.http_port))
+            .arg(format!("127.0.0.1:{}", self.http_port.port))
             .arg("--tcp-listen")
             .arg(self.tcp_addr())
             .arg("--no-sync")
@@ -160,7 +206,7 @@ impl RhypeServer {
     fn listening(&mut self) -> bool {
         self.child
             .as_ref()
-            .is_some_and(|c| listener_is_ours(c.id(), self.tcp_port))
+            .is_some_and(|c| listener_is_ours(c.id(), self.tcp_port.port))
     }
 
     /// Whether this server is listening: its port accepts connections and
@@ -193,9 +239,14 @@ impl RhypeServer {
         );
     }
 
+    /// The HTTP and binary-protocol ports, leased for this server's life.
+    pub fn ports(&self) -> [u16; 2] {
+        [self.http_port.port, self.tcp_port.port]
+    }
+
     /// The binary-protocol address.
     pub fn tcp_addr(&self) -> String {
-        format!("127.0.0.1:{}", self.tcp_port)
+        format!("127.0.0.1:{}", self.tcp_port.port)
     }
 
     /// Stop the server (data is kept).
