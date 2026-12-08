@@ -137,7 +137,5 @@ reads the same `User::is_guest`.
 - An expired guest keeps its memberships and records after revocation,
   as any disabled account does. Claim and merge (§4.8.1) re-key them;
   see 0032.
-- Whether an expired guest that has not yet been revoked may claim or
-  merge (§4.8.1) is still undecided upstream (with Joe and Seth). 0032
-  puts the answer behind the seam `upgrade::EXPIRED_GUESTS_MAY_UPGRADE`
-  (default: refused, 403 `forbidden`).
+- An expired guest that has not yet been revoked may still claim or
+  merge (§4.8.1, lost-conn/ofscp#69); see 0032.

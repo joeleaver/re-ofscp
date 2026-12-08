@@ -33,24 +33,9 @@ use std::time::Duration;
 use tokio::sync::OwnedMutexGuard;
 
 use crate::AppState;
-use crate::accounts::GuestBinding;
 use crate::messages::locks::ChannelLocks;
 use crate::ratelimit::RateLimiter;
 use crate::signing::in_flight::InFlight;
-
-/// Whether a guest whose `expiresAt` has passed, but which the sweeper has
-/// not yet revoked, may still claim or merge. §4.8.1 does not say, and the
-/// question is open upstream (docs/decisions/0031, 0032): until it is
-/// settled such a guest is refused with `403` `forbidden`, as it can no
-/// longer join a group either (§4.8). This constant is the one seam that
-/// decides it.
-pub const EXPIRED_GUESTS_MAY_UPGRADE: bool = false;
-
-/// Whether the guest `binding` may claim or merge at `now`
-/// ([`EXPIRED_GUESTS_MAY_UPGRADE`]).
-pub fn may_upgrade(binding: &GuestBinding, now: i64) -> bool {
-    EXPIRED_GUESTS_MAY_UPGRADE || !binding.expired(now)
-}
 
 /// How long an upgrade may go unworked before the sweeper resumes it: far
 /// longer than one step of a live run, which touches its record before
@@ -78,10 +63,6 @@ pub enum UpgradeError {
     /// The caller is not a guest: `409`.
     #[error("only a guest account can be claimed or merged")]
     NotGuest,
-    /// The guest is past its `expiresAt`: `403`
-    /// ([`EXPIRED_GUESTS_MAY_UPGRADE`]).
-    #[error("this guest account has expired")]
-    Expired,
     /// A merge into the caller itself: `409`.
     #[error("a guest cannot be merged into itself")]
     SameAccount,
@@ -220,25 +201,5 @@ impl Upgrades {
                 Err(e) => tracing::warn!(error = %e, "resuming guest upgrades failed"),
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn an_expired_guest_may_not_upgrade_by_default() {
-        let b = GuestBinding {
-            group_id: Some("grp_1".to_owned()),
-            expires_at: Some(100),
-        };
-        assert!(may_upgrade(&b, 99));
-        assert_eq!(may_upgrade(&b, 100), EXPIRED_GUESTS_MAY_UPGRADE);
-        let forever = GuestBinding {
-            group_id: None,
-            expires_at: None,
-        };
-        assert!(may_upgrade(&forever, i64::MAX));
     }
 }

@@ -4,8 +4,8 @@
 //! The order of checks:
 //!
 //! 1. A local signer (the route's `403` for a remote one).
-//! 2. The caller is a guest: `409`; and not expired
-//!    ([`super::EXPIRED_GUESTS_MAY_UPGRADE`]): `403`.
+//! 2. The caller is a guest: `409`. One past its `expiresAt` but not yet
+//!    revoked is a guest like any other (§4.8.1, lost-conn/ofscp#69).
 //! 3. The target is not the caller: `409`. (A guest has no password, so
 //!    this answers what step 4 would only answer `401`.)
 //! 4. The target's handle and password, exactly as a login checks them:
@@ -27,7 +27,7 @@ use re_ofscp_types::wire::GuestMergeRequest;
 use re_ofscp_types::{Actor, is_valid_handle};
 
 use super::record::{Kind, Record};
-use super::{UpgradeError, may_upgrade, run};
+use super::{UpgradeError, run};
 use crate::AppState;
 
 /// Merge `guest`, whose request came from the client `source` (its
@@ -43,9 +43,11 @@ pub(super) async fn merge(
     let now = state.verifier.now();
     // 2.
     let user = accounts.store.find_user(guest.handle()).await?;
-    let binding = user.and_then(|u| u.guest).ok_or(UpgradeError::NotGuest)?;
-    if !may_upgrade(&binding, now) {
-        return Err(UpgradeError::Expired);
+    // A guest past its `expiresAt` but not yet revoked may still upgrade
+    // (§4.8.1, lost-conn/ofscp#69): only revocation stops it, and a revoked
+    // guest's request never verified.
+    if !user.is_some_and(|u| u.is_guest()) {
+        return Err(UpgradeError::NotGuest);
     }
     // 3.
     if req.handle == guest.handle() {

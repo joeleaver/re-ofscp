@@ -145,6 +145,10 @@ async fn the_claim_checks_come_in_the_spec_order() {
         let (s, p) = claim(&env, &guest, bad.clone()).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{bad} {p}");
     }
+    // A non-guest with an invalid handle is still 400: the handle is
+    // checked before the caller's kind.
+    let (s, p) = claim(&env, &alice, body("A", &invite)).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{p}");
     // Then 409: the caller is not a guest, or the handle is taken.
     let (s, p) = claim(&env, &alice, body("ada", &invite)).await;
     assert_eq!(s, StatusCode::CONFLICT, "{p}");
@@ -183,13 +187,34 @@ async fn a_closed_provider_refuses_every_claim() {
 }
 
 #[tokio::test]
-async fn an_expired_guest_not_yet_revoked_may_not_claim() {
+async fn an_expired_guest_not_yet_revoked_may_still_claim() {
+    // §4.8.1, lost-conn/ofscp#69: expiry alone is no refusal; only
+    // revocation stops an upgrade. The account made carries neither
+    // `guest` nor `expiresAt`.
     let (env, _alice, _chan, guest) = setup().await;
-    let invite = account_invite(&env).await;
     let later = "2026-02-01T12:00:00Z";
-    env.clock.set(
-        time::OffsetDateTime::parse(later, &time::format_description::well_known::Rfc3339).unwrap(),
-    );
+    let at =
+        time::OffsetDateTime::parse(later, &time::format_description::well_known::Rfc3339).unwrap();
+    env.clock.set(at);
+    // An invite still valid a month on.
+    let invite = env
+        .state
+        .accounts
+        .create_invite(None, None, "admin", at.unix_timestamp())
+        .await
+        .unwrap()
+        .token;
+    let expires = env
+        .state
+        .accounts
+        .store
+        .find_user(handle(&guest))
+        .await
+        .unwrap()
+        .and_then(|u| u.guest)
+        .and_then(|g| g.expires_at)
+        .unwrap();
+    assert!(expires <= at.unix_timestamp(), "the guest has expired");
     let (s, p) = call_at(
         &env,
         &guest,
@@ -199,16 +224,15 @@ async fn an_expired_guest_not_yet_revoked_may_not_claim() {
         later,
     )
     .await;
-    assert_eq!(s, StatusCode::FORBIDDEN, "{p}");
+    assert_eq!(s, StatusCode::OK, "{p}");
+    assert_eq!(p["actor"], json!("ada@providera.com"), "{p}");
     assert!(
-        env.state
-            .accounts
-            .store
-            .find_user("ada")
-            .await
-            .unwrap()
-            .is_none()
+        p["profile"].get("guest").is_none_or(|g| g == &json!(false)),
+        "{p}"
     );
+    assert!(p["profile"].get("expiresAt").is_none(), "{p}");
+    let ada = env.state.accounts.store.find_user("ada").await.unwrap();
+    assert!(ada.is_some_and(|u| u.guest.is_none() && u.is_active()));
 }
 
 #[tokio::test]

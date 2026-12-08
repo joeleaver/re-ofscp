@@ -217,6 +217,8 @@ mod tests {
         "GroupClaim",
         "FederationSetting",
         "FederationRule",
+        // A peer provider; `added_by` names an admin, not an actor.
+        "KnownProvider",
         "TimelineEvent",
     ];
 

@@ -9,6 +9,7 @@ mod common;
 use axum::http::StatusCode;
 use common::follows::{follow, list as follows};
 use common::groups::{Party, call, env_with_remotes, join, local, remote};
+use common::guests::call_at;
 use common::members::roster;
 use common::read_markers::{connect, mark, unread};
 use common::upgrade::{
@@ -159,7 +160,14 @@ async fn the_merge_checks_come_in_the_spec_order() {
         call(&env, Some(&guest), "GET", "/api/me", None).await.0,
         StatusCode::OK
     );
-    let (s, p) = merge(&env, &guest, "carol", PASSWORD).await;
+    // Five failures spent the guest's merge budget (5, refilled 5 a
+    // minute); a minute on, it merges.
+    let later = "2026-01-01T12:01:00Z";
+    env.clock.set(
+        time::OffsetDateTime::parse(later, &time::format_description::well_known::Rfc3339).unwrap(),
+    );
+    let body = json!({"handle": "carol", "password": PASSWORD});
+    let (s, p) = call_at(&env, &guest, "POST", "/api/me/merge", Some(body), later).await;
     assert_eq!(s, StatusCode::OK, "{p}");
 }
 

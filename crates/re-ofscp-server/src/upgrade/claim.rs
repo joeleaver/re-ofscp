@@ -9,8 +9,8 @@
 //!    `invite_required`.
 //! 3. The handle (§2.2.1, not `guest_`, which also refuses the guest's own
 //!    handle), the password's length and the display name: `400`.
-//! 4. The caller is a guest: `409`; and not expired
-//!    ([`super::EXPIRED_GUESTS_MAY_UPGRADE`]): `403`.
+//! 4. The caller is a guest: `409`. One past its `expiresAt` but not yet
+//!    revoked is a guest like any other (§4.8.1, lost-conn/ofscp#69).
 //! 5. The handle is not plainly taken (sparing the hash): `409`.
 //! 6. Hash, record the upgrade, and run it (`run.rs`), which decides the
 //!    handle for good (`409` if it was taken meanwhile).
@@ -19,7 +19,7 @@ use re_ofscp_types::Actor;
 use re_ofscp_types::wire::GuestClaimRequest;
 
 use super::record::{Kind, Record};
-use super::{UpgradeError, may_upgrade, run};
+use super::{UpgradeError, run};
 use crate::AppState;
 use crate::accounts::password::check_length;
 use crate::accounts::{CreateError, MAX_DISPLAY_NAME_CHARS, RegisterError, check_new_handle};
@@ -60,9 +60,11 @@ pub(super) async fn claim(
     };
     // 4.
     let user = accounts.store.find_user(guest.handle()).await?;
-    let binding = user.and_then(|u| u.guest).ok_or(UpgradeError::NotGuest)?;
-    if !may_upgrade(&binding, now) {
-        return Err(UpgradeError::Expired);
+    // A guest past its `expiresAt` but not yet revoked may still upgrade
+    // (§4.8.1, lost-conn/ofscp#69): only revocation stops it, and a revoked
+    // guest's request never verified.
+    if !user.is_some_and(|u| u.is_guest()) {
+        return Err(UpgradeError::NotGuest);
     }
     // 5.
     if accounts.store.find_user(&req.handle).await?.is_some() {

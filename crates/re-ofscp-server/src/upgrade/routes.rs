@@ -76,9 +76,7 @@ fn problem(e: UpgradeError) -> Problem {
         | UpgradeError::SameAccount
         | UpgradeError::HandleTaken
         | UpgradeError::InProgress => Problem::conflict().with_detail(e.to_string()),
-        UpgradeError::Expired | UpgradeError::Revoked => {
-            Problem::forbidden().with_detail(e.to_string())
-        }
+        UpgradeError::Revoked => Problem::forbidden().with_detail(e.to_string()),
         UpgradeError::Unauthorized => Problem::unauthorized().with_detail(e.to_string()),
         UpgradeError::Limited(secs) => Problem::too_many_requests(secs),
         UpgradeError::Busy => Problem::service_unavailable(BUSY_RETRY_SECS)
