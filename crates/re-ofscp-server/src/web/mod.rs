@@ -1,5 +1,7 @@
 //! The provider's own web pages (docs/decisions/0035): the sign-up page at
-//! the account-invite link, `GET /register?invite={token}` (§4.1.1).
+//! the account-invite link, `GET /register?invite={token}` (§4.1.1), and
+//! the recovery page at the recovery link, `GET /recover?token={token}`
+//! (§4.1.3).
 //!
 //! Each page is a small server-rendered HTML document plus static CSS and
 //! JavaScript served from [`ASSETS`], with no third-party resources and no
@@ -14,6 +16,7 @@
 //! Adding a page: render it with [`Page`], put its script under `assets/`,
 //! list that in [`ASSETS`], and route the page in [`router`].
 
+mod recover;
 mod register;
 
 use axum::Router;
@@ -35,6 +38,9 @@ pub const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; 
 /// The sign-up page (§4.1.1).
 pub const REGISTER_PATH: &str = "/register";
 
+/// The recovery page (§4.1.3).
+pub const RECOVER_PATH: &str = "/recover";
+
 /// Where the pages' static files are served.
 pub const ASSET_PREFIX: &str = "/web/";
 
@@ -50,7 +56,7 @@ const JS: &str = "text/javascript; charset=utf-8";
 const HTML: &str = "text/html; charset=utf-8";
 
 /// Every static file the pages use.
-static ASSETS: [Asset; 3] = [
+static ASSETS: [Asset; 4] = [
     Asset {
         name: "pages.css",
         content_type: CSS,
@@ -65,6 +71,11 @@ static ASSETS: [Asset; 3] = [
         name: "register.js",
         content_type: JS,
         body: include_str!("assets/register.js"),
+    },
+    Asset {
+        name: "recover.js",
+        content_type: JS,
+        body: include_str!("assets/recover.js"),
     },
 ];
 
@@ -90,6 +101,7 @@ pub fn router() -> Router<AppState> {
         });
     assets
         .route(REGISTER_PATH, get(register::page))
+        .route(RECOVER_PATH, get(recover::page))
         .route_layer(middleware::map_response(secure))
 }
 

@@ -186,7 +186,8 @@ pub fn router(state: AppState) -> Router {
         // `403`/`401` instead of a socket (§4.5, §8 *Authorization*;
         // docs/decisions/0021).
         .route(ws::PATH, get(ws::upgrade))
-        // The sign-up page and its files (§4.1.1; docs/decisions/0035).
+        // The sign-up and recovery pages and their files (§4.1.1, §4.1.3;
+        // docs/decisions/0035).
         // Unsigned GETs; each response carries the pages' CSP and
         // `Referrer-Policy: no-referrer` (src/web/mod.rs).
         .merge(web::router())
@@ -224,9 +225,10 @@ pub fn router(state: AppState) -> Router {
                 // The path only, with invite tokens redacted: query strings
                 // and some paths carry secrets (account invite tokens in the
                 // sign-up page's `/register?invite=`, §4.1.1 "SHOULD NOT log
-                // invite tokens"; group invite tokens in
-                // `/api/invites/{token}/…`, §5.6). tests/web_pages.rs checks
-                // the page's.
+                // invite tokens"; the recovery page's `/recover?token=`,
+                // §4.1.3 "SHOULD NOT log recovery tokens"; group invite tokens in
+                // `/api/invites/{token}/…`, §5.6). tests/web_pages.rs and
+                // tests/web_recover.rs check the pages'.
                 |req: &axum::http::Request<axum::body::Body>| {
                     tracing::info_span!(
                         "request",

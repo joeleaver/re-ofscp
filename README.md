@@ -61,7 +61,7 @@ jkbase deploy
 
 ### Password recovery mail
 
-Recovery by mail (§4.1.3, `docs/decisions/0033-account-recovery.md`) is on only when a mail transport is configured. Without one, `POST /api/auth/recover` answers `503`, discovery does not advertise `recovery_endpoint`, and admins can still issue one-time reset tokens from the console. A configuration that names a transport but is incomplete or invalid stops the server at startup.
+Recovery by mail (§4.1.3, `docs/decisions/0033-account-recovery.md`) is on only when a mail transport is configured. Without one, `POST /api/auth/recover` answers `503`, discovery does not advertise `recovery_endpoint`, and admins can still issue one-time reset tokens from the console. Either kind of token is spent at the provider's recovery page, `https://{DOMAIN}/recover` (`docs/decisions/0035-web-signup-page.md`), or from a client. A configuration that names a transport but is incomplete or invalid stops the server at startup.
 
 | Secret | Meaning |
 | --- | --- |
