@@ -12,10 +12,11 @@
 //!   transceiver or two and refuses anything past it.
 
 use str0m::change::{SdpAnswer, SdpOffer};
-use str0m::media::Direction;
+use str0m::media::{Direction, Mid};
 
 /// The most sections a client's offer may send on (audio or video,
-/// direction `sendonly` or `sendrecv`, not rejected). There are four
+/// direction `sendonly` or `sendrecv`, live: not rejected, or kept as
+/// bundle-only). There are four
 /// `source`s; the rest is room for transceivers a client keeps sending
 /// on after a device switch (0028, *Limits and abuse*).
 pub const MAX_SENDING_SECTIONS: usize = 8;
@@ -34,7 +35,7 @@ pub enum OfferRefused {
 /// Parse a client's offer and check its size.
 pub fn check_offer(sdp: &str) -> Result<SdpOffer, OfferRefused> {
     let offer = SdpOffer::from_sdp_string(sdp).map_err(|_| OfferRefused::Malformed)?;
-    if sending_sections(&offer) > MAX_SENDING_SECTIONS {
+    if sending_sections(&offer, &bundle_mids(sdp)) > MAX_SENDING_SECTIONS {
         return Err(OfferRefused::TooManySections);
     }
     Ok(offer)
@@ -56,12 +57,24 @@ pub fn local_ufrag(answer: &SdpAnswer) -> Option<String> {
         .map(|c| c.ufrag)
 }
 
-/// The sections `offer` sends media on.
-fn sending_sections(offer: &SdpOffer) -> usize {
+/// The mids of the offer's `a=group:BUNDLE` line, read from its text:
+/// str0m keeps its own reading of the group private.
+fn bundle_mids(sdp: &str) -> Vec<Mid> {
+    sdp.lines()
+        .filter_map(|line| line.trim_end().strip_prefix("a=group:BUNDLE"))
+        .flat_map(str::split_whitespace)
+        .map(Mid::from)
+        .collect()
+}
+
+/// The sections `offer` sends media on. A section with port 0 is rejected
+/// unless its mid is in the BUNDLE group: then it is bundle-only and live,
+/// as str0m applies it (RFC 8843 §7.3.3), so it counts.
+fn sending_sections(offer: &SdpOffer, bundle: &[Mid]) -> usize {
     offer
         .media_lines
         .iter()
-        .filter(|m| m.typ.is_media() && !m.disabled)
+        .filter(|m| m.typ.is_media() && (!m.disabled || bundle.contains(&m.mid())))
         .filter(|m| matches!(m.direction(), Direction::SendOnly | Direction::SendRecv))
         .count()
 }
@@ -83,8 +96,13 @@ mod tests {
                 .join(" ")
         );
         for (i, direction) in sections.iter().enumerate() {
+            // `bundle-only:` marks a section offered with port 0.
+            let (port, direction) = match direction.strip_prefix("bundle-only:") {
+                Some(d) => (0, d),
+                None => (9, *direction),
+            };
             sdp.push_str(&format!(
-                "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 0.0.0.0\r\n\
+                "m=audio {port} UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 0.0.0.0\r\n\
                  a=mid:{i}\r\na={direction}\r\na=rtcp-mux\r\na=setup:actpass\r\n\
                  a=rtpmap:111 opus/48000/2\r\n"
             ));
@@ -106,6 +124,23 @@ mod tests {
         mixed.extend(vec!["sendrecv"; MAX_SENDING_SECTIONS]);
         assert!(check_offer(&offer(&mixed, 7)).is_ok());
         assert_eq!(check_offer("nonsense").err(), Some(OfferRefused::Malformed));
+    }
+
+    /// Blocker: port-0 sections in the BUNDLE group are bundle-only, which
+    /// str0m applies as live sections, so they count toward the cap.
+    #[test]
+    fn bundle_only_sections_count_toward_the_cap() {
+        let bundle_only = vec!["bundle-only:sendonly"; MAX_SENDING_SECTIONS + 1];
+        assert_eq!(
+            check_offer(&offer(&bundle_only, 7)).err(),
+            Some(OfferRefused::TooManySections)
+        );
+        let mut mixed = vec!["sendonly"; MAX_SENDING_SECTIONS];
+        mixed.push("bundle-only:sendrecv");
+        assert_eq!(
+            check_offer(&offer(&mixed, 7)).err(),
+            Some(OfferRefused::TooManySections)
+        );
     }
 
     #[test]
