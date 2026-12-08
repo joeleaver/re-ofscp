@@ -1,16 +1,19 @@
 //! `CONFORMANCE.md` stays true to the spec's §12 checklist and to the tree.
 //!
 //! Every §12 item has a row, in spec order, whose item text is the opening of
-//! the spec's own; every status is one of the documented five; the summary
-//! counts match the rows; and every file, test function and decision record
-//! the evidence cites exists. When the spec (the checkout CI clones) adds,
-//! drops or rewords an item, this goes red until the file is brought up to
-//! date.
+//! the spec's own and whose hash pins the item's whole text; every status is
+//! one of the documented five, and no Done row names a session still working
+//! on it; the summary counts match the rows; and every file, test function
+//! and decision record the evidence cites exists. When the spec (the checkout
+//! CI clones) adds, drops or rewords any part of an item, this goes red until
+//! the row has been re-checked.
 
 mod common;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+use sha2::{Digest, Sha256};
 
 const STATUSES: [&str; 5] = ["Done", "In progress", "Partial", "Missing", "N/A"];
 
@@ -42,6 +45,15 @@ fn spec_checklist(spec: &str) -> Vec<(String, Vec<String>)> {
         } else if let Some(item) = line.strip_prefix("- [ ] ") {
             let (_, items) = sections.last_mut().expect("a §12 item before any heading");
             items.push(item.replace("**", ""));
+        } else {
+            // Anything else in §12 that looks like a list item or a deeper
+            // heading would be silently dropped; make the spec's shape change
+            // loud instead.
+            let t = line.trim_start();
+            assert!(
+                !(t.starts_with("- ") || t.starts_with("* ") || t.starts_with("####")),
+                "a §12 line this test does not understand: {line}"
+            );
         }
     }
     sections.retain(|(_, items)| !items.is_empty());
@@ -53,6 +65,16 @@ struct Row {
     item: String,
     status: String,
     evidence: String,
+    hash: String,
+}
+
+/// The first 12 hex digits of the SHA-256 of an item's text.
+fn item_hash(item: &str) -> String {
+    Sha256::digest(item.as_bytes())
+        .iter()
+        .take(6)
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// The cells of a table row, or `None` for a line that is not one. Cells
@@ -82,13 +104,14 @@ fn doc_checklist(doc: &str) -> Vec<(String, Vec<Row>)> {
         if c[0] == "ID" || c[0].starts_with("---") {
             continue;
         }
-        assert_eq!(c.len(), 4, "a checklist row has four cells: {line}");
+        assert_eq!(c.len(), 5, "a checklist row has five cells: {line}");
         let (_, rows) = sections.last_mut().expect("a row before any heading");
         rows.push(Row {
             id: c[0].clone(),
             item: c[1].clone(),
             status: c[2].clone(),
             evidence: c[3].clone(),
+            hash: c[4].trim_matches('`').to_owned(),
         });
     }
     sections
@@ -167,10 +190,11 @@ fn check_path(span: &str, row: &str, problems: &mut Vec<String>) {
         problems.push(format!("{row}: `{span}` does not exist"));
         return;
     }
-    if let Some(f) = function
-        && !read(&full).contains(&format!("fn {f}("))
-    {
-        problems.push(format!("{row}: no `fn {f}` in `{path}`"));
+    if let Some(f) = function {
+        let text = read(&full);
+        if !text.contains(&format!("fn {f}(")) && !text.contains(&format!("fn {f}<")) {
+            problems.push(format!("{row}: no `fn {f}` in `{path}`"));
+        }
     }
 }
 
@@ -246,9 +270,20 @@ fn conformance_md_maps_every_checklist_item_to_existing_evidence() {
                 Some(opening) => item.starts_with(opening),
                 None => *item == row.item,
             };
-            if !matches {
+            if !matches || row.item.trim_end_matches('…').trim().is_empty() {
                 problems.push(format!(
-                    "{id}: item text no longer matches the spec: {item}"
+                    "{id}: item text no longer opens the spec's: {item}"
+                ));
+            }
+            let hash = item_hash(item);
+            if row.hash != hash {
+                problems.push(format!(
+                    "{id}: the spec's item changed; re-check the row against it, then set its hash to `{hash}`. Now: {item}"
+                ));
+            }
+            if row.status == "Done" && row.evidence.contains("session `") {
+                problems.push(format!(
+                    "{id}: Done, but its evidence names a session with work left"
                 ));
             }
             if !STATUSES.contains(&row.status.as_str()) {
