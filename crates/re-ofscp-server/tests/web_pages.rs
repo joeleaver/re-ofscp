@@ -4,61 +4,21 @@
 
 mod common;
 
-use std::io;
-use std::sync::{Arc, Mutex};
-
-use axum::Router;
 use axum::body::Body;
-use axum::http::header::{
-    CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
-};
-use axum::http::{HeaderMap, Request, StatusCode};
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
+use axum::http::{Request, StatusCode};
 use common::accounts::{EnvOptions, env, env_with, post_json};
 use common::harness::SIGNED_AT;
 use common::media::media_env;
+use common::web::{assert_secured, capture_logs, get, get_on, header};
 use serde_json::json;
 use tower::ServiceExt;
-use tracing::level_filters::LevelFilter;
-
-const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
-                   connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 
 const ASSETS: [(&str, &str); 3] = [
     ("/web/pages.css", "text/css; charset=utf-8"),
     ("/web/common.js", "text/javascript; charset=utf-8"),
     ("/web/register.js", "text/javascript; charset=utf-8"),
 ];
-
-/// `GET path` on `host`: status, headers, body.
-async fn get_on(app: &Router, host: &str, path: &str) -> (StatusCode, HeaderMap, String) {
-    let req = Request::get(path)
-        .header("host", host)
-        .header("x-test-ip", "10.9.0.1")
-        .body(Body::empty())
-        .unwrap();
-    let res = app.clone().oneshot(req).await.unwrap();
-    let status = res.status();
-    let headers = res.headers().clone();
-    let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
-        .await
-        .unwrap();
-    (status, headers, String::from_utf8(bytes.to_vec()).unwrap())
-}
-
-async fn get(app: &Router, path: &str) -> (StatusCode, HeaderMap, String) {
-    get_on(app, "providera.com", path).await
-}
-
-fn header(h: &HeaderMap, name: impl axum::http::header::AsHeaderName) -> &str {
-    h.get(name).map_or("", |v| v.to_str().unwrap())
-}
-
-/// The headers every page and asset carries.
-fn assert_secured(h: &HeaderMap, path: &str) {
-    assert_eq!(header(h, CONTENT_SECURITY_POLICY), CSP, "{path}");
-    assert_eq!(header(h, REFERRER_POLICY), "no-referrer", "{path}");
-    assert_eq!(header(h, X_CONTENT_TYPE_OPTIONS), "nosniff", "{path}");
-}
 
 #[tokio::test]
 async fn the_page_and_its_files_carry_the_headers() {
@@ -156,21 +116,6 @@ async fn the_page_is_not_served_on_the_console_host() {
     assert_eq!(s, StatusCode::OK);
 }
 
-/// Log output, shared with the subscriber that writes it.
-#[derive(Clone, Default)]
-struct Captured(Arc<Mutex<Vec<u8>>>);
-
-impl io::Write for Captured {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 // A current-thread runtime, so the thread-local subscriber sees every span
 // and event the requests make.
 #[tokio::test(flavor = "current_thread")]
@@ -184,16 +129,7 @@ async fn the_invite_token_in_the_link_reaches_no_log() {
         .unwrap()
         .token;
 
-    let logs = Captured::default();
-    let writer = logs.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .json()
-        .with_current_span(true)
-        .with_span_list(true)
-        .with_max_level(LevelFilter::TRACE)
-        .with_writer(move || writer.clone())
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let (logs, _guard) = capture_logs();
 
     // The link as shared, the same with more in its query or a trailing
     // slash; then the page's own post, which spends the token.
@@ -216,7 +152,7 @@ async fn the_invite_token_in_the_link_reaches_no_log() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::CREATED);
 
-    let text = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
+    let text = logs.text();
     let secret = token.trim_start_matches("ai_");
     assert!(
         !text.contains(secret),

@@ -1,11 +1,12 @@
-# 0035: The web sign-up page
+# 0035: The web sign-up and recovery pages
 
 - **Status:** accepted
 - **Date:** 2026-12-08
 - **Spec:** §4.1.1 *Account invites* (the `https://{authority}/register?invite={token}`
   link, and the page a provider MAY serve there), §4.1.3 (the matching
-  `/recover?token=` page).
-- **Amends:** 0004 (*Not here yet* listed the page as unserved).
+  `https://{authority}/recover?token={token}` page).
+- **Amends:** 0004 (*Not here yet* listed the page as unserved), 0033 (the
+  recovery page now exists).
 
 Account invites are already shared as `https://{DOMAIN}/register?invite={token}`
 (`accounts::invites`, shown in the admin console). Until now that URL
@@ -27,9 +28,12 @@ work in any browser.
   - **`open`**, and any mode this version doesn't know (§4.1.1 has clients
     treat those as open): the same form without the invite field. An open
     provider ignores invite tokens, so the page sends none.
-- `GET /web/pages.css`, `/web/common.js`, `/web/register.js`: the page's
-  only resources, embedded in the binary (`include_str!`).
-- `POST /register` answers `405`. The form's `action` points there only so
+- `GET /recover` (`src/web/recover.rs`): the recovery page; see *The
+  recovery page* below.
+- `GET /web/pages.css`, `/web/common.js`, `/web/register.js`,
+  `/web/recover.js`: the pages' only resources, embedded in the binary
+  (`include_str!`).
+- `POST /register` and `POST /recover` answer `405`. The form's `action` points there only so
   that a browser with scripts off posts the password to us rather than
   putting it in a URL. The submit button is also disabled until the script
   runs, and a `<noscript>` note says the page needs JavaScript.
@@ -72,7 +76,7 @@ Every page and asset response carries (`web::secure`):
 
 - `Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`.
   Nothing else is needed: no images, fonts or frames, and the only fetch
-  is to our own `/api/auth/register`. `frame-ancestors 'none'` stops
+  is to our own `/api/auth/register` or `/api/auth/recover/confirm`. `frame-ancestors 'none'` stops
   clickjacking. `base-uri 'none'` and `form-action 'self'` stop an injected
   tag from redirecting the form or the scripts.
 - `Referrer-Policy: no-referrer` (§4.1.1 SHOULD). The page also sets
@@ -90,13 +94,16 @@ attributes.
 ## Tokens stay out of logs and URLs
 
 - The server never reads the query string. The HTML doesn't echo the token.
-  The script reads `?invite=` and then calls `history.replaceState` to drop
-  the query from the address bar and the history entry.
+  The script reads `?invite=` (or `?token=`) and then calls
+  `history.replaceState` to drop the query from the address bar and the
+  history entry.
 - The request log records the path only (`router.rs`, `crate::logpath`).
   `tests/web_pages.rs::the_invite_token_in_the_link_reaches_no_log`
   captures every log level while the link is fetched and the registration
-  posted, and checks that the token does not appear. The test fails if the
-  log records the URI.
+  posted, and checks that the token does not appear.
+  `tests/web_recover.rs` does the same for a mailed and an admin-issued
+  recovery token, through a refused password, the reset, and a second,
+  refused confirm. The tests fail if the log records the URI.
 
 ## Why plain HTML and JavaScript, not rinch
 
@@ -124,13 +131,43 @@ has the shared parts: taking a token from the query, posting JSON without
 credentials or referrer, mapping problems to plain words, and showing an
 alert.
 
-## The recovery page follows
+## The recovery page
 
 §4.1.3 lets a provider serve the confirm step at
-`https://{authority}/recover?token={token}`, with the same advice. Account
-recovery (0033, PR #92) is not on `develop` yet. Once it is, `/recover`
-goes in as a second page on this frame. It will take the token from
-`?token=` or pasted, plus the new password, and post to
-`POST /api/auth/recover/confirm`. It is served only when recovery is
-enabled, and answers `404` otherwise. 0033 will then say that the mailed
-bare token can be pasted there.
+`https://{authority}/recover?token={token}`, with the same advice as the
+invite link. `GET /recover` is a second page on the same frame, so it
+shows the authority first and carries the same headers.
+
+- **Fields:** a recovery code, and the new password typed twice. The
+  script fills the code from `?token=` and hides the field behind a
+  "using the recovery code from your link" note; without one, the field
+  is there to paste the code into. It shows the field again if the code
+  fails validation or the provider answers `recovery_token_invalid`.
+- **The request is the API's own:** `{token, newPassword}` to
+  `POST /api/auth/recover/confirm`, with no cookies and no referrer.
+- **On `204`** it says the password is changed, that every device signed
+  in to the account was signed out (§4.1.3 revokes every device key), and
+  to sign in again from the OFSCP client on each device.
+- **Errors in plain words:** `recovery_token_invalid` says the code may
+  have expired, been used, or been replaced by a newer request, and where
+  to get a new one (below). A refused password is `400 bad_request`, which
+  keeps the token (§4.1.3), and shows the provider's `detail`. Rate limits,
+  network failures and the rest are `common.js`'s shared wording.
+
+**Served with or without recovery mail.** The page is the confirm step,
+and `POST /api/auth/recover/confirm` is mounted whether or not a mail
+transport is configured, because admin-issued tokens (0033 *Admin-issued
+resets*) are spent there, and on a provider without mail they are the only
+kind. Answering `404` there would leave an admin's user with no browser
+path to the endpoint the provider does serve. So `/recover` is always
+routed, like the confirm endpoint, rather than only when
+`state.recovery.enabled()` (which says whether mail can be sent, and is
+what discovery's `recovery_endpoint` follows). What `enabled()` changes is
+the advice, passed to the script as `data-source`: with mail, the code
+comes from the recovery mail or an administrator, and a dead one is
+replaced by requesting a new mail from a client; without mail, it comes
+from an administrator, who is asked for a new one. The page has no
+request form of its own: requesting a mail is a client's job.
+
+The recovery mail is unchanged: it still carries the bare token on a line
+of its own (0033 *Transports*), which can be pasted into the page.
