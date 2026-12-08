@@ -3,8 +3,10 @@
 //! hold").
 //!
 //! [`HubFanout`] takes a log's [`LogScope`]: a channel's events go through
-//! the checks below; a direct conversation's (docs/decisions/0029) go to
-//! the subscribers of its `dmId` topic.
+//! the checks below; a direct conversation's (docs/decisions/0036) go to
+//! the subscribers of its `dmId` topic and, a `dm.message`, to every
+//! connection of its recipient besides (§7.4 *Real-time*), found through
+//! [`DmPairs`].
 //!
 //! A subscription that a just-committed change revoked stays registered
 //! until the group follower holds and re-checks it. Publishing through
@@ -67,6 +69,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
+use futures_util::future::BoxFuture;
+use ofscp_core::DmId;
 use re_ofscp_types::Actor;
 
 use super::{ConnId, Hub, SubMark, Topics, protocol};
@@ -84,10 +88,27 @@ use crate::ws::protocol::{Close, close};
 /// so this holds it weakly, and is attached to it once the hub is built
 /// ([`HubFanout::attach`]). Until then, and after the hub is gone, an
 /// event goes nowhere; no connection can exist then to miss it.
-#[derive(Debug)]
 pub struct HubFanout {
     hub: OnceLock<Weak<Hub>>,
     groups: Arc<Groups>,
+    dms: OnceLock<Weak<dyn DmPairs>>,
+}
+
+impl std::fmt::Debug for HubFanout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HubFanout").finish_non_exhaustive()
+    }
+}
+
+/// The participants of the direct conversations this provider holds, for
+/// the implicit delivery of `dm.message` to its recipient (§7.4
+/// *Real-time*). Implemented by `dms::Dms`.
+pub trait DmPairs: Send + Sync {
+    /// The two participants of `dm_id`, if this provider knows them. A
+    /// failed lookup is `None` (and logged by the implementation): the
+    /// event then reaches only the conversation's subscribers, and the
+    /// recipient reads the message from history.
+    fn pair<'a>(&'a self, dm_id: &'a DmId) -> BoxFuture<'a, Option<[Actor; 2]>>;
 }
 
 impl HubFanout {
@@ -96,6 +117,34 @@ impl HubFanout {
         Self {
             hub: OnceLock::new(),
             groups,
+            dms: OnceLock::new(),
+        }
+    }
+
+    /// Deliver each `dm.message` to its recipient through `dms` from now
+    /// on, held weakly (`dms` owns the messages that own this). Set once;
+    /// a later call changes nothing.
+    pub fn attach_dms(&self, dms: &Arc<dyn DmPairs>) {
+        if self.dms.set(Arc::downgrade(dms)).is_err() {
+            tracing::warn!("DM delivery is already attached; ignoring another");
+        }
+    }
+
+    /// The recipient of `live` in conversation `dm_id`: the participant
+    /// who is not the message's author, for a `dm.message`.
+    async fn recipient(&self, dm_id: &DmId, live: &Live) -> Option<Actor> {
+        let Live::DmMessage(d) = live else {
+            return None;
+        };
+        let dms = self.dms.get().and_then(Weak::upgrade)?;
+        let [a, b] = dms.pair(dm_id).await?;
+        let author = &d.message.author;
+        if a == *author {
+            Some(b)
+        } else if b == *author {
+            Some(a)
+        } else {
+            None
         }
     }
 
@@ -134,13 +183,19 @@ impl HubFanout {
                 .await;
             }
             // A DM log's events go to the subscribers of its `dmId` topic,
-            // whose subscribe was access-checked; delivering to the
-            // participants without one comes with the DM endpoints
-            // (docs/decisions/0029).
-            LogScope::Dm { dm_id } => {
-                hub.registry()
-                    .publish_to(dm_id.as_str(), kind, &text, |_| true, own);
-            }
+            // whose subscribe was access-checked, and a `dm.message` to
+            // every connection of its recipient (§7.4: implicit delivery
+            // reaches only the recipient, whose inbox holds the message).
+            LogScope::Dm { dm_id } => match self.recipient(dm_id, &live).await {
+                Some(to) => {
+                    hub.registry()
+                        .publish_to_and_actor(dm_id.as_str(), kind, &text, &to, own);
+                }
+                None => {
+                    hub.registry()
+                        .publish_to(dm_id.as_str(), kind, &text, |_| true, own);
+                }
+            },
         }
     }
 }

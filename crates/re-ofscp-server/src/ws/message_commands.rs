@@ -168,11 +168,8 @@ impl Session {
             )
             .await
             .map_err(ws_error)?;
-        // A channel's message always has its channel event.
-        if let Created::Existing(m) = created
-            && let Some(live) = Live::created(&m, None)
-        {
-            self.answer(cmd, &live);
+        if let Created::Existing(m) = created {
+            self.answer(cmd, &Live::created(&m, None));
         }
         Ok(())
     }
@@ -215,10 +212,8 @@ impl Session {
             )
             .await
             .map_err(ws_error)?;
-        if let Deleted::Already(m) = deleted
-            && let Some(live) = Live::deleted(&m, None)
-        {
-            self.answer(cmd, &live);
+        if let Deleted::Already(m) = deleted {
+            self.answer(cmd, &Live::deleted(&m, None));
         }
         Ok(())
     }

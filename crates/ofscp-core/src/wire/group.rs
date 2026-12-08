@@ -136,6 +136,13 @@ pub struct Group {
     /// What it is for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// The group's image: an `https` URL, set with `POST` or `PATCH
+    /// /api/groups` (§5.5, *Setting a group's avatar*). A provider never
+    /// returns a non-`https` one; the type keeps it a plain string, like a
+    /// reaction's `image`, and leaves that check to whoever stores or shows
+    /// it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<String>,
     /// Who owns it.
     pub owner: Actor,
     /// How people join.
@@ -169,6 +176,10 @@ pub struct GroupCreateRequest {
     /// What it is for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// The group's image: the `url` of an upload (§5.5, *Setting a group's
+    /// avatar*). The provider checks it; a non-`https` one is a `400`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<String>,
     /// Who may see it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier: Option<Tier>,
@@ -196,6 +207,10 @@ pub struct GroupUpdateRequest {
     /// What it is for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// A new image (the `url` of an upload), or `null` to remove it (§5.5,
+    /// *Setting a group's avatar*).
+    #[serde(default, skip_serializing_if = "Patch::is_keep")]
+    pub avatar: Patch<String>,
     /// Who may see it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier: Option<Tier>,

@@ -13,7 +13,6 @@ use common::harness::{new_key, send};
 use common::json_text::{MAX_DEPTH, Template, nested};
 use common::messages::{assert_problem, post, public_channel, raw, text};
 use common::push::{Browser, PushCast, SUBSCRIBE, UNSUBSCRIBE};
-use re_ofscp_server::discovery::DM_CONSENT;
 use serde_json::{Value, json};
 
 const BAD: StatusCode = StatusCode::BAD_REQUEST;
@@ -101,9 +100,7 @@ async fn signed_bodies_are_bounded() {
         ),
     ];
     let mut wrong = Vec::new();
-    // The DM-settings route is mounted only while DM consent is served.
-    let served = |path: &str| DM_CONSENT || path != "/api/me/dm-settings";
-    for (method, path, t) in cases.iter().filter(|(_, path, _)| served(path)) {
+    for (method, path, t) in &cases {
         for body in t.refused() {
             let (s, p) = raw(&env, Some(&alice), method, path, &body).await;
             if s != BAD || !names_a_bound(&p) {

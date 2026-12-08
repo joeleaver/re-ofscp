@@ -68,13 +68,18 @@ readers as today and a DM scope as below.
     `lastMessage` (the canonical `Message` JSON) and when this provider
     stored it, or `""`/`0`;
   - `pointer`: 1 once the owner has a conversation pointer;
-  - `consent`: `accepted`, `request` or `declined` (decision 0030);
-    `request_count`;
+  - `consent`: `accepted`, `request` or `declined` (decision 0030), and
+    `requests`, the messages delivered while it was `request` (the gate's
+    limit);
   - `updated_at` (µs): the newer of the last delivery and the last
-    pointer write; the listing's order, with `activity` = a sortable
-    `"{updated_at:020} {dm_id}"` (`@indexed`) for paging.
+    pointer write; the listing's order;
+  - `rev`: a fresh id on every write, so each write is a compare-and-set
+    on it (an entry is written by deliveries, pointers, accept and
+    decline, and guest upgrades).
 
-A `DmEntry` is listed when it has a received message or a pointer.
+A `DmEntry` is listed when it has a received message or a pointer. One
+that is not listed can still hold a consent state (e.g. one a guest
+merge carried over), which the gate reads.
 
 ## Who is a participant (§7.4 *Non-participants answer as unknown*)
 
@@ -82,15 +87,41 @@ A `DmEntry` is listed when it has a received message or a pointer.
 
 1. A `DmPair` for the `dmId` naming the caller: participant, with that
    counterparty.
-2. Otherwise, a local user `u` (active, not the caller) with
-   `dmId == derive(caller, u)`: participant. Found by deriving over local
-   users in batches (one SHA-256 each), the way §7.4 *Sending* describes;
-   a hit writes the `DmPair`. A miss is cached in memory for 60 s
-   (bounded, 10,000 entries), so a flood of unknown ids costs one scan
-   each per minute. Derivation also covers the caller itself as `u`
-   (a self-DM is not a conversation: `400` on writes, unknown on reads).
-3. Otherwise, a local caller's `DmEntry` under the `dmId` (a pointer to a
-   remote actor): participant, with its `peer`.
+2. Otherwise, a local caller's `DmEntry` under the `dmId` whose `peer`
+   derives it with the caller (a pointer to a remote actor, or a message
+   received from one): participant, with its `peer`.
+3. Otherwise, a local user `u` (active, not the caller) with
+   `dmId == derive(caller, u)`: participant. Found by deriving over every
+   active local account (one SHA-256 each), the way §7.4 *Sending*
+   describes; a hit writes the `DmPair`. A miss is cached in memory for
+   60 s (bounded, 10,000 entries; full, it caches nothing more until
+   entries expire), so repeating one unknown id costs one scan per
+   minute. The cost: a user registered within a minute of a miss for one
+   of their conversations is found only when it expires. The caller is
+   never `u` (a self-DM is not a conversation: `400` on writes, unknown
+   on reads).
+
+   The cache is keyed on `(caller, dmId)`, so it does nothing against a
+   caller who sends a fresh random `dmId` each time: every one would scan
+   the whole account table. **Derivations are therefore rate-limited**,
+   with the same token buckets (`ratelimit::RateLimiter`) as the DM writes
+   and federation ingest: each derivation takes a token for the caller
+   (burst 10, 30 a minute) and, for a remote caller, one for their
+   provider (burst 50, 150 a minute, all its users together), both or
+   neither, *before* the scan. A hit (which writes the `DmPair`, so it
+   never scans again) and a database fault give the tokens back, so only
+   misses are counted. Out of tokens, the lookup answers `429` with
+   `Retry-After` (problem+json, `too_many_requests`), as every other limit
+   here does, before any account is read. `429` tells the caller nothing
+   about the `dmId`: it is answered before the lookup, whatever the id.
+   A legitimate caller rarely derives at all: a conversation that had a
+   message has a `DmPair`, and a local user's own conversations have
+   entries (steps 1 and 2).
+
+   *Considered instead:* an in-memory index from every derived `dmId` to
+   its pair. Remote callers are unbounded, so it cannot be precomputed,
+   and caching what was computed is what the miss cache already does;
+   the bucket bounds the work directly, with existing machinery.
 4. Otherwise: not a participant, answered exactly as an unknown `dmId`
    (`404`, `not_found`, omitted), on every surface the spec lists.
 
@@ -109,29 +140,46 @@ unknown `dmId`. A guest's pointer `PUT` whose `with` is remote is `403`
 `POST /api/federation/dms/{dmId}/messages`, user-signed, local or remote
 author; the single send path. Order of checks:
 
-1. The body's head (`clientMessageId`, `to`): `400`. A `type` in the body
-   is ignored; the stored type is `message`.
+1. The body's head (`clientMessageId`, required for a DM, and `to`):
+   `400`. A `type` in the body is ignored; the stored type is `message`.
 2. The recipient: `to` checked, or found by derivation (above); failing,
    `400` (inbox poisoning). The author as recipient: `400`.
-3. Consent (`DmGate`, decision 0030): `403` `dm_refused` /
-   `dm_request_pending`.
-4. Duplicate lookup on `(author, dmId, clientMessageId)`: `200` with the
-   existing message.
-5. Everything else: the body (`400`), the reply checks (below), the
-   attachments (§5.8, through `messages::uploads`, as the media work
-   builds it), then the write.
+3. Duplicate lookup on `(author, dmId, clientMessageId)`: `200` with the
+   existing message. It comes before the body's and the reply checks,
+   as §7.1's order has it and §7.4 *Sending* says.
+4. The body (`400`), the reply checks (below) and the attachments (§5.8,
+   through `messages::uploads`).
+5. The federation policy (§8 *Authorization*). For a remote author it is
+   applied earlier than this list, by the signature layer, which answers
+   a signer from a denied provider `403` `federation_denied` before
+   verifying anything; that answer depends only on the signer, so its
+   place reveals nothing. A local author needs none.
+6. Consent (`DmGate`, decision 0030): `403` `dm_refused` /
+   `dm_request_pending`, in the order §6.9 *Delivering a DM* gives.
 
-After the write, under the conversation's lock: the recipient's
-`DmEntry` records the delivery (and the consent the gate decided); if the
-author is local too, the author's `DmEntry` records it as their pointer
-(cached `lastMessage`) and the author gets `dm.conversation`. Answer
+The gate and the write run under the conversation's lock (one per
+`dmId`, in-process), so concurrent requests cannot both pass the request
+limit here; across processes the entry's compare-and-set keeps the
+count exact, but two deliveries may both pass the limit's check, which
+overshoots it by at most the number of processes. After the write, still
+under the log's lock and before `dm.message` goes out
+(`messages::AfterWrite`): the recipient's `DmEntry` records the delivery
+and the consent the gate decided, and if that created the entry or
+changed its consent the recipient gets `dm.conversation` first (§6.9);
+if the author is local too, the author's `DmEntry` records it as their
+pointer (cached `lastMessage`, consent `accepted`: writing is consent)
+and the author gets `dm.conversation`. A failure to record the delivery
+is logged; the message is stored and announced anyway, and a retry of
+the send (a duplicate) records it. Answer
 `201` with the stored `Message`, or `200` for a duplicate, each with its
 `clientMessageId`. The provider forwards nothing: §8.3 makes the client
 deliver to the recipient's provider, so DMs add **no outbound request
 path** (the Web Push of §10.3 uses the existing push sender and its
 rules).
 
-Rate limit: deliveries per author, as the other federation ingest routes.
+Rate limit: writes (sends, pointers, accept, decline) per actor (60 at
+once, 120 a minute), and a remote author's also per provider (600,
+1,200), `429` with `Retry-After`.
 
 ### Replies (§7.4 *Replies*)
 
@@ -156,8 +204,8 @@ canonical (compare the raw string with the parsed actor's rendering),
 not the caller, `dmId == derive(caller, with)`; `lastMessage`, if
 present, a valid `Message` authored by the caller, whose
 `reference.provider` is kept even when it names this provider. Then the
-federation policy for `with`'s provider: `403` `federation_denied`. Then
-the `DmPair` and the caller's `DmEntry` are written (`sent_doc`/`sent_at`
+federation policy for `with`'s provider: `403` `federation_denied` (`503`
+while the policy is not loaded). Then the caller's `DmEntry` is written (`sent_doc`/`sent_at`
 only when `lastMessage` is present; `updated_at` always), consent becomes
 `accepted` (writing to someone is consent, 0030), and `dm.conversation`
 goes to all of the caller's connections. `200` with the
@@ -170,16 +218,17 @@ goes to all of the caller's connections. `200` with the
   `DmConversation` with `participants` (the owner and `peer`, sorted),
   `updatedAt`, and `lastMessage` = the newer by *stored* time of the
   received message (read live, so an edit or delete shows) and the cached
-  sent message; a tie goes to the received one. The consent state (0030) travels
-  in `metadata` as a §5.4 metadata object, `{ "schema":
-  "https://{DOMAIN}/schemas/dm-consent", "version": "1.0", "data": {
-  "state": "accepted" | "request" | "declined" } }`, until the spec adopts
-  consent; §5.4 requires a public JSON Schema, so this PR also serves it
-  at `GET /schemas/dm-consent`. Entries whose `peer` does not derive their `dmId`
-  with the owner are skipped (§7.4 MUST).
+  sent message; a tie goes to the received one. The consent state (§6.9,
+  decision 0030) is the top-level `consent` field the spec now defines;
+  no metadata object and no schema route are needed. Entries whose `peer`
+  does not derive their `dmId` with the owner are skipped (§7.4 MUST).
+  The owner's entries are read whole, sorted in memory (by `updated_at`,
+  then `dmId`) and paged with the group lists' cursors
+  (`groups::paging`), as the other per-user lists are; a user's list is
+  bounded by the conversations they take part in.
 - `GET /api/dms/{dmId}/messages`: the log's history, §7.2 shape and
-  cursors, with each message's `reactions` inline (ordered by
-  `createdAt`, omitted when empty; §7.4 MAY, done).
+  cursors. Reactions are not inlined (§7.4 makes that a MAY): clients read
+  them from `…/reactions`, as for channels.
 - `GET /api/dms/{dmId}/messages/{messageId}`: one message of the log
   (tombstones `200`), fresh attachment URLs (§5.8). Unsigned: `401`.
 - `GET /api/dms/{dmId}/messages/{messageId}/replies?provider=…`, and
@@ -206,8 +255,13 @@ always allowed); a reaction from a requester is `dm_request_pending`.
 ## Real-time (§7.4 *Real-time*)
 
 - **Implicit delivery:** every `dm.message`, `dm.reaction` and `dm.typing`
-  for a local participant goes to all of that actor's authenticated
-  connections (`Registry::send_to_actor`), no subscription needed.
+  for a local user's inbox goes to all of that actor's authenticated
+  connections, no subscription needed (`ws::live::HubFanout`, which asks
+  `dms` for the pair through the `DmPairs` seam and publishes with
+  `publish_to_and_actor`). Only the recipient's inbox holds a message,
+  so only the recipient is reached this way: a local author learns of
+  what they sent through `dm.conversation`, and follows the
+  counterparty's provider by subscribing there (§7.4).
 - **`dmId` subscriptions:** `subscribe` with a `dmId` is authorized by the
   participant rule (remote actors over direct-WS too); a non-participant
   gets `not_found`. Subscribers get the conversation's `dm.message` and
@@ -243,24 +297,36 @@ always allowed); a reaction from a requester is `dm_request_pending`.
 
 - `participant(caller, dm_id) -> Option<Actor>`: the counterparty, by the
   rule above;
-- `may_deliver(author, dm_id, to) -> Result<Actor, DmRefusal>`: the
-  checks of *Sending* steps 2–3 (recipient and `DmGate`), which §9.7
-  *Ringing* and *Who may ring* call for.
+- `may_deliver(author, dm_id, to) -> Result<gate::Verdict, DmError>`:
+  the `DmGate`'s decision for a delivery from `author` to the local user
+  `to` now (`Deliver(consent)`, `Refused` or `Pending`), which §9.7
+  *Ringing* and *Who may ring* call for (a ring is refused unless it is
+  `Deliver(Accepted)`).
 
 ## Guests
 
-When guest claim/merge (§4.8.1) lands, it re-keys every field that names
-the guest, the only time a counterparty may change (§7.4):
+Guest claim and merge (§4.8.1, decision 0032) re-key every field that
+names the guest, the only time a counterparty may change (§7.4). The
+`dmId` is derived from the two actors, so it changes with them:
 
-- `DmPair.a` and `.b` (and so which pair a `dmId` maps to);
-- `DmEntry.owner`, `.peer` and `key`;
-- in the shared channel tables, every row whose `channel_id` is the old
+- `DmPair` rows (`dms::rekey`): each is written anew under the
+  re-derived `dmId` and the guest's deleted; one that would pair the
+  target with itself is dropped.
+- `DmEntry` rows (`dms::rekey`): `owner`, `peer`, `key` and `dm_id`,
+  written anew and the guest's deleted. A conversation of the guest with
+  its own target is dropped. Where the target already holds an entry for
+  the same conversation, the target's is kept (its pointer and preview)
+  with the stronger consent state (`declined` over `accepted` over
+  `request`, §6.9 *Guest accounts*). A moved entry drops its record of
+  the last message received, which names a message of the old `dmId`'s
+  log.
+- In the shared channel tables, every row whose `channel_id` is the old
   `dmId` (`Message`, `Reaction`, `TimelineEvent`, `ChannelLog`,
   `MessageTally`): `channel_id` itself, and the keys built from it
-  (`pos`, `client_key`, `apos`, `reply_pos`, `rpos`, and the log and
-  tally keys), since the `dmId` is derived from the two actors and
-  changes with them.
+  (`pos`, `client_key`, `apos`, `reply_pos`, `rpos`, `foreign_parent`,
+  and the log and tally keys). **Not done yet**: until it is, a merged
+  conversation's earlier messages stay under the old `dmId`, which no
+  participant derives any more.
 
-Where the target already has a pointer for the same counterparty, the
-existing pointer is kept and the guest's dropped. The contact, block and
+The contact, block and
 DM-preference fields are listed in decision 0030 *What names an actor*.

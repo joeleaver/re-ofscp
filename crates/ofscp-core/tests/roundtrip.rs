@@ -115,6 +115,7 @@ rest_samples! {
     "group-pointer.sample.json" => GroupPointer,
     "group-pointers-response.sample.json" => GroupPointersResponse,
     "group-update-request.sample.json" => GroupUpdateRequest,
+    "group-update-request.null-avatar.sample.json" => GroupUpdateRequest,
     "group.sample.json" => Group,
     "guest-claim-request.sample.json" => GuestClaimRequest,
     "guest-create-request.sample.json" => GuestCreateRequest,
@@ -150,6 +151,7 @@ rest_samples! {
     "privacy-settings.sample.json" => PrivacySettings,
     "problem-details.sample.json" => ProblemDetails,
     "provider-discovery.sample.json" => DiscoveryDocument,
+    "provider-discovery.http-icon.sample.json" => DiscoveryDocument,
     "providers-response.sample.json" => ProvidersResponse,
     "push-payload-call.sample.json" => PushPayload,
     "push-payload.sample.json" => PushPayload,
@@ -185,6 +187,7 @@ const INVALID: &[&str] = &[
     "dm-message-create-request.reference-not-reply.invalid.json",
     "dm-settings-update-request.missing-others.invalid.json",
     "dm-settings-update-request.public.invalid.json",
+    "group-update-request.http-avatar.invalid.json",
     "join-create-request.null-message.invalid.json",
     "notifications-mark-request.non-string-id.invalid.json",
     "notifications-mark-request.null-ids.invalid.json",
@@ -272,6 +275,52 @@ fn an_http_reaction_image_is_refused_by_the_schema() {
     assert!(serde_json::from_str::<ReactionPut>(&text).is_ok());
     let instance: Value = serde_json::from_str(&text).unwrap();
     assert!(!schema_errors("reaction-put-request.json", &instance).is_empty());
+}
+
+/// The schema refuses an `http` group avatar. As for a reaction's image,
+/// the type keeps it a plain string and the provider checks it (§5.5,
+/// *Setting a group's avatar*), so the sample decodes but fails validation.
+#[test]
+fn an_http_group_avatar_is_refused_by_the_schema() {
+    let text = read("group-update-request.http-avatar.invalid.json");
+    let update: GroupUpdateRequest = serde_json::from_str(&text).unwrap();
+    assert!(matches!(update.avatar, Patch::Set(_)));
+    let instance: Value = serde_json::from_str(&text).unwrap();
+    assert!(!schema_errors("group-update-request.json", &instance).is_empty());
+}
+
+/// `"avatar": null` clears a group's avatar, and an absent one keeps it.
+#[test]
+fn a_null_group_avatar_clears_it() {
+    let text = read("group-update-request.null-avatar.sample.json");
+    let update: GroupUpdateRequest = serde_json::from_str(&text).unwrap();
+    assert_eq!(update.avatar, Patch::Clear);
+    let instance: Value = serde_json::from_str(&text).unwrap();
+    assert!(schema_errors("group-update-request.json", &instance).is_empty());
+    let update: GroupUpdateRequest =
+        serde_json::from_str(&read("group-update-request.sample.json")).unwrap();
+    assert!(matches!(update.avatar, Patch::Set(_)));
+    assert_eq!(GroupUpdateRequest::default().avatar, Patch::Keep);
+}
+
+/// A reader keeps a document whose `icon` is not `https`, and ignores the
+/// icon (§3.1); an `https` one is read.
+#[test]
+fn a_non_https_provider_icon_is_ignored() {
+    let doc: DiscoveryDocument =
+        serde_json::from_str(&read("provider-discovery.http-icon.sample.json")).unwrap();
+    assert!(doc.provider.icon.is_some());
+    assert_eq!(doc.provider.https_icon(), None);
+    let doc: DiscoveryDocument =
+        serde_json::from_str(&read("provider-discovery.sample.json")).unwrap();
+    assert!(doc.provider.https_icon().is_some());
+    let mut bad: Value = serde_json::from_str(&read("provider-discovery.sample.json")).unwrap();
+    for icon in [json!(5), json!({"url": "https://a.com/i.png"}), Value::Null] {
+        bad["provider"]["icon"] = icon.clone();
+        let doc: DiscoveryDocument = serde_json::from_value(bad.clone())
+            .unwrap_or_else(|e| panic!("icon {icon} rejects the document: {e}"));
+        assert_eq!(doc.provider.icon, None, "{icon}");
+    }
 }
 
 /// The schema refuses a push preview over 120 code points (§10.3,
