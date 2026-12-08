@@ -222,6 +222,10 @@ its bytes to the target's, past the target's quota if need be, since
 the bytes are already stored. A crash between charging the target and
 emptying the guest's row charges the bytes twice on the rerun: an
 over-count, never an under-count, as 0029 requires of the quota.
+The usage moves before the uploads, the same charge-first order as an
+upload: a crash between the two leaves the target charged for uploads
+still the guest's, never an upload owned by a target with no
+`MediaUsage` row for the sweeper's recount to visit.
 
 Message logs are found by their key (`channel_id`), which holds a
 channel id or a `dmId` (decision 0029, `messages::Scope`), so a direct

@@ -24,8 +24,12 @@ impl RekeyStep for Media {
         Box::pin(async move {
             let rows = MediaRows::new(r.state.db.clone());
             let (from, to) = (r.from(), r.to());
-            rows.move_uploads(&from, &to).await?;
-            rows.move_usage(&from, &to).await
+            // Charge first, as the upload path does: a crash between the
+            // two leaves the target charged for uploads still the guest's
+            // (over-counted, never under), and never an upload owned by
+            // a target with no `MediaUsage` row for the recount to visit.
+            rows.move_usage(&from, &to).await?;
+            rows.move_uploads(&from, &to).await
         })
     }
 }

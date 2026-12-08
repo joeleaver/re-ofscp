@@ -40,6 +40,12 @@
   second factor without the key, and no admin access without a second factor.
 - **`ADMIN_SETUP_TOKEN`** (at least 32 characters) is only needed for the
   first-admin bootstrap. Both are jkbase secrets.
+- **`ADMIN_BASE_URL`** (an `https` origin; required with
+  `ADMIN_SECRET_KEY`) is where the console is served from, possibly
+  `https://{DOMAIN}` itself. Production gives the console a host of
+  its own (`https://re-ofscp-admin.jkbase.app`); that host then serves the
+  admin API and nothing else, and `DOMAIN` serves no admin API
+  (decision 0029 *Hosts*).
 
 ### First admin
 
@@ -86,13 +92,19 @@ change the password, and log out; everything else is 403 and audited as a
 
 - **Token:** `as_` + 256 random bits; only its SHA-256 is stored
   (`AdminSession`).
-- **Cookie:** `__Secure-re-ofscp-admin=…; Path=/api/admin; Max-Age=43200;
-  HttpOnly; Secure; SameSite=Strict`. CLAUDE.md suggested scoping it to both
-  `/api/admin` and `/admin`, but a cookie has one path, and the `/admin` UI is
-  static and needs no credential, so it is scoped to the API alone.
-- **Ambiguous cookies:** two different values for the cookie name (a cookie
-  planted for a parent domain by a sibling host) are refused with 401 rather
-  than guessed between.
+- **Cookie:** `__Host-re-ofscp-admin=…; Path=/; Max-Age=43200; HttpOnly;
+  Secure; SameSite=Strict`, with no `Domain`. The console has its own host
+  (decision 0029 *Hosts*), so the cookie is scoped to that host as a whole.
+  The `__Host-` prefix makes browsers refuse the cookie unless it is set
+  that way. No other host can then set or shadow it, including a sibling
+  under a shared parent domain such as another `*.jkbase.app` project.
+  (Until the console moved, the cookie was `__Secure-…; Path=/api/admin`,
+  because the API shared `DOMAIN` with the OFSCP API. The rename signs
+  everyone out once.)
+- **Ambiguous cookies:** two different values for the cookie name are
+  refused with 401 rather than guessed between. The `__Host-` prefix
+  already stops a parent-domain plant; this check stays as a second
+  line.
 - **Lifetime:** at most 12 hours from sign-in, and ended after 30 minutes
   without a request. Activity is recorded at most once a minute. A
   background task purges dead sessions every minute.
@@ -119,20 +131,20 @@ change the password, and log out; everything else is 403 and audited as a
   every mutation. Derived, so nothing more is stored, and the page can't read
   the HttpOnly cookie it comes from.
 - **Origin:** on every admin request, an `Origin` header, when present, must
-  be `https://{DOMAIN}`, and `Sec-Fetch-Site`, when present, must be
-  `same-origin`. This also covers `setup` and `login`, which have no session
+  be the console's origin (`ADMIN_BASE_URL`, else `https://{DOMAIN}`), and
+  `Sec-Fetch-Site`, when present, must be `same-origin`. This also covers `setup` and `login`, which have no session
   yet.
 - A CSRF failure with a valid session is audited as a `csrf` denial naming
   the admin.
 - **Local development (`ADMIN_LOOPBACK_HTTP`):** the console is developed
   against a local provider served over plain http, so its origin is
   `http://localhost:{port}`, which the rule above refuses. Setting
-  `ADMIN_LOOPBACK_HTTP=true` also accepts exactly `http://{DOMAIN}`, and
-  only when `DOMAIN`'s host is `localhost` or a `*.localhost` name: with
-  any other `DOMAIN` the setting is a configuration error, so it can't
-  weaken a real deployment. It is off unless set, and the server warns at
+  `ADMIN_LOOPBACK_HTTP=true` also accepts exactly `http://` the console's
+  host (`ADMIN_BASE_URL`'s, else `DOMAIN`'s), and only when that host is
+  `localhost` or a `*.localhost` name: with any other host the setting is
+  a configuration error, so it can't weaken a real deployment. It is off unless set, and the server warns at
   start-up when it is on. Nothing else changes: the cookie keeps its
-  `__Secure-` name and `Secure` flag. Chrome and Firefox accept such a
+  `__Host-` name and `Secure` flag. Chrome and Firefox accept such a
   cookie from `http://localhost` (and `*.localhost`), which they treat as
   a secure context; Safari does not, and drops it, so in Safari the
   sign-in succeeds but the session is never sent back. Develop the
