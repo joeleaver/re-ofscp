@@ -463,10 +463,9 @@ of them. Where the rewrite clashes:
 
 ## Errors
 
-The spec now registers all three as standard codes (§7.3 registry). This
-provider still lists them among its extensions (`problem::EXTENSIONS`)
-until ofscp-core's `ErrorCode` registry gains them, a separate change to
-that published API; the wire answer is the same either way.
+The spec registers all three as standard codes (§7.3 registry), and so
+do ofscp-core's `ErrorCode` registry and this provider's
+`problem::REGISTRY`.
 
 | Code | Status | When |
 | --- | --- | --- |
@@ -494,7 +493,8 @@ Proposed to the OFSCP oracle on 2026-12-07, which answered the same day:
   older code comments cite "spec Q108–Q111" for them.
 - **Blocking and DM consent** were new public API, so they went to Joe
   and Seth. They are now spec §6.8 and §6.9 (lost-conn/ofscp#70),
-  with the three codes registered. This record was revised on
+  with the three codes registered; ofscp-core and the server treat them
+  as registered codes. This record was revised on
   2026-12-08 to match the final text: the `409` for the caller's own
   request across a block, the `404` for an accept across one, the limits
   applying only to new requests, the federation route's `201`, and the
