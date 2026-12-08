@@ -205,7 +205,7 @@ async fn seed_subscription(
         .raw(", id: ")
         .str(&format!("psh_{n}_{}", owner.len()))
         .raw(", owner: ")
-        .str(owner)
+        .actor(owner)
         .raw(", endpoint: ")
         .str(&format!("https://push.example/{owner}/{n}"))
         .raw(", p256dh: \"x\", auth: \"y\", vapid: \"v\", key_id: ")

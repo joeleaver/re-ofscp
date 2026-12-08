@@ -547,4 +547,49 @@ impl ProfileStore {
             "presence row neither updatable nor creatable".to_owned(),
         ))
     }
+
+    /// Record that `handle`'s last connection ended at `now` (§7.5): set
+    /// `last_seen`, keeping the explicit availability, status and metadata.
+    /// A user who never set their presence gets a row holding the defaults
+    /// (`online`, no status, no metadata), which reads exactly as no row
+    /// does, plus `last_seen`. Retries as an update if a concurrent first
+    /// write wins the `@unique` race.
+    pub async fn record_last_seen(&self, handle: &str, now: i64) -> Result<(), DbError> {
+        for _ in 0..2 {
+            let q = Ql::new("Presence.filter(.handle == ")
+                .str(handle)
+                .raw(").update({ last_seen: ")
+                .unix_seconds(now)
+                .raw(" })");
+            if !self
+                .db
+                .write_one_object_as::<PresenceRow>(&q)
+                .await?
+                .is_empty()
+            {
+                return Ok(());
+            }
+            let q = Ql::new("Presence.create({ handle: ")
+                .actor(handle)
+                .raw(", availability: ")
+                .str(SetAvailability::Online.as_str())
+                .raw(", status: ")
+                .str("")
+                .raw(", metadata: ")
+                .str(&metadata_json(&[]))
+                .raw(", last_seen: ")
+                .unix_seconds(now)
+                .raw(", updated_at: ")
+                .unix_seconds(now)
+                .raw(" })");
+            match self.db.write_one_object_as::<PresenceRow>(&q).await {
+                Ok(_) => return Ok(()),
+                Err(DbError::Conflict(_)) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(DbError::Query(
+            "presence row neither updatable nor creatable".to_owned(),
+        ))
+    }
 }

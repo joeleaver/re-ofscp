@@ -9,7 +9,10 @@ use std::sync::Arc;
 use re_ofscp_types::Actor;
 use serde::Deserialize;
 
-use crate::db::{Db, DbError, Ql, Rekeyed, doc, lookup};
+use crate::db::{Db, DbError, Ql, Rekeyed, doc, key_range, lookup};
+
+/// Rows [`BlockStore::list_all`] reads per query.
+const SCAN_PAGE: usize = 1000;
 
 /// A stored block.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,6 +106,32 @@ impl BlockStore {
             .uint(cap as u64)
             .raw(")");
         self.rows(&q).await
+    }
+
+    /// Every block of `owner`, however many, in no particular order. A
+    /// merge may leave an owner past [`super::MAX_BLOCKS`] (docs/decisions/0032,
+    /// *Caps*), so this is read in ranges of the `@unique` key
+    /// ([`key_range::read_all`]): each range whole in one query, and every
+    /// block that exists throughout the read found exactly once.
+    pub async fn list_all(&self, owner: &Actor) -> Result<Vec<StoredBlock>, DbError> {
+        let owner = owner.to_string();
+        let owner = owner.as_str();
+        key_range::read_all(
+            SCAN_PAGE,
+            |b: &StoredBlock| b.key.as_str(),
+            |after, through, limit| async move {
+                let q = Ql::new("Block.filter(.owner == ")
+                    .str(owner)
+                    .raw(" && .key > ")
+                    .str(&after);
+                let q = match through {
+                    Some(t) => q.raw(" && .key <= ").str(&t),
+                    None => q,
+                };
+                self.rows(&q.raw(").limit(").uint(limit).raw(")")).await
+            },
+        )
+        .await
     }
 
     /// The blocks of `blocked` (whoever made them), at most `cap`, in no

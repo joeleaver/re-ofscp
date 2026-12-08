@@ -120,6 +120,11 @@ pub struct Limits {
     /// even on an empty connection. A list within the cap but beyond the
     /// room left is let through, since only its readable channels count.
     pub max_subscriptions: usize,
+    /// Presence subscriptions (§7.5) on one connection. Only users the
+    /// provider accepts count, all or none, as for channels; a
+    /// `presence.subscribe` naming more distinct users than the whole cap
+    /// is refused before any is looked up (docs/decisions/0037).
+    pub max_presence_subscriptions: usize,
     /// Events queued for one connection.
     pub outbound_queue: usize,
     /// Events kept for one held subscription.
@@ -208,8 +213,14 @@ struct Conn {
     client: String,
     actor: Option<Actor>,
     key_id: Option<String>,
+    /// Acknowledged with `authenticated` ([`Registry::confirm`]): only a
+    /// confirmed connection makes its actor online (§7.5).
+    confirmed: bool,
     group: Option<String>,
     subs: HashMap<String, Sub>,
+    /// Presence subscriptions (§7.5), by subject, with the presence last
+    /// sent for each (serialized), so an unchanged one is not sent again.
+    presence: HashMap<Actor, Option<Arc<str>>>,
 }
 
 #[derive(Debug)]
@@ -219,9 +230,13 @@ struct State {
     next_generation: u64,
     conns: HashMap<ConnId, Conn>,
     by_actor: HashMap<Actor, HashSet<ConnId>>,
+    /// Confirmed connections, by actor: who is online.
+    online: HashMap<Actor, usize>,
     by_client: HashMap<String, usize>,
     by_group: HashMap<String, usize>,
     by_topic: HashMap<String, HashSet<ConnId>>,
+    /// Presence subscribers, by subject.
+    by_subject: HashMap<Actor, HashSet<ConnId>>,
 }
 
 /// The live connections of one provider.
@@ -253,9 +268,11 @@ impl Registry {
                 next_generation: 1,
                 conns: HashMap::new(),
                 by_actor: HashMap::new(),
+                online: HashMap::new(),
                 by_client: HashMap::new(),
                 by_group: HashMap::new(),
                 by_topic: HashMap::new(),
+                by_subject: HashMap::new(),
             }),
         }
     }
@@ -298,8 +315,10 @@ impl Registry {
                 client: client.to_owned(),
                 actor: None,
                 key_id: None,
+                confirmed: false,
                 group: None,
                 subs: HashMap::new(),
+                presence: HashMap::new(),
             },
         );
         Ok(Admitted {
@@ -337,35 +356,80 @@ impl Registry {
         Ok(())
     }
 
-    /// Forget connection `id` and everything indexed under it.
-    pub fn remove(&self, id: ConnId) {
+    /// Confirm connection `id`'s authentication and deliver `ack` (its
+    /// `authenticated`) under the lock: from now on its actor is online.
+    /// Until then a registered connection is reachable by revocations and
+    /// caps but does not count as live, so a handshake that fails after
+    /// [`Registry::authenticate`] (a key revoked meanwhile, a federation
+    /// denial) never shows its actor online nor ends with `lastSeen`.
+    /// `false` when the connection is gone or never authenticated.
+    pub fn confirm(&self, id: ConnId, ack: Arc<str>) -> bool {
         let mut s = self.lock();
-        let Some(conn) = s.conns.remove(&id) else {
-            return;
+        let s = &mut *s;
+        let Some(conn) = s.conns.get_mut(&id) else {
+            return false;
         };
+        let Some(actor) = &conn.actor else {
+            return false;
+        };
+        if !conn.confirmed {
+            conn.confirmed = true;
+            *s.online.entry(actor.clone()).or_default() += 1;
+        }
+        conn.shared.deliver(ack);
+        true
+    }
+
+    /// Forget connection `id` and everything indexed under it. Returns
+    /// its actor, if it had authenticated, and whether that was the
+    /// actor's last confirmed connection (so they are now offline).
+    pub fn remove(&self, id: ConnId) -> Option<(Actor, bool)> {
+        let mut s = self.lock();
+        let conn = s.conns.remove(&id)?;
         decrement(&mut s.by_client, &conn.client);
         if let Some(g) = &conn.group {
             decrement(&mut s.by_group, g);
         }
-        if let Some(actor) = &conn.actor
-            && let Some(ids) = s.by_actor.get_mut(actor)
-        {
-            ids.remove(&id);
-            if ids.is_empty() {
-                s.by_actor.remove(actor);
+        let mut last = false;
+        if let Some(actor) = &conn.actor {
+            if let Some(ids) = s.by_actor.get_mut(actor) {
+                ids.remove(&id);
+                if ids.is_empty() {
+                    s.by_actor.remove(actor);
+                }
+            }
+            if conn.confirmed
+                && let Some(n) = s.online.get_mut(actor)
+            {
+                *n -= 1;
+                if *n == 0 {
+                    s.online.remove(actor);
+                    last = true;
+                }
             }
         }
         for topic in conn.subs.keys() {
             unindex(&mut s.by_topic, topic, id);
         }
+        for subject in conn.presence.keys() {
+            unindex(&mut s.by_subject, subject, id);
+        }
+        conn.actor.map(|actor| (actor, last))
     }
 
-    /// Whether `actor` has at least one authenticated connection.
+    /// Whether `actor` has at least one authenticated connection
+    /// (confirmed or still finishing its handshake).
     pub fn is_connected(&self, actor: &Actor) -> bool {
         self.lock()
             .by_actor
             .get(actor)
             .is_some_and(|ids| !ids.is_empty())
+    }
+
+    /// Whether `actor` has at least one confirmed connection: whether
+    /// they are online (§7.5).
+    pub fn is_online(&self, actor: &Actor) -> bool {
+        self.lock().online.contains_key(actor)
     }
 
     /// Queue `text` for every authenticated connection of `actor`.
@@ -420,15 +484,23 @@ impl Registry {
     }
 }
 
-fn unindex(by_topic: &mut HashMap<String, HashSet<ConnId>>, topic: &str, id: ConnId) {
-    if let Some(ids) = by_topic.get_mut(topic) {
+/// Drop `id` from the index entry `key`, and the entry once empty.
+fn unindex<K, Q>(index: &mut HashMap<K, HashSet<ConnId>>, key: &Q, id: ConnId)
+where
+    K: std::borrow::Borrow<Q> + std::hash::Hash + Eq,
+    Q: std::hash::Hash + Eq + ?Sized,
+{
+    if let Some(ids) = index.get_mut(key) {
         ids.remove(&id);
         if ids.is_empty() {
-            by_topic.remove(topic);
+            index.remove(key);
         }
     }
 }
 
+#[path = "registry_presence.rs"]
+mod presence;
+pub use presence::ShownPresence;
 #[path = "registry_subs.rs"]
 mod subs;
 

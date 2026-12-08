@@ -1,5 +1,6 @@
-//! Re-keying what the guest wrote and was told (§4.8.1): channel messages,
-//! reactions, and notifications.
+//! Re-keying what the guest wrote and was told (§4.8.1): the
+//! messages of every log (channel or direct conversation), reactions,
+//! notifications (uploads are `steps_media`).
 
 use futures_util::future::BoxFuture;
 
@@ -9,8 +10,10 @@ use crate::db::{DbError, Ql};
 /// `Message`, `MessageTally` and a `ChannelLog`'s pending create: every
 /// message the guest wrote becomes the target's, renumbered among the
 /// target's own, its `clientMessageId` cleared where the target used the
-/// same one in that channel (`messages/rekey.rs`). Messages are never
-/// dropped.
+/// same one in that log (`messages/rekey.rs`). Messages are never dropped.
+/// Logs are found by their key (`channel_id`), which is a channel id or a
+/// `dmId` (`messages::Scope`), so a direct conversation's messages move as
+/// a channel's do; the conversation keeps its `dmId` here.
 pub struct Messages;
 
 impl RekeyStep for Messages {

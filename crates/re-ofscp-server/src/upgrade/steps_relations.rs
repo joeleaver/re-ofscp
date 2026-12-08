@@ -12,23 +12,28 @@
 //! survives between two users one of whom blocks the other (a moved block
 //! deletes the pair's row, as blocking does, and a moved pair re-checks
 //! the blocks after it is written, as a contact request does), and no user
-//! is left past [`MAX_BLOCKS`] or [`MAX_CONTACTS`], past which listing them
-//! fails (rows the move added beyond the cap are dropped, pending contacts
-//! first, and logged).
+//! is left past [`MAX_CONTACTS`], past which listing them fails (rows the
+//! move added beyond the cap are dropped, pending contacts first, and
+//! logged).
+//!
+//! Blocks are never dropped for the cap: they are safety data the user
+//! chose. Every block moves, even past [`crate::blocks::MAX_BLOCKS`]; the
+//! limit then only refuses new blocks until the account is under it again,
+//! and listing reads them all (docs/decisions/0032, *Caps*).
 
 use futures_util::future::BoxFuture;
 use re_ofscp_types::Actor;
 
 use super::rekey::{BATCH, Rekey, RekeyStep};
-use crate::blocks::MAX_BLOCKS;
-use crate::blocks::store::{BlockStore, StoredBlock};
+use crate::blocks::store::BlockStore;
 use crate::contacts::MAX_CONTACTS;
 use crate::contacts::store::{PairStore, StoredPair, state};
 use crate::db::{DbError, Rekeyed};
 
 /// `Block`: the guest's own blocks become the target's, and every block of
 /// the guest becomes a block of the target, so merging never lifts a
-/// block. A block between the guest and the target is dropped.
+/// block. A block between the guest and the target is dropped; none is
+/// dropped for [`crate::blocks::MAX_BLOCKS`].
 pub struct Blocks;
 
 impl RekeyStep for Blocks {
@@ -54,22 +59,17 @@ async fn own_blocks(r: &Rekey<'_>, store: &BlockStore, pairs: &PairStore) -> Res
         if rows.is_empty() {
             return Ok(());
         }
-        let mut moved = Vec::new();
         for b in rows {
             if b.blocked == to {
                 store.delete_exact(&b).await?;
                 continue;
             }
             match store.rekey(&b, &to, &b.blocked).await? {
-                Rekeyed::Moved(m) => {
-                    unpair(pairs, &r.target, &m.blocked).await?;
-                    moved.push(m);
-                }
+                Rekeyed::Moved(m) => unpair(pairs, &r.target, &m.blocked).await?,
                 Rekeyed::Taken => store.delete_exact(&b).await?,
                 Rekeyed::Changed => {}
             }
         }
-        trim_blocks(store, &r.target, &moved).await?;
     }
 }
 
@@ -113,28 +113,6 @@ async fn unpair(pairs: &PairStore, target: &Actor, other: &str) -> Result<(), Db
 /// capped at `cap`: those past the cap, at most all of `moved`.
 fn over_cap(held: usize, cap: usize, moved: usize) -> usize {
     held.saturating_sub(cap).min(moved)
-}
-
-/// Drop the blocks just `moved` to `target` that take it past
-/// [`MAX_BLOCKS`], the last moved first.
-async fn trim_blocks(
-    store: &BlockStore,
-    target: &Actor,
-    moved: &[StoredBlock],
-) -> Result<(), DbError> {
-    if moved.is_empty() {
-        return Ok(());
-    }
-    let held = store.list(target, MAX_BLOCKS + 1).await?.len();
-    let over = over_cap(held, MAX_BLOCKS, moved.len());
-    for b in moved.iter().rev().take(over) {
-        store.delete_exact(b).await?;
-    }
-    if over > 0 {
-        tracing::warn!(target = %target, dropped = over,
-            "a guest merge left the target past the block limit: dropped the guest's extra blocks");
-    }
-    Ok(())
 }
 
 /// `ContactPair`: the guest's rows become the target's, keeping their

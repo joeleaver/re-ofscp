@@ -87,11 +87,11 @@ async fn main() -> anyhow::Result<()> {
     let ((), load_policy) = tokio::join!(wait_replay, load_policy);
     if state.admins.enabled() {
         tracing::info!("admin console enabled");
-        if state.config.admin_loopback_http {
+        if state.config.admin_origin.loopback_http {
             tracing::warn!(
                 "ADMIN_LOOPBACK_HTTP is on: the admin console also accepts http://{} \
                  (local development only)",
-                state.config.domain
+                state.config.admin_origin.authority()
             );
         }
     } else {
@@ -134,6 +134,7 @@ async fn main() -> anyhow::Result<()> {
     let groups = state.groups.clone();
     let notifications = state.notifications.clone();
     let push = state.push.clone();
+    let fence_state = state.clone();
     let app = router(state);
     let (began_tx, began_rx) = tokio::sync::oneshot::channel();
     let server = axum::serve(
@@ -175,6 +176,14 @@ async fn main() -> anyhow::Result<()> {
             "shutting down with pushes not sent"
         );
     }
+    // The fence's last round: the queues just flushed wrote rows naming
+    // guests, and the notes of those writes live only in memory. Its
+    // background task is stopped first (what it had taken is put back),
+    // and so is everything else that writes, then what is noted is fenced,
+    // in bounded time. What this does not reach is left in the settling
+    // records the fence keeps, for the next process's sweeper.
+    fence_upgrades.abort();
+    let _ = fence_upgrades.await;
     ws_recheck.abort();
     peer_feeds.abort();
     stop_replay.abort();
@@ -187,7 +196,10 @@ async fn main() -> anyhow::Result<()> {
     sweep_messages.abort();
     number_messages.abort();
     resume_upgrades.abort();
-    fence_upgrades.abort();
+    let fence = re_ofscp_server::upgrade::Upgrades::fence_at_shutdown(&fence_state);
+    if !shutdown::wait(began, shutdown::FENCE, fence).await {
+        tracing::warn!("shutting down with late writes of upgraded guests not fenced");
+    }
     Ok(())
 }
 

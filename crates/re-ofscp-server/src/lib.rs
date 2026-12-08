@@ -18,14 +18,17 @@ pub mod federation;
 pub mod follows;
 pub mod groups;
 pub mod guest_provision;
+pub mod hosts;
 pub mod inflight;
 pub mod json_text;
 pub mod logpath;
+pub mod media;
 pub mod messages;
 pub mod my_groups;
 pub mod notifications;
 pub mod object_body;
 pub mod optional_body;
+pub mod origin;
 pub mod outbound;
 pub mod peers;
 pub mod person_name;
@@ -56,7 +59,7 @@ pub use problem::Problem;
 pub use router::router;
 
 use accounts::Accounts;
-use admin::{AdminSecrets, Admins, ConsoleOrigins};
+use admin::{AdminSecrets, Admins};
 use db::{Db, DbConfig, DbError};
 use federation::FederationPolicy;
 use federation::store::PolicyStore;
@@ -136,6 +139,8 @@ pub struct AppState {
     pub ws: Arc<Hub>,
     /// Guest upgrades in flight in this process (§4.8.1).
     pub upgrades: Arc<upgrade::Upgrades>,
+    /// Uploads and attachments (§5.8), if an object store is configured.
+    pub media: Option<Arc<media::Media>>,
     /// The known-providers list (§8.6): learned from verified remote
     /// signers, curated by admins.
     pub peers: peers::KnownProviders,
@@ -154,6 +159,8 @@ pub enum BuildError {
     /// follower), so it must be built inside a Tokio runtime.
     #[error("the state must be built inside a Tokio runtime")]
     NoRuntime,
+    #[error("setting up the media object store: {0}")]
+    Media(#[from] media::s3::S3BuildError),
 }
 
 /// Builds an [`AppState`]. Defaults: the wall clock, local keys from the
@@ -178,6 +185,7 @@ pub struct AppStateBuilder {
     ws_config: WsConfig,
     ws_seams: Option<Seams>,
     uploads: Option<Arc<dyn Uploads>>,
+    media_store: Option<Arc<dyn media::store::ObjectStore>>,
     group_list_backlog: usize,
     push_pace: push::Pace,
     push_limits: push::queue::Limits,
@@ -272,6 +280,14 @@ impl AppStateBuilder {
         self
     }
 
+    /// Keep upload bytes in `store` instead of the `MEDIA_S3_*` object
+    /// store, turning media on whatever the configuration says (tests).
+    #[must_use]
+    pub fn media_store(mut self, store: Arc<dyn media::store::ObjectStore>) -> Self {
+        self.media_store = Some(store);
+        self
+    }
+
     /// Hold at most `max` distinct hosted-membership changes waiting to
     /// become `groups.updated` (default [`my_groups::events::PENDING_MAX`]).
     /// A change that does not fit closes its member's connections (`1013`,
@@ -312,7 +328,16 @@ impl AppStateBuilder {
     pub fn build(self) -> Result<AppState, BuildError> {
         let runtime = tokio::runtime::Handle::try_current().map_err(|_| BuildError::NoRuntime)?;
         let config = self.config;
-        let discovery = Arc::new(discovery::Published::new(&config)?);
+        let media_store: Option<Arc<dyn media::store::ObjectStore>> =
+            match (self.media_store, &config.media.s3) {
+                (Some(store), _) => Some(store),
+                (None, Some(s3)) => Some(Arc::new(media::s3::S3Store::new(s3)?)),
+                (None, None) => None,
+            };
+        let upload_limit = media_store
+            .as_ref()
+            .map(|_| config.media.max_upload_bytes as u64);
+        let discovery = Arc::new(discovery::Published::new(&config, upload_limit)?);
         let outbound = match self.outbound {
             Some(client) => client,
             None => Arc::new(OutboundClient::new(&OutboundConfig::new(
@@ -347,7 +372,7 @@ impl AppStateBuilder {
         ));
         let admins = Arc::new(Admins::new(
             config.domain.clone(),
-            ConsoleOrigins::new(&config.domain, config.admin_loopback_http),
+            config.admin_origin.console_origins(),
             db.clone(),
             accounts.passwords.clone(),
             AdminSecrets {
@@ -386,6 +411,15 @@ impl AppStateBuilder {
         let keys: Arc<dyn KeyResolver> = self.keys.unwrap_or_else(|| accounts.keys.clone());
         let clock = self.clock.clone();
         let push_clock = self.clock.clone();
+        let media = media_store.map(|store| {
+            Arc::new(media::Media::new(
+                config.domain.clone(),
+                &config.media,
+                store,
+                db.clone(),
+                self.clock.clone(),
+            ))
+        });
         // Every remote signer that verifies teaches the list its provider.
         let known = peers::KnownProviders::new(
             db.clone(),
@@ -458,6 +492,11 @@ impl AppStateBuilder {
             accounts.on_revocation(push.clone());
         }
         accounts.on_revocation(ws.clone());
+        // Presence follows every membership change, a group's deletion
+        // included, and the disabling of an account (§7.5, §6.1).
+        let hub_presence = Arc::new(ws::HubPresence(Arc::downgrade(&ws)));
+        accounts.on_revocation(hub_presence.clone());
+        groups.on_membership(hub_presence.clone());
         // Subscriptions whose access a group change revokes end at once.
         ws::follow_groups(&runtime, &ws, &groups);
         // Hosted membership changes reach the member's group list (§5.7).
@@ -491,7 +530,11 @@ impl AppStateBuilder {
             db.clone(),
             relationships,
             liveness,
+            hub_presence,
         ));
+        // Presence commands and the `presence.update` fan-out (§7.5) read
+        // and filter presence through the profiles.
+        ws.attach_profiles(&profiles);
         // Role and nickname changes send `member.updated` from their own
         // tasks, so a client that goes away cannot stop it. Who of the
         // non-members is told depends on the member's privacy (§5.7).
@@ -520,6 +563,7 @@ impl AppStateBuilder {
             push,
             ws,
             upgrades: Arc::new(upgrade::Upgrades::default()),
+            media,
             peers: known,
             discover,
         })
@@ -543,6 +587,7 @@ impl AppState {
             ws_config: WsConfig::default(),
             ws_seams: None,
             uploads: None,
+            media_store: None,
             group_list_backlog: my_groups::events::PENDING_MAX,
             push_pace: push::Pace::default(),
             push_limits: push::queue::Limits::default(),

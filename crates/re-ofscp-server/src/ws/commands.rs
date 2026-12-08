@@ -27,6 +27,7 @@ use tokio::time::Instant;
 
 use super::Hub;
 use super::message_commands::MESSAGE_COMMANDS;
+use super::presence_commands::PRESENCE_COMMANDS;
 use super::protocol::{self, ACCESS_REVOKED, Command, ErrorEvent as _, MAX_ID_LEN, WsError};
 use super::registry::{ConnId, ConnShared, Ended, OverCap};
 use super::seams::TopicAccess;
@@ -68,6 +69,7 @@ pub async fn run(session: Session, mut commands: mpsc::Receiver<Command>) {
         match cmd.kind.as_str() {
             "subscribe" => session.subscribe(&cmd).await,
             "unsubscribe" => session.unsubscribe(&cmd),
+            kind if PRESENCE_COMMANDS.contains(&kind) => session.presence_command(&cmd).await,
             kind if MESSAGE_COMMANDS.contains(&kind) => {
                 session.message_command(&cmd, typing.as_mut()).await;
             }

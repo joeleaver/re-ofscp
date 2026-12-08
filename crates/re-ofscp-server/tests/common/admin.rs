@@ -10,7 +10,7 @@ use tower::ServiceExt;
 use super::accounts::{Env, SETUP_TOKEN};
 
 /// The session cookie's name.
-pub const COOKIE: &str = "__Secure-re-ofscp-admin";
+pub const COOKIE: &str = "__Host-re-ofscp-admin";
 
 /// A response: status, JSON body, headers.
 pub struct Res {

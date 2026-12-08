@@ -15,6 +15,7 @@
 //! sent once more, for writes too. Every round trip runs in its own task, so
 //! a cancelled caller cannot poison a connection.
 
+pub mod declared;
 pub mod doc;
 pub mod key_range;
 pub mod lookup;
@@ -91,6 +92,19 @@ pub enum DbError {
 }
 
 impl DbError {
+    /// What kind of failure this is. Log this rather than the error: a
+    /// database's own message can repeat stored values.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Unavailable(_) => "unavailable",
+            Self::Conflict(_) => "conflict",
+            Self::Contended(_) => "contended",
+            Self::Vanished(_) => "vanished",
+            Self::Query(_) => "query rejected",
+            Self::Decode(_) => "unexpected result",
+        }
+    }
+
     fn from_client(e: ClientError) -> Self {
         match e {
             ClientError::Connect(e) | ClientError::Io(e) => Self::Unavailable(e.to_string()),
@@ -161,6 +175,11 @@ pub fn had_no_effect(e: &DbError) -> bool {
     }
 }
 
+/// The bound on each query round trip by default ([`DbConfig::new`]).
+/// A write that runs past it fails on the client, but the server may still
+/// apply it (`upgrade::RESUME_AFTER_SECS` is longer for that reason).
+pub const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Connection settings.
 #[derive(Debug, Clone)]
 pub struct DbConfig {
@@ -186,7 +205,7 @@ impl DbConfig {
             addr: addr.into(),
             pool_size: 4,
             connect_timeout: Duration::from_secs(2),
-            query_timeout: Duration::from_secs(10),
+            query_timeout: QUERY_TIMEOUT,
             liveness_after: Duration::from_secs(5),
         }
     }
@@ -318,6 +337,18 @@ impl Db {
     /// A connection found already closed is replaced and the query sent
     /// once more, even for a write: nothing was sent on it.
     async fn query_once(&self, q: &Ql) -> Result<QueryResult, DbError> {
+        // Every write that stores a guest declares it, or the fence cannot
+        // see it land late ([`declared`]).
+        #[cfg(debug_assertions)]
+        {
+            let covered = crate::upgrade::rekey::covered_tables();
+            let missing = declared::undeclared(q.as_str(), q.named(), &covered);
+            assert!(
+                missing.is_empty(),
+                "a write stores {missing:?} without declaring it (Ql::actor or Ql::names): {}",
+                q.as_str()
+            );
+        }
         let (mut slot, mut client) = self.client().await?;
         for attempt in 0..2 {
             if attempt > 0 {

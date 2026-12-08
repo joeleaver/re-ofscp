@@ -61,6 +61,10 @@ pub struct Authentication {
     /// The registration endpoint (HTTPS), if registration is offered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registration_endpoint: Option<String>,
+    /// The recovery endpoint (HTTPS, §4.1.3), present only when the
+    /// provider can deliver recovery mail; absent means it cannot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_endpoint: Option<String>,
     /// Who may register (§4.1.1). Absent means `open`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registration: Option<RegistrationMode>,
@@ -117,6 +121,14 @@ pub struct Capabilities {
     /// The calls it hosts (§9.1); absent when it hosts none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub calls: Option<CallsCapabilities>,
+    /// Whether its users may block actors, at `/api/me/blocks` (§6.8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocking: Option<bool>,
+    /// Whether it supports DM settings and message requests, at
+    /// `/api/me/dm-settings` and `/api/me/dms/{dmId}/accept|decline`
+    /// (§6.9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dm_consent: Option<bool>,
 }
 
 /// A metadata extension a provider knows.

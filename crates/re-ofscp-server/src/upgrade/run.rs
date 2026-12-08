@@ -18,10 +18,12 @@
 //!    kept for good: `tombstone.rs`); a claim's reservation becomes the
 //!    account, keeping the guest's profile; the guest row is deleted.
 //! 7. **Settling**: the registry runs once more, by the sweeper once the
-//!    record has been idle for [`super::RESUME_AFTER_SECS`] (or by the
-//!    fence at once), and the record is deleted ([`settle`]). Writes that
-//!    land under the guest's name later still are re-keyed by the fence
-//!    (`fence.rs`).
+//!    record has been idle for [`super::RESUME_AFTER_SECS`], and the
+//!    record is deleted ([`settle`]). Writes that land under the guest's
+//!    name later still are re-keyed by the fence (`fence.rs`), which runs
+//!    a pass at once ([`settle_pass`]) and leaves the record settling, so
+//!    the sweeper runs one more once it is idle again: a write whose
+//!    round trip failed may still be applied after the fence's pass.
 //!
 //! A refusal (only before re-keying) is first recorded as the record's
 //! stage, then undone: the reservation released, the guest thawed, and the
@@ -240,14 +242,35 @@ async fn finish(state: &AppState, rec: &Record) -> Result<(), UpgradeError> {
     Ok(())
 }
 
-/// Stage 7, the settling pass: run the registry once more, re-keying what
-/// landed under the guest's name after the two passes, and delete the
-/// record. It waits for nothing: what lands later still is the fence's
+/// Stage 7, the sweeper's final pass over a settling record nobody has
+/// worked on since `cutoff`: run the registry once more, re-keying what
+/// landed under the guest's name since the last pass, and delete the
+/// record. Whether it ended: one worked on since `cutoff` (a fence owed it
+/// a pass, [`record::owe_pass`]) is left for a later sweep, and so is one
+/// owed a pass while this one ran (the delete is conditional on its
+/// revision). It waits for nothing: what lands later still is the fence's
 /// (docs/decisions/0032, *Writes that land late*).
-pub(super) async fn settle(state: &AppState, rec: &Record) -> Result<(), UpgradeError> {
+pub(super) async fn settle(
+    state: &AppState,
+    rec: &Record,
+    cutoff: i64,
+) -> Result<bool, UpgradeError> {
+    let db = &state.db;
+    let Some(fresh) = record::freshness(db, &rec.guest).await? else {
+        return Ok(false);
+    };
+    if fresh.updated_at > cutoff {
+        return Ok(false);
+    }
     run_registry(&context(state, rec)?, 1).await?;
-    record::delete(&state.db, &rec.guest).await?;
-    Ok(())
+    record::delete_settled(db, &rec.guest, &fresh.rev).await?;
+    Ok(record::get(db, &rec.guest).await?.is_none())
+}
+
+/// One registry pass over a settling upgrade, keeping its record: the
+/// fence's pass after a write it saw (`fence.rs`).
+pub(super) async fn settle_pass(state: &AppState, rec: &Record) -> Result<(), UpgradeError> {
+    run_registry(&context(state, rec)?, 1).await
 }
 
 /// Undo an upgrade whose refusal is recorded, the record last: a crash
