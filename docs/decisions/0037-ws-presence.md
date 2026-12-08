@@ -140,6 +140,14 @@ before. Disabling an account announces a `Revocation` of every key, and
 subscribers learn at once. A later `presence.subscribe` refuses the user
 `not_found`, as REST does.
 
+Accepted behaviour: a subject disabled between the `presence.subscribed`
+ack and its snapshot leaves the client with an ack naming the user, then
+the uniform offline presence as its snapshot, and the subscription ends
+without a further event. §7.5 has no event for a subscription the
+provider ends, and the client sees exactly what it would have seen had
+the subject been disabled a moment after the snapshot. A later
+`presence.subscribe` then answers `not_found`.
+
 ### Commands
 
 - **`presence.subscribe`:** every entry must match the `UserRef` schema
