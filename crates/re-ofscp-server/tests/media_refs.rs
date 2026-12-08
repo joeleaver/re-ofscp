@@ -185,7 +185,10 @@ async fn an_edit_that_drops_an_attachment_lets_it_go() {
     assert_eq!(s, StatusCode::OK, "{edited}");
     assert_eq!(edited["attachments"], json!([kept]));
     // Only the dropped upload is sent to be rechecked.
-    assert_eq!(row(&env, id(&dropped)).await.unwrap().sweep_at, at(&env, 60));
+    assert_eq!(
+        row(&env, id(&dropped)).await.unwrap().sweep_at,
+        at(&env, 60)
+    );
     assert_eq!(row(&env, id(&kept)).await.unwrap().sweep_at, kept_due);
 
     let swept = sweep_at(&env, 11 * 60).await;

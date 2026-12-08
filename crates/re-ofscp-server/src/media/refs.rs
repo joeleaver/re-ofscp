@@ -18,7 +18,7 @@
 use serde::Deserialize;
 
 use super::Media;
-use super::rows::{self, UploadRow};
+use super::rows::{self, MediaRows, UploadRow};
 use crate::db::{DbError, Ql, key_range};
 
 /// How old a use row must be before the sweeper may find it dropped: a
@@ -62,6 +62,15 @@ impl Holder<'_> {
         match self {
             Holder::Message { scope, .. } | Holder::Reaction { scope, .. } => scope,
             Holder::Avatar { .. } => "",
+        }
+    }
+
+    /// The local user a use row by this holder names (an avatar's), which
+    /// the write declares for a guest's upgrade (decision 0032).
+    pub fn names(&self) -> Option<&str> {
+        match self {
+            Holder::Avatar { handle } => Some(handle),
+            Holder::Message { .. } | Holder::Reaction { .. } => None,
         }
     }
 }
@@ -123,57 +132,13 @@ impl Media {
         let now = self.now();
         let key = holder.key();
         for id in ids {
-            self.upsert_use(id, &key, holder.scope(), now).await?;
+            self.rows.upsert_use(id, holder, now).await?;
             if !self.bump_live(id).await? {
                 self.drop_dead_use(id, &key).await?;
                 return Ok(None);
             }
         }
         Ok(Some(Claim::at(now)))
-    }
-
-    /// Create the use row of `upload_id` by `holder`, or refresh its
-    /// `claimed_at` if it exists.
-    async fn upsert_use(
-        &self,
-        upload_id: &str,
-        holder: &str,
-        scope: &str,
-        now: i64,
-    ) -> Result<(), DbError> {
-        let key = use_key(upload_id, holder);
-        let create = Ql::new("UploadUse.create({ key: ")
-            .str(&key)
-            .raw(", upload_id: ")
-            .str(upload_id)
-            .raw(", holder: ")
-            .str(holder)
-            .raw(", scope: ")
-            .str(scope)
-            .raw(", claimed_at: ")
-            .int(now)
-            .raw(" })");
-        match self.rows.db().write_one_object(&create).await {
-            Ok(_) => Ok(()),
-            Err(DbError::Conflict(_)) => {
-                let refresh = Ql::new("UploadUse.filter(.key == ")
-                    .str(&key)
-                    .raw(").update({ claimed_at: ")
-                    .int(now)
-                    .raw(" })");
-                let written = self.rows.db().write_one_object(&refresh).await?;
-                if !written.into_objects().is_empty() {
-                    return Ok(());
-                }
-                // Deleted by the sweeper between the two writes (it was
-                // stale): make it afresh, unless another claim just did.
-                match self.rows.db().write_one_object(&create).await {
-                    Ok(_) | Err(DbError::Conflict(_)) => Ok(()),
-                    Err(e) => Err(e),
-                }
-            }
-            Err(e) => Err(e),
-        }
     }
 
     /// Bump `claims` of upload `upload_id` guarded on it being live.
@@ -222,14 +187,7 @@ impl Media {
         keep: &[String],
         at: i64,
     ) -> Result<(), DbError> {
-        let key = holder.key();
-        let uses = self
-            .uses_where("UploadUse.filter(.holder == ", &key)
-            .await?;
-        for u in uses.iter().filter(|u| !keep.contains(&u.upload_id)) {
-            self.release(&u.upload_id, at).await?;
-        }
-        Ok(())
+        self.rows.release_holder(holder, keep, at).await
     }
 
     /// [`Media::release_holder`] for every holder in channel log `scope`.
@@ -238,6 +196,7 @@ impl Media {
             return Ok(());
         }
         let mut ids: Vec<String> = self
+            .rows
             .uses_where("UploadUse.filter(.scope == ", scope)
             .await?
             .into_iter()
@@ -246,9 +205,96 @@ impl Media {
         ids.sort_unstable();
         ids.dedup();
         for id in ids {
-            self.release(&id, at).await?;
+            self.rows.release(&id, at).await?;
         }
         Ok(())
+    }
+
+    /// Every use row of upload `upload_id`.
+    pub(super) async fn uses_of(&self, row: &UploadRow) -> Result<Vec<UseRow>, DbError> {
+        self.rows
+            .uses_where("UploadUse.filter(.upload_id == ", &row.upload_id)
+            .await
+    }
+}
+
+/// The use rows themselves: what needs only the database.
+impl MediaRows {
+    /// Move the uses held by the avatar of guest `from` to `to`'s: a
+    /// guest's upgrade (§4.8.1; docs/decisions/0032). Each is made afresh
+    /// under `to`, then the old row goes, then its upload is sent to be
+    /// rechecked: a claimed account takes the guest's avatar, so it holds
+    /// the upload (and its reservation does until then, `holders.rs`); a
+    /// merged guest's avatar is dropped, so the upload is removed. A use
+    /// of an upload already gone is only deleted. Idempotent.
+    pub async fn move_avatar_uses(&self, from: &str, to: &str, now: i64) -> Result<(), DbError> {
+        let old = Holder::Avatar { handle: from }.key();
+        let to = Holder::Avatar { handle: to };
+        for u in self
+            .uses_where("UploadUse.filter(.holder == ", &old)
+            .await?
+        {
+            let live = self
+                .upload_row(&u.upload_id)
+                .await?
+                .is_some_and(|row| row.state != rows::REMOVING);
+            if live {
+                self.upsert_use(&u.upload_id, to, now).await?;
+            }
+            let q = Ql::new("UploadUse.filter(.key == ")
+                .str(&u.key)
+                .raw(").delete()");
+            self.db().write_one_object(&q).await?;
+            self.release(&u.upload_id, now).await?;
+        }
+        Ok(())
+    }
+
+    /// Create the use row of `upload_id` by `holder`, or refresh its
+    /// `claimed_at` if it exists.
+    pub(super) async fn upsert_use(
+        &self,
+        upload_id: &str,
+        holder: Holder<'_>,
+        now: i64,
+    ) -> Result<(), DbError> {
+        let key = use_key(upload_id, &holder.key());
+        let create = Ql::new("UploadUse.create({ key: ")
+            .str(&key)
+            .raw(", upload_id: ")
+            .str(upload_id)
+            .raw(", holder: ")
+            .str(&holder.key())
+            .raw(", scope: ")
+            .str(holder.scope())
+            .raw(", claimed_at: ")
+            .int(now)
+            .raw(" })");
+        let create = match holder.names() {
+            Some(handle) => create.names(handle),
+            None => create,
+        };
+        match self.db().write_one_object(&create).await {
+            Ok(_) => Ok(()),
+            Err(DbError::Conflict(_)) => {
+                let refresh = Ql::new("UploadUse.filter(.key == ")
+                    .str(&key)
+                    .raw(").update({ claimed_at: ")
+                    .int(now)
+                    .raw(" })");
+                let written = self.db().write_one_object(&refresh).await?;
+                if !written.into_objects().is_empty() {
+                    return Ok(());
+                }
+                // Deleted by the sweeper between the two writes (it was
+                // stale): make it afresh, unless another claim just did.
+                match self.db().write_one_object(&create).await {
+                    Ok(_) | Err(DbError::Conflict(_)) => Ok(()),
+                    Err(e) => Err(e),
+                }
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Bring upload `upload_id`'s `sweep_at` forward to `at` (no later than
@@ -257,7 +303,7 @@ impl Media {
     /// release; the sweeper visits the others by their own `sweep_at`.
     pub(super) async fn release(&self, upload_id: &str, at: i64) -> Result<(), DbError> {
         for _ in 0..CLAIM_ATTEMPTS {
-            let Some(row) = self.rows.upload_row(upload_id).await? else {
+            let Some(row) = self.upload_row(upload_id).await? else {
                 return Ok(());
             };
             if row.state != rows::LIVE || !row.local {
@@ -268,7 +314,6 @@ impl Media {
                 current => current.min(at),
             };
             if self
-                .rows
                 .swap_claims(upload_id, row.claims, Some(rows::LIVE), Some(next))
                 .await?
             {
@@ -278,16 +323,14 @@ impl Media {
         Err(DbError::Contended(format!("upload {upload_id}: release")))
     }
 
-    /// Every use row of upload `upload_id`.
-    pub(super) async fn uses_of(&self, row: &UploadRow) -> Result<Vec<UseRow>, DbError> {
-        self.uses_where("UploadUse.filter(.upload_id == ", &row.upload_id)
-            .await
-    }
-
     /// Every use row whose field (named by `head`, which ends in
     /// `== `) is `value`, read by ranges of `key`.
-    async fn uses_where(&self, head: &'static str, value: &str) -> Result<Vec<UseRow>, DbError> {
-        let db = self.rows.db();
+    pub(super) async fn uses_where(
+        &self,
+        head: &'static str,
+        value: &str,
+    ) -> Result<Vec<UseRow>, DbError> {
+        let db = self.db();
         key_range::read_all(
             USE_PAGE,
             |u: &UseRow| u.key.as_str(),
@@ -317,7 +360,24 @@ impl Media {
             .raw(" && .claimed_at == ")
             .int(u.claimed_at)
             .raw(").delete()");
-        self.rows.db().write_one_object(&q).await.map(|_| ())
+        self.db().write_one_object(&q).await.map(|_| ())
+    }
+    /// Send the sweeper to recheck every upload `holder` has a use row for
+    /// but those in `keep`, at `at` (see `Uploads::release_holder`).
+    pub(super) async fn release_holder(
+        &self,
+        holder: Holder<'_>,
+        keep: &[String],
+        at: i64,
+    ) -> Result<(), DbError> {
+        let key = holder.key();
+        let uses = self
+            .uses_where("UploadUse.filter(.holder == ", &key)
+            .await?;
+        for u in uses.iter().filter(|u| !keep.contains(&u.upload_id)) {
+            self.release(&u.upload_id, at).await?;
+        }
+        Ok(())
     }
 }
 

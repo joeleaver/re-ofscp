@@ -340,8 +340,17 @@ request is never authenticated or read):
   removed the same way. Removal happens within minutes of the last
   reference ending, well inside §5.8's recommended 24 hours.
 - **Remote uploads** never keep a `sweep_at` once live, and are never
-  claimed or released: their uses are on providers we cannot see. They are kept as long as the account is (accounts are
-  disabled, never deleted, decision 0004).
+  claimed or released: their uses are on providers we cannot see. They
+  are kept as long as the account is (accounts are disabled, never
+  deleted, decision 0004).
+- **Guest upgrades** (decision 0032) move a guest's avatar uses to the
+  account it becomes or merges into (`MediaRows::move_avatar_uses`),
+  afresh and released, so the target's avatar decides. While a claim's
+  reserved handle is still pending, its use holds what the guest's
+  avatar holds. A reaction's holder check compares only its `image`,
+  not its author, since an upgrade re-keys reactions and uploads in
+  separate steps. Usage moves as before, with a recount in place of the
+  old credit when the guest's row changed meanwhile.
 - **No upload predates targets** here, so the one-time decision for
   untargeted uploads never arises. Nor does any predate `claims`: the
   first media PR was never promoted, so the schema adds `Upload.claims`

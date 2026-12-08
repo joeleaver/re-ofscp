@@ -147,7 +147,6 @@ impl Media {
         };
         let held = Held {
             upload_id: &row.upload_id,
-            uploader: &row.uploader,
             url: &url,
         };
         let mut kept = false;
@@ -160,7 +159,7 @@ impl Media {
             } else if holders::holds(self.rows.db(), &u.holder, held).await? {
                 kept = true;
             } else {
-                self.drop_use(&u).await?;
+                self.rows.drop_use(&u).await?;
             }
         }
         if kept {

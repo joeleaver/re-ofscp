@@ -4,10 +4,15 @@
 //! * `m {messageId}`: the message's current version carries the upload in
 //!   its `attachments` (a tombstone carries nothing). A body that cannot
 //!   be read is taken to carry it: a guess must keep, never remove.
-//! * `a {handle}`: the user's `avatar` is the upload's URL.
-//! * `r {reactionId}`: the reaction exists, by the uploader, with the
-//!   upload's URL as its `image`. A tombstoned message keeps its
-//!   reactions, so they keep holding until the message is reaped.
+//! * `a {handle}`: the user's `avatar` is the upload's URL. A guest's
+//!   claim (§4.8.1, decision 0032) moves the guest's avatar uses to the
+//!   handle it claims before that account exists: while the handle is the
+//!   claim's reservation, the guest's avatar is what it holds.
+//! * `r {reactionId}`: the reaction exists with the upload's URL as its
+//!   `image`. Only its author's upload was claimed, and its author changes
+//!   only by a guest's upgrade, which re-keys reactions and uploads in
+//!   separate steps, so the author is not compared. A tombstoned message
+//!   keeps its reactions, so they keep holding until it is reaped.
 
 use serde::Deserialize;
 
@@ -18,8 +23,6 @@ use crate::messages::model::MessageDoc;
 #[derive(Debug, Clone, Copy)]
 pub struct Held<'a> {
     pub upload_id: &'a str,
-    /// The canonical uploader.
-    pub uploader: &'a str,
     /// The upload's file URL, as issued.
     pub url: &'a str,
 }
@@ -35,11 +38,14 @@ struct MessageRow {
 struct AvatarRow {
     #[serde(default)]
     avatar: Option<String>,
+    #[serde(default)]
+    pending: Option<bool>,
+    #[serde(default)]
+    claim_of: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct ReactionRow {
-    author: String,
     image: String,
 }
 
@@ -77,13 +83,26 @@ fn carries(doc: &MessageDoc, upload_id: &str) -> bool {
 }
 
 async fn avatar_holds(db: &Db, handle: &str, held: Held<'_>) -> Result<bool, DbError> {
+    let Some(row) = user(db, handle).await? else {
+        return Ok(false);
+    };
+    if row.avatar.as_deref() == Some(held.url) {
+        return Ok(true);
+    }
+    // A claim's reservation takes the guest's avatar when the claim
+    // finishes; until then it holds what the guest's avatar holds.
+    match (row.pending, row.claim_of.as_deref()) {
+        (Some(true), Some(guest)) if !guest.is_empty() => Ok(user(db, guest)
+            .await?
+            .and_then(|g| g.avatar)
+            .is_some_and(|a| a == held.url)),
+        _ => Ok(false),
+    }
+}
+
+async fn user(db: &Db, handle: &str) -> Result<Option<AvatarRow>, DbError> {
     let q = Ql::new("User.filter(.handle == ").str(handle).raw(")");
-    Ok(db
-        .fetch::<AvatarRow>(&q)
-        .await?
-        .pop()
-        .and_then(|r| r.data.avatar)
-        .is_some_and(|a| a == held.url))
+    Ok(db.fetch::<AvatarRow>(&q).await?.pop().map(|r| r.data))
 }
 
 async fn reaction_holds(db: &Db, id: &str, held: Held<'_>) -> Result<bool, DbError> {
@@ -92,7 +111,7 @@ async fn reaction_holds(db: &Db, id: &str, held: Held<'_>) -> Result<bool, DbErr
         .fetch::<ReactionRow>(&q)
         .await?
         .pop()
-        .is_some_and(|r| r.data.author == held.uploader && r.data.image == held.url))
+        .is_some_and(|r| r.data.image == held.url))
 }
 
 #[cfg(test)]

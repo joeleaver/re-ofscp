@@ -226,6 +226,12 @@ The usage moves before the uploads, the same charge-first order as an
 upload: a crash between the two leaves the target charged for uploads
 still the guest's, never an upload owned by a target with no
 `MediaUsage` row for the sweeper's recount to visit.
+The guest's avatar references (`UploadUse` holder `a {handle}`) then
+become the target's, made afresh and sent to the sweeper to recheck:
+a claimed account takes the guest's avatar and keeps holding the upload
+(its reservation holds what the guest's avatar holds until the claim
+finishes); a merged guest's avatar is dropped, so its upload is removed.
+Message and reaction references name ids, not actors, and stay.
 
 Message logs are found by their key (`channel_id`), which holds a
 channel id or a `dmId` (decision 0029, `messages::Scope`), so a direct
