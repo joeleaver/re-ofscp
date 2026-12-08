@@ -4,8 +4,7 @@
 //!
 //! Frames decode in two steps: the envelope, then its `data` by `type`. A
 //! `type` this version does not know decodes as `Other` and keeps its data,
-//! since clients must ignore unknown types (§2.3). Call events (§9) are among
-//! those for now: calls are a later wave.
+//! since clients must ignore unknown types (§2.3).
 //!
 //! Encoding is strict where decoding is lenient (docs/decisions/0016): a
 //! frame is always sent with `ts` and an object `data`, so it validates
@@ -15,9 +14,11 @@
 //! providers must ignore a command's `ts` (§7.1, lost-conn/ofscp#27). The
 //! `data` of a standard type must be an object (§7.1).
 
+mod call;
 mod command;
 mod event;
 
+pub use call::*;
 pub use command::*;
 pub use event::*;
 

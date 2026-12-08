@@ -65,11 +65,23 @@ macro_rules! rest_samples {
 
 rest_samples! {
     "attachment.sample.json" => Attachment,
+    "call-description.sample.json" => SessionDescription,
+    "call-direct.sample.json" => Call,
+    "call-ice-end.sample.json" => IceCandidate,
+    "call-ice.sample.json" => IceCandidate,
+    "call-move-request.sample.json" => CallMoveRequest,
+    "call-participant-update-request.sample.json" => CallParticipantUpdate,
+    "call-session.sample.json" => CallSession,
+    "call-snapshot-inactive.sample.json" => CallSnapshot,
+    "call.sample.json" => Call,
+    "channel-call-inactive.sample.json" => Channel,
+    "channel-call.sample.json" => Channel,
     "attachment-video.sample.json" => Attachment,
     "auth-bootstrap-response.sample.json" => BootstrapResponse,
     "auth-login-request.sample.json" => LoginRequest,
     "auth-registration-request.sample.json" => RegistrationRequest,
     "channel-create-request.sample.json" => ChannelCreateRequest,
+    "channel-update-request.null-call-limit.sample.json" => ChannelUpdateRequest,
     "channel-update-request.sample.json" => ChannelUpdateRequest,
     "channel-list.sample.json" => ChannelsResponse,
     "channel.sample.json" => Channel,
@@ -114,6 +126,7 @@ rest_samples! {
     "messages-page.sample.json" => MessagesPage,
     "notification-setting.sample.json" => NotificationSetting,
     "notification-settings-response.sample.json" => NotificationSettingsResponse,
+    "notification-missed-call.sample.json" => Notification,
     "notification.sample.json" => Notification,
     "notifications-delivery.sample.json" => Delivery,
     "notifications-endpoints-response.sample.json" => EndpointsResponse,
@@ -129,6 +142,7 @@ rest_samples! {
     "problem-details.sample.json" => ProblemDetails,
     "provider-discovery.sample.json" => DiscoveryDocument,
     "providers-response.sample.json" => ProvidersResponse,
+    "push-payload-call.sample.json" => PushPayload,
     "push-payload.sample.json" => PushPayload,
     "push-public-key-response.sample.json" => PushPublicKey,
     "push-subscribe-request.sample.json" => PushSubscribeRequest,
@@ -142,8 +156,13 @@ rest_samples! {
     "user-profile.sample.json" => UserProfile,
 }
 
-/// The samples the spec marks invalid, each refused by a test below.
+/// The samples the spec marks invalid, each refused by a test below (the
+/// call samples' in `calls.rs`).
 const INVALID: &[&str] = &[
+    "call-participant-update-request.empty.invalid.json",
+    "call.channel-ringing.invalid.json",
+    "channel-update-request.zero-call-limit.invalid.json",
+    "channel.text-with-call.invalid.json",
     "device-key-registration.spki.invalid.json",
     "dm-message-create-request.reference-not-reply.invalid.json",
     "join-create-request.null-message.invalid.json",
@@ -512,7 +531,7 @@ fn every_rest_sample_is_covered() {
     let on_disk: BTreeSet<String> = entries
         .map(|e| e.unwrap().file_name().into_string().unwrap())
         .filter(|n| n.ends_with(".sample.json") || n.ends_with(".invalid.json"))
-        .filter(|n| !n.starts_with("ws-") && !n.starts_with("call-"))
+        .filter(|n| !n.starts_with("ws-"))
         .collect();
     let covered: BTreeSet<String> = [REST, INVALID]
         .concat()
