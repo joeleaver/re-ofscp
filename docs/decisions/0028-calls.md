@@ -23,6 +23,7 @@ calls/
   session.rs, moderation.rs, direct.rs, signal.rs, policy.rs
   events.rs     the machine's output: Emit { audience, event } values
   live.rs       CallBook: the one Mutex<Calls>, shared with the groups layer (summary, callLimit)
+  call_limit.rs callLimit by channel revision; the changes kept for joins and moves in flight
   hub.rs        async shell: applies output to the ws Registry, timers, ICE credentials
   fanout.rs     the ordered worker delivering channel-call events to non-participant subscribers
   follow.rs     re-checks participants on access changes; channel deletion
