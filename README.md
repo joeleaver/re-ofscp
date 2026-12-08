@@ -56,6 +56,18 @@ jkbase deploy
 `VAPID_PRIVATE_KEY` identifies the provider to browsers' push services (§10.3, `docs/decisions/0024-web-push.md`). Without it the server runs with Web Push off. Generate it once and keep it: changing it ends every browser's push subscription.
 `SHARE_KNOWN_PROVIDERS=true` publishes the known-providers list at `GET /api/providers` (§8.6). It is off by default, because the list exposes who your users federate with (`docs/decisions/0034-known-providers-and-discover-feed.md`).
 
+Calls (§9, `docs/decisions/0028-calls.md`) are configured by optional secrets. Each pair must be set whole or not at all, and the server refuses to start on half a pair.
+
+| Secret | What |
+| --- | --- |
+| `CALLS_TURN_CLOUDFLARE_KEY_ID`, `CALLS_TURN_CLOUDFLARE_API_TOKEN` | Cloudflare Realtime TURN key. It is the ICE provider when set. |
+| `CALLS_TURN_COTURN_SECRET`, `CALLS_TURN_COTURN_URLS` | A coturn shared secret (at least 16 characters) and its comma-separated `turn:`/`turns:` URLs. It is used when Cloudflare isn't set. |
+| `CALLS_TURN_TTL` | TURN credential lifetime in seconds, from 600 to 86400. Default 14400. |
+| `CALLS_SFU_PUBLIC_IP`, `CALLS_SFU_PUBLIC_PORT` | The SFU's public address. |
+| `CALLS_SFU_MAX_PARTICIPANTS`, `CALLS_SFU_MAX_VIDEO_TRACKS` | SFU caps. Defaults 25 and 16. |
+| `CALLS_SFU_EGRESS_BPS` | SFU egress budget in **bytes** per second. Default 25165824 (24 MiB/s). |
+| `CALLS_SFU_MONTHLY_BYTES` | SFU monthly egress ceiling in bytes. Default 64424509440 (60 GiB). Once a month reaches it, new SFU joins are refused, so calls can't exhaust the project's 100 GiB quota. |
+
 ## License
 
 Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
