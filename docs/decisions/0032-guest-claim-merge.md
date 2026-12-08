@@ -130,11 +130,14 @@ the store layer:
   are the ones whose writes declare: a new table that names actors adds
   a step and declares its writes. **Nothing in a query's type says which
   literals are stored**, so builds with debug assertions (every test
-  run) check each write to a covered table before it is sent: a guest
-  token in a string literal outside the write's `filter(…)` clauses, a
-  JSON document included, must be declared, or the write panics
-  (`db::declared`). A store that forgets fails every test that drives
-  that write.
+  run) check each write to a covered table before it is sent: a string
+  literal outside the write's `filter(…)` clauses whose whole value is a
+  guest's actor or handle, or a JSON document in one with such a string
+  (an object's key included), must be declared, or the write panics
+  (`db::declared`). Free text that merely mentions a guest-like token (a
+  message body, a nickname) names nobody and is not held; a key that
+  embeds an actor is always written with the actor's own column, which
+  is. A store that forgets fails every test that drives that write.
 - **The fence** (`upgrade/fence.rs`, `Upgrades::fence_forever`, started
   by `main`) takes the notes in batches and looks the local guests up:
   one with an upgrade in flight, or a tombstone, gets one more registry
@@ -152,9 +155,9 @@ the store layer:
   puts back what was not handled when it is dropped: a fence stopped
   part-way loses no note.
 - **The tombstone** (`UpgradedGuest`, written before the guest's row is
-  deleted) maps the guest to the account it became, for good, so a write
-  however late still resolves. No new guest is ever given a tombstoned
-  handle.
+  deleted) maps the guest to the account it became, for good, so a late
+  write the fence or the sweeper reaches, however late, still resolves.
+  No new guest is ever given a tombstoned handle.
 
 Two alternatives were set aside. Refusing or rewriting the write at
 write time needs a look-up before every write that names a guest, on
@@ -190,11 +193,22 @@ first: one touched since the sweep's cutoff is left for a later sweep,
 and the delete is conditional on `rev`, so a fence on another node that
 owed the record a pass while the final one ran keeps it for one more.
 
-What is left: a write noted by a process that dies before fencing it,
-naming a guest whose settling record was already deleted. Its writer
-read the guest's name before the upgrade's final pass, more than two
-minutes earlier, and was still writing at the crash. It is re-keyed by
-the fence the next time any write names that guest.
+**The guarantee, and its gap.** A late write is re-keyed if its note
+reaches a fence (in this process, or the shutdown's last round), or if
+it lands before the last registry pass over the guest's record (the
+upgrade's own, or a settling pass, run by any process from the record
+in the database) reads the table it wrote. It is **not** guaranteed
+otherwise: a write whose note is lost in a crash (the process dies
+before fencing it), and which lands after that last pass read past it,
+the settling record then deleted, stays under the guest's name. Its writer read the
+guest's name before the upgrade's final pass, more than two minutes
+earlier, and was still writing at the crash. Nothing re-keys it until
+some later write naming that guest is fenced, which, the guest being
+gone, may never happen. Each record written gets a fresh `rev`, so a
+final pass that read an earlier record cannot delete one a fence made
+since, and does not widen this gap. Closing it would need the note made
+durable before the write is sent (a write-ahead note per write naming a
+guest), which this decision does not take on.
 
 **Connections.** Re-keying, and finishing again, close the guest's
 WebSocket connections (`Hub::revoke_actor`), which moves the access
@@ -225,7 +239,8 @@ over-count, never an under-count, as 0029 requires of the quota.
 The usage moves before the uploads, the same charge-first order as an
 upload: a crash between the two leaves the target charged for uploads
 still the guest's, never an upload owned by a target with no
-`MediaUsage` row for the sweeper's recount to visit.
+`MediaUsage` row. Nothing corrects that over-count yet: a recount of
+`MediaUsage` from the uploads is planned in PR #95.
 
 Message logs are found by their key (`channel_id`), which holds a
 channel id or a `dmId` (decision 0029, `messages::Scope`), so a direct
@@ -386,7 +401,9 @@ something.
 - A write known to have missed starts its round over from a fresh read;
   32 of them in one run end it with `Contended`, and the upgrade
   resumes later (the sweeper, or the fence's next round). So does a
-  target's join still being recorded. A write whose outcome is unknown
+  target's join still being recorded. A round that stamped a row, or
+  deleted a dead row of the target's, starts over too but is no miss:
+  neither write can repeat without end. A write whose outcome is unknown
   ends the run with its error; the resumed step reads afresh, so a row
   is never dropped by mistake nor moved twice. A re-key lost in flight
   is proven by the target's row bearing its version, as every row
