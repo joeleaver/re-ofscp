@@ -89,6 +89,9 @@ pub fn document(config: &Config, max_upload_bytes: Option<u64>) -> DiscoveryDocu
                 shares_known_providers: Some(false),
                 discover_feed: Some(false),
             }),
+            // No calls are hosted yet (docs/decisions/0028): the §9.1
+            // refusals apply.
+            calls: None,
         },
         endpoints: None,
     }
