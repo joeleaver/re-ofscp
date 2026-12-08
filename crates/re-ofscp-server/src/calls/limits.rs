@@ -1,8 +1,9 @@
 //! The call rate limits (§9.3 step 5, §9.9; 0028, *Rate limits*).
 //!
-//! * `call.join`, `call.update` and `call.decline`: a token bucket per
-//!   actor, burst [`ACTOR_BURST`] refilled at [`ACTOR_RATE`] a second, so
-//!   opening more connections buys no more. Never keyed on the IP (§9.9:
+//! * `call.join`, `call.update`, `call.decline` and a moderator's move
+//!   (§9.6, charged to the mover, since each one mints `iceServers`): a
+//!   token bucket per actor, burst [`ACTOR_BURST`] refilled at
+//!   [`ACTOR_RATE`] a second, so opening more connections buys no more. Never keyed on the IP (§9.9:
 //!   many users can share one address).
 //! * `call.signal`: a bucket per participant (`conn.rs` keeps it per
 //!   connection, which is the same thing: a participation is bound to one
