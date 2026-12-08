@@ -35,6 +35,7 @@ mod belonging;
 mod claims;
 mod deletion;
 mod detached;
+pub mod discoverable;
 mod ending;
 mod entries;
 pub mod invite_model;

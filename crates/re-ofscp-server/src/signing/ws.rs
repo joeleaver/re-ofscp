@@ -155,6 +155,7 @@ impl Verifier {
         self.replay
             .record_handshake(&pre.nonce_use(), self.now())
             .map_err(replay_error)?;
+        self.note_peer(pre.actor.domain());
         Ok(WsVerified {
             actor: pre.actor,
             key_id: pre.key_id,
