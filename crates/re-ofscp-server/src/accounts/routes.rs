@@ -2,7 +2,7 @@
 //!
 //! | Route | Auth | Spec |
 //! | --- | --- | --- |
-//! | `POST /api/auth/register` | account invite | §4.1.1 (invite or closed mode) |
+//! | `POST /api/auth/register` | none, or an account invite | §4.1.1 (open, invite or closed mode) |
 //! | `POST /api/auth/login` | none | §4.1.2 |
 //! | `POST /api/auth/device-keys` | bootstrap token | §4.3.1 |
 //! | `GET /api/auth/device-keys` | signed, local actor | §4.7 |
@@ -11,8 +11,9 @@
 
 use axum::Json;
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use re_ofscp_types::auth::RegistrationMode;
 use re_ofscp_types::auth::{
     BOOTSTRAP_TOKEN_TYPE, BootstrapResponse, DeviceKeyCreated, DeviceKeyInfo,
     DeviceKeyRegistration, DeviceKeysResponse, ED25519, LoginRequest, PublicKey,
@@ -21,27 +22,63 @@ use re_ofscp_types::auth::{
 use re_ofscp_types::wire::KeyAlgorithm;
 use re_ofscp_types::{Actor, is_valid_handle};
 
+use super::limits::Charge;
 use super::{
     BOOTSTRAP_TTL_SECS, IssueError, MAX_DEVICE_KEYS, MAX_DEVICE_NAME_CHARS, RegisterError,
     Revocation,
 };
-use crate::AppState;
-use crate::client::{Peer, client_key};
+use crate::client::{ClientKeys, Peer, client_keys_by};
 use crate::problem::Problem;
 use crate::ratelimit::Limited;
 use crate::secret_body::SecretBody;
 use crate::signing::Authenticated;
 use crate::signing::canonical::decode_public_key;
 use crate::timefmt::timestamp;
+use crate::{AppState, etag};
 
-/// How long verifiers may cache a user's keys (§4.7.1: SHOULD be short).
+/// How long verifiers may cache a user's keys, at most (§4.7.1: SHOULD be
+/// short).
 pub const KEYS_CACHE_SECS: i64 = 300;
+
+/// How long a keys document stays byte-for-byte the same. `cache_until`
+/// is counted from the start of the current step rather than from the
+/// request, so its strong `ETag` names the same bytes for a whole step and
+/// a revalidation within it is a `304` (docs/decisions/0004). A verifier
+/// may therefore cache for between `KEYS_CACHE_SECS - KEYS_CACHE_STEP_SECS`
+/// and `KEYS_CACHE_SECS` seconds.
+pub const KEYS_CACHE_STEP_SECS: i64 = 60;
+
+/// The `cache_until` (unix seconds) of a keys document served at `now`:
+/// [`KEYS_CACHE_SECS`] after the start of `now`'s step.
+pub fn keys_cache_until(now: i64) -> i64 {
+    now - now.rem_euclid(KEYS_CACHE_STEP_SECS) + KEYS_CACHE_SECS
+}
 
 /// Largest body accepted by the unauthenticated auth endpoints.
 pub const AUTH_BODY_LIMIT: usize = 16 * 1024;
 
 pub(crate) fn limited(l: Limited) -> Problem {
     Problem::too_many_requests(l.retry_after)
+}
+
+/// The budgets of the request's client (its address, and its /48 for
+/// IPv6).
+fn client_of(state: &AppState, headers: &HeaderMap, peer: &Peer) -> ClientKeys {
+    client_keys_by(state.config.client_ip_header.as_deref(), headers, peer)
+}
+
+/// Charge `client` for `charge`: `429` when any budget it needs is spent.
+fn charge_client(
+    state: &AppState,
+    client: &ClientKeys,
+    charge: Charge,
+    now: i64,
+) -> Result<(), Problem> {
+    state
+        .accounts
+        .limits
+        .charge(client, charge, now)
+        .map_err(limited)
 }
 
 fn busy() -> Problem {
@@ -61,8 +98,9 @@ pub(crate) fn internal(e: impl std::fmt::Display) -> Problem {
     Problem::internal()
 }
 
-/// `POST /api/auth/register` (§4.1.1): by account invite, or refused when
-/// registration is closed. Answers `201` with a bootstrap token.
+/// `POST /api/auth/register` (§4.1.1): open to anyone, by account invite,
+/// or refused when registration is closed, as configured. Answers `201`
+/// with a bootstrap token.
 pub async fn register(
     State(state): State<AppState>,
     peer: Peer,
@@ -71,11 +109,31 @@ pub async fn register(
 ) -> Result<Response, Problem> {
     let accounts = &state.accounts;
     let now = state.verifier.now();
-    accounts
-        .per_source
-        .check(&client_key(&state.config, &headers, &peer), now)
-        .map_err(limited)?;
-    let user = accounts.register(&req, now).await.map_err(|e| match e {
+    let client = client_of(&state, &headers, &peer);
+    charge_client(&state, &client, Charge::Auth, now)?;
+    // Open mode makes an account on demand, so it is also charged to the
+    // creation budgets (`limits.rs`), but only for a request that can make
+    // one: the checks that need no state come first, and a creation that
+    // fails after the charge is refunded. The account exists once
+    // `register` returns it, so a failure to issue its token keeps the
+    // charge.
+    let creating = matches!(accounts.registration, RegistrationMode::Open);
+    if creating {
+        super::Accounts::check_request(&req).map_err(register_problem)?;
+        charge_client(&state, &client, Charge::Creation, now)?;
+    }
+    let user = accounts.register(&req, now).await.map_err(|e| {
+        if creating {
+            accounts.limits.refund(&client, Charge::Creation, now);
+        }
+        register_problem(e)
+    })?;
+    let token = issue_bootstrap(accounts, &user.handle, now)?;
+    Ok((StatusCode::CREATED, Json(token)).into_response())
+}
+
+fn register_problem(e: RegisterError) -> Problem {
+    match e {
         RegisterError::Closed => Problem::registration_closed(),
         RegisterError::InviteRequired => Problem::invite_required(),
         RegisterError::Invalid(e) => Problem::bad_request().with_detail(e.to_string()),
@@ -84,9 +142,7 @@ pub async fn register(
         }
         RegisterError::Busy => busy(),
         RegisterError::Internal(e) => internal(e),
-    })?;
-    let token = issue_bootstrap(accounts, &user.handle, now)?;
-    Ok((StatusCode::CREATED, Json(token)).into_response())
+    }
 }
 
 /// `400` unless a device key registration's fields are acceptable: the
@@ -140,10 +196,12 @@ pub async fn login(
 ) -> Result<Json<BootstrapResponse>, Problem> {
     let accounts = &state.accounts;
     let now = state.verifier.now();
-    accounts
-        .per_source
-        .check(&client_key(&state.config, &headers, &peer), now)
-        .map_err(limited)?;
+    charge_client(
+        &state,
+        &client_of(&state, &headers, &peer),
+        Charge::Auth,
+        now,
+    )?;
     // An invalid handle cannot exist: it is answered exactly like an
     // unknown one (same work, same body) but not tracked for lockout, which
     // also keeps arbitrary strings out of the lockout table.
@@ -212,10 +270,12 @@ pub async fn register_device_key(
 ) -> Result<Response, Problem> {
     let accounts = &state.accounts;
     let now = state.verifier.now();
-    accounts
-        .per_source
-        .check(&client_key(&state.config, &headers, &peer), now)
-        .map_err(limited)?;
+    charge_client(
+        &state,
+        &client_of(&state, &headers, &peer),
+        Charge::Auth,
+        now,
+    )?;
     let unauthorized =
         || Problem::unauthorized().with_detail("a valid bootstrap token is required");
     let token = bearer(&headers).ok_or_else(unauthorized)?;
@@ -335,9 +395,13 @@ pub async fn revoke_device_key(
 /// no keys rather than `404`, so this public, unthrottled endpoint does not
 /// enumerate accounts (§4.1.2's spirit; Forumall answers the same way). An
 /// invalid handle can never be an account and gets `404`.
+///
+/// The document carries a strong `ETag`, and a request whose
+/// `If-None-Match` names it gets `304` (§3.4 exposes the header).
 pub async fn user_keys(
     State(state): State<AppState>,
     Path(handle): Path<String>,
+    headers: HeaderMap,
 ) -> Result<Response, Problem> {
     let accounts = &state.accounts;
     if !is_valid_handle(&handle) {
@@ -367,17 +431,24 @@ pub async fn user_keys(
         Vec::new()
     };
     let now = state.verifier.now();
+    let cache_until = keys_cache_until(now);
     let body = UserKeysResponse {
         actor: Actor::new(&handle, accounts.domain.clone()).map_err(internal)?,
         keys,
-        cache_until: timestamp(now + KEYS_CACHE_SECS),
+        cache_until: timestamp(cache_until),
     };
-    Ok((
-        [(
-            header::CACHE_CONTROL,
-            format!("public, max-age={KEYS_CACHE_SECS}"),
-        )],
-        Json(body),
-    )
-        .into_response())
+    let bytes = serde_json::to_vec(&body).map_err(internal)?;
+    let tag = etag::strong(&bytes).map_err(internal)?;
+    // HTTP caches keep it no longer than `cache_until` either (§4.6).
+    let cache_control = HeaderValue::from_str(&format!(
+        "public, max-age={}",
+        cache_until.saturating_sub(now)
+    ))
+    .map_err(internal)?;
+    Ok(etag::json_response(
+        &headers,
+        cache_control,
+        tag,
+        bytes.into(),
+    ))
 }

@@ -5,9 +5,10 @@
 //! listed as `{user, role: "owner", joinedAt}`, the creator's being the
 //! group's `createdAt` and a transfer changing no one's (default 1); the
 //! order is provider-defined but stable, here
-//! `(joinedAt, user)`, newest first unless `direction=forward`; and only
-//! members may read the list, whatever the tier, each seeing every member
-//! (default 2).
+//! `(joinedAt, user)`, newest first unless `direction=forward`. A member
+//! sees every member; a signed non-member of a `public` or `discoverable`
+//! group sees the members whose membership visibility admits them
+//! (`roster_view.rs`, default 2); anyone else is refused.
 
 use re_ofscp_types::Actor;
 use re_ofscp_types::wire::{Member, Paged};
@@ -19,6 +20,7 @@ use super::model::StoredGroup;
 use super::ops::GroupError;
 use super::paging::{self, PageQuery, SortKey};
 use super::placing::{GROUP_KEPT_CHANGING, LOOKS, look_again};
+use super::roster_view::{self, Listing, MembershipPrivacy};
 use super::{Groups, MAX_MEMBERS_PER_GROUP};
 use crate::query::QueryParams;
 
@@ -40,33 +42,31 @@ fn row_key(m: &StoredMember) -> Result<SortKey, GroupError> {
     })
 }
 
-/// Whether a signed non-member may list the members of a group. Never, for
-/// now (default 2 of docs/decisions/0020): §5.7 lets a provider expose
-/// the list of a public group, and this is the seam that would.
-fn outsiders_may_list(_group: &StoredGroup) -> bool {
-    false
-}
-
 impl Groups {
-    /// Whether the members of `group` are listed to someone of `standing`
-    /// (§5.7). The one decision behind both the member list and who of a
-    /// channel's subscribers gets `member.updated` (`ws/live.rs`), which
-    /// must go to no non-member the list would not show the member to. The
-    /// list shows every member or none, so it needs only the viewer.
-    pub fn may_list_members(standing: &Standing, group: &StoredGroup) -> bool {
-        standing.is_member() || outsiders_may_list(group)
+    /// How much of `group`'s member list someone of `standing` sees
+    /// (§5.7, `roster_view.rs`). The one decision behind both the member
+    /// list and who of a channel's subscribers gets `member.updated`
+    /// (`ws/live.rs`), which must go to no non-member the list would not
+    /// show the member to.
+    pub fn member_listing(standing: &Standing, group: &StoredGroup) -> Listing {
+        Listing::of(standing, group)
     }
 
     /// One page of the members of `group_id` (the owner included), for
-    /// `actor`.
+    /// `actor`, with members' membership visibility judged by `privacy`
+    /// where it applies (a non-member's view).
     pub async fn list_members(
         &self,
         actor: &Actor,
         group_id: &str,
         query: &QueryParams,
+        privacy: &dyn MembershipPrivacy,
     ) -> Result<Paged<Member>, GroupError> {
         for attempt in 1..=LOOKS {
-            if let Some(page) = self.look_for_members(actor, group_id, query).await? {
+            if let Some(page) = self
+                .look_for_members(actor, group_id, query, privacy)
+                .await?
+            {
                 return Ok(page);
             }
             look_again(attempt).await;
@@ -82,6 +82,7 @@ impl Groups {
         actor: &Actor,
         group_id: &str,
         query: &QueryParams,
+        privacy: &dyn MembershipPrivacy,
     ) -> Result<Option<Paged<Member>>, GroupError> {
         let group = self.live_group(group_id).await?;
         // The parameters are checked after the `404` (§2.5).
@@ -92,7 +93,8 @@ impl Groups {
             let role = self.store.role_of(&group.id, actor).await?;
             role.map_or(Standing::Outsider, Standing::Member)
         };
-        let listed = Self::may_list_members(&standing, &group);
+        let listing = Self::member_listing(&standing, &group);
+        let listed = listing != Listing::Refused;
         let rows = if listed {
             let most = MAX_MEMBERS_PER_GROUP + 2;
             self.store.members(&group.id, most).await?
@@ -113,6 +115,12 @@ impl Groups {
             items.push((row_key(m)?, row_member(m)?));
         }
         let scope = format!("members {}", group.id);
-        Ok(Some(paging::page(&scope, items, &query)?))
+        let page = match listing {
+            Listing::Shown => {
+                roster_view::page_shown(&scope, items, &query, &group.owner, actor, privacy).await?
+            }
+            Listing::Everyone | Listing::Refused => paging::page(&scope, items, &query)?,
+        };
+        Ok(Some(page))
     }
 }
