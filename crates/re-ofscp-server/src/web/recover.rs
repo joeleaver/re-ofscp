@@ -58,7 +58,7 @@ fn form(authority: &str, mail: bool) -> String {
          <div class=\"field\" id=\"token-field\">\n\
          <label for=\"token\">Recovery code</label>\n\
          <input id=\"token\" name=\"token\" type=\"text\" required \
-         autocomplete=\"off\" autocapitalize=\"none\" spellcheck=\"false\" \
+         autocomplete=\"one-time-code\" autocapitalize=\"none\" spellcheck=\"false\" \
          aria-describedby=\"token-help\">\n\
          <p class=\"help\" id=\"token-help\">{token_help}</p>\n\
          </div>\n\

@@ -64,7 +64,9 @@ async fn the_page_and_its_script_carry_the_headers() {
 async fn the_page_names_the_provider_before_any_field() {
     let (env, _) = mail_env().await;
     let (_, _, body) = get(&env.app, "/recover?token=rt_secret_in_query").await;
-    let authority = body.find("providera.com").unwrap();
+    // In the page itself, not only its <title>.
+    let main = body.find("<main>").unwrap();
+    let authority = main + body[main..].find("providera.com").unwrap();
     assert!(authority < body.find("<input").unwrap(), "{body}");
     assert!(
         body.contains("<title>Set a new password · providera.com</title>"),
