@@ -291,7 +291,8 @@ group deletion's `ended` keeps a version, and it is terminal.
 **One writer each.** Nothing outside `groups/row_write.rs` writes a
 `Membership` row, except group deletion ending its rows and the purge;
 nothing outside `groups/owner_store.rs` writes a group's `owner`, except
-creating the group. `tests/write_owners.rs` greps for both.
+creating the group. `tests/write_owners.rs` greps for both. A guest
+upgrade's re-keying (decision 0032) goes through them too.
 
 **Handing group `g` from A to B** (`groups/transfer.rs`), each round:
 

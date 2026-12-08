@@ -26,8 +26,10 @@ impl RekeyStep for Media {
             let (from, to) = (r.from(), r.to());
             // Charge first, as the upload path does: a crash between the
             // two leaves the target charged for uploads still the guest's
-            // (over-counted, never under), and never an upload owned by
-            // a target with no `MediaUsage` row for the recount to visit.
+            // (over-counted, never under), and never an upload owned by a
+            // target with no `MediaUsage` row. Nothing corrects such an
+            // over-count yet; a recount of `MediaUsage` from the uploads
+            // is planned in PR #95.
             rows.move_usage(&from, &to).await?;
             rows.move_uploads(&from, &to).await
         })
