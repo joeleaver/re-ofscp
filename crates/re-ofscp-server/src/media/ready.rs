@@ -164,7 +164,7 @@ impl Readiness {
                 // request: there is no one else to finish it. In a server
                 // that is never a request, as `main` takes the first run
                 // before serving and only the background takes a retry.
-                return self.run(failures, &now, run()).await;
+                return self.run(failures, &now, run).await;
             }
             let seen = *changes.borrow_and_update();
             match seen {
@@ -195,11 +195,14 @@ impl Readiness {
         }
     }
 
-    /// Await `run`, this caller having taken it from pending after
-    /// `failures` failures in a row, and record how it went.
-    async fn run<N, Fut>(&self, failures: u32, now: &N, run: Fut) -> Result<(), DbError>
+    /// Run `run`, this caller having taken it from pending after
+    /// `failures` failures in a row, and record how it went. The guard is
+    /// in place before `run` is called, so even a panic in the call
+    /// itself leaves the backfill pending.
+    async fn run<N, R, Fut>(&self, failures: u32, now: &N, run: R) -> Result<(), DbError>
     where
         N: Fn() -> i64,
+        R: FnOnce() -> Fut,
         Fut: Future<Output = Result<(), DbError>>,
     {
         let mut guard = RunGuard {
@@ -207,7 +210,7 @@ impl Readiness {
             failures,
             finished: false,
         };
-        let outcome = run.await;
+        let outcome = run().await;
         guard.finished = true;
         match outcome {
             Ok(()) => {

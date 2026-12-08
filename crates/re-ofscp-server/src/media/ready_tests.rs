@@ -2,7 +2,7 @@
 //! cancel or panic, and a paused clock for the request's wait.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 
 use tokio::sync::oneshot;
 
@@ -117,6 +117,52 @@ async fn a_cancelled_retry_keeps_its_failures_and_only_the_background_retries() 
 }
 
 #[tokio::test]
+async fn the_backoff_counts_from_when_the_failed_run_ended() {
+    let r = Readiness::default();
+    let clock = AtomicI64::new(0);
+    let failed = r
+        .wait(
+            Caller::Background,
+            || clock.load(Ordering::SeqCst),
+            || async {
+                // The run takes ten minutes of the provider's clock.
+                clock.store(600, Ordering::SeqCst);
+                fails().await
+            },
+        )
+        .await;
+    assert!(failed.is_err());
+    let backing_off = Phase::Pending {
+        failures: 1,
+        retry_at: 600 + RETRY_FIRST_SECS,
+    };
+    assert_eq!(phase(&r), backing_off);
+}
+
+#[test]
+fn a_run_that_panics_when_called_is_not_counted() {
+    let r = Readiness::default();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let call = std::panic::AssertUnwindSafe(|| {
+        rt.block_on(r.wait(
+            Caller::Background,
+            || 0,
+            || -> std::future::Ready<Result<(), DbError>> {
+                panic!("a bug before the backfill's future exists")
+            },
+        ))
+    });
+    assert!(std::panic::catch_unwind(call).is_err());
+    let fresh = Phase::Pending {
+        failures: 0,
+        retry_at: i64::MIN,
+    };
+    assert_eq!(phase(&r), fresh);
+}
+
+#[tokio::test]
 async fn a_panicking_run_is_not_counted() {
     let r = Arc::new(Readiness::default());
     let task = {
@@ -154,7 +200,13 @@ async fn a_request_waits_for_a_run_in_progress_at_most_ready_wait() {
     // Past the wait: refused, without running it a second time.
     let runs = AtomicUsize::new(0);
     let started = tokio::time::Instant::now();
-    let refused = r.wait(Caller::Request, || 0, || counted(&runs)).await;
+    // Bounded, so a request that waited forever fails here, not hangs.
+    let refused = tokio::time::timeout(
+        READY_WAIT * 2,
+        r.wait(Caller::Request, || 0, || counted(&runs)),
+    )
+    .await
+    .expect("a request waits at most READY_WAIT");
     assert!(
         matches!(refused, Err(DbError::Unavailable(_))),
         "{refused:?}"
