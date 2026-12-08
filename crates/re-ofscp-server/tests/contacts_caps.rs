@@ -140,3 +140,29 @@ async fn a_remote_users_caps_are_left_to_their_provider() {
     let (s, b) = ask(&env, &alice, "star@b.example").await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
 }
+
+/// An asker at their own limit gets the same `409` whether or not the
+/// asked user blocks them: were the block checked first, `403` at that
+/// limit would mean exactly "blocked" (§6.8 *What the blocked actor can
+/// observe*).
+#[tokio::test]
+async fn an_asker_at_their_own_limit_cannot_tell_a_block() {
+    let env = env_with_remotes(&[]).await;
+    let alice = local(&env, "alice").await;
+    let bob = local(&env, "bob").await;
+    local(&env, "carol").await;
+    let me = actor("alice@providera.com");
+    seed(&env, MAX_OUTGOING_PENDING, |i| {
+        (me.clone(), actor(&format!("user{i}@b.example")))
+    })
+    .await;
+    assert_eq!(
+        block(&env, &bob, "alice@providera.com").await.0,
+        StatusCode::CREATED
+    );
+    let blocked = ask(&env, &alice, "bob@providera.com").await;
+    let free = ask(&env, &alice, "carol@providera.com").await;
+    assert_problem(blocked.0, &blocked.1, StatusCode::CONFLICT, "conflict");
+    assert_eq!(blocked, free);
+    assert_eq!(list(&env, &alice).await.len(), MAX_OUTGOING_PENDING);
+}
