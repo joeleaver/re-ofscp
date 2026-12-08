@@ -115,6 +115,19 @@ pub fn decode_cursor(scope: &str, cursor: &str) -> Option<SortKey> {
     (!id.is_empty()).then_some(SortKey { at, id })
 }
 
+/// The key `query`'s cursor names on the list `scope`, if it has one. A
+/// cursor not issued for `scope` is `400`.
+pub fn after(scope: &str, query: &PageQuery) -> Result<Option<SortKey>, Invalid> {
+    query
+        .cursor
+        .as_deref()
+        .map(|c| {
+            decode_cursor(scope, c)
+                .ok_or_else(|| Invalid("`cursor` is not a cursor of this list".to_owned()))
+        })
+        .transpose()
+}
+
 /// Page `query` of the list `scope`, from `items` in any order: the
 /// §7.2 response body. A cursor not issued for `scope` is `400`.
 pub fn page<T>(
@@ -122,13 +135,7 @@ pub fn page<T>(
     items: Vec<(SortKey, T)>,
     query: &PageQuery,
 ) -> Result<Paged<T>, Invalid> {
-    let after = match query.cursor.as_deref() {
-        None => None,
-        Some(c) => Some(
-            decode_cursor(scope, c)
-                .ok_or_else(|| Invalid("`cursor` is not a cursor of this list".to_owned()))?,
-        ),
-    };
+    let after = after(scope, query)?;
     let cut = cut(items, after.as_ref(), query.direction, query.limit);
     Ok(Paged {
         items: cut.items,

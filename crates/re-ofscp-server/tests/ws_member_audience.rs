@@ -1,8 +1,9 @@
 //! Who receives `member.updated` (spec §5.7): a live subscriber who is not
 //! a member of the group gets it only when they could read the member in
-//! `GET /api/groups/{groupId}/members`, which here is for members only
-//! (docs/decisions/0020). Also §8.5: a remote non-member subscribes to
-//! exactly the channels it can read (lost-conn/ofscp#46).
+//! `GET /api/groups/{groupId}/members`: in a `public` or `discoverable`
+//! group, the owner and the members whose membership visibility admits
+//! them (docs/decisions/0020). Also §8.5: a remote non-member subscribes
+//! to exactly the channels it can read (lost-conn/ofscp#46).
 //!
 //! The absence of an event is shown by a message posted after it: events
 //! reach a connection in order, so the outsider's very next event being
@@ -18,7 +19,7 @@ use common::groups::{
     Env, Party, create_channel, create_group, env_with_remotes, group_body, id, join, local, remote,
 };
 use common::harness::SIGNED_AT;
-use common::members::{kick, leave, members, nickname, set_role};
+use common::members::{kick, leave, members, nickname, set_privacy, set_role};
 use common::messages::{self, Chan};
 use common::my_groups::hosted;
 use common::ws::{Client, serve};
@@ -131,38 +132,118 @@ impl World {
         assert_eq!(s, StatusCode::OK, "{m}");
     }
 
-    /// `out` may not read the member list, and no change to a member
-    /// reaches their subscription `c`.
-    async fn tells_no_outsider(&self, out: &Party, c: &mut Client) {
-        let (s, _) = members(&self.env, Some(out), &self.chan.g, "").await;
-        assert_eq!(s, StatusCode::FORBIDDEN);
+    /// Mia hides her memberships from everyone (§6.6).
+    async fn hide_mia(&self) {
+        set_privacy(
+            &self.env,
+            &self.mia,
+            json!({"membershipVisibility": "nobody"}),
+        )
+        .await;
+    }
+
+    /// Whether `out`'s member list shows mia.
+    async fn lists_mia(&self, out: &Party) -> bool {
+        let (s, page) = members(&self.env, Some(out), &self.chan.g, "?limit=100").await;
+        assert_eq!(s, StatusCode::OK, "{page}");
+        let mia = json!(self.mia.actor);
+        page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["user"] == mia)
+    }
+
+    /// The outsider `out` is told of a change to mia, whom their member
+    /// list shows, on their subscription `c`; once she hides her
+    /// memberships, neither the list nor the events show her.
+    async fn tells_the_outsider_what_the_list_shows(&self, out: &Party, c: &mut Client) {
+        assert!(self.lists_mia(out).await);
         self.rename_mia("M").await;
+        self.marker().await;
+        let user = json!(self.mia.actor);
+        assert_eq!(
+            updates_before_the_message(c).await,
+            [(user, json!("member"), json!("M"))]
+        );
+        self.hide_mia().await;
+        assert!(!self.lists_mia(out).await);
+        self.rename_mia("N").await;
         only_the_message_arrives(&self.env, &self.alice, &self.chan, c).await;
         self.give_mia("admin").await;
-        only_the_message_arrives(&self.env, &self.alice, &self.chan, c).await;
-        // Both events of an ownership transfer.
-        self.give_mia("owner").await;
         only_the_message_arrives(&self.env, &self.alice, &self.chan, c).await;
     }
 }
 
 #[tokio::test]
-async fn a_local_non_member_is_not_told_of_member_changes() {
+async fn a_local_non_member_is_told_only_of_members_the_list_shows() {
     for tier in ["public", "discoverable"] {
         let w = World::new(tier, &[]).await;
         let otto = local(&w.env, "otto").await;
         let mut c = w.watching(&otto).await;
-        w.tells_no_outsider(&otto, &mut c).await;
+        w.tells_the_outsider_what_the_list_shows(&otto, &mut c)
+            .await;
     }
 }
 
 #[tokio::test]
-async fn a_remote_non_member_is_not_told_of_member_changes() {
+async fn a_remote_non_member_is_told_only_of_members_the_list_shows() {
     // The local member mia's namesake elsewhere is not a member.
     let other_mia = remote("mia", "providerb.example");
     let w = World::new("public", &[&other_mia]).await;
     let mut c = w.watching(&other_mia).await;
-    w.tells_no_outsider(&other_mia, &mut c).await;
+    w.tells_the_outsider_what_the_list_shows(&other_mia, &mut c)
+        .await;
+}
+
+#[tokio::test]
+async fn a_non_member_is_not_told_of_a_remote_member() {
+    // A remote member's own setting is unknown here, so the list omits
+    // them for non-members, and so do the events (docs/decisions/0020).
+    let rita = remote("rita", "providerb.example");
+    let w = World::new("public", &[&rita]).await;
+    join(&w.env, &w.chan.g, &rita, "member").await;
+    let otto = local(&w.env, "otto").await;
+    let max = local(&w.env, "max").await;
+    join(&w.env, &w.chan.g, &max, "member").await;
+    let mut outsider = w.watching(&otto).await;
+    let mut member = w.watching(&max).await;
+    let (s, page) = members(&w.env, Some(&otto), &w.chan.g, "?limit=100").await;
+    assert_eq!(s, StatusCode::OK, "{page}");
+    let rita_id = json!(rita.actor);
+    assert!(
+        !page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["user"] == rita_id)
+    );
+    let (s, m) = set_role(&w.env, &w.alice, &w.chan.g, &rita.actor, "admin").await;
+    assert_eq!(s, StatusCode::OK, "{m}");
+    only_the_message_arrives(&w.env, &w.alice, &w.chan, &mut outsider).await;
+    // A member is told, after the same marker message.
+    let e = member.event().await;
+    assert_eq!(e["type"], "member.updated", "{e}");
+    assert_eq!(e["data"]["member"]["user"], rita_id, "{e}");
+}
+
+#[tokio::test]
+async fn a_non_member_is_told_of_the_owner_whatever_their_privacy() {
+    // The owner is always listed: of a transfer between two members who
+    // hide their memberships, an outsider learns only of the new owner.
+    let w = World::new("public", &[]).await;
+    w.hide_mia().await;
+    set_privacy(&w.env, &w.alice, json!({"membershipVisibility": "nobody"})).await;
+    let otto = local(&w.env, "otto").await;
+    let mut c = w.watching(&otto).await;
+    w.give_mia("owner").await;
+    w.marker().await;
+    let roles: Vec<_> = updates_before_the_message(&mut c)
+        .await
+        .into_iter()
+        .map(|(user, role, _)| (user, role))
+        .collect();
+    assert_eq!(roles, [(json!(w.mia.actor), json!("owner"))], "{roles:?}");
 }
 
 #[tokio::test]
@@ -245,8 +326,11 @@ async fn the_affected_members_own_connections_are_told_subscribed_or_not() {
 }
 
 #[tokio::test]
-async fn a_former_member_still_reading_an_open_channel_is_not_told() {
+async fn a_former_member_still_reading_an_open_channel_is_told_as_an_outsider() {
+    // Once out, they see what any outsider does: mia hid her memberships,
+    // so nothing about her.
     let w = World::new("public", &[]).await;
+    w.hide_mia().await;
     let max = local(&w.env, "max").await;
     let kim = local(&w.env, "kim").await;
     let mut clients = Vec::new();
@@ -328,7 +412,9 @@ async fn an_unreadable_access_check_tells_only_the_member() {
         w.env.clock.clone(),
     );
     let hub = &w.env.state.ws;
-    hub.member_updated(&unreachable, &w.chan.g, &member).await;
+    let profiles = w.env.state.profiles.as_ref();
+    hub.member_updated(&unreachable, profiles, &w.chan.g, &member)
+        .await;
     let e = own.event().await;
     assert_eq!(e["type"], "member.updated", "{e}");
     only_the_message_arrives(&w.env, &w.alice, &w.chan, &mut owner).await;

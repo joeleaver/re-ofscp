@@ -31,9 +31,10 @@ use axum::response::{IntoResponse, Response};
 use re_ofscp_types::wire::{GuestCreateRequest, GuestCreateResponse};
 
 use crate::AppState;
+use crate::accounts::Charge;
 use crate::accounts::MAX_DISPLAY_NAME_CHARS;
 use crate::accounts::routes::{check_device_key, internal, limited};
-use crate::client::{Peer, client_key};
+use crate::client::{Peer, client_keys_by};
 use crate::groups::guests::NewGuest;
 use crate::object_body::Object;
 use crate::person_name::{self, NameError};
@@ -52,9 +53,12 @@ pub async fn provision(
 ) -> Result<Response, Problem> {
     let now = state.verifier.now();
     let accounts = &state.accounts;
+    // Charged like an invite-mode registration (decision 0004): the per-client
+    // and per-/48 request budgets. No creation budget: a guest needs an invite.
+    let client = client_keys_by(state.config.client_ip_header.as_deref(), &headers, &peer);
     accounts
-        .per_source
-        .check(&client_key(&state.config, &headers, &peer), now)
+        .limits
+        .charge(&client, Charge::Auth, now)
         .map_err(limited)?;
     let Object(req) = serde_json::from_slice::<Object<GuestCreateRequest>>(&body)
         .map_err(|e| Problem::bad_request().with_detail(format!("invalid request body: {e}")))?;
