@@ -1,0 +1,53 @@
+//! Real-time calls (spec §9; decision 0028).
+//!
+//! This module holds the pure call state machine: [`Calls`] decides every
+//! join, leave, update, disconnect, moderation step and ring, and returns
+//! the [`Effect`]s each one causes. It does no I/O, starts no tasks and
+//! reads no clock: every operation takes `now`, and the ids a step may need
+//! ([`FreshIds`]) are minted by the caller beforehand, so the machine is
+//! deterministic under test.
+//!
+//! The async shell that applies the effects to the WebSocket registry, runs
+//! the timers and owns the media plane is a separate layer (0028,
+//! *Structure*). Everything here assumes it runs under that shell's one
+//! lock, so a check and the change it guards are never split.
+
+mod direct;
+mod error;
+mod events;
+mod join;
+mod join_apply;
+mod moderation;
+mod policy;
+mod session;
+mod signal;
+mod state;
+
+pub use self::error::CallError;
+pub use self::events::{Audience, Effect, RingOutcome};
+pub use self::join::{Admission, ChannelAccess, JoinFlags, JoinRequest, Joined};
+pub use self::join::{JoinKind, JoinPlan};
+pub use self::moderation::{MoveOutcome, ServerFlags};
+pub use self::session::Updated;
+pub use self::policy::{DEFAULT_GRACE, FreshIds, MAX_GRACE, Policy, PolicyError};
+pub use self::signal::SignalRoute;
+pub use self::state::Calls;
+
+#[cfg(test)]
+#[path = "test_support.rs"]
+mod test_support;
+#[cfg(test)]
+#[path = "join_tests.rs"]
+mod join_tests;
+#[cfg(test)]
+#[path = "session_tests.rs"]
+mod session_tests;
+#[cfg(test)]
+#[path = "moderation_tests.rs"]
+mod moderation_tests;
+#[cfg(test)]
+#[path = "direct_tests.rs"]
+mod direct_tests;
+#[cfg(test)]
+#[path = "snapshot_tests.rs"]
+mod snapshot_tests;
