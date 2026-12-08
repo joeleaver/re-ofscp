@@ -27,7 +27,7 @@ use ofscp_core::LocalId;
 use serde::Deserialize;
 
 use super::numbering::InlineBudget;
-use super::store::author_position;
+use super::store::{Counter, author_position};
 use super::{Messages, log, tally};
 use crate::db::{DbError, Ql};
 
@@ -111,7 +111,8 @@ impl Messages {
 
     /// Settle the create `p` pending on `channel_id`'s log: if its message
     /// was written, only clear it; if not, give back its author's ordinal
-    /// (when it took one) and then its creation ordinal.
+    /// and, for a reply, its position under the parent (each when it took
+    /// one), and then its creation ordinal.
     pub(super) async fn settle_pending(
         &self,
         channel_id: &str,
@@ -133,7 +134,30 @@ impl Messages {
         if last >= 1 && self.n_of(channel_id, &p.author, last).await?.is_none() {
             tally::give_back(db, channel_id, &p.author, last).await?;
         }
+        if let Some(parent) = &p.parent {
+            self.give_back_reply(channel_id, parent).await?;
+        }
         log::give_back(db, channel_id, &p.message_id).await?;
+        Ok(())
+    }
+
+    /// Give back the reply position a pending create under `parent` took,
+    /// if it took one, so the parent's `reply_seq` stays its exact
+    /// `replyCount` (§7.2, docs/decisions/0017). The parent's last reply
+    /// position is the create's exactly when no message holds it: replies
+    /// share their parent's log (a channel's, or a direct conversation's),
+    /// and only the create pending on that log can be taking a position
+    /// under any of its messages.
+    async fn give_back_reply(&self, channel_id: &str, parent: &str) -> Result<(), DbError> {
+        let Some(p) = self.store.message(channel_id, parent).await? else {
+            return Ok(());
+        };
+        let last = p.reply_seq;
+        if last >= 1 && self.store.replies_at(&p.id, &[last]).await?.is_empty() {
+            self.store
+                .give_back_counter(&p.id, Counter::Replies, last)
+                .await?;
+        }
         Ok(())
     }
 

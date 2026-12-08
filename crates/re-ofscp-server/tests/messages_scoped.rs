@@ -11,6 +11,7 @@ use common::harness::SIGNED_AT;
 use common::messages::{call, post, public_channel, text};
 use ofscp_core::LocalId;
 use ofscp_core::ws::{ChannelTyping, TypingState};
+use re_ofscp_server::db::Ql;
 use re_ofscp_server::messages::{Added, PURGE_GRACE};
 use re_ofscp_server::messages::{
     Created, DM_GROUP, Deleted, Draft, MessageError, Parent, ReplayKind, Scope, log,
@@ -451,4 +452,78 @@ async fn the_hub_delivers_a_dm_scope_to_its_topic_subscribers_only() {
     assert!(got[1].is_empty(), "{got:?}");
     assert_eq!(got[2].len(), 1, "{got:?}");
     assert_eq!(got[2][0]["correlationId"], "cmd-1");
+}
+
+/// Leave a reply to `parent` by `author` pending on the DM log as a
+/// process that stopped part-way would: its log position and its reply
+/// position taken, but no message written.
+async fn stall_dm_reply(cast: &Cast, author: &Actor, parent: &str) {
+    #[derive(serde::Deserialize)]
+    struct Log {
+        last_seq: i64,
+        message_count: i64,
+    }
+    let db = &cast.env.state.db;
+    let key = cast.dm.log_key();
+    let q = Ql::new("ChannelLog.filter(.channel_id == ")
+        .str(key)
+        .raw(")");
+    let log = db.one::<Log>(&q).await.unwrap().data;
+    let q = Ql::new("ChannelLog.filter(.channel_id == ")
+        .str(key)
+        .raw(").update({ last_seq: ")
+        .int(log.last_seq + 1)
+        .raw(", message_count: ")
+        .int(log.message_count + 1)
+        .raw(", pending_id: \"msg_stalled\", pending_author: ")
+        .str(&author.to_string())
+        .raw(", pending_parent: ")
+        .str(parent)
+        .raw(" })");
+    db.execute(&q).await.unwrap();
+    let seq = cast
+        .env
+        .state
+        .messages
+        .in_scope(&cast.dm)
+        .message(parent)
+        .await
+        .unwrap()
+        .reply_seq;
+    let q = Ql::new("Message.filter(.message_id == ")
+        .str(parent)
+        .raw(").update({ reply_seq: ")
+        .int(seq + 1)
+        .raw(" })");
+    db.execute(&q).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_dm_reply_left_part_way_gives_its_position_back() {
+    let cast = Cast::new().await;
+    let (alice, bob) = (cast.alice.id(), cast.bob.id());
+    let dm = cast.env.state.messages.in_scope(&cast.dm);
+    let parent = cast.new_message(&alice, "parent").await;
+    let reply = |t: &str| json!({"content": {"mime": "text/plain", "text": t}});
+    let p = dm.message(&parent).await.unwrap();
+    cast.write(&bob, reply("one"), Some(Parent::InLog(p)))
+        .await
+        .unwrap();
+    stall_dm_reply(&cast, &bob, &parent).await;
+    assert_eq!(dm.message(&parent).await.unwrap().reply_seq, 2);
+
+    // The next create settles the stalled one: the DM parent's counter is
+    // given back, so `replyCount` counts exactly the replies written.
+    let p = dm.message(&parent).await.unwrap();
+    let Created::New(two) = cast
+        .write(&bob, reply("two"), Some(Parent::InLog(p)))
+        .await
+        .unwrap()
+    else {
+        panic!("not new")
+    };
+    assert_eq!(two.reply_n, Some(2), "the given-back position is reused");
+    let p = dm.message(&parent).await.unwrap();
+    assert_eq!(p.reply_seq, 2);
+    assert_eq!(p.to_wire().reply_count, Some(2));
 }

@@ -75,7 +75,8 @@ impl ScopedLog<'_> {
     ///
     /// The create takes its timeline position and creation ordinal on the
     /// log, where it stays pending (`log::take_create`), then its author's
-    /// ordinal, then writes the message. Whatever happens after the log
+    /// ordinal and, for a reply, its position under the parent, then writes
+    /// the message. Whatever happens after the log
     /// step, the create is settled: cleared once its message is written,
     /// its ordinals given back if not, so the counts stay exact (§7.7). A
     /// settle that itself fails leaves the create pending on the log, and
@@ -100,10 +101,12 @@ impl ScopedLog<'_> {
         let pending = log::Pending {
             message_id: new_id("msg_")?,
             author: draft.actor.to_string(),
+            parent: draft.parent.as_ref().map(|p| match p {
+                Parent::InLog(p) => p.id.as_str().to_owned(),
+            }),
         };
         let db = m.store.db();
-        let (seq, n) = match log::take_create(db, key, &pending.message_id, &pending.author).await?
-        {
+        let (seq, n) = match log::take_create(db, key, &pending).await? {
             log::CreateTake::Taken { seq, n } => (seq, n),
             log::CreateTake::Closed => return Err(self.gone()),
             log::CreateTake::Unsettled => return Err(foreign_pending(key)),

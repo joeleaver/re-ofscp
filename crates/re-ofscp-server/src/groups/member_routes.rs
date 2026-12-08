@@ -154,7 +154,9 @@ async fn leave(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// `GET /api/groups/{groupId}/members` (§5.7, paged per §7.2).
+/// `GET /api/groups/{groupId}/members` (§5.7, paged per §7.2): every
+/// member for a member; for a non-member of a `public` or `discoverable`
+/// group, the members whose membership visibility admits them.
 async fn list_members(
     State(state): State<AppState>,
     auth: Authenticated,
@@ -163,7 +165,13 @@ async fn list_members(
 ) -> Result<Json<Paged<Member>>, Problem> {
     let actor = auth.actor();
     group_id(&g)?;
-    Ok(Json(state.groups.list_members(actor, &g, &query).await?))
+    let privacy = state.profiles.as_ref();
+    Ok(Json(
+        state
+            .groups
+            .list_members(actor, &g, &query, privacy)
+            .await?,
+    ))
 }
 
 #[derive(Deserialize)]

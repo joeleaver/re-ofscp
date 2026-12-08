@@ -93,7 +93,9 @@ pub struct StoredMessage {
     pub parent_id: Option<LocalId>,
     /// Its position among its parent's replies, for a reply.
     pub reply_n: Option<i64>,
-    /// Reply positions handed out so far.
+    /// Reply positions handed out so far: its replies, tombstones
+    /// included, since a reply never written gives its position back
+    /// (`ordinals.rs`). Served as `replyCount`.
     pub reply_seq: i64,
     /// Reaction positions handed out so far.
     pub reaction_seq: i64,
@@ -144,7 +146,9 @@ impl StoredMessage {
             title: doc.title.clone(),
             summary: doc.summary.clone(),
             cover: doc.cover.clone(),
-            reply_count: None,
+            // Advisory (§7.2): every reply written, tombstones included
+            // (docs/decisions/0017).
+            reply_count: Some(u64::try_from(self.reply_seq).unwrap_or(0)),
             created_at: self.created_at,
             edited_at: self.edited_at.map(timefmt::timestamp),
             deleted_at: self.deleted_at.map(timefmt::timestamp),
