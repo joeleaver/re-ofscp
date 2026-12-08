@@ -114,6 +114,24 @@ impl UserRow {
 }
 
 #[derive(Deserialize)]
+struct RecoveryRow {
+    #[serde(default)]
+    pending: Option<bool>,
+    // Absent on accounts made without one, and before the field existed.
+    #[serde(default)]
+    recovery_email: Option<String>,
+}
+
+/// `q`, a `User.create({ …` in progress, with `recovery_email` when given
+/// (validated by the caller, `recovery_email.rs`).
+pub(super) fn with_recovery_email(q: Ql, recovery_email: Option<&str>) -> Ql {
+    match recovery_email {
+        Some(e) => q.raw(", recovery_email: ").str(e),
+        None => q,
+    }
+}
+
+#[derive(Deserialize)]
 struct SummaryRow {
     handle: String,
     display_name: String,
@@ -195,8 +213,10 @@ impl AccountStore {
         Self { db }
     }
 
-    /// Create an active account (an admin's). The caller has validated the
-    /// handle and hashed the password.
+    /// Create an active account: an admin's, or an open registration's
+    /// (§4.1.1), which holds only this one object and so needs no pending
+    /// row. The caller has validated the handle and the recovery address
+    /// and hashed the password.
     ///
     /// A pending registration holding the handle makes it taken, unless it
     /// is stale or settled discarded, when it is discarded and the create
@@ -206,6 +226,7 @@ impl AccountStore {
         handle: &str,
         display_name: &str,
         password_hash: &str,
+        recovery_email: Option<&str>,
         now: i64,
     ) -> Result<User, StoreError> {
         let q = Ql::new("User.create({ handle: ")
@@ -217,8 +238,8 @@ impl AccountStore {
             .raw(", status: ")
             .str(status::ACTIVE)
             .raw(", created_at: ")
-            .unix_seconds(now)
-            .raw(" })");
+            .unix_seconds(now);
+        let q = with_recovery_email(q, recovery_email).raw(" })");
         // A create racing another of the same handle can abort with
         // `Contended`, which wrote nothing; a retry then succeeds or meets
         // the winner's `Conflict` (docs/decisions/0012).
@@ -252,6 +273,19 @@ impl AccountStore {
         let q = Ql::new("User.filter(.handle == ").str(handle).raw(")");
         let rows = self.db.fetch::<UserRow>(&q).await?;
         Ok(rows.into_iter().next().and_then(|r| r.data.into_user(r.id)))
+    }
+
+    /// The recovery address the account `handle` registered with (§4.1.3),
+    /// if it gave one. A pending registration is not an account: `None`.
+    pub async fn recovery_email(&self, handle: &str) -> Result<Option<String>, StoreError> {
+        let q = Ql::new("User.filter(.handle == ").str(handle).raw(")");
+        let rows = self.db.fetch::<RecoveryRow>(&q).await?;
+        Ok(rows
+            .into_iter()
+            .next()
+            .filter(|r| r.data.pending != Some(true))
+            .and_then(|r| r.data.recovery_email)
+            .filter(|e| !e.is_empty()))
     }
 
     /// Those of `handles` that name an active account (not disabled, not a

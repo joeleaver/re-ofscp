@@ -1,7 +1,8 @@
 //! OFSCP accounts on this provider (spec §4.1–§4.7).
 //!
-//! Accounts are created by admins or by invitation only, never by open
-//! self-registration (docs/decisions/0004). A user proves their password
+//! Accounts are created by admins, or by registration (§4.1.1) in the mode
+//! the operator chose: by invitation (the default), open to anyone, or not
+//! at all (docs/decisions/0004). A user proves their password
 //! once per device ([`Accounts::login`]), receives a bootstrap token, and
 //! registers a device key with it; every request after that is signed.
 
@@ -10,6 +11,7 @@ pub mod invites;
 pub mod keys;
 pub mod password;
 pub mod pending;
+pub mod recovery_email;
 pub mod register;
 pub mod routes;
 pub mod store;
@@ -82,6 +84,9 @@ pub enum CreateError {
     /// The password is too short or too long.
     #[error(transparent)]
     Password(#[from] PasswordError),
+    /// The registration's `recoveryEmail` is not a plausible address.
+    #[error(transparent)]
+    RecoveryEmail(#[from] recovery_email::InvalidRecoveryEmail),
     /// The handle is taken, or storage failed.
     #[error(transparent)]
     Store(#[from] StoreError),
@@ -154,8 +159,8 @@ impl Accounts {
         }
     }
 
-    /// Create an active account (admins and invitations only; there is no
-    /// open registration).
+    /// Create an active account for an admin (registration is
+    /// [`Self::register`]).
     pub async fn create_account(
         &self,
         handle: &str,
@@ -172,7 +177,7 @@ impl Accounts {
         let hash = self.passwords.hash(password).await?;
         Ok(self
             .store
-            .create_user(handle, display_name, &hash, now)
+            .create_user(handle, display_name, &hash, None, now)
             .await?)
     }
 

@@ -2,7 +2,7 @@
 //!
 //! | Route | Auth | Spec |
 //! | --- | --- | --- |
-//! | `POST /api/auth/register` | account invite | §4.1.1 (invite or closed mode) |
+//! | `POST /api/auth/register` | none, or an account invite | §4.1.1 (open, invite or closed mode) |
 //! | `POST /api/auth/login` | none | §4.1.2 |
 //! | `POST /api/auth/device-keys` | bootstrap token | §4.3.1 |
 //! | `GET /api/auth/device-keys` | signed, local actor | §4.7 |
@@ -11,7 +11,7 @@
 
 use axum::Json;
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use re_ofscp_types::auth::{
     BOOTSTRAP_TOKEN_TYPE, BootstrapResponse, DeviceKeyCreated, DeviceKeyInfo,
@@ -25,7 +25,6 @@ use super::{
     BOOTSTRAP_TTL_SECS, IssueError, MAX_DEVICE_KEYS, MAX_DEVICE_NAME_CHARS, RegisterError,
     Revocation,
 };
-use crate::AppState;
 use crate::client::{Peer, client_key};
 use crate::problem::Problem;
 use crate::ratelimit::Limited;
@@ -33,9 +32,25 @@ use crate::secret_body::SecretBody;
 use crate::signing::Authenticated;
 use crate::signing::canonical::decode_public_key;
 use crate::timefmt::timestamp;
+use crate::{AppState, etag};
 
-/// How long verifiers may cache a user's keys (§4.7.1: SHOULD be short).
+/// How long verifiers may cache a user's keys, at most (§4.7.1: SHOULD be
+/// short).
 pub const KEYS_CACHE_SECS: i64 = 300;
+
+/// How long a keys document stays byte-for-byte the same. `cache_until`
+/// is counted from the start of the current step rather than from the
+/// request, so its strong `ETag` names the same bytes for a whole step and
+/// a revalidation within it is a `304` (docs/decisions/0004). A verifier
+/// may therefore cache for between `KEYS_CACHE_SECS - KEYS_CACHE_STEP_SECS`
+/// and `KEYS_CACHE_SECS` seconds.
+pub const KEYS_CACHE_STEP_SECS: i64 = 60;
+
+/// The `cache_until` (unix seconds) of a keys document served at `now`:
+/// [`KEYS_CACHE_SECS`] after the start of `now`'s step.
+pub fn keys_cache_until(now: i64) -> i64 {
+    now - now.rem_euclid(KEYS_CACHE_STEP_SECS) + KEYS_CACHE_SECS
+}
 
 /// Largest body accepted by the unauthenticated auth endpoints.
 pub const AUTH_BODY_LIMIT: usize = 16 * 1024;
@@ -61,8 +76,9 @@ fn internal(e: impl std::fmt::Display) -> Problem {
     Problem::internal()
 }
 
-/// `POST /api/auth/register` (§4.1.1): by account invite, or refused when
-/// registration is closed. Answers `201` with a bootstrap token.
+/// `POST /api/auth/register` (§4.1.1): open to anyone, by account invite,
+/// or refused when registration is closed, as configured. Answers `201`
+/// with a bootstrap token.
 pub async fn register(
     State(state): State<AppState>,
     peer: Peer,
@@ -321,9 +337,13 @@ pub async fn revoke_device_key(
 /// no keys rather than `404`, so this public, unthrottled endpoint does not
 /// enumerate accounts (§4.1.2's spirit; Forumall answers the same way). An
 /// invalid handle can never be an account and gets `404`.
+///
+/// The document carries a strong `ETag`, and a request whose
+/// `If-None-Match` names it gets `304` (§3.4 exposes the header).
 pub async fn user_keys(
     State(state): State<AppState>,
     Path(handle): Path<String>,
+    headers: HeaderMap,
 ) -> Result<Response, Problem> {
     let accounts = &state.accounts;
     if !is_valid_handle(&handle) {
@@ -353,17 +373,24 @@ pub async fn user_keys(
         Vec::new()
     };
     let now = state.verifier.now();
+    let cache_until = keys_cache_until(now);
     let body = UserKeysResponse {
         actor: Actor::new(&handle, accounts.domain.clone()).map_err(internal)?,
         keys,
-        cache_until: timestamp(now + KEYS_CACHE_SECS),
+        cache_until: timestamp(cache_until),
     };
-    Ok((
-        [(
-            header::CACHE_CONTROL,
-            format!("public, max-age={KEYS_CACHE_SECS}"),
-        )],
-        Json(body),
-    )
-        .into_response())
+    let bytes = serde_json::to_vec(&body).map_err(internal)?;
+    let tag = etag::strong(&bytes).map_err(internal)?;
+    // HTTP caches keep it no longer than `cache_until` either (§4.6).
+    let cache_control = HeaderValue::from_str(&format!(
+        "public, max-age={}",
+        cache_until.saturating_sub(now)
+    ))
+    .map_err(internal)?;
+    Ok(etag::json_response(
+        &headers,
+        cache_control,
+        tag,
+        bytes.into(),
+    ))
 }

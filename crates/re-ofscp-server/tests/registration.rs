@@ -341,7 +341,7 @@ async fn a_stranded_registration_is_finished_by_its_own_retry() {
         .unwrap();
     let held = accounts
         .store
-        .create_pending("frank", "frank", &phc, &hash, now())
+        .create_pending("frank", "frank", &phc, &hash, None, now())
         .await
         .unwrap();
     assert!(matches!(held, Held::Created(_)));
@@ -377,4 +377,111 @@ async fn a_stranded_registration_is_finished_by_its_own_retry() {
     assert_eq!(s, StatusCode::OK);
     let summary = accounts.store.summary("frank").await.unwrap().unwrap();
     assert_eq!(summary.status, "active");
+}
+
+/// `REGISTRATION=open` (docs/decisions/0004): no invite needed, and any
+/// sent is ignored, even one pinned to another handle, which stays usable.
+#[tokio::test]
+async fn an_open_provider_registers_without_an_invite_and_ignores_one() {
+    let env = env_with(EnvOptions {
+        registration: Some("open"),
+        ..EnvOptions::default()
+    })
+    .await;
+    let pinned = invite(&env, Some("zed")).await;
+    for (i, body) in [
+        json!({"handle": "carol", "password": "correct horse battery"}),
+        json!({"handle": "dave", "password": "correct horse battery", "inviteToken": pinned}),
+        json!({"handle": "erin", "password": "correct horse battery", "inviteToken": "ai_nope"}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let handle = body["handle"].as_str().unwrap().to_owned();
+        let (s, boot) = register(&env, body, &format!("10.2.9.{i}")).await;
+        assert_eq!(s, StatusCode::CREATED, "{handle}: {boot}");
+        common::assert_valid(&common::schema("auth-bootstrap-response.json"), &boot);
+        let summary = env.state.accounts.store.summary(&handle).await.unwrap();
+        assert_eq!(summary.unwrap().status, "active", "{handle}");
+    }
+    let (s, _, _) = login(&env, "dave", "correct horse battery", "10.2.9.9").await;
+    assert_eq!(s, StatusCode::OK);
+    // The rules that hold in every mode still do.
+    let (s, j) = register(
+        &env,
+        json!({"handle": "carol", "password": "another long password"}),
+        "10.2.9.4",
+    )
+    .await;
+    assert_problem(s, &j, StatusCode::CONFLICT, "conflict");
+    let (s, j) = register_unchecked(
+        &env,
+        json!({"handle": "x", "password": "correct horse battery"}),
+        "10.2.9.5",
+    )
+    .await;
+    assert_problem(s, &j, StatusCode::BAD_REQUEST, "bad_request");
+    // The pinned invite was neither redeemed nor spent.
+    let hash = token_hash(&pinned).unwrap();
+    let usable = env.state.accounts.invites.find_usable(&hash, now()).await;
+    assert!(usable.unwrap().is_some(), "the invite is still usable");
+}
+
+/// `recoveryEmail` is stored in either mode, never served, and refused
+/// with `400` unless it is a plausible address.
+#[tokio::test]
+async fn a_recovery_email_is_stored_and_validated() {
+    for mode in ["invite", "open"] {
+        let env = env_with(EnvOptions {
+            registration: Some(mode),
+            ..EnvOptions::default()
+        })
+        .await;
+        let token = invite(&env, None).await;
+        for (i, bad) in [
+            "no-at-sign",
+            "a@b",
+            "a@@b.example",
+            "a b@c.example",
+            "a@-b.example",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let body = json!({
+                "handle": "carol", "password": "correct horse battery",
+                "inviteToken": token, "recoveryEmail": bad,
+            });
+            let (s, j) = register_unchecked(&env, body, &format!("10.3.0.{i}")).await;
+            assert_problem(s, &j, StatusCode::BAD_REQUEST, "bad_request");
+        }
+        let long = format!("{}@example.com", "a".repeat(65));
+        let body = json!({
+            "handle": "carol", "password": "correct horse battery",
+            "inviteToken": token, "recoveryEmail": long,
+        });
+        let (s, j) = register_unchecked(&env, body, "10.3.0.8").await;
+        assert_problem(s, &j, StatusCode::BAD_REQUEST, "bad_request");
+        let store = &env.state.accounts.store;
+        assert!(store.find_user("carol").await.unwrap().is_none(), "{mode}");
+
+        let body = json!({
+            "handle": "carol", "password": "correct horse battery",
+            "inviteToken": token, "recoveryEmail": "Carol.Smith+ofscp@Mail.Example.org",
+        });
+        let (s, boot) = register(&env, body, "10.3.0.9").await;
+        assert_eq!(s, StatusCode::CREATED, "{mode}: {boot}");
+        let stored = store.recovery_email("carol").await.unwrap();
+        assert_eq!(
+            stored.as_deref(),
+            Some("Carol.Smith+ofscp@Mail.Example.org")
+        );
+        // Without one, nothing is stored.
+        let token = invite(&env, None).await;
+        let body =
+            json!({"handle": "dave", "password": "correct horse battery", "inviteToken": token});
+        let (s, boot) = register(&env, body, "10.3.0.10").await;
+        assert_eq!(s, StatusCode::CREATED, "{mode}: {boot}");
+        assert_eq!(store.recovery_email("dave").await.unwrap(), None, "{mode}");
+    }
 }

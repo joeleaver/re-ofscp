@@ -9,11 +9,22 @@
 
 ### Who can create accounts (Joe, 2026-11-23)
 
-**Admins and invitations only. There is no open self-registration.**
+**Admins and invitations by default.** Open self-registration is an
+operator's opt-in (`REGISTRATION=open`, added 2026-12-07 as one of the
+spec's optional modes); the default stays `invite`.
 
-- **Mode:** `REGISTRATION` is `invite` (the default) or `closed`. `open` is
-  refused at startup. Discovery will advertise it as
-  `authentication.registration` (§3.1) when the discovery document lands.
+- **Mode:** `REGISTRATION` is `invite` (the default), `open` or `closed`,
+  spelled exactly so; anything else is refused at startup. Discovery
+  advertises it as `authentication.registration` (§3.1), with the
+  registration endpoint in every mode but `closed`.
+- **Open mode:** `POST /api/auth/register` needs no invite and ignores an
+  `inviteToken` if one is sent, a handle-pinned one included: the token
+  is neither looked up nor redeemed, so an invite stays usable for when
+  the provider goes back to `invite`. The checks are the handle and
+  password rules (`400`), then a taken handle (`409`), then the account
+  is created active in one `@unique` write, so of two registrations for
+  one handle exactly one wins. The per-source and per-handle rate limits
+  of "Abuse resistance" apply unchanged.
 - **Admins** create accounts directly through `Accounts::create_account`,
   which the admin API calls, with admin authentication and an audit log
   (0005).
@@ -44,8 +55,16 @@
   5. `201` with a bootstrap token.
 - **Display name:** starts as the handle; the registration request carries
   none.
-- **`recoveryEmail`** is accepted and ignored: there's no email channel yet
-  (see "Not here yet").
+- **`recoveryEmail`** (optional, §4.1.1) is stored on the account
+  (`User.recovery_email`) in every mode, for the password recovery that
+  will use it (see "Not here yet"). It is never served by any OFSCP
+  route. Validation is deliberately plain, not RFC 5322: at most 254
+  octets, exactly one `@`, a dot-atom local part of at most 64 octets,
+  and an ASCII host name of at least two labels (each 1–63 letters,
+  digits or hyphens, not starting or ending with one; at most 253 in
+  all). Anything else is `400 invalid_request`. Quoted local parts,
+  address literals and Unicode host names are refused; it is stored
+  exactly as sent.
 
 ### Passwords (§4.1.4)
 
@@ -125,7 +144,16 @@
   at once, the in-process key cache is cleared, and a `Revocation` is
   broadcast so the WebSocket layer can close sessions with `4003` (§4.7.1).
 - **Keys endpoint:** `GET /.well-known/ofscp/users/{handle}/keys` serves
-  `cache_until` = now + 5 min, plus a matching `Cache-Control` header.
+  `cache_until` about 5 min ahead, plus a matching `Cache-Control:
+  public, max-age` header, and a strong `ETag` over the exact body. A
+  request whose `If-None-Match` matches it (weak comparison, or `*`) gets
+  `304 Not Modified` with the same `ETag` and `Cache-Control`, as the
+  discovery document does (decision 0007; one helper, `etag.rs`).
+  `cache_until` is rounded down to a 60 s step before the 5 min are
+  added, so it lies 241–300 s ahead and the body, and with it the ETag,
+  changes once a minute rather than every second; a revalidation inside
+  the same minute is a `304`. `max-age` counts down to that same
+  `cache_until`. CORS already exposes `ETag` (decision 0007).
   A valid handle without an active account (unknown or disabled) gets `200`
   with no keys, the same as Forumall, so this public endpoint can't be used
   to enumerate accounts. An invalid handle gets `404`.

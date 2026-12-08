@@ -113,6 +113,34 @@ who can read it.
 - Visibility comes first (§7.1): someone who cannot read the channel gets
   `404` for every one of these, even its author.
 
+### `replyCount` (§7.2 MAY)
+
+Every message we serve carries `replyCount`: REST history, the single
+`GET`, the replies list, and `message.created`/`message.updated` over the
+WebSocket. It reads the stored `Message.reply_seq`, so it costs nothing at
+read time.
+
+- **What it counts:** the parent's replies that were written, tombstones
+  included. A deleted reply stays a timeline item, keeps its place in the
+  replies list (§7.2) and still says that a conversation happened, so it
+  is counted; nothing reaps tombstones, so the count never falls.
+- **Exact, not approximate:** `reply_seq` is the counter that hands out
+  reply positions, taken by a conditional update before the reply is
+  written. A create that took a position and was never written (the
+  writer died) gives it back when the channel's pending create is settled
+  (`ChannelLog.pending_parent` names the parent; creates in a channel are
+  serialized by the log, so only the last position can be outstanding).
+  Rows written before this change may already hold such gaps; for them
+  the count can be higher than the replies listed. It is advisory, as
+  §7.2 lets it be.
+- **Access:** the same as the message's own. Replies live in the parent's
+  channel, so anyone who can read the parent can read every reply the
+  count counts; it discloses nothing.
+- **No event of its own.** A new reply does not send a
+  `message.updated` for its parent: that event means an edit (§7.1), and
+  a busy thread would flood every subscriber. Clients learn new counts
+  from the reply's own `message.created`, or by fetching the parent.
+
 ### No-op commands over the WebSocket (Q4, Q7, confirmed)
 
 A command that changes nothing fans out nothing. The requester alone gets

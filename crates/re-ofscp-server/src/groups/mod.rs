@@ -60,6 +60,7 @@ mod relations;
 mod removal;
 pub mod requests;
 mod roster;
+pub mod roster_view;
 pub mod routes;
 mod row_write;
 pub mod shares;
@@ -69,6 +70,7 @@ pub mod validate;
 
 pub use detached::MemberEvents;
 pub use member_ops::Updated;
+pub use roster_view::{Listing, MembershipPrivacy};
 
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;

@@ -60,7 +60,7 @@ pub async fn local(env: &Env, handle: &str) -> Party {
     let store = &env.state.accounts.store;
     let now = SIGNED_AT.unix_timestamp();
     let user = store
-        .create_user(handle, "Test User", "not-a-hash", now)
+        .create_user(handle, "Test User", "not-a-hash", None, now)
         .await
         .unwrap();
     let key = new_key();

@@ -31,9 +31,9 @@ pub struct Config {
     /// peer address. Only set this when every request passes through that
     /// proxy, or clients can choose their own rate-limit key.
     pub client_ip_header: Option<String>,
-    /// Who may register (`REGISTRATION`, §4.1.1): `invite` (default) or
-    /// `closed`. `open` is refused: this provider's accounts are created by
-    /// admins and invitations only (docs/decisions/0004).
+    /// Who may register (`REGISTRATION`, §4.1.1): `invite` (the default),
+    /// `open` (anyone; rate limits still apply) or `closed` (admins create
+    /// every account). See docs/decisions/0004.
     pub registration: RegistrationMode,
     /// Replay-store bounds (spec §4.5):
     /// * `REPLAY_LOCAL_TOTAL` / `REPLAY_REMOTE_TOTAL`: live nonces from local
@@ -150,13 +150,13 @@ impl Config {
         }
         let registration = match get("REGISTRATION").as_deref().map(str::trim) {
             None | Some("invite") => RegistrationMode::Invite,
+            Some("open") => RegistrationMode::Open,
             Some("closed") => RegistrationMode::Closed,
             Some(other) => {
                 return Err(ConfigError::Invalid {
                     name: "REGISTRATION",
                     reason: format!(
-                        "{other:?} is not supported: use \"invite\" or \"closed\" \
-                         (open self-registration is not offered)"
+                        "{other:?} is not supported: use \"invite\", \"open\" or \"closed\""
                     ),
                 });
             }
@@ -439,14 +439,15 @@ mod tests {
     }
 
     #[test]
-    fn registration_mode_is_invite_or_closed() {
+    fn registration_mode_is_invite_open_or_closed() {
         let mode = |v: &str| {
             Config::from_lookup(env(&[("DOMAIN", "a.example"), ("REGISTRATION", v)]))
                 .map(|c| c.registration)
         };
         assert_eq!(mode("closed").unwrap(), RegistrationMode::Closed);
         assert_eq!(mode(" invite ").unwrap(), RegistrationMode::Invite);
-        for bad in ["open", "Invite", ""] {
+        assert_eq!(mode("open").unwrap(), RegistrationMode::Open);
+        for bad in ["Open", "Invite", "", "anyone"] {
             assert!(matches!(
                 mode(bad),
                 Err(ConfigError::Invalid {

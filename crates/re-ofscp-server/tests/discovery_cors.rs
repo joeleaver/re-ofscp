@@ -6,9 +6,12 @@ mod common;
 use axum::body::Body;
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use common::accounts::{Env, EnvOptions, env, env_with};
+use common::harness::SIGNED_AT;
 use http_body_util::BodyExt as _;
 use re_ofscp_server::cors::{ALLOW_HEADERS, ALLOW_METHODS, EXPOSE_HEADERS};
 use re_ofscp_server::discovery::CACHE_CONTROL_VALUE;
+use serde_json::Value;
+use time::Duration;
 use tower::ServiceExt as _;
 
 /// Forumall's web client.
@@ -303,4 +306,56 @@ async fn same_origin_requests_get_vary_but_no_cors_headers() {
     assert_eq!(status, StatusCode::OK);
     assert!(varies_on_origin(&h));
     assert_no_cors(&h, "no Origin");
+}
+
+/// The keys endpoint (§4.6) revalidates like discovery: a strong ETag that
+/// holds while the body does, `304` on a match. Its `cache_until` moves in
+/// 60 s steps (docs/decisions/0004), so the body holds within a minute.
+#[tokio::test]
+async fn the_keys_endpoint_answers_conditional_requests_with_304() {
+    let env = env().await;
+    common::accounts::create(&env, "alice", "correct horse battery").await;
+    let path = "/.well-known/ofscp/users/alice/keys";
+    let (status, h, body) = call(&env, request(Method::GET, path, &[])).await;
+    assert_eq!(status, StatusCode::OK);
+    let keys: Value = serde_json::from_slice(&body).unwrap();
+    common::assert_valid(&common::schema("user-keys-response.json"), &keys);
+    assert_eq!(keys["cache_until"], "2026-01-01T12:05:00Z", "{keys}");
+    assert_eq!(header(&h, "cache-control"), Some("public, max-age=300"));
+    let etag = header(&h, "etag").unwrap().to_owned();
+    assert!(
+        etag.starts_with('"') && etag.ends_with('"'),
+        "strong: {etag}"
+    );
+
+    // Half a minute on: the same body, so a match is a 304 whose
+    // freshness counts down to the same cache_until.
+    env.clock.set(SIGNED_AT + Duration::seconds(30));
+    let (status, h, body) = call(&env, request(Method::GET, path, &[])).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(header(&h, "etag"), Some(etag.as_str()), "the body held");
+    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), keys);
+    let tags = [
+        etag.clone(),
+        format!("W/{etag}"),
+        format!("\"x\", {etag}"),
+        "*".to_owned(),
+    ];
+    for tag in tags {
+        let conditional = request(Method::GET, path, &[("if-none-match", &tag)]);
+        let (status, h, body) = call(&env, conditional).await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED, "{tag}");
+        assert!(body.is_empty());
+        assert_eq!(header(&h, "etag"), Some(etag.as_str()));
+        assert_eq!(header(&h, "cache-control"), Some("public, max-age=270"));
+    }
+
+    // A minute on, cache_until moves: the old tag no longer matches.
+    env.clock.set(SIGNED_AT + Duration::seconds(60));
+    let conditional = request(Method::GET, path, &[("if-none-match", &etag)]);
+    let (status, h, body) = call(&env, conditional).await;
+    assert_eq!(status, StatusCode::OK);
+    let moved: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(moved["cache_until"], "2026-01-01T12:06:00Z", "{moved}");
+    assert_ne!(header(&h, "etag"), Some(etag.as_str()));
 }

@@ -98,7 +98,8 @@ fn create_problem(e: &CreateError) -> Problem {
         CreateError::InvalidHandle
         | CreateError::ReservedHandle
         | CreateError::InvalidDisplayName
-        | CreateError::DisplayNameControlChar => Problem::bad_request().with_detail(e.to_string()),
+        | CreateError::DisplayNameControlChar
+        | CreateError::RecoveryEmail(_) => Problem::bad_request().with_detail(e.to_string()),
         CreateError::Password(p) => password_problem(p),
         CreateError::Store(StoreError::HandleTaken) => {
             Problem::conflict().with_detail("that handle is already registered")
