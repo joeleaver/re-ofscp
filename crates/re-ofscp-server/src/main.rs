@@ -103,8 +103,16 @@ async fn main() -> anyhow::Result<()> {
     });
     let wait_media = async {
         let Some(task) = backfill_media else { return };
-        if tokio::time::timeout_at(deadline, task).await.is_err() {
-            tracing::warn!("uploads from media PR 1 not made whole yet; serving while it runs");
+        match tokio::time::timeout_at(deadline, task).await {
+            Ok(Ok(_)) => {}
+            // A panic in the task: the next use of the media runs it again.
+            Ok(Err(e)) => tracing::error!(
+                error = %e,
+                "making uploads from media PR 1 whole panicked; its next use retries it"
+            ),
+            Err(_) => {
+                tracing::warn!("uploads from media PR 1 not made whole yet; serving while it runs");
+            }
         }
     };
     let ((), load_policy, ()) = tokio::join!(wait_replay, load_policy, wait_media);

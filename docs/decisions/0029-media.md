@@ -421,7 +421,10 @@ cannot see, a claim's bump, never runs meanwhile, as below; nor does a
 second process (decision 0028). Uploads that no reaction of their own
 author holds are then removed by the sweeper's first pass, as in v31
 they could hold nothing else; someone else's upload in a reaction is
-only a URL, as for a new reaction.
+only a URL, as for a new reaction. A local user's reaction on a channel or DM homed
+on another provider has no `Reaction` row here, so nothing holds its
+image either: that upload is removed too, and the image breaks on the
+remote side, as PR 2's rule has it for a new reaction.
 
 It runs once per process, before anything reads an upload as a
 reference: `Media::ready` runs it (or waits for the run in progress),
