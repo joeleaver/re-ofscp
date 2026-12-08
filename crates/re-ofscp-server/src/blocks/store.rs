@@ -1,8 +1,11 @@
 //! Blocks in rhypedb (`Block` in `schema.rhype`): one row per (owner,
 //! blocked actor), keyed `@unique` by `"{owner} {blocked}"`. A canonical
 //! actor holds no space, so the key is unambiguous. `rev` is new on every
-//! create, so taking back a block this request made never removes a later
-//! one.
+//! create, so a write meant for one block never touches a later one.
+//!
+//! These are the rows alone: a write that adds or removes one must also
+//! move its owner's count (`super::count`; docs/decisions/0038), as
+//! [`super::BlockList`] and the guest upgrade's step do.
 
 use std::sync::Arc;
 
@@ -10,6 +13,10 @@ use re_ofscp_types::Actor;
 use serde::Deserialize;
 
 use crate::db::{Db, DbError, Ql, Rekeyed, doc, key_range, lookup};
+
+/// How the `rev` of a block being unblocked begins
+/// ([`BlockStore::mark_unblocking`]).
+pub const UNBLOCKING: &str = "unb_";
 
 /// Rows [`BlockStore::list_all`] reads per query.
 const SCAN_PAGE: usize = 1000;
@@ -74,6 +81,11 @@ impl BlockStore {
     /// Blocks stored in `db`.
     pub fn new(db: Arc<Db>) -> Self {
         Self { db }
+    }
+
+    /// The database the rows are in.
+    pub fn db(&self) -> &Arc<Db> {
+        &self.db
     }
 
     async fn rows(&self, q: &Ql) -> Result<Vec<StoredBlock>, DbError> {
@@ -225,12 +237,25 @@ impl BlockStore {
         }
     }
 
-    /// Remove `owner`'s block of `blocked`, if any. Idempotent.
-    pub async fn delete(&self, owner: &Actor, blocked: &Actor) -> Result<(), DbError> {
+    /// Mark `block`, while it is still that same row (its `rev`), as being
+    /// unblocked: a new `rev` that begins [`UNBLOCKING`]. Only one of
+    /// concurrent marks of one row gets it back, so only one unblock gives
+    /// its place back (docs/decisions/0038). `None` when the row changed or
+    /// is gone. A marked block still stands until it is deleted.
+    pub async fn mark_unblocking(
+        &self,
+        block: &StoredBlock,
+    ) -> Result<Option<StoredBlock>, DbError> {
+        let rev = doc::new_id(UNBLOCKING)?;
         let q = Ql::new("Block.filter(.key == ")
-            .str(&key(owner, blocked))
-            .raw(").delete()");
-        self.db.write_one_object(&q).await.map(|_| ())
+            .str(&block.key)
+            .raw(" && .rev == ")
+            .str(&block.rev)
+            .raw(").update({ rev: ")
+            .str(&rev)
+            .raw(" })");
+        let rows = self.db.write_one_object_as::<BlockRow>(&q).await?;
+        Ok(rows.into_iter().next().map(|r| r.data.decode()))
     }
 
     /// Remove `block` if it is still that same row (its `rev`).

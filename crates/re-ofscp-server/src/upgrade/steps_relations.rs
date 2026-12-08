@@ -1,5 +1,5 @@
 //! Re-keying the relations between users (§4.8.1; docs/decisions/0030 and
-//! 0032): blocks, contact pairs and DM preferences.
+//! 0032): contact pairs and DM preferences. Blocks are `steps_blocks.rs`.
 //!
 //! A relation between the guest and the target would become one between
 //! the target and itself, so it is dropped. Otherwise the target's record
@@ -10,16 +10,11 @@
 //!
 //! Two invariants of decision 0030 hold through the move: no contact row
 //! survives between two users one of whom blocks the other (a moved block
-//! deletes the pair's row, as blocking does, and a moved pair re-checks
-//! the blocks after it is written, as a contact request does), and no user
-//! is left past [`MAX_CONTACTS`], past which listing them fails (rows the
-//! move added beyond the cap are dropped, pending contacts first, and
-//! logged).
-//!
-//! Blocks are never dropped for the cap: they are safety data the user
-//! chose. Every block moves, even past [`crate::blocks::MAX_BLOCKS`]; the
-//! limit then only refuses new blocks until the account is under it again,
-//! and listing reads them all (docs/decisions/0032, *Caps*).
+//! deletes the pair's row, as blocking does, in `steps_blocks.rs`, and a
+//! moved pair re-checks the blocks after it is written, as a contact
+//! request does), and no user is left past [`MAX_CONTACTS`], past which
+//! listing them fails (rows the move added beyond the cap are dropped,
+//! pending contacts first, and logged).
 
 use futures_util::future::BoxFuture;
 use re_ofscp_types::Actor;
@@ -29,85 +24,6 @@ use crate::blocks::store::BlockStore;
 use crate::contacts::MAX_CONTACTS;
 use crate::contacts::store::{PairStore, StoredPair, state};
 use crate::db::{DbError, Rekeyed};
-
-/// `Block`: the guest's own blocks become the target's, and every block of
-/// the guest becomes a block of the target, so merging never lifts a
-/// block. A block between the guest and the target is dropped; none is
-/// dropped for [`crate::blocks::MAX_BLOCKS`].
-pub struct Blocks;
-
-impl RekeyStep for Blocks {
-    fn tables(&self) -> &'static [&'static str] {
-        &["Block"]
-    }
-
-    fn run<'a>(&'a self, r: &'a Rekey<'a>) -> BoxFuture<'a, Result<(), DbError>> {
-        Box::pin(async move {
-            let store = BlockStore::new(r.state.db.clone());
-            let pairs = PairStore::new(r.state.db.clone());
-            own_blocks(r, &store, &pairs).await?;
-            blocks_of_guest(r, &store, &pairs).await
-        })
-    }
-}
-
-/// The guest's own blocks (`owner`).
-async fn own_blocks(r: &Rekey<'_>, store: &BlockStore, pairs: &PairStore) -> Result<(), DbError> {
-    let to = r.to();
-    loop {
-        let rows = store.list(&r.guest, BATCH as usize).await?;
-        if rows.is_empty() {
-            return Ok(());
-        }
-        for b in rows {
-            if b.blocked == to {
-                store.delete_exact(&b).await?;
-                continue;
-            }
-            match store.rekey(&b, &to, &b.blocked).await? {
-                Rekeyed::Moved(m) => unpair(pairs, &r.target, &m.blocked).await?,
-                Rekeyed::Taken => store.delete_exact(&b).await?,
-                Rekeyed::Changed => {}
-            }
-        }
-    }
-}
-
-/// Every block of the guest (`blocked`), whoever made it.
-async fn blocks_of_guest(
-    r: &Rekey<'_>,
-    store: &BlockStore,
-    pairs: &PairStore,
-) -> Result<(), DbError> {
-    let to = r.to();
-    loop {
-        let rows = store.blocking(&r.guest, BATCH as usize).await?;
-        if rows.is_empty() {
-            return Ok(());
-        }
-        for b in rows {
-            if b.owner == to {
-                store.delete_exact(&b).await?;
-                continue;
-            }
-            match store.rekey(&b, &b.owner, &to).await? {
-                Rekeyed::Moved(m) => unpair(pairs, &r.target, &m.owner).await?,
-                Rekeyed::Taken => store.delete_exact(&b).await?,
-                Rekeyed::Changed => {}
-            }
-        }
-    }
-}
-
-/// Delete the contact row of `target` and `other`, as blocking does: a
-/// block written first, then the row deleted (decision 0030).
-async fn unpair(pairs: &PairStore, target: &Actor, other: &str) -> Result<(), DbError> {
-    match Actor::parse_canonical(other) {
-        Ok(other) => pairs.delete(target, &other).await,
-        // No pair names an actor that does not parse.
-        Err(_) => Ok(()),
-    }
-}
 
 /// How many of `moved` to drop when the target holds `held` rows of a kind
 /// capped at `cap`: those past the cap, at most all of `moved`.

@@ -152,8 +152,8 @@ disagree. If the other party removed the row instead (a decline), the
 take-back matches nothing, and the request fails with its original
 refusal. Only when
 the count itself failed (a database error) is the request still `500`,
-the accepted row left in place. `Block` rows are never updated, so their
-take-back for `MAX_BLOCKS` guards on `key` and `rev` alone.
+the accepted row left in place. Blocks have no take-back: their limit is
+kept on a count reserved before the block is written (decision 0038).
 
 ### Crossed requests
 
@@ -220,7 +220,9 @@ A local user may block any actor, local or remote. Discovery advertises
   naming no active user here, `404` (a remote actor is not looked up);
   already blocked, **`200`** with the existing `Block`; a new block past
   `MAX_BLOCKS` (10,000) per user, `409` `conflict`; otherwise **`201`**
-  with the new `Block`.
+  with the new `Block`. The limit is kept on a per-account count
+  (`BlockCount`) that a new block reserves its place in before its row
+  is written, so a refused block never stands (decision 0038).
 - `DELETE /api/me/blocks/{userRef}` → **`204`**, idempotent, never
   refused for an unknown or disabled actor.
 - A guest merge carries every block over, even past `MAX_BLOCKS` (0032,

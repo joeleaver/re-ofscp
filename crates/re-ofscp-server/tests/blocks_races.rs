@@ -13,14 +13,14 @@ mod common;
 use std::sync::Arc;
 
 use axum::http::StatusCode;
-use common::contacts::{ask, block, entry, remove, states, unblock};
+use common::contacts::{actor, ask, block, entry, remove, seed_blocks, states, unblock};
 use common::gated::Gated;
 use common::groups::{Env, Party, env_with_remotes, local};
 use common::harness::SIGNED_AT;
 use common::joins::done;
 use re_ofscp_server::accounts::AccountStore;
-use re_ofscp_server::blocks::BlockList;
 use re_ofscp_server::blocks::store::BlockStore;
+use re_ofscp_server::blocks::{BlockError, BlockList, MAX_BLOCKS};
 use re_ofscp_server::contacts::store::{PairStore, StoredPair};
 use re_ofscp_server::contacts::{Change, ContactBook, ContactError};
 use tokio::task::JoinHandle;
@@ -31,6 +31,8 @@ const PAIR_READ: &str = "ContactPair.filter(.key == ";
 const PAIR_DELETE: &str = "ContactPair.get(";
 /// A request's create of its row.
 const PAIR_CREATE: &str = "ContactPair.create(";
+/// A read of an owner's blocks (`BlockStore::list`, `list_all`).
+const OWNER_BLOCKS: &str = "Block.filter(.owner == ";
 
 const ALICE: &str = "alice@providera.com";
 const BOB: &str = "bob@providera.com";
@@ -160,6 +162,40 @@ async fn a_late_take_back_by_a_raced_request_spares_a_later_row() {
     assert!(matches!(refused, Err(ContactError::Refused)), "{refused:?}");
     let pending = [entry(ALICE, "pending", "incoming")];
     assert_eq!(states(&env, &bob).await, pending);
+}
+
+/// A block the limit refuses is never in force (docs/decisions/0038):
+/// alice holds [`MAX_BLOCKS`] blocks, and her block of bob is held at its
+/// read of her blocks. Meanwhile no block of bob stands, so his contact
+/// request is not refused for one; then the block is refused, and still
+/// none stands.
+#[tokio::test]
+async fn a_block_the_limit_refuses_is_never_in_force() {
+    let env = env_with_remotes(&[]).await;
+    let (alice, bob) = (local(&env, "alice").await, local(&env, "bob").await);
+    seed_blocks(&env, &alice.id(), MAX_BLOCKS, |i| {
+        actor(&format!("user{i}@b.example"))
+    })
+    .await;
+    let mut gated = Gated::new(&env, OWNER_BLOCKS).await;
+    let list = blocks(&gated);
+    let (owner, blocked) = (alice.id(), bob.id());
+    let now = SIGNED_AT.unix_timestamp();
+    let refused = tokio::spawn(async move { list.block(&owner, &blocked, now).await });
+    let read = gated.held().await;
+
+    let (s, body) = ask(&env, &bob, ALICE).await;
+    assert_eq!(
+        s,
+        StatusCode::CREATED,
+        "refused for a block not made: {body}"
+    );
+    gated.hold(None);
+    drop(read);
+    let refused = done(refused).await;
+    assert!(matches!(refused, Err(BlockError::Limit)), "{refused:?}");
+    let store = BlockStore::new(env.state.db.clone());
+    assert_eq!(store.get(&alice.id(), &bob.id()).await.unwrap(), None);
 }
 
 /// `asker` asks `asked` through `book`, in the background.

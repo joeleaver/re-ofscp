@@ -228,8 +228,8 @@ Re-keyed: `DeviceKey`, `PrivacySettings`, `Presence` (and third parties'
 allow and deny lists naming the guest), `Group.owner` and
 `transfer_from`, `Membership`, `JoinRequest`, `GroupInvite.created_by`,
 `GroupInviteUse.actor`, `Message`, `MessageTally`, `ChannelLog`,
-`Reaction`, `ReadMarker`, `Follow`, `GroupPointer`, `Block`,
-`ContactPair`, `DmPreferences`, `Notification`, `NotificationFeed`,
+`Reaction`, `ReadMarker`, `Follow`, `GroupPointer`, `Block` and
+`BlockCount` (0038), `ContactPair`, `DmPreferences`, `Notification`, `NotificationFeed`,
 `NotificationSetting`, `PushSubscription`, `Upload.uploader` and
 `MediaUsage` (0029). A claim renames the guest's usage row; a merge adds
 its bytes to the target's, past the target's quota if need be, since
@@ -312,7 +312,10 @@ privacy and presence settings are kept and the guest's are deleted
   lifts a block. A block between the guest and the target would be a
   block of oneself and is dropped; where both block the same user, or a
   user blocks both, one block is kept, the target's. A moved block
-  deletes the contact row between the two, as blocking does.
+  deletes the contact row between the two, as blocking does. Counts
+  follow (0038): the target's is raised by each batch before it moves in
+  and lowered by what did not; a dropped block lowers its owner's; the
+  guest's count is deleted.
 - **Contacts** (0030): the guest's rows become the target's, keeping
   their state and direction (a request the guest sent is the target's
   request). A row between the guest and the target is dropped. Where the
@@ -325,8 +328,8 @@ privacy and presence settings are kept and the guest's are deleted
   - **Blocks are never dropped.** They are safety data the user already
     chose, so every block moves, even past `MAX_BLOCKS`. The limit then
     only refuses new blocks (`PUT /api/me/blocks/{userRef}`, `409`)
-    while the account is over it, as it counts every block after the
-    write. Listing reads every block, past the limit too, in ranges of
+    while the account is over it, as its count (0038) holds every block
+    moved in. Listing reads every block, past the limit too, in ranges of
     the block's `@unique` key (`db::key_range`), so no block is skipped
     or repeated.
   - **Contacts** never leave the target past `MAX_CONTACTS`, past which
