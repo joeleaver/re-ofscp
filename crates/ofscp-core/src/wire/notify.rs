@@ -4,7 +4,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use super::common::object_only;
 use super::{Timestamp, open_enum, some};
-use crate::{Actor, LocalId};
+use crate::{Actor, DmId, LocalId};
 
 open_enum! {
     /// Why a notification was made (§10.1).
@@ -15,11 +15,13 @@ open_enum! {
         Reply = "reply",
         /// A new message, where your settings ask for all of them.
         Message = "message",
+        /// A direct call to you that rang out unanswered (§9.7).
+        MissedCall = "missedCall",
     }
 }
 
-/// An entry in your notification feed, for a channel on your home provider
-/// (§10.1).
+/// An entry in your notification feed on your home provider (§10.1): a
+/// channel message, or a missed direct call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Notification {
@@ -28,13 +30,10 @@ pub struct Notification {
     /// Why it was made.
     #[serde(rename = "type")]
     pub kind: NotificationKind,
-    /// The message that caused it.
-    pub source_message_id: LocalId,
-    /// That message's channel.
-    pub channel_id: LocalId,
-    /// That channel's group.
-    pub group_id: LocalId,
-    /// Who wrote the message.
+    /// What caused it.
+    #[serde(flatten)]
+    pub subject: NotificationSubject,
+    /// Who wrote the message, or who called.
     pub author: Actor,
     /// When.
     pub created_at: Timestamp,
@@ -44,6 +43,35 @@ pub struct Notification {
     /// When you read it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_at: Option<Timestamp>,
+}
+
+/// What a [`Notification`] is about: a message for `mention`, `reply` and
+/// `message` (and any kind this version does not know), a call for
+/// `missedCall` (`notification.json`). Read by its fields, not by `type`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum NotificationSubject {
+    /// A channel message.
+    #[serde(rename_all = "camelCase")]
+    Message {
+        /// The message.
+        source_message_id: LocalId,
+        /// Its channel.
+        channel_id: LocalId,
+        /// That channel's group.
+        group_id: LocalId,
+    },
+    /// A missed direct call.
+    #[serde(rename_all = "camelCase")]
+    Call {
+        /// The call.
+        call_id: LocalId,
+        /// Its conversation.
+        dm_id: DmId,
+        /// Whether it was a video call.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        video: Option<bool>,
+    },
 }
 
 /// Unread notifications, by kind.
@@ -56,6 +84,13 @@ pub struct NotificationCounts {
     /// Unread messages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<u64>,
+    /// Unread missed calls.
+    #[serde(
+        default,
+        rename = "missedCall",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub missed_call: Option<u64>,
 }
 
 /// `GET /api/me/notifications` (§10.1).
