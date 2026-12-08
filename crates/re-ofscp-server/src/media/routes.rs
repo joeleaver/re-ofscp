@@ -56,7 +56,7 @@ async fn unavailable() -> Problem {
 pub async fn upload(
     State(state): State<AppState>,
     auth: Authenticated,
-    held: Option<Extension<HeldBody>>,
+    Extension(held): Extension<HeldBody>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, Problem> {

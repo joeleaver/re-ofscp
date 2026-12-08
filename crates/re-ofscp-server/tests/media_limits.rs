@@ -10,10 +10,11 @@ use axum::body::{Body, Bytes};
 use axum::http::{Request, StatusCode};
 use common::accounts::{Env, EnvOptions, env_with};
 use common::groups::{Party, local, remote};
-use common::media::{BOUNDARY, fetch, file, form, media_env, upload};
+use common::media::{BOUNDARY, Part, fetch, file, form, media_env, upload};
 use re_ofscp_server::media::store::{MemoryStore, ObjectBody, ObjectStore, StoreFuture};
 use re_ofscp_server::signing::StaticKeys;
-use tokio::sync::Notify;
+use tokio::sync::Semaphore;
+use tokio::task::JoinHandle;
 use tower::ServiceExt as _;
 
 /// An upload request by `by`, signed for the body `signed_for` and sent
@@ -92,18 +93,34 @@ async fn a_body_not_matching_its_signed_digest_is_400() {
     assert!(store.keys().is_empty());
 }
 
-/// A store whose first write waits until it is let go.
+/// A store whose writes each wait for a permit from `release`, announcing
+/// themselves on `entered` first.
 struct GatedStore {
     inner: MemoryStore,
-    entered: Notify,
-    release: Notify,
+    entered: Semaphore,
+    release: Semaphore,
+}
+
+impl GatedStore {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: MemoryStore::new(),
+            entered: Semaphore::new(0),
+            release: Semaphore::new(0),
+        })
+    }
+
+    /// Wait until a write has begun.
+    async fn wait_entered(&self) {
+        self.entered.acquire().await.unwrap().forget();
+    }
 }
 
 impl ObjectStore for GatedStore {
     fn put<'a>(&'a self, key: &'a str, body: Bytes, mime: &'a str) -> StoreFuture<'a, ()> {
         Box::pin(async move {
-            self.entered.notify_one();
-            self.release.notified().await;
+            self.entered.add_permits(1);
+            self.release.acquire().await.unwrap().forget();
             self.inner.put(key, body, mime).await
         })
     }
@@ -119,44 +136,100 @@ impl ObjectStore for GatedStore {
     }
 }
 
-#[tokio::test]
-async fn the_budget_is_held_until_the_upload_is_answered() {
-    let store = Arc::new(GatedStore {
-        inner: MemoryStore::new(),
-        entered: Notify::new(),
-        release: Notify::new(),
-    });
-    // 4 KiB holds one ~1.2 KiB body (charged three times) at a time.
-    let env = env_with(EnvOptions {
+/// A provider storing in `store`, with `vars`.
+async fn gated_env(store: &Arc<GatedStore>, vars: &[(&'static str, &str)]) -> Env {
+    env_with(EnvOptions {
         media_store: Some(store.clone()),
-        vars: vec![("MEDIA_BUFFER_BYTES", "4096".to_owned())],
+        vars: vars.iter().map(|(k, v)| (*k, (*v).to_owned())).collect(),
         ..Default::default()
     })
-    .await;
+    .await
+}
+
+/// Send an upload of `parts` by `by` in the background.
+fn spawn_upload(env: &Env, by: &Party, parts: &[Part]) -> JoinHandle<StatusCode> {
+    let body = form(parts);
+    let req = signed_with_body(env, by, body.clone(), Body::from(body));
+    let app = env.app.clone();
+    tokio::spawn(async move { app.oneshot(req).await.unwrap().status() })
+}
+
+/// 4 KiB of budget holds one ~1.2 KiB body (charged three times) at a time.
+const ONE_BODY: (&str, &str) = ("MEDIA_BUFFER_BYTES", "4096");
+
+fn kib_file() -> [Part; 1] {
+    [file("file", "a.txt", "text/plain", &[b'x'; 1024])]
+}
+
+#[tokio::test]
+async fn the_budget_is_held_until_the_upload_is_answered() {
+    let store = GatedStore::new();
+    let env = gated_env(&store, &[ONE_BODY]).await;
     let alice = local(&env, "alice").await;
-    let parts = [file("file", "a.txt", "text/plain", &[b'x'; 1024])];
-    let first = {
-        let req = signed_with_body(&env, &alice, form(&parts), Body::from(form(&parts)));
-        let app = env.app.clone();
-        tokio::spawn(async move { app.oneshot(req).await.unwrap().status() })
-    };
+    let first = spawn_upload(&env, &alice, &kib_file());
     // The handler is running, its body long since read.
-    store.entered.notified().await;
-    let (status, _) = upload(&env, Some(&alice), &parts).await;
+    store.wait_entered().await;
+    let (status, _) = upload(&env, Some(&alice), &kib_file()).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    store.release.notify_one();
+    store.release.add_permits(1);
     assert_eq!(first.await.unwrap(), StatusCode::CREATED);
     // Answered: the budget is free again.
-    let next = tokio::spawn({
-        let store = store.clone();
-        async move {
-            store.entered.notified().await;
-            store.release.notify_one();
-        }
-    });
-    let (status, body) = upload(&env, Some(&alice), &parts).await;
+    store.release.add_permits(1);
+    let (status, body) = upload(&env, Some(&alice), &kib_file()).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
-    next.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_client_that_goes_away_leaves_the_budget_held_until_the_upload_ends() {
+    let store = GatedStore::new();
+    let env = gated_env(&store, &[ONE_BODY]).await;
+    let alice = local(&env, "alice").await;
+    let first = spawn_upload(&env, &alice, &kib_file());
+    store.wait_entered().await;
+    // The client disconnects: its request future is dropped.
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    let (status, _) = upload(&env, Some(&alice), &kib_file()).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    // The upload finishes on its own and gives the budget back.
+    store.release.add_permits(2);
+    let mut status = StatusCode::SERVICE_UNAVAILABLE;
+    for _ in 0..100 {
+        (status, _) = upload(&env, Some(&alice), &kib_file()).await;
+        if status != StatusCode::SERVICE_UNAVAILABLE {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(status, StatusCode::CREATED);
+    // The abandoned upload itself was stored, not left half-done.
+    assert_eq!(store.inner.keys().len(), 2);
+}
+
+#[tokio::test]
+async fn an_account_has_two_uploads_in_flight_at_most() {
+    let store = GatedStore::new();
+    let env = gated_env(&store, &[]).await;
+    let alice = local(&env, "alice").await;
+    let bob = local(&env, "bob").await;
+    let first = spawn_upload(&env, &alice, &kib_file());
+    let second = spawn_upload(&env, &alice, &kib_file());
+    store.wait_entered().await;
+    store.wait_entered().await;
+    let req = {
+        let body = form(&kib_file());
+        signed_with_body(&env, &alice, body.clone(), Body::from(body))
+    };
+    let (status, headers, _) = fetch(&env, req).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(headers.contains_key("retry-after"));
+    // Someone else is not held up.
+    let other = spawn_upload(&env, &bob, &kib_file());
+    store.wait_entered().await;
+    store.release.add_permits(3);
+    for task in [first, second, other] {
+        assert_eq!(task.await.unwrap(), StatusCode::CREATED);
+    }
 }
 
 #[tokio::test]
