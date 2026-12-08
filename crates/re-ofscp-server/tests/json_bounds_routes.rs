@@ -81,6 +81,23 @@ async fn signed_bodies_are_bounded() {
             "/api/me/notification-settings".to_owned(),
             Template::extra(&setting),
         ),
+        (
+            "POST",
+            "/api/me/contacts".to_owned(),
+            Template::extra(r#""user":"bob\u0040providera.com","#),
+        ),
+        (
+            "POST",
+            "/api/federation/contacts".to_owned(),
+            Template::extra(
+                r#""action":"request","from":"alice\u0040providera.com","to":"bob\u0040providera.com","#,
+            ),
+        ),
+        (
+            "PUT",
+            "/api/me/dm-settings".to_owned(),
+            Template::extra(r#""allow":"contacts","others":"refuse","#),
+        ),
     ];
     let mut wrong = Vec::new();
     for (method, path, t) in &cases {
