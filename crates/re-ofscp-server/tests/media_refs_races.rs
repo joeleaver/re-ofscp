@@ -17,6 +17,7 @@ use common::media_refs::{
     HOUR, at, carrying, holders, id, media, png, removed, row, served, sweep_at,
 };
 use common::messages::{Chan, call, post, public_channel};
+use re_ofscp_server::db::Ql;
 use re_ofscp_server::media::holders::{Held, holds};
 use re_ofscp_server::media::rows::LIVE;
 use re_ofscp_server::media::store::{
@@ -305,6 +306,44 @@ async fn a_removal_that_keeps_failing_backs_off_and_never_starves_newer_uploads(
     let now = row(&env, id(&stuck)).await.unwrap();
     assert_eq!(
         (now.sweep_at, now.removal_failures),
+        (unix(25 * HOUR + 100), Some(2))
+    );
+    // Nor does one whose `claims` no longer match the row's.
+    let mut other_claims = now.clone();
+    other_claims.claims += 1;
+    assert!(
+        !rows
+            .defer_removal(&other_claims, unix(25 * HOUR + 99))
+            .await
+            .unwrap()
+    );
+    // Nor one on an upload that is no longer being removed.
+    let set_state = |state: &str| {
+        Ql::new("Upload.filter(.upload_id == ")
+            .str(id(&stuck))
+            .raw(").update({ state: ")
+            .str(state)
+            .raw(" })")
+    };
+    env.state
+        .db
+        .write_one_object(&set_state("live"))
+        .await
+        .unwrap();
+    assert!(
+        !rows
+            .defer_removal(&now, unix(25 * HOUR + 99))
+            .await
+            .unwrap()
+    );
+    env.state
+        .db
+        .write_one_object(&set_state("removing"))
+        .await
+        .unwrap();
+    let unchanged = row(&env, id(&stuck)).await.unwrap();
+    assert_eq!(
+        (unchanged.sweep_at, unchanged.removal_failures),
         (unix(25 * HOUR + 100), Some(2))
     );
 
