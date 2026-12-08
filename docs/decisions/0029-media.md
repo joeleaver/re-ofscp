@@ -180,8 +180,9 @@ refuses to start, naming what is missing.
   that a whole cycle passed by (its account gone) is forgotten. `MediaUsage`
   rows written by `develop`'s media code before `recounted_at` existed have
   no such field, and a filter never matches an absent field, so the recount
-  would never visit them. None exist anywhere that matters: media has not
-  reached `main`, and `develop` is never deployed.
+  would never visit them. None exist anywhere that matters: `develop` is
+  never deployed, and the media PR that reached `main` already wrote
+  `recounted_at`.
 
 ## Serving: capability URLs on our own server
 
@@ -385,9 +386,61 @@ request is never authenticated or read):
   recounted from the rows they own (`MediaRows::settle_moved_usage`), so
   no recount in between can leave the target uncharged for them.
 - **No upload predates targets** here, so the one-time decision for
-  untargeted uploads never arises. Nor does any predate `claims`: the
-  first media PR was never promoted, so the schema adds `Upload.claims`
-  and the `UploadUse` type with no data to migrate.
+  untargeted uploads never arises. Uploads do predate `claims`: the
+  first media PR reached production without it (see *Upgrading from
+  PR 1 data*).
+
+## Upgrading from PR 1 data
+
+The first media PR was deployed (v31) before `Upload.claims` and
+`UploadUse` existed. Adding them is safe in rhypedb, but every upload v31
+wrote reads `claims` back as absent, and no filter on `claims` matches an
+absent value (not even `== null`, at the pinned commit). Two things would
+break on the first deploy:
+
+- **Old uploads.** They cannot be read as references (`UploadRow`), nor
+  claimed, and they are due (v31 set `sweep_at` = created + 24 h on local
+  uploads and never cleared it), so the sweeper would meet them first and
+  every pass would end in a database error.
+- **Reaction images.** v31 refused local authors' attachments and every
+  avatar, but took any `https` reaction `image`, so a reaction may name one
+  of our attachment URLs with no use row behind it. Once the uploads were
+  readable the sweeper would remove them, and the images would break.
+
+`Media::backfill` (`media/backfill.rs`) mends both, in an order a crash
+at any point leaves to the next run: it reads every `Upload` row (by
+ranges of `upload_id`) for those lacking `claims`; it writes the use row
+of every reaction whose image is one of those uploads and which the
+upload would be held by under the rule above (a live local upload of the
+reaction's author), through the claim path's own `upsert_use`, which
+refreshes an existing row rather than adding one; and only then gives
+each of those uploads `claims` = 0. Its write cannot be guarded on
+`claims` being absent, so it is guarded on the `state` and `sweep_at` it
+re-read, and skipped if the row has `claims` by then. The one write it
+cannot see, a claim's bump, never runs meanwhile, as below; nor does a
+second process (decision 0028). Uploads that no reaction of their own
+author holds are then removed by the sweeper's first pass, as in v31
+they could hold nothing else; someone else's upload in a reaction is
+only a URL, as for a new reaction.
+
+It runs once per process, before anything reads an upload as a
+reference: `Media::ready` runs it (or waits for the run in progress),
+and every read of an `Upload` row as a reference (`Media::hosted`), every
+claim and release, and every sweeper pass first awaits it. One that
+finds it failed tries again. `main` starts it before serving and waits
+for it up to the startup limit, so in practice nothing waits. With
+nothing to mend it only reads; it reads every upload on each start,
+which also keeps it right after a rollback to v31 and back. It can be
+retired once no deployment can go back to PR 1 data.
+
+**`UploadRow` stays strict.** It could read an absent `claims` as 0
+(`#[serde(default)]`), but every guarded write compares `claims` with
+the value read, and an absent value never compares equal: such a row
+would read fine and then fail every claim, release and removal as
+"contended", far from the cause. Keeping the field required makes the
+invariant (every row has `claims`) something the backfill establishes
+before any reader runs, and a row that broke it would fail loudly at
+the read. Only the backfill reads `claims` as optional.
 
 ## Discovery
 

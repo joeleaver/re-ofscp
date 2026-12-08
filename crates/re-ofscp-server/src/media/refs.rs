@@ -129,6 +129,7 @@ impl Media {
         if ids.is_empty() {
             return Ok(Some(Claim::none()));
         }
+        self.ready().await?;
         let now = self.now();
         let key = holder.key();
         for id in ids {
@@ -187,6 +188,7 @@ impl Media {
         keep: &[String],
         at: i64,
     ) -> Result<(), DbError> {
+        self.ready().await?;
         self.rows.release_holder(holder, keep, at).await
     }
 
@@ -195,6 +197,7 @@ impl Media {
         if scope.is_empty() {
             return Ok(());
         }
+        self.ready().await?;
         let mut ids: Vec<String> = self
             .rows
             .uses_where("UploadUse.filter(.scope == ", scope)

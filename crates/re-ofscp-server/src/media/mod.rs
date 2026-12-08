@@ -13,7 +13,10 @@
 //!   upload, and the sweeper that removes one nothing holds.
 //! * [`recount`]: the background task that corrects usage that drifted
 //!   from the uploads.
+//! * [`backfill`]: making rows from media PR 1 whole before anything reads
+//!   them as references.
 
+pub mod backfill;
 pub mod config;
 pub mod form;
 pub mod holders;
@@ -63,6 +66,9 @@ pub struct Media {
     rows: MediaRows,
     clock: Arc<dyn Clock>,
     recount: Recount,
+    /// Set once [`Media::backfill`] has run in this process
+    /// ([`Media::ready`]).
+    backfilled: tokio::sync::OnceCell<()>,
 }
 
 impl std::fmt::Debug for Media {
@@ -94,6 +100,7 @@ impl Media {
             rows: MediaRows::new(db),
             clock,
             recount: Recount::default(),
+            backfilled: tokio::sync::OnceCell::new(),
         }
     }
 
