@@ -26,7 +26,7 @@ pub struct Typing {
     messages: Arc<Messages>,
     actor: Actor,
     /// Channel → (its group, when the `start` expires).
-    active: HashMap<LocalId, (String, Instant)>,
+    active: HashMap<LocalId, (LocalId, Instant)>,
 }
 
 impl Typing {
@@ -40,7 +40,7 @@ impl Typing {
     }
 
     /// Start, or refresh, the indicator in `channel_id` of `group_id`.
-    pub async fn start(&mut self, group_id: String, channel_id: &LocalId) {
+    pub async fn start(&mut self, group_id: LocalId, channel_id: &LocalId) {
         self.messages
             .typing(&group_id, channel_id, &self.actor, TypingState::Start)
             .await;
