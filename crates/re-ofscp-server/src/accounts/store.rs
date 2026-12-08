@@ -119,6 +119,9 @@ pub enum StoreError {
     Db(#[from] DbError),
 }
 
+/// Accounts read per query by [`AccountStore::active_accounts`].
+const ACCOUNT_SCAN_PAGE: usize = 500;
+
 #[derive(Deserialize)]
 struct UserRow {
     handle: String,
@@ -357,6 +360,41 @@ impl AccountStore {
             .into_iter()
             .filter(UserRow::is_active_account)
             .map(|r| r.handle)
+            .collect())
+    }
+
+    /// Every active account (not disabled, not a pending registration),
+    /// as its handle and whether it is a guest, in no particular order:
+    /// what a direct conversation's participants are derived over (§7.4
+    /// *Sending*; docs/decisions/0036).
+    pub async fn active_accounts(&self) -> Result<Vec<(String, bool)>, StoreError> {
+        let rows = crate::db::key_range::read_all(
+            ACCOUNT_SCAN_PAGE,
+            |r: &UserRow| r.handle.as_str(),
+            |after, through, limit| async move {
+                let q = Ql::new("User.filter(.handle > ").str(&after);
+                let q = match through {
+                    Some(t) => q.raw(" && .handle <= ").str(&t),
+                    None => q,
+                };
+                let q = q.raw(").limit(").uint(limit).raw(")");
+                Ok(self
+                    .db
+                    .fetch::<UserRow>(&q)
+                    .await?
+                    .into_iter()
+                    .map(|r| r.data)
+                    .collect())
+            },
+        )
+        .await?;
+        Ok(rows
+            .into_iter()
+            .filter(UserRow::is_active_account)
+            .map(|r| {
+                let guest = r.guest.binding().is_some();
+                (r.handle, guest)
+            })
             .collect())
     }
 

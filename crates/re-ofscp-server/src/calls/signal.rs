@@ -2,7 +2,7 @@
 //! sender and the addressee. The shell relays (or hands to the forwarding
 //! unit) whatever this decides; the machine never reads the SDP.
 
-use ofscp_core::wire::{CallTopology, SessionId, SignalPeer};
+use ofscp_core::wire::{CallParticipant, CallTopology, SessionId, SignalPeer};
 use ofscp_core::{Actor, LocalId};
 
 use super::error::CallError;
@@ -26,8 +26,9 @@ pub enum SignalRoute {
     /// Hand it to the host's forwarding unit (an `sfu` call addressed to
     /// `"sfu"`).
     Sfu {
-        /// The sender's session.
-        from: SessionId,
+        /// The sender as it stands now: its session, and the §9.5 state
+        /// the forwarding unit enforces from here on.
+        from: Box<CallParticipant>,
     },
     /// The addressee is suspended (§9.3): the signal is dropped, and the
     /// sender restarts negotiation when that peer resumes (§9.4).
@@ -54,7 +55,7 @@ impl Calls {
         let sender = &live.participants[index];
         match to {
             SignalPeer::Sfu if live.topology == CallTopology::Sfu => Ok(SignalRoute::Sfu {
-                from: sender.wire.session.clone(),
+                from: Box::new(sender.wire.clone()),
             }),
             SignalPeer::Sfu => Err(CallError::NotFound),
             // In `sfu` the only peer is the host: a session address there
@@ -79,6 +80,19 @@ impl Calls {
                 })
             }
         }
+    }
+
+    /// The connection to deliver the forwarding unit's own signal to
+    /// `session` of `call` on: its bound connection, while it is a
+    /// participant of that `sfu` call and not suspended (§9.4: a suspended
+    /// participant is sent no signal).
+    pub fn sfu_addressee(&self, call: &LocalId, session: &SessionId) -> Option<ConnId> {
+        let live = self.calls.get(call)?;
+        if live.topology != CallTopology::Sfu {
+            return None;
+        }
+        let peer = &live.participants[live.index_of(session)?];
+        peer.suspended.is_none().then_some(peer.conn)
     }
 
     /// The session `actor` holds in call `call` through `conn`, if it is

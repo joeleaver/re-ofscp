@@ -1,6 +1,7 @@
 //! Creating, editing and deleting messages in a [`ScopedLog`] (§7.1), once
 //! the caller has authorized the write (`scoped.rs`).
 
+use futures_util::future::BoxFuture;
 use ofscp_core::Actor;
 use ofscp_core::wire::MessageUpdate;
 use serde_json::Value;
@@ -9,7 +10,7 @@ use super::error::MessageError;
 use super::fanout::{Live, Origin};
 use super::model::StoredMessage;
 use super::numbering::InlineBudget;
-use super::scoped::{Draft, NO_MESSAGE, Parent, ScopedLog};
+use super::scoped::{Draft, NO_MESSAGE, Parent, ScopedLog, foreign_parent_key};
 use super::store::{Counter, NewMessage, event_kind};
 use super::uploads::hosted_ids;
 use super::validate::{self, Invalid};
@@ -49,6 +50,25 @@ pub enum Deleted {
     Already(Box<StoredMessage>),
 }
 
+/// What a caller does once a create's message is written, before the
+/// message is announced, with the log's lock held: a DM delivery records
+/// the conversation entries and sends `dm.conversation` there, which §6.9
+/// orders before the `dm.message` (docs/decisions/0036). It cannot refuse
+/// the message, which is written; it handles its own failures.
+pub trait AfterWrite: Send + Sync {
+    /// `message` was just written.
+    fn written<'a>(&'a self, message: &'a StoredMessage) -> BoxFuture<'a, ()>;
+}
+
+/// The [`AfterWrite`] of a create that needs none.
+struct Nothing;
+
+impl AfterWrite for Nothing {
+    fn written<'a>(&'a self, _: &'a StoredMessage) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+}
+
 /// How a create was answered (§7.1).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Created {
@@ -82,11 +102,9 @@ impl ScopedLog<'_> {
         })
     }
 
-    /// Fan `live` out, when the scope has an event for it (`fanout.rs`).
-    async fn announce(&self, live: Option<Live>, origin: Option<&Origin>) {
-        if let Some(live) = live {
-            self.messages.fanout.deliver(self.scope, live, origin).await;
-        }
+    /// Fan `live` out (`fanout.rs`).
+    async fn announce(&self, live: Live, origin: Option<&Origin>) {
+        self.messages.fanout.deliver(self.scope, live, origin).await;
     }
 
     /// Write a checked new message and fan it out, under the log's lock.
@@ -110,6 +128,17 @@ impl ScopedLog<'_> {
         draft: &Draft<'_>,
         origin: Option<&Origin>,
     ) -> Result<Created, MessageError> {
+        self.create_then(draft, origin, &Nothing).await
+    }
+
+    /// [`Self::create`], running `after` once a new message is written,
+    /// before it is announced, still under the log's lock.
+    pub async fn create_then(
+        &self,
+        draft: &Draft<'_>,
+        origin: Option<&Origin>,
+        after: &dyn AfterWrite,
+    ) -> Result<Created, MessageError> {
         let key = self.scope.log_key();
         let m = self.messages;
         let _turn = m.locks.lock(key).await;
@@ -119,8 +148,10 @@ impl ScopedLog<'_> {
         let pending = log::Pending {
             message_id: new_id("msg_")?,
             author: draft.actor.to_string(),
-            parent: draft.parent.as_ref().map(|p| match p {
-                Parent::InLog(p) => p.id.as_str().to_owned(),
+            // Only a parent held here hands out a reply position.
+            parent: draft.parent.as_ref().and_then(|p| match p {
+                Parent::InLog(p) => Some(p.id.as_str().to_owned()),
+                Parent::Foreign { .. } => None,
             }),
         };
         // The message's uploads are claimed under its id before it can be
@@ -148,6 +179,7 @@ impl ScopedLog<'_> {
                 if let Err(e) = log::clear_pending(db, key, &pending.message_id).await {
                     tracing::warn!(error = %e, channel = key, "settling a create failed");
                 }
+                after.written(message).await;
                 self.announce(Live::created(message, Some(seq)), origin)
                     .await;
             }
@@ -182,7 +214,13 @@ impl ScopedLog<'_> {
                     .await?
                     .ok_or_else(|| self.not_here())?,
             )),
-            None => None,
+            Some(Parent::Foreign { .. }) | None => None,
+        };
+        let foreign_parent = match &draft.parent {
+            Some(Parent::Foreign { provider, id }) => {
+                Some(foreign_parent_key(key, provider, id.as_str()))
+            }
+            _ => None,
         };
         let now = self.messages.now();
         let new = NewMessage {
@@ -196,6 +234,7 @@ impl ScopedLog<'_> {
             author: actor,
             kind: draft.kind,
             reply,
+            foreign_parent: foreign_parent.as_deref(),
             doc: draft.doc,
             now,
             edit_until: edit_window(draft.kind).map(|w| now.saturating_add(w.as_secs() as i64)),

@@ -68,6 +68,11 @@ multer = "3"
 infer = { version = "0.22", default-features = false }
 imagesize = { version = "0.15", default-features = false, features = ["png", "jpeg", "gif", "webp", "heif", "bmp", "ico", "tiff", "jxl"] }
 bytes = "1"
+# The in-process SFU (docs/decisions/0028, *SFU: str0m, in process*):
+# sans-IO WebRTC with the pure-Rust DTLS/SRTP backend. str0m's DTLS crate
+# (dimpl) still depends on aws-lc-rs, so aws-lc-sys is built too (0028,
+# *Crypto backend*).
+str0m = { version = "0.26", default-features = false, features = ["rust-crypto"] }
 
 [dev-dependencies]
 rhypedb-schema = { workspace = true }

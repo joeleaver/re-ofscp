@@ -17,7 +17,6 @@ use common::notifications::{Cast, all_entries, set};
 use common::{assert_valid, schema};
 use ofscp_core::wire::{SetDmAllow, SetDmOthers};
 use re_ofscp_server::blocks::MAX_BLOCKS;
-use re_ofscp_server::discovery::DM_CONSENT;
 use re_ofscp_server::privacy::dm_prefs::DmPreferences;
 use serde_json::{Value, json};
 
@@ -327,24 +326,10 @@ fn id_of(message: Value) -> String {
 }
 
 #[tokio::test]
-async fn dm_settings_routes_follow_the_dm_consent_switch() {
+async fn dm_settings_routes_are_served() {
     let carol = remote("carol", "b.example");
     let env = env_with_remotes(&[&carol]).await;
     let alice = local(&env, "alice").await;
-    if !DM_CONSENT {
-        // §6.9: a provider that does not advertise `dmConsent` answers
-        // these routes `404`, exactly as a route it does not have.
-        let unknown = call(&env, Some(&alice), "GET", "/api/me/no-such-route", None).await;
-        assert_eq!(unknown.0, StatusCode::NOT_FOUND, "{}", unknown.1);
-        let body = json!({"allow": "nobody", "others": "refuse"});
-        for (method, body) in [("GET", None), ("PUT", Some(body))] {
-            for caller in [Some(&alice), Some(&carol), None] {
-                let got = call(&env, caller, method, SETTINGS, body.clone()).await;
-                assert_eq!(got, unknown, "{method}");
-            }
-        }
-        return;
-    }
 
     let settings = schema("dm-settings.json");
     let update = schema("dm-settings-update-request.json");
