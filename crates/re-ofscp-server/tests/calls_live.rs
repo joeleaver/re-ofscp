@@ -52,9 +52,9 @@ async fn discovery_advertises_no_calls_until_switched_on() {
     assert!(doc["capabilities"].get("calls").is_none(), "{doc}");
 }
 
-/// A configured SFU is still not advertised: the forwarding unit is not
-/// built, and §9.1 forbids offering a topology no join can use (0028,
-/// *Delivery*).
+/// A configured SFU is still not advertised: the forwarding unit is built
+/// but switched on only by a test seam until stage 4b, and §9.1 forbids
+/// offering a topology no join can use (0028, *Delivery*).
 #[test]
 fn a_configured_sfu_is_not_advertised() {
     let config = Config::from_lookup(|k| match k {
