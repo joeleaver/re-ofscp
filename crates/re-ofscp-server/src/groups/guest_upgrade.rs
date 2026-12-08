@@ -347,8 +347,26 @@ impl Groups {
 
 #[cfg(test)]
 mod tests {
-    use super::{Clash, MISSES, Misses, Round, clash, status as st};
+    use super::{Clash, MISSES, Misses, Round, StoredMember, Wrote, clash, status as st};
     use crate::db::DbError;
+    use re_ofscp_types::Actor;
+
+    #[test]
+    fn a_preparatory_write_that_landed_is_progress_and_one_that_missed_a_miss() {
+        let row = StoredMember {
+            group_id: "g".into(),
+            actor: Actor::parse_canonical("guest_1@example.com").unwrap(),
+            role: "member".into(),
+            active: true,
+            status: st::ACTIVE.into(),
+            joined_at: "2026-12-08T00:00:00Z".into(),
+            display_name: None,
+            version: Some("v1".into()),
+            join_id: None,
+        };
+        assert_eq!(Round::after(&Wrote::Row(Box::new(row))), Round::Progressed);
+        assert_eq!(Round::after(&Wrote::Missed), Round::Again);
+    }
 
     #[test]
     fn the_run_gives_up_on_its_last_allowed_miss() {
