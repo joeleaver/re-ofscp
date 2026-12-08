@@ -20,7 +20,7 @@
 //! full the queue is does not depend on which handles were asked for.
 //!
 //! A failed send is logged by kind (never the address, the token or the
-//! server's reply) and its token invalidated; the user asks again. Nothing
+//! server's reply) and that one token invalidated; the user asks again. Nothing
 //! is retried, so a link that arrives late cannot outlive one asked for
 //! since.
 
@@ -58,12 +58,6 @@ pub struct Delivery {
 }
 
 impl Delivery {
-    /// Whether the queue has no room now (checked before anything that
-    /// depends on the handle, so a `503` never does).
-    pub fn is_full(&self) -> bool {
-        self.tx.capacity() == 0
-    }
-
     /// Queue a recovery request for `handle` (already checked against
     /// §2.2.1).
     pub fn enqueue(&self, handle: &str) -> Enqueued {
@@ -193,7 +187,10 @@ impl Worker {
             Ok(()) => tracing::info!(handle = %user.handle, "recovery mail sent"),
             Err(e) => {
                 tracing::warn!(handle = %user.handle, error = %e, "recovery mail not sent");
-                if let Err(e) = self.tokens.invalidate_all(&user.handle).await {
+                // Only this token: one an admin issued meanwhile (during
+                // a slow send has superseded it
+                // and stays usable.
+                if let Err(e) = self.tokens.invalidate(&issued.token_hash).await {
                     tracing::error!(error = %e, "recovery: could not invalidate an unsent token");
                 }
             }

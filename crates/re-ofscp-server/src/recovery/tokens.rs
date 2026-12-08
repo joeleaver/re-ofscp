@@ -225,6 +225,15 @@ impl RecoveryTokens {
             .is_empty())
     }
 
+    /// Mark the token with `token_hash` used, if it is not already (a
+    /// mailed token whose mail could not be sent).
+    pub async fn invalidate(&self, token_hash: &str) -> Result<(), DbError> {
+        let q = Ql::new("RecoveryToken.filter(.token_hash == ")
+            .str(token_hash)
+            .raw(" && .used == false).update({ used: true })");
+        self.db.write_rows(&q).await.map(|_| ())
+    }
+
     /// Mark every unused token of `handle` used (superseded, or a reset).
     pub async fn invalidate_all(&self, handle: &str) -> Result<(), DbError> {
         let q = Ql::new("RecoveryToken.filter(.handle == ")

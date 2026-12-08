@@ -4,14 +4,14 @@
 mod common;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::http::{Method, StatusCode};
 use common::accounts::{EnvOptions, env, env_with, login};
 use common::admin::{admin_with_role, advance, audit, call, owner};
 use common::groups::local_guest;
 use common::recovery::{account, confirm, recover};
-use re_ofscp_server::mail::{Mail, MailSender, SendFuture};
+use re_ofscp_server::mail::{Mail, MailSender, SendError, SendFuture};
 use re_ofscp_server::recovery::delivery::{QUEUE_CAPACITY, QUEUE_FULL_RETRY_SECS};
 use tokio::sync::Semaphore;
 
@@ -130,29 +130,86 @@ async fn only_operators_issue_and_only_for_active_full_accounts() {
     assert_eq!(failed, 4);
 }
 
-/// A sender whose sends wait for a permit, so the queue behind it fills.
+/// A sender whose sends wait for a permit, so the queue behind it fills;
+/// once let through, a send fails if `fail` is set. `entered` counts the
+/// sends begun: the worker handles one request at a time, so a second
+/// begun means the first was wholly dealt with.
 #[derive(Debug)]
 struct Stuck {
     gate: Semaphore,
-    entered: AtomicBool,
+    entered: AtomicUsize,
+    fail: bool,
+}
+
+impl Stuck {
+    fn new(fail: bool) -> Self {
+        Self {
+            gate: Semaphore::new(0),
+            entered: AtomicUsize::new(0),
+            fail,
+        }
+    }
 }
 
 impl MailSender for Stuck {
     fn send<'a>(&'a self, _: &'a Mail) -> SendFuture<'a> {
         Box::pin(async move {
-            self.entered.store(true, Ordering::SeqCst);
+            self.entered.fetch_add(1, Ordering::SeqCst);
             let _ = self.gate.acquire().await;
+            if self.fail {
+                return Err(SendError::Transport("connection refused".to_owned()));
+            }
             Ok(())
         })
     }
 }
 
+/// Wait until `count` reaches `n`; panics after a few seconds.
+async fn wait_until(count: &AtomicUsize, n: usize) {
+    for _ in 0..500 {
+        if count.load(Ordering::SeqCst) >= n {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("timed out waiting for the mail worker");
+}
+
+#[tokio::test]
+async fn a_failed_send_spares_an_admin_token_issued_during_it() {
+    let stuck = Arc::new(Stuck::new(true));
+    let env = env_with(EnvOptions {
+        mail: Some(stuck.clone()),
+        ..EnvOptions::default()
+    })
+    .await;
+    account(&env, "alice", "old password 1", Some("alice@mail.example")).await;
+    account(&env, "bob", "bob password 1", Some("bob@mail.example")).await;
+    let root = owner(&env).await;
+    let (s, _, _) = recover(&env, "alice", "198.51.100.1").await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    wait_until(&stuck.entered, 1).await;
+
+    // While the mail hangs, an admin issues a token (superseding the
+    // mailed one); then the mail fails.
+    let res = call(&env, Method::POST, PATH, None, &root).await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.json);
+    let token = res.json["token"].as_str().unwrap().to_owned();
+    stuck.gate.add_permits(1);
+    // Bob's mail is begun only once alice's failure has been dealt with.
+    let (s, _, _) = recover(&env, "bob", "198.51.100.3").await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    wait_until(&stuck.entered, 2).await;
+
+    let (s, j, _) = confirm(&env, &token, "new password 2", "198.51.100.2").await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{j}");
+    // Let bob's send, and any after it, through.
+    stuck.gate.close();
+}
+
 #[tokio::test]
 async fn a_full_queue_is_unavailable_for_every_handle_alike() {
-    let stuck = Arc::new(Stuck {
-        gate: Semaphore::new(0),
-        entered: AtomicBool::new(false),
-    });
+    let stuck = Arc::new(Stuck::new(false));
     let env = env_with(EnvOptions {
         mail: Some(stuck.clone()),
         ..EnvOptions::default()
@@ -163,13 +220,7 @@ async fn a_full_queue_is_unavailable_for_every_handle_alike() {
     // The worker takes the first and waits on its send; the rest queue.
     let (s, _, _) = recover(&env, "alice", &ip(0)).await;
     assert_eq!(s, StatusCode::ACCEPTED);
-    for _ in 0..500 {
-        if stuck.entered.load(Ordering::SeqCst) {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    assert!(stuck.entered.load(Ordering::SeqCst));
+    wait_until(&stuck.entered, 1).await;
     for n in 1..=QUEUE_CAPACITY {
         let (s, _, _) = recover(&env, "nobody", &ip(n)).await;
         assert_eq!(s, StatusCode::ACCEPTED, "{n}");

@@ -75,8 +75,10 @@ worker, and only to accounts that can recover, so made-up handles never
 fill its table. A request past it sends nothing, mints nothing and
 invalidates nothing (#71).
 
-A failed send is logged by kind and its token invalidated; nothing is
-retried, so a late mail can never outlive a newer request.
+A failed send is logged by kind and that one token invalidated (not the
+account's others: an admin may have issued a newer one while the send
+hung); nothing is retried, so a late mail can never outlive a newer
+request.
 
 ### Tokens (`recovery/tokens.rs`, `RecoveryToken` in `schema.rhype`)
 

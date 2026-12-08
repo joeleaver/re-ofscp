@@ -12,6 +12,7 @@ use common::accounts::{get, login, register_key};
 use common::harness::{new_key, send};
 use common::recovery::{FakeMail, account, confirm, env_with_mail, recover, token_of};
 use common::{assert_valid, schema};
+use re_ofscp_types::auth::MAX_PASSWORD_LEN;
 use serde_json::json;
 
 const OLD: &str = "old password 1";
@@ -55,8 +56,10 @@ async fn a_mailed_token_resets_the_password_and_ends_every_old_credential() {
     );
 
     // A password breaking the rules is `400 bad_request` and spends
-    // nothing (#71 steps 1 and 2); length is counted in characters too.
-    for weak in ["short", "ééééééé"] {
+    // nothing (#71 steps 1 and 2): too short, counted in characters as
+    // well as bytes, or longer than this provider's rules allow.
+    let too_long = "p".repeat(MAX_PASSWORD_LEN + 1);
+    for weak in ["short", "ééééééé", too_long.as_str()] {
         let (s, j, _) = confirm(&env, &token, weak, "198.51.100.3").await;
         assert_eq!(
             (s, j["errorCode"].as_str()),
@@ -213,6 +216,8 @@ async fn confirm_rejects_bodies_that_fail_the_schema() {
         json!({ "token": 7, "newPassword": NEW }),
         json!({ "token": "rt_x" }),
         json!({ "token": "rt_x", "newPassword": "seven77" }),
+        // The password rules (#71 step 2) come before the token (step 3).
+        json!({ "token": "rt_x", "newPassword": "p".repeat(MAX_PASSWORD_LEN + 1) }),
     ] {
         let req =
             common::accounts::post_json("/api/auth/recover/confirm", body.clone(), "198.51.100.1");
