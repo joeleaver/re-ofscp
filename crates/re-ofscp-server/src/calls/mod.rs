@@ -32,3 +32,10 @@ pub use self::policy::{DEFAULT_GRACE, FreshIds, MAX_GRACE, Policy, PolicyError};
 pub use self::session::Updated;
 pub use self::signal::SignalRoute;
 pub use self::state::Calls;
+
+#[cfg(test)]
+#[path = "join_tests.rs"]
+mod join_tests;
+#[cfg(test)]
+#[path = "test_support.rs"]
+mod test_support;

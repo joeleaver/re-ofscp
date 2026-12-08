@@ -30,7 +30,7 @@ pub struct Calls {
     /// The call each actor takes part in. Keyed by the full `(handle,
     /// domain)` actor, never a bare handle (security requirement 1).
     pub(super) by_actor: HashMap<Actor, LocalId>,
-    generation: u64,
+    pub(super) generation: u64,
 }
 
 /// One live call (§9.2).
