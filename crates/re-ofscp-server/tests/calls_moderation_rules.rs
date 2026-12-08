@@ -7,9 +7,12 @@
 
 mod common;
 
-use axum::http::StatusCode;
+use axum::http::{HeaderValue, StatusCode, header};
+use common::accounts::NOW;
 use common::calls::{QUIET, World, call_def, participant_event, refused, send_text};
+use common::groups::Party;
 use common::groups::call;
+use common::harness::{send, signed};
 use common::{assert_valid, schema};
 use serde_json::json;
 
@@ -56,6 +59,45 @@ async fn a_malformed_move_is_answered_after_authorization() {
         let (s, p) = send_text(&w.env, &w.eve, "POST", &path, body).await;
         refused(s, &p, StatusCode::NOT_FOUND);
     }
+}
+
+/// A body that is not JSON by its `Content-Type` is `415`, as on the other
+/// JSON routes, and like any malformed body only once the caller is
+/// authorized: `403` and `404` for the others (decision 0014).
+#[tokio::test]
+async fn a_non_json_body_is_415_after_authorization() {
+    let w = World::new().await;
+    let (_alice, _mia, _max) = w.full_call().await;
+    let patch = w.participant_path(&w.mia, "");
+    let moved = w.participant_path(&w.mia, "/move");
+    let send = |who: &Party, method: &'static str, path: &str, kind: &'static str| {
+        let mut req = signed(
+            &who.key,
+            &who.actor,
+            &who.key_id,
+            method,
+            path,
+            r#"{"serverMuted": true}"#,
+            NOW,
+        );
+        req.headers_mut()
+            .insert(header::CONTENT_TYPE, HeaderValue::from_static(kind));
+        let app = w.env.app.clone();
+        async move { send(&app, req).await }
+    };
+    for (method, path) in [("PATCH", &patch), ("POST", &moved)] {
+        let (s, p, _, _) = send(&w.alice, method, path, "text/plain").await;
+        refused(s, &p, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        let (s, p, _, _) = send(&w.max, method, path, "text/plain").await;
+        refused(s, &p, StatusCode::FORBIDDEN);
+        let (s, p, _, _) = send(&w.eve, method, path, "text/plain").await;
+        refused(s, &p, StatusCode::NOT_FOUND);
+    }
+    // Parameters and a `+json` type are JSON.
+    let (s, p, _, _) = send(&w.alice, "PATCH", &patch, "application/json; charset=utf-8").await;
+    assert_eq!(s, StatusCode::OK, "{p}");
+    let (s, p, _, _) = send(&w.alice, "PATCH", &patch, "application/merge-patch+json").await;
+    assert_eq!(s, StatusCode::OK, "{p}");
 }
 
 /// A server mute and a removal reach a subscriber of the channel who is
