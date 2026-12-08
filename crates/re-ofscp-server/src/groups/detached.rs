@@ -251,7 +251,7 @@ impl Groups {
     /// guest merge made them the group's owner (§4.8.1, §5.7: for that
     /// member only; the guest's membership ends rather than changes). A
     /// failed read is logged and sends nothing.
-    pub(crate) async fn announce_owner(&self, group_id: &str, actor: &Actor) {
+    pub(super) async fn announce_owner(&self, group_id: &str, actor: &Actor) {
         self.send_as_read(group_id, std::slice::from_ref(actor))
             .await;
     }

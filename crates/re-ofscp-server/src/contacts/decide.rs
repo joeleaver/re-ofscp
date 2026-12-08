@@ -27,6 +27,20 @@ pub enum View {
     Accepted,
 }
 
+/// Where the other party of the pair is, from the acting party's
+/// provider: it decides whether the acting party may accept their own
+/// outgoing request (§6.7 lifecycle step 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Counterparty {
+    /// A user this provider hosts: it holds both sides, so an acceptance
+    /// is always the other user's own call.
+    Hosted,
+    /// A user of another provider, which holds their side. The acting
+    /// party's client may record an acceptance that provider reported
+    /// (§6.7 *Delivery* item 3) by accepting its own `outgoing` request.
+    Remote,
+}
+
 /// What to do to the row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
@@ -41,19 +55,32 @@ pub enum Step {
     Accept,
     /// Delete the row, if there is one (`204`, idempotent).
     Delete,
-    /// Nothing to accept (`404`): no row, the acting party's own request,
-    /// or an accepted row. Nothing changes (§6.7 MUST; security
-    /// requirement 4).
+    /// Nothing to accept (`404`): no row, an accepted row, or the acting
+    /// party's own request when the other party is hosted here. Nothing
+    /// changes (§6.7 MUST; security requirement 4).
     NotFound,
 }
 
-/// What `action` does to a row seen as `view` (`None`: no row).
-pub fn decide(action: Action, view: Option<View>) -> Step {
+/// What `action` does to a row seen as `view` (`None`: no row), with the
+/// other party where `counterparty` says.
+///
+/// The federation route acts for `from` towards `to`, a user hosted here,
+/// so its `accept` always meets [`Counterparty::Hosted`] and only an
+/// `incoming` row (`to`'s outgoing request) is accepted: requirement 4.
+/// Only a local user's own `…/accept` naming a remote user meets
+/// [`Counterparty::Remote`], which promotes their `outgoing` request too
+/// (§6.7 lifecycle step 2 and step 7): the remote side's consent lives at
+/// the remote provider, which reported it to the user's client.
+pub fn decide(action: Action, view: Option<View>, counterparty: Counterparty) -> Step {
     match (action, view) {
         (Action::Request, None) => Step::Create,
         (Action::Request, Some(View::Outgoing | View::Accepted)) => Step::Keep,
         (Action::Request | Action::Accept, Some(View::Incoming)) => Step::Accept,
-        (Action::Accept, None | Some(View::Outgoing | View::Accepted)) => Step::NotFound,
+        (Action::Accept, Some(View::Outgoing)) => match counterparty {
+            Counterparty::Remote => Step::Accept,
+            Counterparty::Hosted => Step::NotFound,
+        },
+        (Action::Accept, None | Some(View::Accepted)) => Step::NotFound,
         (Action::Remove, _) => Step::Delete,
     }
 }
@@ -64,20 +91,21 @@ mod tests {
 
     /// Every row of decision 0030's table, and the federation route's
     /// (which acts for `from` exactly as the local endpoint acts for the
-    /// caller).
+    /// caller, towards a hosted `to`).
     #[test]
     fn every_row_of_the_table() {
         use Action::*;
+        use Counterparty::*;
         let rows = [
-            // POST /api/me/contacts, federation `request`
+            // POST /api/me/contacts, federation `request`: either side.
             (Request, None, Step::Create),
             (Request, Some(View::Outgoing), Step::Keep),
             (Request, Some(View::Incoming), Step::Accept),
             (Request, Some(View::Accepted), Step::Keep),
-            // …/accept, federation `accept`: only an incoming request.
+            // …/accept, federation `accept`: an incoming request, and an
+            // outgoing one only towards a remote user (lost-conn/ofscp#64).
             (Accept, Some(View::Incoming), Step::Accept),
             (Accept, None, Step::NotFound),
-            (Accept, Some(View::Outgoing), Step::NotFound),
             (Accept, Some(View::Accepted), Step::NotFound),
             // DELETE, federation `remove`: always.
             (Remove, None, Step::Delete),
@@ -86,16 +114,32 @@ mod tests {
             (Remove, Some(View::Accepted), Step::Delete),
         ];
         for (action, view, want) in rows {
-            assert_eq!(decide(action, view), want, "{action:?} on {view:?}");
+            for counterparty in [Hosted, Remote] {
+                assert_eq!(
+                    decide(action, view, counterparty),
+                    want,
+                    "{action:?} on {view:?} ({counterparty:?})"
+                );
+            }
         }
+        assert_eq!(decide(Accept, Some(View::Outgoing), Remote), Step::Accept);
+        assert_eq!(decide(Accept, Some(View::Outgoing), Hosted), Step::NotFound);
     }
 
-    /// Requirement 4: a party can never accept their own request, whatever
-    /// order things arrive in.
+    /// Requirement 4: a party can never accept their own request towards a
+    /// user hosted here (every federation `accept`, and the local endpoint
+    /// between two local users), whatever order things arrive in.
     #[test]
-    fn nobody_accepts_their_own_request() {
-        assert_eq!(decide(Action::Accept, Some(View::Outgoing)), Step::NotFound);
-        // Asking again after one's own request does not accept it either.
-        assert_eq!(decide(Action::Request, Some(View::Outgoing)), Step::Keep);
+    fn nobody_accepts_their_own_request_to_a_hosted_user() {
+        let hosted = Counterparty::Hosted;
+        assert_eq!(
+            decide(Action::Accept, Some(View::Outgoing), hosted),
+            Step::NotFound
+        );
+        // Asking again after one's own request does not accept it either,
+        // towards anyone.
+        for c in [Counterparty::Hosted, Counterparty::Remote] {
+            assert_eq!(decide(Action::Request, Some(View::Outgoing), c), Step::Keep);
+        }
     }
 }
