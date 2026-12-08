@@ -22,7 +22,14 @@ open_enum! {
 
 /// An entry in your notification feed on your home provider (§10.1): a
 /// channel message, or a missed direct call.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Its subject is read by `type`, as `notification.json` discriminates it:
+/// a `missedCall` carries a call, any other type a message. An entry whose
+/// fields do not fit the subject its type calls for, a type this version
+/// does not know with other fields for example, decodes with
+/// [`NotificationSubject::Other`] rather than failing: unknown values are
+/// tolerated (§2.3), and one such entry must not fail a whole page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Notification {
     /// The notification's local id.
@@ -45,9 +52,46 @@ pub struct Notification {
     pub read_at: Option<Timestamp>,
 }
 
-/// What a [`Notification`] is about: a message for `mention`, `reply` and
-/// `message` (and any kind this version does not know), a call for
-/// `missedCall` (`notification.json`). Read by its fields, not by `type`.
+impl<'de> Deserialize<'de> for Notification {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        /// The entry's own fields, and the rest for its subject.
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Fields {
+            id: LocalId,
+            #[serde(rename = "type")]
+            kind: NotificationKind,
+            author: Actor,
+            created_at: Timestamp,
+            #[serde(default)]
+            seen_at: Option<Timestamp>,
+            #[serde(default)]
+            read_at: Option<Timestamp>,
+            #[serde(flatten)]
+            rest: serde_json::Map<String, serde_json::Value>,
+        }
+
+        let f = Fields::deserialize(d)?;
+        let subject = NotificationSubject::for_kind(&f.kind, f.rest);
+        Ok(Self {
+            id: f.id,
+            kind: f.kind,
+            subject,
+            author: f.author,
+            created_at: f.created_at,
+            seen_at: f.seen_at,
+            read_at: f.read_at,
+        })
+    }
+}
+
+/// What a [`Notification`] is about: a call for `missedCall`, a message
+/// for any other type (`notification.json`), or, when the entry's fields
+/// do not fit that, its other fields as they came.
+///
+/// Decoded on its own, a subject is read by its fields: a message's, then
+/// a call's, then anything else as [`NotificationSubject::Other`]. A
+/// [`Notification`] reads its subject by its `type`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum NotificationSubject {
@@ -72,6 +116,55 @@ pub enum NotificationSubject {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         video: Option<bool>,
     },
+    /// A subject this version cannot read: the entry's fields other than
+    /// `id`, `type`, `author`, `createdAt`, `seenAt` and `readAt`, as
+    /// they came. A client shows such an entry generically, or not at all.
+    Other(serde_json::Map<String, serde_json::Value>),
+}
+
+impl NotificationSubject {
+    /// The subject of an entry of type `kind` whose other fields are
+    /// `fields`: a call for `missedCall`, a message otherwise, and
+    /// [`Self::Other`] when the fields do not fit.
+    fn for_kind(
+        kind: &NotificationKind,
+        fields: serde_json::Map<String, serde_json::Value>,
+    ) -> Self {
+        /// A call subject's fields.
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct CallFields {
+            call_id: LocalId,
+            dm_id: DmId,
+            #[serde(default)]
+            video: Option<bool>,
+        }
+        /// A message subject's fields.
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct MessageFields {
+            source_message_id: LocalId,
+            channel_id: LocalId,
+            group_id: LocalId,
+        }
+
+        let read = if *kind == NotificationKind::MissedCall {
+            CallFields::deserialize(&fields).ok().map(|c| Self::Call {
+                call_id: c.call_id,
+                dm_id: c.dm_id,
+                video: c.video,
+            })
+        } else {
+            MessageFields::deserialize(&fields)
+                .ok()
+                .map(|m| Self::Message {
+                    source_message_id: m.source_message_id,
+                    channel_id: m.channel_id,
+                    group_id: m.group_id,
+                })
+        };
+        read.unwrap_or(Self::Other(fields))
+    }
 }
 
 /// Unread notifications, by kind.
@@ -183,4 +276,100 @@ pub struct NotificationSetting {
 pub struct NotificationSettingsResponse {
     /// Your settings.
     pub prefs: Vec<NotificationSetting>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn entry(kind: &str, subject: serde_json::Value) -> serde_json::Value {
+        let mut e = json!({
+            "id": "ntf_1",
+            "type": kind,
+            "author": "jane@a.com",
+            "createdAt": "2026-12-08T10:00:00Z"
+        });
+        if let (Some(e), Some(s)) = (e.as_object_mut(), subject.as_object()) {
+            e.extend(s.clone());
+        }
+        e
+    }
+
+    fn message_fields() -> serde_json::Value {
+        json!({ "sourceMessageId": "msg_1", "channelId": "chn_1", "groupId": "grp_1" })
+    }
+
+    fn call_fields() -> serde_json::Value {
+        json!({ "callId": "call_1", "dmId": format!("dm_{}", "a".repeat(64)) })
+    }
+
+    #[test]
+    fn the_subject_is_read_by_type() {
+        let n: Notification = serde_json::from_value(entry("mention", message_fields())).unwrap();
+        assert!(matches!(n.subject, NotificationSubject::Message { .. }));
+        let n: Notification = serde_json::from_value(entry("missedCall", call_fields())).unwrap();
+        assert!(matches!(n.subject, NotificationSubject::Call { .. }));
+        // An unknown type is message-shaped (`notification.json`'s `else`).
+        let n: Notification = serde_json::from_value(entry("dm", message_fields())).unwrap();
+        assert_eq!(n.kind, NotificationKind::Other("dm".to_owned()));
+        assert!(matches!(n.subject, NotificationSubject::Message { .. }));
+        // The type decides, not the fields: a `mention` with only call
+        // fields is not read as a call.
+        let n: Notification = serde_json::from_value(entry("mention", call_fields())).unwrap();
+        assert!(matches!(n.subject, NotificationSubject::Other(_)));
+    }
+
+    #[test]
+    fn an_entry_of_an_unknown_shape_keeps_its_fields() {
+        let wire = entry(
+            "contactRequest",
+            json!({ "requestId": "req_1", "note": "hi" }),
+        );
+        let n: Notification = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(n.kind, NotificationKind::Other("contactRequest".to_owned()));
+        let NotificationSubject::Other(fields) = &n.subject else {
+            panic!("expected Other, got {:?}", n.subject);
+        };
+        assert_eq!(
+            serde_json::Value::Object(fields.clone()),
+            json!({ "requestId": "req_1", "note": "hi" })
+        );
+        // Written back, it is the entry as it came.
+        assert_eq!(serde_json::to_value(&n).unwrap(), wire);
+        // A `missedCall` missing its `dmId` degrades the same way.
+        let n: Notification =
+            serde_json::from_value(entry("missedCall", json!({ "callId": "call_1" }))).unwrap();
+        assert!(matches!(n.subject, NotificationSubject::Other(_)));
+    }
+
+    #[test]
+    fn one_odd_entry_does_not_fail_the_page() {
+        let page = json!({
+            "items": [
+                entry("mention", message_fields()),
+                entry("somethingNew", json!({ "thing": 1 })),
+            ],
+            "counts": { "mention": 1, "reply": 0 }
+        });
+        let p: NotificationsResponse = serde_json::from_value(page).unwrap();
+        assert_eq!(p.items.len(), 2);
+        assert!(matches!(p.items[1].subject, NotificationSubject::Other(_)));
+    }
+
+    #[test]
+    fn the_entrys_own_fields_are_still_required() {
+        let mut no_author = entry("mention", message_fields());
+        no_author.as_object_mut().map(|o| o.remove("author"));
+        assert!(serde_json::from_value::<Notification>(no_author).is_err());
+        assert!(serde_json::from_value::<Notification>(json!([1, 2])).is_err());
+    }
+
+    #[test]
+    fn a_subject_alone_is_read_by_its_fields() {
+        let s: NotificationSubject = serde_json::from_value(call_fields()).unwrap();
+        assert!(matches!(s, NotificationSubject::Call { .. }));
+        let s: NotificationSubject = serde_json::from_value(json!({ "x": 1 })).unwrap();
+        assert!(matches!(s, NotificationSubject::Other(_)));
+    }
 }
