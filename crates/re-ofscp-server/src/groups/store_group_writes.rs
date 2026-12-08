@@ -1,9 +1,12 @@
 //! Writing a group's own row: creating it, and each edit's next revision.
 //!
-//! `avatar` is named in a write only when it is set, or when an edit
-//! changes it (`null` clears it), so that other writes still apply to a
-//! database whose schema predates the column (§5.5 *Setting a group's
-//! avatar*).
+//! `avatar` is named in a create only when one is set, and in an edit only
+//! when the next value differs from the stored one (`null` clears it), so
+//! that other writes still apply to a database whose schema predates the
+//! column. An edit that leaves the avatar alone still clears a stored value
+//! this provider does not return (not a canonical `https` URL), since its
+//! next value starts from the returned one (`model::patch_group`; §5.5
+//! *Setting a group's avatar* SHOULD).
 
 use re_ofscp_types::Actor;
 

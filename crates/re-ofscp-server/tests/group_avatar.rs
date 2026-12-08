@@ -197,7 +197,7 @@ async fn only_a_manager_sets_the_avatar() {
 }
 
 #[tokio::test]
-async fn a_remote_manager_may_set_a_url_not_hosted_here() {
+async fn a_remote_manager_may_set_a_url_on_another_origin_only() {
     let carol = remote("carol", "providerb.com");
     let env = media_env_with(&[&carol]).await;
     let alice = local(&env, "alice").await;
@@ -221,6 +221,88 @@ async fn a_remote_manager_may_set_a_url_not_hosted_here() {
     }
     assert!(holders(&env, id(&mine)).await.is_empty());
     assert_eq!(avatar_of(&read(&env, &gid).await), json!(REMOTE_URL));
+}
+
+/// `u` (`https://{host}{path}`) as a URL parser would rewrite it: an
+/// uppercase host or scheme, the default port, spaces around it, a tab or
+/// newline inside. None of these is canonical.
+fn rewritten(u: &str) -> Vec<String> {
+    let rest = u.strip_prefix("https://").unwrap();
+    let (host, path) = rest.split_at(rest.find('/').unwrap());
+    let (h1, h2) = host.split_at(1);
+    vec![
+        format!("https://{}{path}", host.to_uppercase()),
+        format!("https://{host}:443{path}"),
+        format!("HTTPS://{rest}"),
+        format!(" {u}"),
+        format!("{u} "),
+        format!("https://{h1}\t{h2}{path}"),
+        format!("https://{host}\n{path}"),
+    ]
+}
+
+/// Every other spelling of hosted URL `u`: [`rewritten`], and canonical
+/// ones that still name this provider's media (a trailing dot on the host,
+/// userinfo, a percent-encoded path).
+fn spellings(u: &str) -> Vec<String> {
+    let rest = u.strip_prefix("https://").unwrap();
+    let (host, path) = rest.split_at(rest.find('/').unwrap());
+    let mut all = rewritten(u);
+    all.extend([
+        format!("https://{host}.{path}"),
+        format!("https://carol@{host}{path}"),
+        format!("https://{host}{}", path.replacen("/media/", "/%6Dedia/", 1)),
+    ]);
+    all
+}
+
+#[tokio::test]
+async fn no_spelling_of_anothers_upload_passes_for_a_url_not_hosted_here() {
+    let carol = remote("carol", "providerb.com");
+    let env = media_env_with(&[&carol]).await;
+    let alice = local(&env, "alice").await;
+    let mine = png(&env, &alice, "mine.png").await;
+    let gid = created(&env, &alice, json!({})).await;
+    join(&env, &gid, &carol, "admin").await;
+    let (s, g) = patch(&env, &carol, &gid, json!({"avatar": REMOTE_URL})).await;
+    assert_eq!(s, StatusCode::OK, "{g}");
+    for bad in spellings(url(&mine).as_str().unwrap()) {
+        let body = json!({"name": "Changed", "avatar": bad});
+        let (s, p) = patch(&env, &carol, &gid, body).await;
+        assert_problem(s, StatusCode::BAD_REQUEST, &p);
+    }
+    let g = read(&env, &gid).await;
+    assert_eq!(
+        (g["name"].clone(), avatar_of(&g)),
+        (json!("Guild"), json!(REMOTE_URL))
+    );
+    assert!(holders(&env, id(&mine)).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_remote_url_must_be_canonical_and_bounded() {
+    let carol = remote("carol", "providerb.com");
+    let env = media_env_with(&[&carol]).await;
+    let alice = local(&env, "alice").await;
+    let gid = created(&env, &alice, json!({})).await;
+    join(&env, &gid, &carol, "admin").await;
+    let prefix = "https://cdn.example/";
+    let longest = format!("{prefix}{}", "a".repeat(2048 - prefix.len()));
+    let (s, g) = patch(&env, &carol, &gid, json!({"avatar": longest})).await;
+    assert_eq!(s, StatusCode::OK, "{g}");
+    let too_long = format!("{longest}a");
+    let mut bad = rewritten("https://cdn.example/a.png");
+    bad.push(too_long);
+    for bad in bad {
+        let body = json!({"name": "Changed", "avatar": bad});
+        let (s, p) = patch(&env, &carol, &gid, body).await;
+        assert_problem(s, StatusCode::BAD_REQUEST, &p);
+    }
+    let g = read(&env, &gid).await;
+    assert_eq!(
+        (g["name"].clone(), avatar_of(&g)),
+        (json!("Guild"), json!(longest))
+    );
 }
 
 #[tokio::test]

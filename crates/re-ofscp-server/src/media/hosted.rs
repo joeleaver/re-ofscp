@@ -8,6 +8,9 @@
 
 use std::sync::Arc;
 
+use percent_encoding::percent_decode_str;
+use url::Url;
+
 use ofscp_core::Actor;
 use ofscp_core::wire::Attachment;
 
@@ -62,14 +65,21 @@ impl Media {
     }
 
     /// Whether `url` is on this provider's media origin and path: one it
-    /// would have issued, whether or not it names an upload's file.
+    /// would serve, whether or not it names an upload's file, however it
+    /// is written. The origin is compared parsed (scheme, host in any case
+    /// and with or without a trailing dot, effective port; any userinfo is
+    /// ignored), and the path percent-decoded, so that no other spelling of
+    /// an upload's URL ([`Self::file_upload_id`] takes only the one this
+    /// provider issued) passes for a URL not hosted here.
     pub fn serves(&self, url: &str) -> bool {
-        url.starts_with(self.base_url.as_str())
+        under(&self.base_url, url)
     }
 
     /// The id of the upload whose file this provider serves at `url`, if
     /// any, read from its `MediaObject` alone (no `Upload` row). The
-    /// caller still checks that the upload's own record names `url`.
+    /// caller still checks that the upload's own record names `url`, so
+    /// only the URL this provider issued names an upload; whether some
+    /// other spelling is on its media origin is [`Self::serves`].
     pub(super) async fn file_upload_id(&self, url: &str) -> Result<Option<String>, DbError> {
         let Some(rest) = url.strip_prefix(self.base_url.as_str()) else {
             return Ok(None);
@@ -124,6 +134,28 @@ impl Media {
             .filter(|up| references(up, author))
             .map(|up| up.attachment.id.as_str().to_owned()))
     }
+}
+
+/// Whether `url`, however it is written, is on the origin of `base` and
+/// under its path ([`Media::serves`]).
+fn under(base: &Url, url: &str) -> bool {
+    let Ok(u) = Url::parse(url) else {
+        return false;
+    };
+    let host = |u: &Url| {
+        u.host_str()
+            .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+    };
+    if u.scheme() != base.scheme()
+        || host(&u).is_none()
+        || host(&u) != host(base)
+        || u.port_or_known_default() != base.port_or_known_default()
+    {
+        return false;
+    }
+    percent_decode_str(u.path())
+        .decode_utf8_lossy()
+        .starts_with(base.path())
 }
 
 /// Whether a reaction by `author` references upload `up` it names as its
@@ -198,5 +230,48 @@ impl Uploads for HostedUploads {
 
     fn release_scope<'a>(&'a self, scope: &'a str, at: i64) -> DoneFuture<'a> {
         Box::pin(self.media.release_scope(scope, at))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base() -> Url {
+        Url::parse("https://social.example/media/").unwrap()
+    }
+
+    #[test]
+    fn every_spelling_of_a_media_url_is_under_the_base() {
+        for url in [
+            "https://social.example/media/tok/a.png",
+            "https://SOCIAL.EXAMPLE/media/tok/a.png",
+            "https://social.example:443/media/tok/a.png",
+            "HTTPS://social.example/media/tok/a.png",
+            " https://social.example/media/tok/a.png",
+            "https://social.example/media/to\tk/a.png",
+            "https://social.example./media/tok/a.png",
+            "https://alice@social.example/media/tok/a.png",
+            "https://social.example/%6Dedia/tok/a.png",
+            "https://social.example/x/../media/tok/a.png",
+            "https://social.example/media/tok/a.png?x#y",
+        ] {
+            assert!(under(&base(), url), "{url}");
+        }
+    }
+
+    #[test]
+    fn other_origins_and_paths_are_not_under_the_base() {
+        for url in [
+            "https://other.example/media/tok/a.png",
+            "https://social.example:8443/media/tok/a.png",
+            "http://social.example/media/tok/a.png",
+            "https://social.example/mediax/tok/a.png",
+            "https://social.example/MEDIA/tok/a.png",
+            "https://social.example/",
+            "not a url",
+        ] {
+            assert!(!under(&base(), url), "{url}");
+        }
     }
 }

@@ -44,9 +44,19 @@ fn invalid(msg: impl Into<String>) -> Invalid {
     Invalid(msg.into())
 }
 
-/// Whether `s` is an absolute `https` URL with a host.
+/// Longest group avatar URL, in bytes (as a reaction's image,
+/// `messages::reactions::MAX_IMAGE_BYTES`).
+pub const MAX_AVATAR_BYTES: usize = 2048;
+
+/// Whether `s` is an absolute `https` URL with a host, written in its
+/// canonical form: it starts with `https://` and parses back to exactly
+/// `s`. So no uppercase scheme or host, no default port, no surrounding
+/// spaces and no tab or newline inside (all of which `Url` would quietly
+/// rewrite), and what is stored and returned is a valid `HttpsUri` (§5.5).
 pub fn is_https_url(s: &str) -> bool {
-    url::Url::parse(s).is_ok_and(|u| u.scheme() == "https" && u.host_str().is_some())
+    s.starts_with("https://")
+        && url::Url::parse(s)
+            .is_ok_and(|u| u.scheme() == "https" && u.host_str().is_some() && u.as_str() == s)
 }
 
 fn chars(s: &str) -> usize {

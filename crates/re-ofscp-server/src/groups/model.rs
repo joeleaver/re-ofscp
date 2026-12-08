@@ -193,12 +193,21 @@ impl GroupFields {
     }
 }
 
-/// An avatar in a request: it must be an `https` URL (§5.5 MUST).
+/// An avatar in a request: it must be an `https` URL (§5.5 MUST), in
+/// canonical form and at most [`validate::MAX_AVATAR_BYTES`] long.
 fn avatar(url: &str) -> Result<(), Invalid> {
+    if url.len() > validate::MAX_AVATAR_BYTES {
+        return Err(Invalid(format!(
+            "avatar is limited to {} bytes",
+            validate::MAX_AVATAR_BYTES
+        )));
+    }
     if validate::is_https_url(url) {
         Ok(())
     } else {
-        Err(Invalid("avatar must be an https URL".to_owned()))
+        Err(Invalid(
+            "avatar must be an https URL in canonical form".to_owned(),
+        ))
     }
 }
 
