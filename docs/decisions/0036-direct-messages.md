@@ -95,11 +95,33 @@ merge carried over), which the gate reads.
    active local account (one SHA-256 each), the way §7.4 *Sending*
    describes; a hit writes the `DmPair`. A miss is cached in memory for
    60 s (bounded, 10,000 entries; full, it caches nothing more until
-   entries expire), so a flood of unknown ids costs one scan each per
+   entries expire), so repeating one unknown id costs one scan per
    minute. The cost: a user registered within a minute of a miss for one
    of their conversations is found only when it expires. The caller is
    never `u` (a self-DM is not a conversation: `400` on writes, unknown
    on reads).
+
+   The cache is keyed on `(caller, dmId)`, so it does nothing against a
+   caller who sends a fresh random `dmId` each time: every one would scan
+   the whole account table. **Derivations are therefore rate-limited**,
+   with the same token buckets (`ratelimit::RateLimiter`) as the DM writes
+   and federation ingest: each derivation takes a token for the caller
+   (burst 10, 30 a minute) and, for a remote caller, one for their
+   provider (burst 50, 150 a minute, all its users together), both or
+   neither, *before* the scan. A hit (which writes the `DmPair`, so it
+   never scans again) and a database fault give the tokens back, so only
+   misses are counted. Out of tokens, the lookup answers `429` with
+   `Retry-After` (problem+json, `too_many_requests`), as every other limit
+   here does, before any account is read. `429` tells the caller nothing
+   about the `dmId`: it is answered before the lookup, whatever the id.
+   A legitimate caller rarely derives at all: a conversation that had a
+   message has a `DmPair`, and a local user's own conversations have
+   entries (steps 1 and 2).
+
+   *Considered instead:* an in-memory index from every derived `dmId` to
+   its pair. Remote callers are unbounded, so it cannot be precomputed,
+   and caching what was computed is what the miss cache already does;
+   the bucket bounds the work directly, with existing machinery.
 4. Otherwise: not a participant, answered exactly as an unknown `dmId`
    (`404`, `not_found`, omitted), on every surface the spec lists.
 

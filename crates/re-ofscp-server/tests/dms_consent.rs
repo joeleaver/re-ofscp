@@ -5,7 +5,7 @@
 mod common;
 
 use axum::http::StatusCode;
-use common::contacts::{accept, ask, block};
+use common::contacts::{accept, ask, block, event};
 use common::dms::{consent, dm, listed, pointer, problem, read, send, sent, settings};
 use common::groups::{call, env_with_remotes, local, remote};
 use common::schema;
@@ -193,4 +193,107 @@ async fn accept_and_decline_answer_only_for_the_callers_list() {
         (StatusCode::OK, &json!("accepted")),
         "{c}"
     );
+}
+
+#[tokio::test]
+async fn becoming_contacts_accepts_a_remote_request_even_under_nobody() {
+    let carol = remote("carol", "b.example");
+    let env = env_with_remotes(&[&carol]).await;
+    let alice = local(&env, "alice").await;
+    let ca = dm(&carol, &alice);
+
+    // `nobody` keeps out even a contact (rule 3): only the stored state
+    // can let carol through.
+    settings(&env, &alice, "nobody", "requests").await;
+    for n in 0..3 {
+        sent(&env, &carol, &alice, &format!("c{n}"), "hi").await;
+    }
+    let over = send(&env, &carol, &alice, "c3", "hi?").await;
+    problem(&over, FORBIDDEN, "dm_request_pending");
+
+    // Alice asks; carol's provider reports carol's acceptance.
+    assert_eq!(ask(&env, &alice, &carol.actor).await.0, StatusCode::CREATED);
+    let (s, c) = event(&env, &carol, "accept", &carol.actor, &alice.actor).await;
+    assert_eq!(
+        (s, &c["state"]),
+        (StatusCode::OK, &json!("accepted")),
+        "{c}"
+    );
+
+    assert_eq!(
+        listed(&env, &alice, &ca).await.unwrap()["consent"],
+        "accepted"
+    );
+    sent(&env, &carol, &alice, "c3", "hi, friend").await;
+}
+
+#[tokio::test]
+async fn becoming_contacts_accepts_both_local_users_conversations() {
+    let env = env_with_remotes(&[]).await;
+    let alice = local(&env, "alice").await;
+    let bob = local(&env, "bob").await;
+    let ab = dm(&alice, &bob);
+
+    settings(&env, &alice, "nobody", "requests").await;
+    sent(&env, &bob, &alice, "b1", "hi").await;
+    // A decline is reversed by becoming contacts too (§6.9).
+    assert_eq!(
+        consent(&env, &alice, &ab, "decline").await.0,
+        StatusCode::OK
+    );
+    problem(
+        &send(&env, &bob, &alice, "b2", "?").await,
+        FORBIDDEN,
+        "dm_refused",
+    );
+
+    assert_eq!(ask(&env, &bob, &alice.actor).await.0, StatusCode::CREATED);
+    assert_eq!(accept(&env, &alice, &bob.actor).await.0, StatusCode::OK);
+    assert_eq!(
+        listed(&env, &alice, &ab).await.unwrap()["consent"],
+        "accepted"
+    );
+    sent(&env, &bob, &alice, "b2", "hello again").await;
+
+    // Only the acceptance itself is consent: a decline made afterwards
+    // stands through a repeated request.
+    assert_eq!(
+        consent(&env, &alice, &ab, "decline").await.0,
+        StatusCode::OK
+    );
+    assert_eq!(ask(&env, &bob, &alice.actor).await.0, StatusCode::OK);
+    assert_eq!(
+        listed(&env, &alice, &ab).await.unwrap()["consent"],
+        "declined"
+    );
+    problem(
+        &send(&env, &bob, &alice, "b3", "?").await,
+        FORBIDDEN,
+        "dm_refused",
+    );
+}
+
+#[tokio::test]
+async fn a_retried_send_the_recipient_now_refuses_records_nothing() {
+    let carol = remote("carol", "b.example");
+    let env = env_with_remotes(&[&carol]).await;
+    let alice = local(&env, "alice").await;
+    let ca = dm(&carol, &alice);
+    sent(&env, &carol, &alice, "r1", "hi").await;
+
+    // As if recording the delivery had failed: alice's entry is gone.
+    let store = env.state.dms.store();
+    let dm_id = ofscp_core::DmId::parse(&ca).unwrap();
+    let entry = store.entry(&alice.id(), &dm_id).await.unwrap().unwrap();
+    store.delete_entry(&entry).await.unwrap();
+    // Alice blocks carol before carol's client retries.
+    assert!(block(&env, &alice, &carol.actor).await.0.is_success());
+
+    // The retry is still its message, but records nothing for alice.
+    assert_eq!(
+        send(&env, &carol, &alice, "r1", "hi").await.0,
+        StatusCode::OK
+    );
+    assert!(listed(&env, &alice, &ca).await.is_none());
+    assert!(store.entry(&alice.id(), &dm_id).await.unwrap().is_none());
 }

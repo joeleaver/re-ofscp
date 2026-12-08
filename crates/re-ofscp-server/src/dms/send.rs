@@ -295,7 +295,10 @@ impl Dms {
 
     /// A retried send found its message already stored: record the
     /// delivery if recording it failed the first time (the recipient's
-    /// entry does not have it yet).
+    /// entry does not have it yet). Not when the recipient refuses the
+    /// author now (blocked, or declined, since the first delivery): the
+    /// message stays readable, but the conversation is not listed,
+    /// counted or announced for an author the recipient refuses.
     async fn repair(&self, author: &Actor, recipient: &Actor, dm_id: &DmId, m: &StoredMessage) {
         let entry = match self.store.entry(recipient, dm_id).await {
             Ok(e) => e,
@@ -308,10 +311,12 @@ impl Dms {
             return;
         }
         // The message was delivered: as an accepted conversation's if the
-        // gate would deliver it so now, otherwise as a request.
+        // gate would deliver it so now, otherwise as a request (past the
+        // limit only because of this very message).
         let consent = match self.may_deliver(author, dm_id, recipient).await {
             Ok(Verdict::Deliver(c)) => c,
-            Ok(_) => Consent::Request,
+            Ok(Verdict::Pending) => Consent::Request,
+            Ok(Verdict::Refused) => return,
             Err(e) => {
                 tracing::warn!(dm_id = %dm_id, error = %e, "checking a DM delivery failed");
                 return;

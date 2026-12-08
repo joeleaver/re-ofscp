@@ -424,6 +424,9 @@ impl AppStateBuilder {
         // recipient's connections without a subscription.
         let pairs: Arc<dyn ws::live::DmPairs> = dms.clone();
         fanout.attach_dms(&pairs);
+        // Becoming contacts is consent (§6.9).
+        let consent: Arc<dyn contacts::BecameContacts> = dms.clone();
+        contact_book.attach(&consent);
         let push = config.vapid.clone().map(|vapid| {
             push::Push::new(push::Parts {
                 vapid,

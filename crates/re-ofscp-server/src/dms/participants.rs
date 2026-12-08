@@ -10,8 +10,12 @@
 //!    remote counterparty);
 //! 3. derivation over the provider's active local users. A hit records
 //!    the `DmPair`, so the next lookup needs none; a miss is remembered
-//!    for [`MISS_TTL_SECS`] (at most [`MISS_CAPACITY`] of them), so a
-//!    caller probing `dmId`s cannot make every probe read every account.
+//!    for [`MISS_TTL_SECS`] (at most [`MISS_CAPACITY`] of them). A caller
+//!    probing fresh `dmId`s misses that memory every time, so each
+//!    derivation takes a token from the caller's bucket and, for a remote
+//!    caller, from their provider's; a hit gives them back. Out of
+//!    tokens, the lookup is `429` before any account is read
+//!    (docs/decisions/0036, *Participants*).
 //!
 //! A caller is never their own counterparty, and a remote caller never
 //! finds a local guest, which is not federated (§4.8).
@@ -21,14 +25,29 @@ use std::sync::Mutex;
 
 use ofscp_core::{Actor, Authority, DmId};
 
+use super::DmError;
 use super::store::DmStore;
 use crate::accounts::AccountStore;
 use crate::db::DbError;
+use crate::ratelimit::RateLimiter;
 
 /// How long a derivation that found no one is remembered.
 pub const MISS_TTL_SECS: i64 = 60;
 /// The most misses remembered at once.
 pub const MISS_CAPACITY: usize = 10_000;
+/// Derivations that find no one, one caller may make at once and per
+/// minute.
+pub const MISSES_PER_CALLER_BURST: u32 = 10;
+/// See [`MISSES_PER_CALLER_BURST`].
+pub const MISSES_PER_CALLER_PER_MINUTE: u32 = 30;
+/// Derivations that find no one, one remote provider's users may make at
+/// once and per minute, in all.
+pub const MISSES_PER_PROVIDER_BURST: u32 = 50;
+/// See [`MISSES_PER_PROVIDER_BURST`].
+pub const MISSES_PER_PROVIDER_PER_MINUTE: u32 = 150;
+/// Keys each derivation limiter tracks before refusing new ones (fail
+/// closed).
+const LIMITER_CAPACITY: usize = 100_000;
 
 /// Remembered misses: `(caller, dmId)` → when the memory ends (unix
 /// seconds).
@@ -58,6 +77,8 @@ pub struct Participants {
     store: DmStore,
     accounts: AccountStore,
     misses: Mutex<Misses>,
+    per_caller: RateLimiter,
+    per_provider: RateLimiter,
 }
 
 impl Participants {
@@ -68,17 +89,29 @@ impl Participants {
             store,
             accounts,
             misses: Mutex::new(Misses::default()),
+            per_caller: RateLimiter::new(
+                MISSES_PER_CALLER_BURST,
+                MISSES_PER_CALLER_PER_MINUTE,
+                LIMITER_CAPACITY,
+            ),
+            per_provider: RateLimiter::new(
+                MISSES_PER_PROVIDER_BURST,
+                MISSES_PER_PROVIDER_PER_MINUTE,
+                LIMITER_CAPACITY,
+            ),
         }
     }
 
     /// `caller`'s counterparty in `dm_id`, at `now` (unix seconds): `None`
-    /// when `caller` is not a participant this provider can find.
+    /// when `caller` is not a participant this provider can find;
+    /// [`DmError::RateLimited`] when the lookup needs a derivation that
+    /// `caller` has no token for (module docs).
     pub async fn counterparty(
         &self,
         caller: &Actor,
         dm_id: &DmId,
         now: i64,
-    ) -> Result<Option<Actor>, DbError> {
+    ) -> Result<Option<Actor>, DmError> {
         if let Some(pair) = self.store.pair(dm_id).await? {
             return Ok(self.other_in(caller, pair));
         }
@@ -118,29 +151,77 @@ impl Participants {
     /// The local user `u` (not `caller`) for whom `dm_id` derives from
     /// `{caller, u}`, if any, found by deriving it for every active local
     /// user (§7.4 *Sending*). A hit records the pair; a miss is
-    /// remembered (module docs).
+    /// remembered, and paid for with the caller's tokens (module docs).
     pub async fn derive_local(
         &self,
         caller: &Actor,
         dm_id: &DmId,
         now: i64,
-    ) -> Result<Option<Actor>, DbError> {
+    ) -> Result<Option<Actor>, DmError> {
         let key = (caller.to_string(), dm_id.to_string());
         if self.lock().hit(&key, now) {
             return Ok(None);
         }
-        let remote = !caller.is_local_to(&self.home);
-        let accounts = self.accounts.active_accounts().await.map_err(store_error)?;
-        let found = accounts
-            .into_iter()
-            .filter(|(_, guest)| !(remote && *guest))
-            .filter_map(|(handle, _)| Actor::new(&handle, self.home.clone()).ok())
-            .find(|u| u != caller && DmId::derive(caller, u) == *dm_id);
+        self.take_tokens(caller, now)?;
+        let found = match self.scan(caller, dm_id).await {
+            Ok(found) => found,
+            Err(e) => {
+                // A fault, not a miss: it costs the caller nothing.
+                self.refund_tokens(caller, now);
+                return Err(e.into());
+            }
+        };
         match &found {
-            Some(u) => self.store.put_pair(dm_id, caller, u).await?,
+            Some(u) => {
+                self.refund_tokens(caller, now);
+                self.store.put_pair(dm_id, caller, u).await?;
+            }
             None => self.lock().remember(key, now),
         }
         Ok(found)
+    }
+
+    /// The derivation itself: every active local user `caller` may
+    /// converse with, until one derives `dm_id` with `caller`.
+    async fn scan(&self, caller: &Actor, dm_id: &DmId) -> Result<Option<Actor>, DbError> {
+        let remote = !caller.is_local_to(&self.home);
+        let accounts = self.accounts.active_accounts().await.map_err(store_error)?;
+        Ok(accounts
+            .into_iter()
+            .filter(|(_, guest)| !(remote && *guest))
+            .filter_map(|(handle, _)| Actor::new(&handle, self.home.clone()).ok())
+            .find(|u| u != caller && DmId::derive(caller, u) == *dm_id))
+    }
+
+    /// The provider `caller`'s tokens are also counted against: their own
+    /// when remote, none for a local caller.
+    fn provider_of<'a>(&self, caller: &'a Actor) -> Option<&'a str> {
+        (!caller.is_local_to(&self.home)).then(|| caller.domain().as_str())
+    }
+
+    /// Take a derivation token for `caller` and one for their provider:
+    /// both or neither.
+    fn take_tokens(&self, caller: &Actor, now: i64) -> Result<(), DmError> {
+        let me = caller.to_string();
+        self.per_caller
+            .peek(&me, now)
+            .map_err(DmError::RateLimited)?;
+        if let Some(p) = self.provider_of(caller) {
+            self.per_provider
+                .check(p, now)
+                .map_err(DmError::RateLimited)?;
+        }
+        self.per_caller
+            .check(&me, now)
+            .map_err(DmError::RateLimited)
+    }
+
+    /// Give back the tokens [`take_tokens`](Self::take_tokens) took.
+    fn refund_tokens(&self, caller: &Actor, now: i64) {
+        self.per_caller.refund(&caller.to_string(), now);
+        if let Some(p) = self.provider_of(caller) {
+            self.per_provider.refund(p, now);
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Misses> {

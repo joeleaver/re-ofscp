@@ -387,10 +387,24 @@ The entry becomes `accepted` when the recipient:
 - sends the requester a message (on this provider) or records a
   conversation pointer to them (`PUT /api/me/dms/{dmId}`): writing to
   someone is consent;
-- becomes their contact (not built yet: until it is, a contact is
-  inside every `allow` but `nobody`, so their next message makes the
-  conversation `accepted` by rule 3), or the sender comes inside
-  `allow`.
+- becomes their contact: whenever a pair's row becomes `accepted` (a
+  local accept, a crossed request, a federated `accept`, or a local
+  accept recording a remote acceptance: all of them
+  `ContactBook::apply`'s one acceptance step), each local party's
+  existing entry for the other becomes `accepted`, with the entries'
+  compare-and-set under the conversation's lock, and `dm.conversation`
+  goes to that party when a listed entry changed
+  (`contacts::BecameContacts`, implemented in `dms/contacts.rs`). This
+  matters under `allow: nobody`, which keeps a contact out (rule 3 does
+  not count contacts there), and for the stored state the listing
+  shows. A pair that is accepted already (a repeated request) changes
+  nothing, so a decline made after becoming contacts stands. If the
+  entry's write fails, it is logged and the contact still stands. A
+  guest merge that moves an accepted contact to the target is not a new
+  acceptance: the guest's entry became `accepted` when the guest became
+  the contact, and merging the entries keeps the stronger state (§6.9
+  *Guest accounts*);
+- or the sender comes inside `allow` (at their next delivery, rule 3).
 
 `POST /api/me/dms/{dmId}/decline` sets `declined`: later deliveries from
 that sender are refused `dm_refused`, the messages already delivered stay

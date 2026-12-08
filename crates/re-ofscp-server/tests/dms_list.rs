@@ -272,3 +272,44 @@ async fn non_participants_get_404_on_every_read_route() {
     let not_yours = read(&env, Some(&bob), &ca, "?limit=1&limit=2").await;
     problem(&not_yours, StatusCode::NOT_FOUND, "not_found");
 }
+
+#[tokio::test]
+async fn deriving_unknown_dm_ids_is_rate_limited() {
+    use re_ofscp_server::dms::participants::MISSES_PER_CALLER_BURST;
+    let carol = remote("carol", "b.example");
+    let env = env_with_remotes(&[&carol]).await;
+    let alice = local(&env, "alice").await;
+    sent(&env, &carol, &alice, "k1", "hi").await;
+
+    // Each fresh `dmId` misses the miss cache, and costs a token.
+    let probe = |i: u32| dm_of(&carol.actor, &format!("probe{i}@a.example"));
+    for i in 0..MISSES_PER_CALLER_BURST {
+        let (s, b) = read(&env, Some(&carol), &probe(i), "").await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{b}");
+    }
+    let (s, b) = read(&env, Some(&carol), &probe(MISSES_PER_CALLER_BURST), "").await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{b}");
+    assert_eq!(b["errorCode"], "too_many_requests", "{b}");
+    // A remembered miss and a recorded pair need no derivation.
+    assert_eq!(
+        read(&env, Some(&carol), &probe(0), "").await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        read(&env, Some(&carol), &dm(&carol, &alice), "").await.0,
+        StatusCode::OK
+    );
+    // Another caller has their own tokens.
+    let (s, _) = read(
+        &env,
+        Some(&alice),
+        &dm_of(&alice.actor, "nobody@a.example"),
+        "",
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    // They refill with time.
+    at(&env, 60);
+    let (s, b) = read(&env, Some(&carol), &probe(MISSES_PER_CALLER_BURST), "").await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{b}");
+}

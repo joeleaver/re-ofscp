@@ -23,8 +23,9 @@ pub mod request;
 pub mod routes;
 pub mod store;
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 
+use futures_util::future::BoxFuture;
 use ofscp_core::wire::{Contact, ContactDirection, ContactState};
 use re_ofscp_types::{Actor, Authority};
 
@@ -147,6 +148,15 @@ pub enum Change {
     Accept,
 }
 
+/// What happens when two users become contacts, beyond the pair's row:
+/// each local party's DM conversation with the other becomes `accepted`
+/// (§6.9; implemented by `dms::Dms`). It runs after the row is written,
+/// and reports its own failures: the acceptance stands either way.
+pub trait BecameContacts: Send + Sync {
+    /// `a` and `b` have just become contacts.
+    fn became_contacts<'a>(&'a self, a: &'a Actor, b: &'a Actor) -> BoxFuture<'a, ()>;
+}
+
 /// Contacts.
 pub struct ContactBook {
     store: PairStore,
@@ -156,6 +166,8 @@ pub struct ContactBook {
     policy: Arc<FederationPolicy>,
     per_actor: RateLimiter,
     per_provider: RateLimiter,
+    /// Told of every acceptance; attached once the DMs exist.
+    on_accepted: OnceLock<Weak<dyn BecameContacts>>,
 }
 
 impl std::fmt::Debug for ContactBook {
@@ -188,6 +200,21 @@ impl ContactBook {
                 PER_PROVIDER_PER_MINUTE,
                 LIMITER_CAPACITY,
             ),
+            on_accepted: OnceLock::new(),
+        }
+    }
+
+    /// Tell `hook` of every pair that becomes accepted from now on.
+    pub fn attach(&self, hook: &Arc<dyn BecameContacts>) {
+        if self.on_accepted.set(Arc::downgrade(hook)).is_err() {
+            tracing::warn!("contact acceptance is already attached; ignoring another");
+        }
+    }
+
+    /// `a` and `b` have just become contacts: tell the hook.
+    async fn became_contacts(&self, a: &Actor, b: &Actor) {
+        if let Some(hook) = self.on_accepted.get().and_then(Weak::upgrade) {
+            hook.became_contacts(a, b).await;
         }
     }
 
@@ -409,6 +436,10 @@ impl ContactBook {
                 (Step::Keep, Some(row)) => return Ok((row, false)),
                 (Step::Accept, Some(row)) => {
                     if let Some(row) = self.store.accept(&row, now).await? {
+                        // The one place a pair becomes accepted: a local
+                        // or federated accept, a crossed request, and a
+                        // reported acceptance all come here.
+                        self.became_contacts(actor, other).await;
                         return Ok((row, false));
                     }
                     // The row changed meanwhile: decide again.

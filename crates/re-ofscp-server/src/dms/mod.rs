@@ -18,6 +18,8 @@
 //!   reactions.
 //! - `routes.rs`: the HTTP endpoints.
 //! - `rekey.rs`: a guest upgrade's share of the DM rows (§4.8.1).
+//! - `contacts.rs`: becoming contacts makes a conversation `accepted`
+//!   (§6.9).
 
 use std::sync::Arc;
 
@@ -39,6 +41,7 @@ use crate::timefmt;
 use crate::ws::Hub;
 use crate::ws::live::DmPairs;
 
+pub mod contacts;
 pub mod gate;
 pub mod participants;
 pub mod pointers;
@@ -222,16 +225,16 @@ impl Dms {
     }
 
     /// `caller`'s counterparty in `dm_id`, if `caller` is a participant
-    /// (`participants.rs`).
+    /// (`participants.rs`): `429` when finding out needs a derivation
+    /// the caller has no token for.
     pub async fn participant(
         &self,
         caller: &Actor,
         dm_id: &DmId,
     ) -> Result<Option<Actor>, DmError> {
-        Ok(self
-            .participants
+        self.participants
             .counterparty(caller, dm_id, self.now())
-            .await?)
+            .await
     }
 
     /// The conversation `raw` names with `caller`, and its counterparty:
