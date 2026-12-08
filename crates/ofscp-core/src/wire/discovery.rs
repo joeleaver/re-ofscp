@@ -46,8 +46,22 @@ pub struct ProviderInfo {
     /// (§3.1). Kept as sent, so a document round-trips; read it through
     /// [`ProviderInfo::https_icon`], which ignores a non-`https` one as a
     /// reader must.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// An `icon` that is not even a string is dropped, never the document.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_icon"
+    )]
     pub icon: Option<String>,
+}
+
+/// An `icon` that is not a string reads as none: a reader ignores a bad
+/// icon and keeps the rest of the document (§3.1).
+fn lenient_icon<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(match Value::deserialize(d)? {
+        Value::String(icon) => Some(icon),
+        _ => None,
+    })
 }
 
 impl ProviderInfo {
