@@ -52,7 +52,7 @@ re-ofscp means to implement the whole spec, optional parts included, so no item 
 | M7 | Apply the outbound-request rules (https only, public addresses only, no… | Done | `src/outbound/`; `tests/outbound.rs` | `8a9293a858e5` |
 | M8 | When acting as a client, never send a body on… | Done | `crates/ofscp-core/src/signing/client.rs`, `crates/ofscp-core/src/signing/target.rs`; the provider fetches no attachments; decision 0015 | `1fd2b92a7d10` |
 | M9 | Apply federation allow/deny policy to every outbound request (including to… | Done | `src/federation/`; `tests/federation_signers.rs`, `tests/push.rs`; decision 0008 | `db534a4a5804` |
-| M10 | Allow cross-origin access per §3.4 (CORS preflight and headers; no… | In progress | API and discovery CORS done: `src/cors.rs`; `tests/discovery_cors.rs`; decision 0007. Attachment and upload URLs arrive with media (session `media`) | `8f81fd535c92` |
+| M10 | Allow cross-origin access per §3.4 (CORS preflight and headers; no… | In progress | API, discovery and attachment CORS done: `src/cors.rs`; `tests/discovery_cors.rs`, `tests/media_serve.rs::a_preflight_allows_unsigned_reads`; decisions 0007, 0029. Pre-signed upload URLs come in a later media PR (session `media`) | `8f81fd535c92` |
 | M11 | Authenticate WebSocket connections via the signed `auth.challenge`/`authenticate` handshake (§7.1), answering… | Done | `src/ws/handshake.rs`, `src/signing/ws.rs`; `tests/ws.rs`; decision 0010 | `03cd8653e07b` |
 | M12 | Follow the WebSocket envelope and command rules (§7.1): accept commands… | Done | `src/ws/wire.rs`, `src/ws/protocol.rs`; `tests/ws.rs` | `436dd20d0005` |
 | M13 | Subscribe the readable channels of a partially refused `subscribe` and… | Done | `src/ws/commands.rs`, `src/ws/registry_subs.rs`; `tests/ws_channels.rs` | `1b6c9d474a10` |
@@ -124,8 +124,8 @@ re-ofscp means to implement the whole spec, optional parts included, so no item 
 | ID | Item | Status | Evidence | Spec text |
 |---|---|---|---|---|
 | S1 | Include the caller's `membership` in `GET /api/groups/{groupId}` for a signed… | Done | `src/groups/routes.rs` (`private, no-cache`); `tests/groups.rs` | `503014fe7d3e` |
-| S2 | Not mark attachments publicly cacheable unless all their messages are… | In progress | Session `media` | `27a9d35edfc9` |
-| S3 | Serve attachments from an origin other than that of the… | In progress | Session `media` | `0e680a4fdb6d` |
+| S2 | Not mark attachments publicly cacheable unless all their messages are… | In progress | Attachments are served `Cache-Control: private` (`src/media/`; `tests/media_serve.rs::an_attachment_is_served_unsigned_with_every_required_header`; decision 0029). Stopping service of unreferenced uploads comes with the media sweeper (session `media`) | `27a9d35edfc9` |
+| S3 | Serve attachments from an origin other than that of the… | In progress | A separate attachment origin (`MEDIA_BASE_URL`) is supported: `tests/media_serve.rs::a_separate_media_host_serves_attachments_and_nothing_else`; decision 0029. Without it, attachments share `DOMAIN` with the admin console until the host split lands (PR #80) | `0e680a4fdb6d` |
 | S4 | Give `article` messages a longer edit window than chat, or… | Done | `edit_window` in `src/messages/mod.rs` (articles have none); `tests/messages_edit.rs` | `e0c65820ebf5` |
 
 ### Provider MAY (optional)
