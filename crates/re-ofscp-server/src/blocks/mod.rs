@@ -41,6 +41,18 @@ pub const MAX_BLOCKS: usize = 10_000;
 /// the block it met, before answering `409`.
 const ATTEMPTS: usize = 8;
 
+/// How old an unblock's mark must be before a block treats that unblock as
+/// failed or dead and takes the row back: as long as a stuck guest upgrade
+/// is given ([`crate::upgrade::RESUME_AFTER_SECS`]), far longer than any
+/// request runs.
+pub const MARK_ABANDONED_SECS: i64 = crate::upgrade::RESUME_AFTER_SECS;
+
+/// Whether the mark `rev` was made [`MARK_ABANDONED_SECS`] or more before
+/// `now`, or carries no time (made before marks carried one).
+fn abandoned(rev: &str, now: i64) -> bool {
+    store::marked_at(rev).is_none_or(|at| now.saturating_sub(at) >= MARK_ABANDONED_SECS)
+}
+
 /// Why a block operation failed.
 #[derive(Debug, thiserror::Error)]
 pub enum BlockError {
@@ -100,10 +112,12 @@ impl BlockList {
     /// unknown keeps it, an over-count the count's reconcile corrects.
     ///
     /// A block that meets one an unblock has marked (docs/decisions/0038)
-    /// does not answer with it, since that unblock is about to delete it:
-    /// it deletes the marked row itself, as that unblock would, and makes a
-    /// new block. The unblock gives the old place back; this block reserved
-    /// its own.
+    /// answers 409: that unblock is about to delete it, so answering with
+    /// it would report a block that then does not stand, and the caller's
+    /// retry comes after the unblock. The marked block stands meanwhile.
+    /// A mark older than [`MARK_ABANDONED_SECS`] belongs to an unblock that
+    /// failed or died: the block takes the row back as it is, with no new
+    /// place, since the dead unblock never gave its place back.
     ///
     /// The block is written, then the pair's contact row is deleted:
     /// a contact request racing the block re-checks blocks after writing
@@ -120,26 +134,25 @@ impl BlockList {
         if owner == actor {
             return Err(BlockError::SelfBlock);
         }
-        let mut finished_unblock = false;
         for _ in 0..ATTEMPTS {
             if let Some(existing) = self.store.get(owner, actor).await? {
-                if existing.rev.starts_with(UNBLOCKING) {
-                    // An unblock marked it and is about to delete it: this
-                    // block comes after that unblock, so finish it and
-                    // write a block of its own.
-                    self.store.delete_exact(&existing).await?;
-                    finished_unblock = true;
-                    continue;
-                }
+                let existing = if existing.rev.starts_with(UNBLOCKING) {
+                    if !abandoned(&existing.rev, now) {
+                        // An unblock is deleting it: retry once it has.
+                        return Err(BlockError::Contended);
+                    }
+                    match self.store.take_back(&existing).await? {
+                        Some(taken) => taken,
+                        None => continue,
+                    }
+                } else {
+                    existing
+                };
                 self.clear_pair(&existing, owner, actor).await?;
                 return Ok((to_wire(&existing)?, false));
             }
-            match self.counts.reserve(owner, MAX_BLOCKS, now).await? {
-                Reserve::Reserved => {}
-                // The unblock this finished has not given its place back
-                // yet: retry rather than refuse a block there is room for.
-                Reserve::Full if finished_unblock => return Err(BlockError::Contended),
-                Reserve::Full => return Err(BlockError::Limit),
+            if self.counts.reserve(owner, MAX_BLOCKS, now).await? == Reserve::Full {
+                return Err(BlockError::Limit);
             }
             match self.store.create(owner, actor, now).await? {
                 Created::Written(row) => {
@@ -194,7 +207,7 @@ impl BlockList {
     /// that meets a block another has marked deletes it and gives nothing
     /// back (if that other crashed, an over-count). A crash after the
     /// delete over-counts too (docs/decisions/0038).
-    pub async fn unblock(&self, owner: &Actor, actor: &Actor) -> Result<(), BlockError> {
+    pub async fn unblock(&self, owner: &Actor, actor: &Actor, now: i64) -> Result<(), BlockError> {
         self.counts.ensure(owner).await?;
         for _ in 0..ATTEMPTS {
             let Some(block) = self.store.get(owner, actor).await? else {
@@ -203,7 +216,7 @@ impl BlockList {
             if block.rev.starts_with(UNBLOCKING) {
                 return Ok(self.store.delete_exact(&block).await?);
             }
-            if let Some(marked) = self.store.mark_unblocking(&block).await? {
+            if let Some(marked) = self.store.mark_unblocking(&block, now).await? {
                 self.store.delete_exact(&marked).await?;
                 return Ok(self.counts.release(owner).await?);
             }

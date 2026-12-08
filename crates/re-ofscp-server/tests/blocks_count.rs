@@ -12,8 +12,8 @@ use common::groups::{Env, env_with_remotes, local};
 use common::harness::SIGNED_AT;
 use futures_util::future::join_all;
 use re_ofscp_server::blocks::count::{BlockCounts, GRACE_SECS, Reserve};
-use re_ofscp_server::blocks::store::BlockStore;
-use re_ofscp_server::blocks::{BlockError, BlockList, MAX_BLOCKS};
+use re_ofscp_server::blocks::store::{BlockStore, UNBLOCKING};
+use re_ofscp_server::blocks::{BlockError, BlockList, MARK_ABANDONED_SECS, MAX_BLOCKS};
 use re_ofscp_types::Actor;
 
 fn counts(env: &Env) -> BlockCounts {
@@ -86,7 +86,7 @@ async fn an_unblock_gives_its_place_back_once() {
     assert!(matches!(refused, Err(BlockError::Limit)), "{refused:?}");
 
     let gone = actor("user7@b.example");
-    let unblocks = (0..4).map(|_| list.unblock(&alice, &gone));
+    let unblocks = (0..4).map(|_| list.unblock(&alice, &gone, now));
     for u in join_all(unblocks).await {
         u.unwrap();
     }
@@ -168,10 +168,11 @@ async fn a_count_that_moved_is_looked_at_again() {
 }
 
 /// A block that meets a row an unblock has marked, before that unblock
-/// deletes it, comes after the unblock: the block still stands once the
-/// unblock's delete and give-back land, and the count is the rows.
+/// deletes it, answers 409 and leaves the row standing; once the unblock
+/// has deleted it and given its place back, the retry makes the block,
+/// and the count is the rows.
 #[tokio::test]
-async fn a_block_outlasts_an_unblock_it_meets_half_done() {
+async fn a_block_that_meets_an_unblock_half_done_asks_for_a_retry() {
     let env = env_with_remotes(&[]).await;
     let alice = local(&env, "alice").await.id();
     let bob = actor("bob@b.example");
@@ -185,30 +186,27 @@ async fn a_block_outlasts_an_unblock_it_meets_half_done() {
 
     // An unblock marks the row, and stops there for now.
     let row = store.get(&alice, &bob).await.unwrap().unwrap();
-    let marked = store.mark_unblocking(&row).await.unwrap().unwrap();
+    let marked = store.mark_unblocking(&row, now).await.unwrap().unwrap();
 
-    let (block, made) = list.block(&alice, &bob, now).await.unwrap();
-    assert_eq!(block.user, bob);
-    assert!(
-        made,
-        "the marked row is the unblock's; the block makes its own"
-    );
+    let raced = list.block(&alice, &bob, now + 1).await;
+    assert!(matches!(raced, Err(BlockError::Contended)), "{raced:?}");
+    assert_eq!(store.get(&alice, &bob).await.unwrap(), Some(marked.clone()));
 
-    // The unblock's delete and give-back land.
+    // The unblock's delete and give-back land; the retry is made.
     store.delete_exact(&marked).await.unwrap();
     counts.release(&alice).await.unwrap();
-    assert!(
-        store.get(&alice, &bob).await.unwrap().is_some(),
-        "the block stands"
-    );
+    let (block, made) = list.block(&alice, &bob, now + 1).await.unwrap();
+    assert_eq!(block.user, bob);
+    assert!(made);
     assert_eq!(held(&env, &alice).await, (1, 1));
 }
 
-/// At the limit, a block that finishes an unblock still waiting to give
-/// its place back answers 409 rather than refusing at the limit; once the
-/// place is back, the retry is made.
+/// An unblock that marked a row and then failed (its delete never landed)
+/// leaves the row marked. At the limit, a block of the same actor long
+/// after takes the row back: the actor stays blocked throughout, the
+/// count is the rows, and the stuck unblock's late delete misses.
 #[tokio::test]
-async fn a_block_that_finishes_an_unblock_at_the_limit_asks_for_a_retry() {
+async fn a_block_takes_back_a_row_an_abandoned_unblock_marked() {
     let env = env_with_remotes(&[]).await;
     let alice = local(&env, "alice").await.id();
     seed_blocks(&env, &alice, MAX_BLOCKS, |i| {
@@ -224,13 +222,23 @@ async fn a_block_that_finishes_an_unblock_at_the_limit_asks_for_a_retry() {
     let again = actor("user7@b.example");
     counts.ensure(&alice).await.unwrap();
     let row = store.get(&alice, &again).await.unwrap().unwrap();
-    store.mark_unblocking(&row).await.unwrap().unwrap();
+    let marked = store.mark_unblocking(&row, now).await.unwrap().unwrap();
 
-    let raced = list.block(&alice, &again, now).await;
-    assert!(matches!(raced, Err(BlockError::Contended)), "{raced:?}");
-    assert!(store.get(&alice, &again).await.unwrap().is_none());
+    let soon = list
+        .block(&alice, &again, now + MARK_ABANDONED_SECS - 1)
+        .await;
+    assert!(matches!(soon, Err(BlockError::Contended)), "{soon:?}");
 
-    counts.release(&alice).await.unwrap();
-    assert!(list.block(&alice, &again, now).await.unwrap().1);
+    let (block, made) = list
+        .block(&alice, &again, now + MARK_ABANDONED_SECS)
+        .await
+        .unwrap();
+    assert_eq!(block.user, again);
+    assert!(!made, "the block stood all along");
+    let taken = store.get(&alice, &again).await.unwrap().unwrap();
+    assert!(!taken.rev.starts_with(UNBLOCKING), "{taken:?}");
+
+    store.delete_exact(&marked).await.unwrap();
+    assert!(store.get(&alice, &again).await.unwrap().is_some());
     assert_eq!(held(&env, &alice).await, (MAX_BLOCKS, MAX_BLOCKS as i64));
 }
