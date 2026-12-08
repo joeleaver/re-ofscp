@@ -136,8 +136,14 @@ refuses to start, naming what is missing.
   written. Nothing ever subtracts from it: whenever bytes are given back
   (an upload undone or removed), the row is recounted, by compare-and-set,
   as the sum of the account's `Upload` rows. Since a row is created before
-  its charge and deleted before its recount, a crash or race can only make
-  the count too high (the safe side), and the next recount corrects it.
+  its charge and deleted before its recount, a crash or race in uploading
+  or removing can only make the count too high (the safe side), and the
+  next recount corrects it. The one exception is a guest merge cut short
+  between moving the guest's uploads and settling both accounts' usage
+  (decision 0032): the target then holds the guest's bytes uncharged, so
+  it can upload up to its own remaining quota past the limit, until the
+  resumed step, the merge's second pass or any recount of the target
+  counts them.
   Over quota is `413`
   (`payload_too_large`, whose registry meaning covers "the provider's size
   limit").
