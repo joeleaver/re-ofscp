@@ -202,6 +202,11 @@ impl std::fmt::Debug for Push {
 }
 
 impl Push {
+    /// The stored subscriptions.
+    pub fn subscriptions(&self) -> &Arc<SubscriptionStore> {
+        &self.store
+    }
+
     /// Web Push made of `parts`.
     pub fn new(parts: Parts) -> Arc<Self> {
         Arc::new_cyclic(|this: &Weak<Self>| {

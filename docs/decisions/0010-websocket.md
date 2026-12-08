@@ -11,8 +11,8 @@ provider. This record covers the transport: the handshake, the envelope
 and dispatch, errors and close codes, liveness and limits, subscriptions
 and their continuous access checks, revocation, and shutdown. It does not
 cover messaging, typing, presence or DMs. Channel messaging and typing
-are decision 0017; presence and DM commands are still answered
-`bad_request` (below) until their modules land.
+are decision 0017, presence is decision 0037; DM commands are still
+answered `bad_request` (below) until their module lands.
 
 The code is in `crates/re-ofscp-server/src/ws/`, with the signature half of
 the handshake in `signing/ws.rs` and remote-key re-confirmation in
@@ -311,8 +311,9 @@ Disabling an account closes all of its connections with `4003`.
 
 The hub is the default `privacy::Liveness`: an actor is connected while it
 has at least one authenticated connection. Profiles derives online/offline
-from that (§7.5; decision 0009). Pushing `presence.update` events on
-connect and disconnect comes with the presence commands (follow-ups).
+from that (§7.5; decision 0009). The presence commands and the
+`presence.update` fan-out, on connect and disconnect among other
+triggers, are decision 0037.
 
 ### Shutdown
 
@@ -331,7 +332,8 @@ before the HTTP server finishes its graceful shutdown.
   makes it matter.
 - Done: a `Timeline` over the message log, and the messaging and typing
   commands (decision 0017).
-- Presence (with `presence.update` on connect and disconnect) and DM
-  commands, each replacing a `bad_request` "unsupported command".
+- Done: presence, with `presence.update` on connect and disconnect
+  (decision 0037).
+- DM commands, replacing a `bad_request` "unsupported command".
 - Cite the oracle's spec PR (close codes, envelope `ts`, `not_found` on
   subscribe) here and in code comments once it is open.

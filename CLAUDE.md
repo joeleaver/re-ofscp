@@ -84,7 +84,7 @@ Each question should include:
 - **Conformance:**
   - Validate real responses against the spec's own JSON Schemas, referenced from the sibling `../ofscp` checkout. CI should clone `lost-conn/ofscp` beside the repo, as Forumall's CI does.
   - Reproduce the signing, WebSocket-auth and `dmId` vectors byte-for-byte.
-  - Track coverage against the spec's §12 checklist, the way Forumall's `CONFORMANCE.md` does.
+  - `CONFORMANCE.md` maps every item of the spec's §12 checklist to its status and evidence. **Every PR keeps it true:** a change that finishes, starts or breaks a §12 item updates that row in the same PR. `crates/re-ofscp-server/tests/conformance_doc.rs` fails when a §12 item has no row, a row's text no longer matches the spec, or cited evidence is missing. When the spec adds or rewords an item, update the file.
 - **Operations:**
   - Structured JSON logs (`tracing`), `/api/health`, graceful shutdown, and rate limits on auth and federation ingest.
   - An audit log for admin actions.
@@ -131,7 +131,7 @@ Each of these was a real bug, or a gap a by-the-letter implementation would ship
 Work lands on `develop`, and only commits whose full suite passed are promoted to `main` (`~/.claude/rules/batched-ci.md`). `.github/workflows/ci.yml` runs two jobs, `server (fmt, clippy, test)` and `admin-web (fmt, clippy, test, trunk build)`, in one of two tiers:
 
 - **Per PR** (pull requests to `develop`, roughly 6–12 minutes): everything except the sampled stall suites. That is fmt, clippy, the wasm32 check and clippy of `ofscp-core` and `re-ofscp-types`, `scripts/check-landing-status.sh`, every unit, conformance and integration test against a built rhypedb (`scripts/ci-test.sh per-pr`), and the whole admin-web job. The two job names are `develop`'s required checks, so a PR merges on them.
-- **Per landing** (every push to `develop`): the same jobs with the full suite (`scripts/ci-test.sh landing`), which adds `tests/protocol_one_stall.rs` and `tests/protocol_two_stalls.rs`, the sampled model checks of the membership protocol (decision 0020, about 9 minutes of run time). A newer push cancels a run in progress, and the newer run covers both. When both jobs succeed, the `landing gate` job posts the commit status **`landing`** = success on that `develop` commit; otherwise it posts failure. A cancelled run posts nothing.
+- **Per landing** (every push to `develop`): the same jobs with the full suite (`scripts/ci-test.sh landing`), which adds `tests/protocol_one_stall.rs` and `tests/protocol_two_stalls.rs`, the sampled model checks of the membership protocol (decision 0020, about 9 minutes of run time). A newer push never cancels a run in progress: it waits as the one pending run (a still newer push replaces it), so every run finishes and the next covers all merges since. (Cancelling starved `develop` of a `landing` status while merges kept coming.) When both jobs succeed, the `landing gate` job posts the commit status **`landing`** = success on that `develop` commit; otherwise it posts failure. A cancelled run posts nothing.
 - **Per release:** nothing automated yet. The long by-name runs of the stall suites (`#[ignore = "long: run by name"]`) are run by hand (`cargo test --test protocol_one_stall -- --ignored <name>`).
 - **Not covered by CI:** doctests. If you touch one, run `cargo test --doc` locally.
 

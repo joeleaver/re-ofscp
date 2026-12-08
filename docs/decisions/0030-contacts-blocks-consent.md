@@ -172,7 +172,10 @@ A local user may block any actor, local or remote.
 - `PUT /api/me/blocks/{userRef}` → **`201`** with the `Block` when new,
   **`200`** when already blocked. Blocking yourself is `400`.
 - `DELETE /api/me/blocks/{userRef}` → **`204`**, idempotent.
-- At most `MAX_BLOCKS` (10,000) per user; past that `409`.
+- At most `MAX_BLOCKS` (10,000) new blocks per user; past that `409`. A
+  guest merge carries every block over, even past it (0032, *Caps*):
+  the account then makes no new block until it is under the limit, and
+  `GET` still lists every block.
 - Signed local-account endpoints, as above. Stored as `Block` rows keyed
   `"{owner} {blocked}"` (`@unique`), `owner` and `blocked` `@indexed`.
 - `PUT` and `DELETE` define no body and ignore one (§2.5).

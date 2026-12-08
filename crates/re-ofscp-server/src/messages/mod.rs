@@ -43,6 +43,7 @@ mod ops;
 pub mod ordinals;
 pub mod pager;
 mod reactions;
+mod rekey;
 pub mod routes;
 pub mod sanitize;
 pub mod scope;

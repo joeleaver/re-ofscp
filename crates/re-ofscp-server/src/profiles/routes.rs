@@ -31,7 +31,7 @@ use serde_json::Map;
 
 use super::avatar::{self, AvatarClaim};
 use super::validate::{self, Invalid};
-use super::{StoredProfile, render_privacy, user_ref};
+use super::{SetPresenceError, StoredProfile, render_privacy, user_ref};
 use crate::AppState;
 use crate::media::refs::STALE_SECS;
 use crate::object_body::Object;
@@ -61,11 +61,9 @@ fn no_such_user() -> Problem {
 
 /// The active local user `user_ref` names.
 async fn subject(state: &AppState, user_ref: &str) -> Result<StoredProfile, Problem> {
-    let profiles = &state.profiles;
-    let handle = user_ref::local_handle(user_ref, &profiles.domain).ok_or_else(no_such_user)?;
-    profiles
-        .store
-        .profile(&handle)
+    state
+        .profiles
+        .hosted_subject(user_ref)
         .await
         .map_err(internal)?
         .ok_or_else(no_such_user)
@@ -134,29 +132,21 @@ pub async fn update_profile(
     Ok(Json(state.profiles.render(profile, true)))
 }
 
-/// `PUT /api/me/presence` (§6.4): replace the caller's explicit presence
-/// and return their own presence as viewers they admit would see it.
+/// `PUT /api/me/presence` (§6.4): replace the caller's explicit presence,
+/// fan it out to WebSocket subscribers (§7.5), and return their own
+/// presence as viewers they admit would see it.
 pub async fn set_presence(
     State(state): State<AppState>,
     auth: Authenticated,
     Json(Object(update)): Json<Object<PresenceUpdate>>,
 ) -> Result<Json<Presence>, Problem> {
     let actor = auth.local_actor(&state.config.domain)?;
-    validate::presence_update(&update).map_err(bad_request)?;
     let now = state.verifier.now();
-    let stored = state
-        .profiles
-        .store
-        .set_presence(
-            actor.handle(),
-            update.availability,
-            update.status.as_deref(),
-            update.new_metadata(),
-            now,
-        )
-        .await
-        .map_err(internal)?;
-    Ok(Json(state.profiles.effective_presence(actor, Some(stored))))
+    match state.profiles.set_presence(actor, &update, now).await {
+        Ok(presence) => Ok(Json(presence)),
+        Err(SetPresenceError::Invalid(e)) => Err(bad_request(e)),
+        Err(SetPresenceError::Db(e)) => Err(internal(e)),
+    }
 }
 
 /// `GET /api/me/privacy` (§6.6).
@@ -196,6 +186,9 @@ pub async fn update_privacy(
             .await
             .map_err(internal)?
         {
+            // Who may see the caller's presence may have changed: live
+            // subscribers get what they may see now (§7.5).
+            state.profiles.privacy_changed(actor);
             return Ok(Json(render_privacy(privacy)));
         }
     }
@@ -222,19 +215,23 @@ pub async fn user_profile(
     Ok(Json(shown))
 }
 
-/// `GET /api/users/{userRef}/presence` (§6.4).
+/// `GET /api/users/{userRef}/presence` (§6.4). The subject check is
+/// [`crate::profiles::Profiles::presence_view`]'s, the one the WebSocket
+/// fan-out uses (§7.5), so a disabled user is `404` here exactly when
+/// their presence subscriptions end.
 pub async fn user_presence(
     State(state): State<AppState>,
     auth: MaybeAuthenticated,
     Path(user_ref): Path<String>,
 ) -> Result<Json<Presence>, Problem> {
-    let profile = subject(&state, &user_ref).await?;
+    let profiles = &state.profiles;
+    let handle = user_ref::local_handle(&user_ref, &profiles.domain).ok_or_else(no_such_user)?;
     let viewer = Viewer::from_verified(auth.0.as_ref());
-    let shown = state
-        .profiles
-        .presence_for(&profile.handle, &viewer)
+    let shown = profiles
+        .presence_for(&handle, &viewer)
         .await
-        .map_err(internal)?;
+        .map_err(internal)?
+        .ok_or_else(no_such_user)?;
     Ok(Json(shown))
 }
 

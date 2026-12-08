@@ -48,6 +48,7 @@ pub mod secret_body;
 pub mod shutdown;
 pub mod signing;
 pub mod timefmt;
+pub mod upgrade;
 pub mod ws;
 
 use std::sync::Arc;
@@ -136,6 +137,8 @@ pub struct AppState {
     pub push: Option<Arc<push::Push>>,
     /// The WebSocket layer (§7.1): live connections, fan-out, force-close.
     pub ws: Arc<Hub>,
+    /// Guest upgrades in flight in this process (§4.8.1).
+    pub upgrades: Arc<upgrade::Upgrades>,
     /// Uploads and attachments (§5.8), if an object store is configured.
     pub media: Option<Arc<media::Media>>,
     /// The known-providers list (§8.6): learned from verified remote
@@ -493,6 +496,11 @@ impl AppStateBuilder {
             accounts.on_revocation(push.clone());
         }
         accounts.on_revocation(ws.clone());
+        // Presence follows every membership change, a group's deletion
+        // included, and the disabling of an account (§7.5, §6.1).
+        let hub_presence = Arc::new(ws::HubPresence(Arc::downgrade(&ws)));
+        accounts.on_revocation(hub_presence.clone());
+        groups.on_membership(hub_presence.clone());
         // Subscriptions whose access a group change revokes end at once.
         ws::follow_groups(&runtime, &ws, &groups);
         // Hosted membership changes reach the member's group list (§5.7).
@@ -526,7 +534,11 @@ impl AppStateBuilder {
             db.clone(),
             relationships,
             liveness,
+            hub_presence,
         ));
+        // Presence commands and the `presence.update` fan-out (§7.5) read
+        // and filter presence through the profiles.
+        ws.attach_profiles(&profiles);
         // Role and nickname changes send `member.updated` from their own
         // tasks, so a client that goes away cannot stop it. Who of the
         // non-members is told depends on the member's privacy (§5.7).
@@ -554,6 +566,7 @@ impl AppStateBuilder {
             notifications,
             push,
             ws,
+            upgrades: Arc::new(upgrade::Upgrades::default()),
             media,
             peers: known,
             discover,

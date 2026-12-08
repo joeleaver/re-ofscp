@@ -112,6 +112,17 @@ impl AccountStore {
     ) -> Result<User, StoreError> {
         for _ in 0..CREATE_PASSES {
             let handle = new_guest_handle()?;
+            // A handle once claimed or merged is never given again: the
+            // fence resolves it to the account it became
+            // (docs/decisions/0032, *Writes that land late*). Checked
+            // before the create: a tombstone is only ever written for an
+            // existing guest, whose row holds the handle until then.
+            if crate::upgrade::tombstone::find(&self.db, &handle)
+                .await?
+                .is_some()
+            {
+                continue;
+            }
             let q = Ql::new("User.create({ handle: ")
                 .str(&handle)
                 .raw(", display_name: ")

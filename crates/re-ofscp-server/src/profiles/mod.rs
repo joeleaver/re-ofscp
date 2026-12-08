@@ -2,12 +2,13 @@
 //! (spec §5.1, §6; docs/decisions/0009).
 //!
 //! [`Profiles`] decides what a [`Viewer`] sees of a subject; the routes in
-//! [`routes`] only translate HTTP. The same methods are what the WebSocket
-//! presence fan-out (§7.5) must call, so the REST and real-time surfaces
-//! filter identically, as §7.5 requires.
+//! [`routes`] only translate HTTP. Presence ([`presence`]) is shared with
+//! the WebSocket fan-out (§7.5), so the REST and real-time surfaces filter
+//! identically, as §7.5 requires.
 
 pub mod avatar;
 pub mod memberships;
+pub mod presence;
 pub mod routes;
 pub mod store;
 pub mod user_ref;
@@ -24,6 +25,7 @@ use crate::db::{Db, DbError};
 use crate::privacy::{Liveness, Policy, RelError, Relationships, Viewer};
 use crate::timefmt::timestamp;
 
+pub use presence::{NoPresenceWatch, PresenceView, PresenceWatch, SetPresenceError};
 pub use store::{ProfileStore, StoredPresence, StoredPrivacy, StoredProfile};
 
 /// Why a profile operation failed.
@@ -47,6 +49,8 @@ pub struct Profiles {
     pub relationships: Relationships,
     /// Live connections, for online/offline.
     pub liveness: Arc<dyn Liveness>,
+    /// Told when what a subject shows of their presence may have changed.
+    watch: Arc<dyn PresenceWatch>,
 }
 
 /// The uniform presence a viewer who may not see the subject's gets: the
@@ -61,18 +65,32 @@ pub fn hidden_presence() -> Presence {
 }
 
 impl Profiles {
-    /// Profiles over `db`, with the given relationships and liveness.
+    /// Profiles over `db`, with the given relationships and liveness,
+    /// telling `watch` when a subject's presence may have changed.
     pub fn new(
         domain: Authority,
         db: Arc<Db>,
         relationships: Relationships,
         liveness: Arc<dyn Liveness>,
+        watch: Arc<dyn PresenceWatch>,
     ) -> Self {
         Self {
             domain,
             store: ProfileStore::new(db),
             relationships,
             liveness,
+            watch,
+        }
+    }
+
+    /// The active local user `user_ref` (§2.2) names, or `None` for every
+    /// subject §6.1 answers `404`: malformed, another provider's user,
+    /// unknown, disabled or pending. The REST viewer endpoints and
+    /// `presence.subscribe` (§7.5) both resolve their subjects here.
+    pub async fn hosted_subject(&self, user_ref: &str) -> Result<Option<StoredProfile>, DbError> {
+        match user_ref::local_handle(user_ref, &self.domain) {
+            Some(handle) => self.store.profile(&handle).await,
+            None => Ok(None),
         }
     }
 
@@ -126,53 +144,6 @@ impl Profiles {
                 .admits(&subject, viewer, &self.relationships)
                 .await?;
         Ok(self.render(profile, with_bio))
-    }
-
-    /// The presence a permitted viewer sees: `offline` unless the subject
-    /// has a live connection, in which case their explicit availability
-    /// (`online` if never set); `status`, `lastSeen` and metadata as stored.
-    pub fn effective_presence(&self, subject: &Actor, stored: Option<StoredPresence>) -> Presence {
-        let connected = self.liveness.is_connected(subject);
-        match stored {
-            None => Presence {
-                availability: if connected {
-                    Availability::Online
-                } else {
-                    Availability::Offline
-                },
-                ..hidden_presence()
-            },
-            Some(p) => Presence {
-                availability: if connected {
-                    p.availability.into()
-                } else {
-                    Availability::Offline
-                },
-                status: p.status,
-                last_seen: p.last_seen,
-                metadata: p.metadata,
-            },
-        }
-    }
-
-    /// What `viewer` sees of local user `handle`'s presence (§6.4, §7.5):
-    /// the effective presence if `presenceVisibility` admits them, else
-    /// [`hidden_presence`].
-    pub async fn presence_for(
-        &self,
-        handle: &str,
-        viewer: &Viewer,
-    ) -> Result<Presence, ProfileError> {
-        let subject = self.local_actor(handle)?;
-        let privacy = self.store.privacy(handle).await?;
-        if !policy(&privacy, privacy.presence)
-            .admits(&subject, viewer, &self.relationships)
-            .await?
-        {
-            return Ok(hidden_presence());
-        }
-        let stored = self.store.presence(handle).await?;
-        Ok(self.effective_presence(&subject, stored))
     }
 
     /// The groups `viewer` sees local user `handle` in (§6.5): none unless
