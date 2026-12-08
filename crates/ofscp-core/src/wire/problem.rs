@@ -33,15 +33,30 @@ open_enum! {
         RegistrationClosed = "registration_closed",
         /// 403: registration needs a usable account invite.
         InviteRequired = "invite_required",
+        /// 403: the recipient does not accept this DM, edit, reaction,
+        /// typing or ring from the sender: a block (§6.8), a declined
+        /// conversation, or DM settings that refuse senders outside
+        /// `allow` (§6.9). It never says which (lost-conn/ofscp#70).
+        DmRefused = "dm_refused",
+        /// 403: the sender's conversation with the recipient is a message
+        /// request past the recipient provider's limit, or the sender tried
+        /// to react or ring before the request was accepted (§6.9,
+        /// lost-conn/ofscp#70).
+        DmRequestPending = "dm_request_pending",
+        /// 403: the recipient does not accept this new contact request: they
+        /// block the requester, or hold as many incoming requests as the
+        /// provider allows (§6.8). Never a crossed or repeated request, or
+        /// an accept, and it never says which (lost-conn/ofscp#70).
+        ContactRefused = "contact_refused",
         /// 404: no such resource, or not visible to the caller.
         NotFound = "not_found",
         /// 409: conflicts with the current state.
         Conflict = "conflict",
-        /// 409: a call join or move would pass the call's participant
-        /// limit (§9.3, §9.6).
+        /// 409: a `call.join` or move would take a call past its
+        /// participant limit (§9.3, §9.6).
         CallFull = "call_full",
-        /// 409: a call update would pass the call's video-track limit
-        /// (§9.5).
+        /// 409: a `call.update` would take a call past its video-track
+        /// limit (§9.5).
         VideoLimit = "video_limit",
         /// 409: too many live subscriptions on one socket.
         SubscriptionLimit = "subscription_limit",
@@ -57,8 +72,9 @@ open_enum! {
 }
 
 impl ErrorCode {
-    /// Every code of the §7.3 registry.
-    pub const REGISTRY: [ErrorCode; 16] = [
+    /// Every code of the §7.3 registry, in the spec table's order. A test
+    /// reads that table from the spec and keeps this equal to it.
+    pub const REGISTRY: [ErrorCode; 19] = [
         Self::BadRequest,
         Self::RecoveryTokenInvalid,
         Self::Unauthorized,
@@ -66,6 +82,9 @@ impl ErrorCode {
         Self::FederationDenied,
         Self::RegistrationClosed,
         Self::InviteRequired,
+        Self::DmRefused,
+        Self::DmRequestPending,
+        Self::ContactRefused,
         Self::NotFound,
         Self::Conflict,
         Self::CallFull,
@@ -86,7 +105,10 @@ impl ErrorCode {
             Self::Forbidden
             | Self::FederationDenied
             | Self::RegistrationClosed
-            | Self::InviteRequired => 403,
+            | Self::InviteRequired
+            | Self::DmRefused
+            | Self::DmRequestPending
+            | Self::ContactRefused => 403,
             Self::NotFound => 404,
             Self::Conflict | Self::CallFull | Self::VideoLimit | Self::SubscriptionLimit => 409,
             Self::PayloadTooLarge => 413,
@@ -178,6 +200,11 @@ mod tests {
         assert_eq!(ErrorCode::InviteRequired.status(), Some(403));
         assert_eq!(ErrorCode::FederationDenied.status(), Some(403));
         assert_eq!(ErrorCode::SubscriptionLimit.status(), Some(409));
+        assert_eq!(ErrorCode::ContactRefused.status(), Some(403));
+        assert_eq!(ErrorCode::DmRefused.status(), Some(403));
+        assert_eq!(ErrorCode::DmRequestPending.status(), Some(403));
+        assert_eq!(ErrorCode::CallFull.status(), Some(409));
+        assert_eq!(ErrorCode::VideoLimit.status(), Some(409));
         assert_eq!(ErrorCode::Other("not_found".into()).status(), Some(404));
     }
 }

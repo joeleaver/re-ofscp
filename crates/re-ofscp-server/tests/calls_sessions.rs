@@ -152,10 +152,27 @@ async fn call_limit_caps_the_call() {
         let (s, body) = call(&w.env, Some(&w.alice), "PATCH", &channel, Some(patch(bad))).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
     }
-    let text = format!("/api/groups/{}/channels", w.g);
+    let (s, ch) = call(&w.env, Some(&w.alice), "GET", &channel, None).await;
+    assert_eq!(s, StatusCode::OK, "{ch}");
+    assert_eq!(ch["callLimit"], 2, "a refused PATCH changed the channel");
+    let channels = format!("/api/groups/{}/channels", w.g);
     let body = json!({"type": "text", "name": "general", "callLimit": 3});
-    let (s, _) = call(&w.env, Some(&w.alice), "POST", &text, Some(body)).await;
+    let (s, _) = call(&w.env, Some(&w.alice), "POST", &channels, Some(body)).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "callLimit on a text channel");
+    // On a text channel any `callLimit` member is refused, `null` included,
+    // and the refusal changes nothing (§5.5).
+    let body = json!({"type": "text", "name": "general"});
+    let (s, text) = call(&w.env, Some(&w.alice), "POST", &channels, Some(body)).await;
+    assert_eq!(s, StatusCode::CREATED, "{text}");
+    let text_path = format!("{channels}/{}", text["id"].as_str().unwrap());
+    for limit in [json!(3), Value::Null] {
+        let body = json!({"name": "renamed", "callLimit": limit});
+        let (s, body) = call(&w.env, Some(&w.alice), "PATCH", &text_path, Some(body)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+    }
+    let (s, after) = call(&w.env, Some(&w.alice), "GET", &text_path, None).await;
+    assert_eq!(s, StatusCode::OK, "{after}");
+    assert_eq!(after, text, "a refused PATCH changed the text channel");
 
     let mut alice = w.connect(&w.alice, "10.1.3.1").await;
     let mut mia = w.connect(&w.mia, "10.1.3.2").await;

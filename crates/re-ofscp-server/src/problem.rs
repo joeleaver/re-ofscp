@@ -94,14 +94,14 @@ pub const CALL_FULL: ErrorCode = ErrorCode {
     code: "call_full",
     status: 409,
     title: "Call Full",
-    description: "A call join or move would take the call past its participant limit: the topology's cap, or for a join the channel's callLimit.",
+    description: "Joining or moving into this call would take it past its participant limit.",
 };
 /// `video_limit` (§9.5).
 pub const VIDEO_LIMIT: ErrorCode = ErrorCode {
     code: "video_limit",
     status: 409,
     title: "Video Limit",
-    description: "A call update would take the call past its limit of camera and screen tracks; turn one off first.",
+    description: "This call update would take the call past its video-track limit.",
 };
 /// `subscription_limit`.
 pub const SUBSCRIPTION_LIMIT: ErrorCode = ErrorCode {
@@ -151,6 +151,35 @@ pub const INVITE_REQUIRED: ErrorCode = ErrorCode {
     status: 403,
     title: "Invite Required",
     description: "Registration needs a valid account invite, and none was supplied or the one supplied is not usable (unknown, expired, already used, or for a different handle).",
+};
+
+/// `dm_refused` (§6.8, §6.9; lost-conn/ofscp#70): a DM refused by the
+/// recipient's block, their decline of the conversation, or their DM
+/// settings. One code for all three, so a block cannot be told apart.
+pub const DM_REFUSED: ErrorCode = ErrorCode {
+    code: "dm_refused",
+    status: 403,
+    title: "DM Refused",
+    description: "The recipient does not accept direct messages from you. Do not retry.",
+};
+/// `dm_request_pending` (§6.9; lost-conn/ofscp#70): the sender's
+/// conversation with the recipient is still a message request, and this is
+/// past what a request may do (more messages than the request limit, or a
+/// reaction).
+pub const DM_REQUEST_PENDING: ErrorCode = ErrorCode {
+    code: "dm_request_pending",
+    status: 403,
+    title: "DM Request Pending",
+    description: "Your conversation with the recipient is a message request they have not accepted; you may send no more until they do.",
+};
+/// `contact_refused` (§6.8; lost-conn/ofscp#70): a contact request (§6.7)
+/// the recipient will not take: they blocked the requester, or hold as many
+/// requests as the provider allows.
+pub const CONTACT_REFUSED: ErrorCode = ErrorCode {
+    code: "contact_refused",
+    status: 403,
+    title: "Contact Refused",
+    description: "The user does not accept this contact request. Do not retry.",
 };
 
 /// Extension code (§7.3 allows extensions paired with their status): the
@@ -218,36 +247,6 @@ pub const GATEWAY_TIMEOUT: ErrorCode = ErrorCode {
     description: "An upstream service did not answer in time.",
 };
 
-/// Extension code (docs/decisions/0030): a DM refused by the recipient's
-/// block, their decline of the conversation, or their `others: refuse`
-/// setting. One code for all three, so a block cannot be told apart.
-pub const DM_REFUSED: ErrorCode = ErrorCode {
-    code: "dm_refused",
-    status: 403,
-    title: "DM Refused",
-    description: "The recipient does not accept direct messages from you. Do not retry.",
-};
-
-/// Extension code (docs/decisions/0030): the sender's conversation with the
-/// recipient is still a message request, and this is past what a request
-/// may do (more messages than the request limit, or a reaction).
-pub const DM_REQUEST_PENDING: ErrorCode = ErrorCode {
-    code: "dm_request_pending",
-    status: 403,
-    title: "DM Request Pending",
-    description: "Your conversation with the recipient is a message request they have not accepted; you may send no more until they do.",
-};
-
-/// Extension code (docs/decisions/0030): a contact request (§6.7) the
-/// recipient will not take: they blocked the requester, or hold as many
-/// requests or contacts as the provider allows.
-pub const CONTACT_REFUSED: ErrorCode = ErrorCode {
-    code: "contact_refused",
-    status: 403,
-    title: "Contact Refused",
-    description: "The user does not accept this contact request. Do not retry.",
-};
-
 /// Codes this provider uses beyond the registry.
 pub const EXTENSIONS: &[ErrorCode] = &[
     METHOD_NOT_ALLOWED,
@@ -258,12 +257,9 @@ pub const EXTENSIONS: &[ErrorCode] = &[
     NOT_IMPLEMENTED,
     BAD_GATEWAY,
     GATEWAY_TIMEOUT,
-    DM_REFUSED,
-    DM_REQUEST_PENDING,
-    CONTACT_REFUSED,
 ];
 
-/// Every registered code (§7.3).
+/// Every registered code (§7.3), in the order of [`wire::ErrorCode::REGISTRY`].
 pub const REGISTRY: &[ErrorCode] = &[
     BAD_REQUEST,
     RECOVERY_TOKEN_INVALID,
@@ -272,6 +268,9 @@ pub const REGISTRY: &[ErrorCode] = &[
     FEDERATION_DENIED,
     REGISTRATION_CLOSED,
     INVITE_REQUIRED,
+    DM_REFUSED,
+    DM_REQUEST_PENDING,
+    CONTACT_REFUSED,
     NOT_FOUND,
     CONFLICT,
     CALL_FULL,
@@ -323,15 +322,15 @@ impl Problem {
     pub fn federation_denied() -> Self {
         Self::new(&FEDERATION_DENIED)
     }
-    /// 403 `dm_refused` (extension, docs/decisions/0030).
+    /// 403 `dm_refused` (§7.3, lost-conn/ofscp#70; docs/decisions/0030).
     pub fn dm_refused() -> Self {
         Self::new(&DM_REFUSED)
     }
-    /// 403 `dm_request_pending` (extension, docs/decisions/0030).
+    /// 403 `dm_request_pending` (§7.3, lost-conn/ofscp#70; docs/decisions/0030).
     pub fn dm_request_pending() -> Self {
         Self::new(&DM_REQUEST_PENDING)
     }
-    /// 403 `contact_refused` (extension, docs/decisions/0030).
+    /// 403 `contact_refused` (§7.3, lost-conn/ofscp#70; docs/decisions/0030).
     pub fn contact_refused() -> Self {
         Self::new(&CONTACT_REFUSED)
     }
