@@ -81,6 +81,33 @@ pub async fn local(env: &Env, handle: &str) -> Party {
     }
 }
 
+/// A guest account of this provider (§4.8) with one device key, made
+/// straight in the store: bound to a made-up group, expiring in a day.
+pub async fn local_guest(env: &Env) -> Party {
+    let store = &env.state.accounts.store;
+    let now = SIGNED_AT.unix_timestamp();
+    let user = store
+        .create_guest("Guest Ada", "grp_test", now + 86_400, now)
+        .await
+        .unwrap();
+    let key = new_key();
+    let dk = store
+        .add_device_key(
+            &user,
+            &B64.encode(key.verifying_key().to_bytes()),
+            "Ed25519",
+            "test",
+            now,
+        )
+        .await
+        .unwrap();
+    Party {
+        actor: format!("{}@providera.com", user.handle),
+        key,
+        key_id: dk.key_id,
+    }
+}
+
 /// A request to `path`, signed by `by` (unsigned when `None`).
 pub fn request(
     by: Option<&Party>,
