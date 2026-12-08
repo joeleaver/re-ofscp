@@ -9,6 +9,7 @@ use std::sync::Arc;
 use re_ofscp_types::Authority;
 use re_ofscp_types::auth::RegistrationMode;
 
+use crate::admin::origin::AdminOrigin;
 use crate::media::config::MediaConfig;
 use crate::provider_key::ProviderKey;
 use crate::push::vapid::VapidKey;
@@ -53,13 +54,10 @@ pub struct Config {
     /// One-time token for creating the first admin (`ADMIN_SETUP_TOKEN`, at
     /// least 32 characters). Useless once an admin exists; remove it then.
     pub admin_setup_token: Option<Redacted<String>>,
-    /// Local development only (`ADMIN_LOOPBACK_HTTP=true`, default off):
-    /// the admin console also accepts requests from `http://{DOMAIN}`, so
-    /// it can be served without TLS on a developer's machine. Refused
-    /// unless `DOMAIN` is `localhost` or a `*.localhost` name, which
-    /// always resolve to loopback (RFC 6761 §6.3), so a public deployment
-    /// cannot turn it on (docs/decisions/0005).
-    pub admin_loopback_http: bool,
+    /// Where the admin console is served from (`ADMIN_BASE_URL`, default
+    /// `https://{DOMAIN}`), and whether it also accepts plain http on a
+    /// loopback host (`ADMIN_LOOPBACK_HTTP`; docs/decisions/0005, 0029).
+    pub admin_origin: AdminOrigin,
     /// Peers the outbound-request address rule does not apply to
     /// (`OUTBOUND_ALLOW_HOSTS`: comma-separated authorities, e.g.
     /// `peer.internal,localhost:8443`; default none). Every other outbound
@@ -182,23 +180,7 @@ impl Config {
                 });
             }
         };
-        let admin_loopback_http = match get("ADMIN_LOOPBACK_HTTP").as_deref().map(str::trim) {
-            None | Some("false") => false,
-            Some("true") if is_loopback_name(&domain) => true,
-            Some("true") => {
-                return Err(ConfigError::Invalid {
-                    name: "ADMIN_LOOPBACK_HTTP",
-                    reason: "only allowed when DOMAIN is localhost or a *.localhost name"
-                        .to_owned(),
-                });
-            }
-            Some(other) => {
-                return Err(ConfigError::Invalid {
-                    name: "ADMIN_LOOPBACK_HTTP",
-                    reason: format!("{other:?} is not \"true\" or \"false\""),
-                });
-            }
-        };
+        let admin_origin = AdminOrigin::from_lookup(&get, &domain)?;
         let outbound_allow_hosts = match get("OUTBOUND_ALLOW_HOSTS") {
             None => Vec::new(),
             Some(v) => v
@@ -249,6 +231,15 @@ impl Config {
             )),
         };
         let media = MediaConfig::from_lookup(&get, &domain)?;
+        if admin_origin.separate_host.is_some() && admin_origin.separate_host == media.separate_host
+        {
+            // §5.8: attachments come from an origin that serves no web
+            // client; the console is one.
+            return Err(ConfigError::Invalid {
+                name: "MEDIA_BASE_URL",
+                reason: "must not name the admin console's host (ADMIN_BASE_URL)".to_owned(),
+            });
+        }
         Ok(Self {
             domain,
             vapid,
@@ -258,7 +249,7 @@ impl Config {
             outbound_allow_hosts,
             admin_secret_key,
             admin_setup_token,
-            admin_loopback_http,
+            admin_origin,
             bind,
             rhypedb_addr,
             client_ip_header,
@@ -266,13 +257,6 @@ impl Config {
             replay,
         })
     }
-}
-
-/// Whether `domain`'s host is `localhost` or a `*.localhost` name, which
-/// resolvers must answer with loopback addresses (RFC 6761 §6.3).
-fn is_loopback_name(domain: &Authority) -> bool {
-    let host = host_of(domain);
-    host == "localhost" || host.ends_with(".localhost")
 }
 
 /// A `mailto:` or `https:` URI (scheme in any case, RFC 3986 §3.1) with
@@ -537,36 +521,23 @@ mod tests {
     }
 
     #[test]
-    fn loopback_http_is_off_by_default_and_only_for_localhost() {
-        let lookup = |domain: &str, flag: Option<&str>| {
-            let mut pairs = vec![("DOMAIN", domain)];
-            if let Some(f) = flag {
-                pairs.push(("ADMIN_LOOPBACK_HTTP", f));
-            }
-            Config::from_lookup(env(&pairs)).map(|c| c.admin_loopback_http)
+    fn the_console_and_attachments_never_share_a_host() {
+        let read = |admin: &str, media: &str| {
+            Config::from_lookup(env(&[
+                ("DOMAIN", "a.example"),
+                ("ADMIN_BASE_URL", admin),
+                ("MEDIA_BASE_URL", media),
+            ]))
         };
-        assert!(!lookup("localhost:8090", None).unwrap());
-        assert!(!lookup("localhost:8090", Some("false")).unwrap());
-        assert!(lookup("localhost:8090", Some("true")).unwrap());
-        assert!(lookup("admin.localhost", Some(" true ")).unwrap());
-        for (domain, flag) in [
-            ("social.example", "true"),
-            ("localhost.example", "true"),
-            ("notlocalhost:8090", "true"),
-            ("localhost:8090", "yes"),
-            ("localhost:8090", "1"),
-        ] {
-            assert!(
-                matches!(
-                    lookup(domain, Some(flag)),
-                    Err(ConfigError::Invalid {
-                        name: "ADMIN_LOOPBACK_HTTP",
-                        ..
-                    })
-                ),
-                "{domain} {flag}"
-            );
-        }
+        assert!(read("https://admin.a.example", "https://files.a.example").is_ok());
+        assert!(read("https://a.example", "https://a.example").is_ok());
+        assert!(matches!(
+            read("https://admin.a.example", "https://Admin.a.example/"),
+            Err(ConfigError::Invalid {
+                name: "MEDIA_BASE_URL",
+                ..
+            })
+        ));
     }
 
     #[test]

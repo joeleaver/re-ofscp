@@ -11,7 +11,6 @@
 
 pub mod config;
 pub mod form;
-pub mod host;
 pub mod routes;
 pub mod rows;
 pub mod s3;

@@ -4,6 +4,7 @@ use re_ofscp_types::Authority;
 use url::Url;
 
 use crate::config::{ConfigError, Redacted, positive};
+use crate::origin::{https_origin, separate_host};
 
 /// Default `MEDIA_MAX_UPLOAD_BYTES`: 25 MiB, the figure §3.1's example
 /// advertises.
@@ -79,9 +80,7 @@ impl MediaConfig {
                 .filter(|v| !v.is_empty())
         };
         let base_url = base_url(&value("MEDIA_BASE_URL").unwrap_or(format!("https://{domain}")))?;
-        let authority = url_authority(&base_url);
-        let separate_host =
-            (authority != domain.to_string().to_ascii_lowercase()).then_some(authority);
+        let separate_host = separate_host(&base_url, domain);
         Ok(Self {
             s3: s3(&value)?,
             base_url,
@@ -100,38 +99,12 @@ fn invalid(name: &'static str, reason: impl Into<String>) -> ConfigError {
     }
 }
 
-/// `MEDIA_BASE_URL`: an `https` origin (a path of `/` at most, no query,
-/// fragment or credentials); attachments are under its `/media/`, the
-/// one place this server routes them.
+/// `MEDIA_BASE_URL`: an `https` origin; attachments are under its
+/// `/media/`, the one place this server routes them.
 fn base_url(v: &str) -> Result<Url, ConfigError> {
-    const NAME: &str = "MEDIA_BASE_URL";
-    let mut url = Url::parse(v).map_err(|e| invalid(NAME, e.to_string()))?;
-    if url.scheme() != "https" || url.host_str().is_none() {
-        return Err(invalid(NAME, "must be an https URL with a host"));
-    }
-    if url.query().is_some()
-        || url.fragment().is_some()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || !matches!(url.path(), "" | "/")
-    {
-        return Err(invalid(
-            NAME,
-            "must be an origin, without path, query, fragment or credentials",
-        ));
-    }
+    let mut url = https_origin("MEDIA_BASE_URL", v)?;
     url.set_path(&format!("{SERVE_PREFIX}/"));
     Ok(url)
-}
-
-/// `host[:port]` of `url`, as a Host header names it (default port left
-/// out, lower case).
-fn url_authority(url: &Url) -> String {
-    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
-    match url.port() {
-        Some(port) => format!("{host}:{port}"),
-        None => host,
-    }
 }
 
 fn s3(value: &impl Fn(&str) -> Option<String>) -> Result<Option<S3Config>, ConfigError> {
