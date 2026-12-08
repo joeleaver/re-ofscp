@@ -31,9 +31,9 @@ re-ofscp means to implement the whole spec, optional parts included, so no item 
 
 | Section | Items | Done | In progress | Partial | Missing | N/A |
 |---|---|---|---|---|---|---|
-| Provider MUST | 75 | 50 | 25 | 0 | 0 | 0 |
+| Provider MUST | 75 | 55 | 20 | 0 | 0 | 0 |
 | Provider SHOULD | 4 | 2 | 2 | 0 | 0 | 0 |
-| Provider MAY (optional) | 18 | 4 | 14 | 0 | 0 | 0 |
+| Provider MAY (optional) | 18 | 6 | 12 | 0 | 0 | 0 |
 | Client MUST | 21 | 0 | 0 | 0 | 0 | 21 |
 | Client SHOULD | 11 | 0 | 0 | 0 | 0 | 11 |
 
@@ -61,7 +61,7 @@ re-ofscp means to implement the whole spec, optional parts included, so no item 
 | M16 | Reject a keys response whose `actor` is not the requested… | Done | `src/remote_keys/document.rs`; `tests/remote_signers.rs` | `1e2b6ba891d5` |
 | M17 | Support group and channel management (create/read/update/delete) with the permission model… | Done | `src/groups/ops.rs`, `src/groups/routes.rs`; `tests/groups.rs`; decision 0014 | `c26abcf866f2` |
 | M18 | Answer `GET /api/groups/{groupId}/channels` as `GET /api/groups/{groupId}` answers the same caller:… | Done | `list_channels` goes through `read_group` in `src/groups/ops.rs`; `tests/groups_access.rs` | `745cb20b326f` |
-| M19 | Refuse with `400`, changing nothing, a channel `PATCH` whose body… | In progress | Session `conformance-fixes`: `callLimit` checks (ofscp#63), after the calls gate (PR #70) lands, as they share files | `70778dde1e63` |
+| M19 | Refuse with `400`, changing nothing, a channel `PATCH` whose body… | In progress | Interim while no calls are hosted: every `callLimit` is refused with `400`, so every text-channel case holds (`src/groups/`; `tests/calls_gate.rs::a_call_limit_is_refused`; decision 0028). The `call`-channel half comes when calls are hosted (session `calls`) | `70778dde1e63` |
 | M20 | Support group membership: join/leave, member listing, roles, per-group nicknames, `member.updated`,… | Done | `src/groups/member_routes.rs`, `src/groups/joining.rs`; `tests/groups_membership.rs`, `tests/groups_member_edits.rs`; decision 0020 | `8e000e6a6a33` |
 | M21 | List the owner among the members with role `owner` when… | Done | `src/groups/roster.rs`, `src/groups/paging.rs`; `tests/groups_membership.rs`; decision 0026 | `d58e27d8d79c` |
 | M22 | Treat an optional request body as absent only when it… | Done | `src/optional_body.rs`; `tests/optional_bodies.rs`, `tests/undefined_bodies.rs` | `1a779a9062ab` |
@@ -71,10 +71,10 @@ re-ofscp means to implement the whole spec, optional parts included, so no item 
 | M26 | Keep pending join requests across tier and `joinPolicy` changes; reject… | Done | `src/groups/admission.rs`; `tests/groups_admission.rs` | `d1e0e60d07f4` |
 | M27 | On invite creation, reject a zero-length or non-JSON body (`{}`… | Done | `src/groups/invites.rs`, `src/groups/invite_routes.rs`; `tests/groups_invites.rs`; decision 0019 | `7448f6bd9236` |
 | M28 | On `redeem`, check the invite first (`404` unknown or expired,… | Done | `src/groups/invite_routes.rs`; `tests/groups_invites.rs`, `tests/invite_races.rs` | `ca834d38c3b4` |
-| M29 | Consume one use of an invite (`uses` incremented) for each… | In progress | Redeem uses counted and capped atomically, none for an already-member `200` (`src/groups/invite_store.rs`; `tests/groups_invites.rs::members_redeeming_keep_their_role_and_use_nothing`, `tests/groups_invite_races.rs::concurrent_redemptions_never_exceed_max_uses`; decision 0019). `/guest` uses come with guest accounts (session `optional-items`) | `1b8bac1ce671` |
-| M30 | On `/invites/{token}/guest`, check in this order and answer the first… | In progress | Session `optional-items` (guest accounts) | `f499d0fc690b` |
-| M31 | Give a guest provisioned through `/invites/{token}/guest` role `guest`, whatever the… | In progress | Session `optional-items` (guest accounts). Today guests are not offered and `grantsGuest: true` is refused (decision 0019) | `e9eb62b3ca7c` |
-| M32 | Refuse with `403`, after the authorization checks and changing nothing,… | In progress | Session `optional-items` (guest accounts); no guest accounts exist yet (decision 0019) | `2f608e475ce4` |
+| M29 | Consume one use of an invite (`uses` incremented) for each… | Done | Uses counted and capped atomically, for redeem and `/guest`, none for an already-member `200` (`src/groups/invite_store.rs`; `tests/groups_invites.rs::members_redeeming_keep_their_role_and_use_nothing`, `tests/groups_invite_races.rs::concurrent_redemptions_never_exceed_max_uses`, `tests/guests.rs::a_guest_invite_provisions_a_guest_member`, `tests/guests.rs::two_guests_racing_for_the_last_use_get_one_account`; decisions 0019, 0031) | `1b8bac1ce671` |
+| M30 | On `/invites/{token}/guest`, check in this order and answer the first… | Done | `src/groups/guests.rs`; `tests/guests.rs::provisioning_checks_the_body_then_the_invite`; decision 0031 | `f499d0fc690b` |
+| M31 | Give a guest provisioned through `/invites/{token}/guest` role `guest`, whatever the… | Done | `src/groups/guests.rs`; `tests/guests.rs::a_guest_invite_provisions_a_guest_member`, `tests/guests.rs::a_guest_joins_only_its_own_group_and_only_as_guest`, `tests/guests.rs::an_approval_refuses_an_expired_guest_unless_already_a_member`, `tests/guests.rs::an_expired_guest_joins_nothing_and_is_revoked`; decision 0031 | `e9eb62b3ca7c` |
+| M32 | Refuse with `403`, after the authorization checks and changing nothing,… | Done | Role changes, transfers and group creation by a guest refused (`src/groups/guests.rs`, `src/groups/transfer.rs`; `tests/guests.rs::a_guest_joins_only_its_own_group_and_only_as_guest`; decision 0031). No guest account can own a group here, so the guest-owner clauses cannot arise (decision 0026) | `2f608e475ce4` |
 | M33 | Treat the user in the group's `owner` field as its… | Done | `src/groups/transfer.rs`, `src/groups/owner_store.rs`; `tests/groups_transfer.rs`, `tests/groups_transfer_races.rs`; decision 0026 | `8d7f71936fe6` |
 | M34 | While the ownership is disputed (the user in the `owner`… | In progress | The disputed state cannot arise without guests or legacy data (decision 0026, "Extra owners and disputed ownership"); the guest-merge refusal and the operator's settle path come with guest accounts (session `optional-items`) | `5e8b560fec0a` |
 | M35 | Support message creation of every type (`message`, `memo`, `article`) with… | In progress | Text, reference, tags, metadata, `post:<type>` and `replyOnly` done: `src/messages/ops.rs`, `src/messages/validate.rs`; `tests/messages.rs`. Local authors' attachments are refused until session `media` lands (`src/messages/uploads.rs`; decision 0017) | `fb2ce9e29dbe` |
@@ -117,7 +117,7 @@ re-ofscp means to implement the whole spec, optional parts included, so no item 
 | M72 | When not offering Web Push, answer `404` to every request… | Done | `tests/push.rs`; decision 0024 | `8869a83c8479` |
 | M73 | Apply the guest rules only to accounts the provider itself… | In progress | Session `optional-items` (guest accounts); no guest accounts exist yet (decision 0019) | `b68f49eb1991` |
 | M74 | On create, store `metadata` as given, rejecting (`400`) an invalid… | Done | `src/messages/validate.rs`, `src/groups/validate.rs`; `src/profiles/validate/tests.rs::metadata_is_checked`, `tests/groups.rs` | `1606932edc0a` |
-| M75 | When not advertising `capabilities.calls`: refuse to create a `call` channel… | In progress | Session `calls`: the gate is PR #70. Call REST routes already answer 404 (none exist) | `504972d3170f` |
+| M75 | When not advertising `capabilities.calls`: refuse to create a `call` channel… | Done | `src/discovery.rs`; `tests/calls_gate.rs::a_call_channel_cannot_be_created`, `tests/calls_gate.rs::every_call_command_is_an_unsupported_standard_command`, `tests/calls_gate.rs::every_call_route_is_not_found`; decision 0028 | `504972d3170f` |
 
 ### Provider SHOULD
 
@@ -132,8 +132,8 @@ re-ofscp means to implement the whole spec, optional parts included, so no item 
 
 | ID | Item | Status | Evidence | Spec text |
 |---|---|---|---|---|
-| Y1 | Maintain and share a known-providers list at `GET /api/providers`, and… | In progress | Session `optional-items`. Advertised `false` today (decision 0007) | `53464e571245` |
-| Y2 | Compile a discovery feed at `GET /api/discover` from discoverable channels… | In progress | Session `optional-items`. Advertised `false` today (decision 0007) | `5a349b543df5` |
+| Y1 | Maintain and share a known-providers list at `GET /api/providers`, and… | Done | `src/discover/`; `tests/known_providers.rs::an_unshared_list_is_403_and_advertised_as_unshared`, `tests/known_providers.rs::verified_remote_signers_teach_the_list_their_providers`, `tests/known_providers.rs::denied_peers_are_never_recorded_or_listed`; decision 0034 | `53464e571245` |
+| Y2 | Compile a discovery feed at `GET /api/discover` from discoverable channels… | Done | `src/discover/`; `tests/discover.rs::only_channels_discoverable_at_both_tiers_and_readable_are_shown`, `tests/discover.rs::known_providers_feeds_add_pointers_to_their_own_channels_only`, `tests/discovery_cors.rs`; decision 0034 | `5a349b543df5` |
 | Y3 | Offer guest upgrade via `/api/me/claim` (subject to the registration mode,… | In progress | Session `optional-items` (guest accounts) | `c3b353f3c722` |
 | Y4 | Offer a notification feed with mentions (answering `seen` or `read`… | Done | `src/notifications/`, `src/push/`; `tests/notifications_feed.rs`; decisions 0023, 0024 | `b30e960d8945` |
 | Y5 | For Web Push subscriptions: reject a denied host with `403`… | Done | `src/push/routes.rs`, `src/push/store.rs`; `tests/push.rs`, `tests/push_takeover.rs` | `ede987c11126` |
