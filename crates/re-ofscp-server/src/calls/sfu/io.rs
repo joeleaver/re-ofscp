@@ -55,6 +55,8 @@ pub struct SfuListen {
 struct Inbound {
     call: LocalId,
     session: SessionId,
+    /// The sender's resume count when the hub took the signal.
+    resumes: u64,
     signal: Signal,
 }
 
@@ -133,10 +135,11 @@ impl Sfu {
         flags: MediaFlags,
         signal: Signal,
     ) -> Result<(), SfuRefused> {
-        let admitted = self.roster.admit(session, call, flags);
+        let (admitted, resumes) = self.roster.admit(session, call, flags);
         let queued = self.signals.try_send(Inbound {
             call: call.clone(),
             session: session.clone(),
+            resumes,
             signal,
         });
         if queued.is_err() {
@@ -149,8 +152,12 @@ impl Sfu {
     }
 
     /// Follow a call event the machine emitted, under the call lock: a
-    /// participant's new state is enforced from here on, and an ended
-    /// participation releases its media (§9.5).
+    /// participant's new state is enforced from here on, an ended
+    /// participation releases its media (§9.5), and a resume makes the
+    /// host follow the rejoiner (§9.3). The machine emits the resume's
+    /// `updated` before it relays any signal from the rejoiner, so the
+    /// loop, which syncs the roster before it takes each signal, follows
+    /// the resume before it sees the rejoiner's first offer.
     pub fn observe(&self, event: &Event) {
         let Event::CallParticipant(p) = event else {
             return;
@@ -161,6 +168,9 @@ impl Sfu {
         } else {
             self.roster
                 .update(session, MediaFlags::from(&p.participant));
+            if p.resumed {
+                self.roster.resumed(session);
+            }
         }
     }
 }
@@ -199,11 +209,11 @@ async fn run(
                 }
             },
             next = inbound.recv() => {
-                let Some(Inbound { call, session, signal }) = next else {
+                let Some(Inbound { call, session, resumes, signal }) = next else {
                     return;
                 };
                 sync(&mut core, &roster);
-                core.signal(&call, &session, signal, Instant::now(), &mut out);
+                core.signal(&call, &session, resumes, signal, Instant::now(), &mut out);
             }
             Some((session, ticket)) = undelivered.recv() => {
                 core.undelivered(&session, ticket);
@@ -337,5 +347,57 @@ mod tests {
         // a, already a member, stays one when its next signal is refused.
         assert_eq!(sfu.hand_off(&call, &a, flags, ice()), Err(SfuRefused::Busy));
         assert!(sfu.roster.contains(&a));
+    }
+
+    /// A resume's `updated` counts in the roster, and a signal handed off
+    /// after it carries the new count, so the loop tells it from one
+    /// taken before (0028, *Negotiation*).
+    #[test]
+    fn a_resume_is_counted_and_stamps_the_signals_after_it() {
+        use crate::calls::test_support::{actor, scope, t};
+        use ofscp_core::wire::{CallRole, CallScopeIds};
+        use ofscp_core::ws::CallParticipantEvent;
+
+        let (signals, mut inbound) = mpsc::channel(4);
+        let sfu = Sfu {
+            roster: Arc::new(Roster::default()),
+            signals,
+            public: SocketAddr::from(([127, 0, 0, 1], 9)),
+        };
+        let call = LocalId::new("call_1").unwrap();
+        let a = SessionId::new("cps_a").unwrap();
+        let flags = MediaFlags::default();
+        assert_eq!(sfu.hand_off(&call, &a, flags, ice()), Ok(()));
+        assert_eq!(inbound.try_recv().unwrap().resumes, 0);
+        let resumed = |resumed| {
+            Event::CallParticipant(CallParticipantEvent {
+                call_id: call.clone(),
+                scope: CallScopeIds::from(&scope("chn_voice")),
+                state: ParticipantChange::Updated,
+                participant: CallParticipant {
+                    session: a.clone(),
+                    user: actor("jane@a.com"),
+                    role: CallRole::Participant,
+                    joined_at: t(0),
+                    muted: false,
+                    deafened: false,
+                    camera: false,
+                    screen: false,
+                    server_muted: false,
+                    server_deafened: false,
+                },
+                reason: None,
+                moved_to: None,
+                by: None,
+                resumed,
+            })
+        };
+        // A plain update is not a resume.
+        sfu.observe(&resumed(false));
+        assert_eq!(sfu.hand_off(&call, &a, flags, ice()), Ok(()));
+        assert_eq!(inbound.try_recv().unwrap().resumes, 0);
+        sfu.observe(&resumed(true));
+        assert_eq!(sfu.hand_off(&call, &a, flags, ice()), Ok(()));
+        assert_eq!(inbound.try_recv().unwrap().resumes, 1);
     }
 }
