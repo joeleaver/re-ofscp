@@ -480,9 +480,18 @@ async fn every_admin_response_is_no_store() {
     assert_eq!(read.status, StatusCode::OK, "{}", read.json);
     let unknown = call(&env, Method::GET, "/api/admin/no-such-thing", None, &viewer).await;
     assert_eq!(unknown.status, StatusCode::NOT_FOUND, "{}", unknown.json);
+    let mut bare = Vec::new();
+    for path in ["/api/admin", "/api/admin/"] {
+        let res = call(&env, Method::GET, path, None, &viewer).await;
+        assert_eq!(res.status, StatusCode::NOT_FOUND, "{path}");
+        bare.push(res);
+    }
     let wrong_method = call(&env, Method::DELETE, "/api/admin/accounts", None, &viewer).await;
     assert_eq!(wrong_method.status, StatusCode::METHOD_NOT_ALLOWED);
-    for res in [refused, read, unknown, wrong_method] {
+    for res in [refused, read, unknown, wrong_method]
+        .into_iter()
+        .chain(bare)
+    {
         assert_eq!(res.headers["cache-control"], "no-store");
     }
 }

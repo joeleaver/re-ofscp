@@ -113,9 +113,16 @@ pub fn router() -> Router<AppState> {
         .route("/api/admin/known-providers/{domain}", delete(peers::remove))
         // An unknown admin path answers 404 here, inside the `no_store`
         // layer, rather than from the outer router's fallback.
-        .route("/api/admin/{*rest}", any(|| async { Problem::not_found() }))
+        .route("/api/admin", any(unknown))
+        .route("/api/admin/", any(unknown))
+        .route("/api/admin/{*rest}", any(unknown))
         .layer(axum::extract::DefaultBodyLimit::max(ADMIN_BODY_LIMIT))
         .layer(middleware::map_response(no_store))
+}
+
+/// An admin path no route serves.
+async fn unknown() -> Problem {
+    Problem::not_found()
 }
 
 /// Mark `res` as one no cache may keep (see the module's docs).
