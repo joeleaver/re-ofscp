@@ -217,7 +217,12 @@ async fn an_event_published_before_the_follower_applies_a_revocation_is_not_leak
     delete_row(&env, &g, &mia.id()).await;
     env.state
         .ws
-        .member_updated(&env.state.groups, &g, &bob_member)
+        .member_updated(
+            &env.state.groups,
+            env.state.profiles.as_ref(),
+            &g,
+            &bob_member,
+        )
         .await;
     let e = o.next_of("member.updated").await;
     assert_eq!(
@@ -273,7 +278,12 @@ async fn an_event_published_before_the_follower_applies_a_demotion_is_not_leaked
     assert_eq!(s, StatusCode::OK, "she may still list the members");
     env.state
         .ws
-        .member_updated(&env.state.groups, &g, &bob_member)
+        .member_updated(
+            &env.state.groups,
+            env.state.profiles.as_ref(),
+            &g,
+            &bob_member,
+        )
         .await;
     // The owner gets that channel's copy, and mia that of the channel she
     // still reads.

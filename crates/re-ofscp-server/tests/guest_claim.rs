@@ -304,6 +304,7 @@ async fn a_claim_refused_for_a_taken_handle_leaves_the_guest_as_it_was() {
             "ada",
             "x",
             &re_ofscp_server::accounts::invites::token_hash(&other).unwrap(),
+            None,
             env.state.verifier.now(),
         )
         .await;

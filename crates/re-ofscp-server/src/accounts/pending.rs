@@ -40,7 +40,7 @@ use time::format_description::well_known::Rfc3339;
 
 use super::invites::InviteStore;
 use super::register::RegisterError;
-use super::store::{AccountStore, CREATE_PASSES, StoreError, User, status};
+use super::store::{AccountStore, CREATE_PASSES, StoreError, User, status, with_recovery_email};
 use crate::db::{DbError, Ql};
 
 /// How long a pending registration is left to its own request before
@@ -158,8 +158,8 @@ fn new_pending_key() -> Result<String, DbError> {
 }
 
 impl AccountStore {
-    /// Hold `handle` for a registration with the invite `invite_hash`: a
-    /// pending row, invisible to every account read. `HandleTaken` if an
+    /// Hold `handle` for a registration with the invite `invite_hash` (and
+    /// the validated `recovery_email`, if given): a pending row, invisible to every account read. `HandleTaken` if an
     /// account, or another live registration, holds it; a stale or
     /// discarded pending row is discarded first. A live one made with this
     /// same invite is returned to be joined.
@@ -169,6 +169,7 @@ impl AccountStore {
         display_name: &str,
         password_hash: &str,
         invite_hash: &str,
+        recovery_email: Option<&str>,
         now: i64,
     ) -> Result<Held, StoreError> {
         let key = new_pending_key()?;
@@ -185,8 +186,8 @@ impl AccountStore {
             .raw(", pending: true, pending_key: ")
             .str(&key)
             .raw(", invite_hash: ")
-            .str(invite_hash)
-            .raw(" })");
+            .str(invite_hash);
+        let q = with_recovery_email(q, recovery_email).raw(" })");
         for _ in 0..CREATE_PASSES {
             match self.db.write_one::<PendingRow>(&q).await {
                 Ok(row) => {

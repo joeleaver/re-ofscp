@@ -1,10 +1,17 @@
-//! Registration by invitation (spec §4.1.1, lost-conn/ofscp#18) and issuing
-//! account invites.
+//! Registration (spec §4.1.1, lost-conn/ofscp#18) in the operator's mode,
+//! and issuing account invites.
+//!
+//! - `invite` (the default): an account invite is required.
+//! - `open`: anyone may register; an `inviteToken` is ignored, a pinned
+//!   handle included (§4.1.1 MUST), and nothing is redeemed.
+//! - `closed`: `403 registration_closed`.
 //!
 //! The order of checks is the spec's: the registration mode and the invite
 //! are checked **before** anything reveals whether a handle exists or costs
 //! a password hash, so a caller without a usable invite learns nothing and
-//! cannot make the provider hash.
+//! cannot make the provider hash. The per-source rate limit (§4.1.5)
+//! applies in every mode, and open mode's creation budgets only to a
+//! request that passes `Accounts::check_request` (`routes.rs`, `limits.rs`).
 
 use re_ofscp_types::auth::{RegistrationMode, RegistrationRequest};
 
@@ -13,6 +20,7 @@ use super::invites::{
 };
 use super::password::check_length;
 use super::pending::{self, Held};
+use super::recovery_email;
 use super::{Accounts, CreateError, PasswordError, StoreError, User, check_new_handle};
 use crate::db::DbError;
 
@@ -27,7 +35,7 @@ pub enum RegisterError {
     /// another handle (deliberately one case): `403 invite_required`.
     #[error("a usable account invite is required")]
     InviteRequired,
-    /// Invalid handle or password: `400`.
+    /// Invalid handle, password or recovery address: `400`.
     #[error(transparent)]
     Invalid(CreateError),
     /// The handle is taken: `409`.
@@ -126,24 +134,37 @@ impl Accounts {
         })
     }
 
-    /// The hash of `token`, if the registration mode lets `handle` be
-    /// registered with it at `now`: what a registration (§4.1.1) and a guest
-    /// claim (§4.8.1) check first, before anything reveals whether a handle
-    /// exists. `Closed` when registration is closed; otherwise
-    /// `InviteRequired` for no token, or one unknown, expired, pinned to
-    /// another handle, or used by another handle or for a handle that is
-    /// already an account.
+    /// What the registration mode asks of `handle` being registered at
+    /// `now` with `token`: what a registration (§4.1.1) and a guest claim
+    /// (§4.8.1) check first, before anything reveals whether a handle
+    /// exists. `Closed` when registration is closed; `None` when it is
+    /// open (a token is ignored); otherwise the invite's hash, as
+    /// [`Self::invite_for`] checks it.
     pub(crate) async fn usable_invite(
         &self,
         token: Option<&str>,
         handle: &str,
         now: i64,
-    ) -> Result<String, RegisterError> {
-        if self.registration == RegistrationMode::Closed {
-            return Err(RegisterError::Closed);
+    ) -> Result<Option<String>, RegisterError> {
+        match self.registration {
+            // The configuration only holds known modes; an unknown one
+            // fails closed.
+            RegistrationMode::Closed | RegistrationMode::Other(_) => Err(RegisterError::Closed),
+            RegistrationMode::Open => Ok(None),
+            RegistrationMode::Invite => self.invite_for(token, handle, now).await.map(Some),
         }
-        // `Open` is refused by the configuration (docs/decisions/0004); were
-        // it ever set, an invite would still be required here.
+    }
+
+    /// The hash of `token`, if it lets `handle` be registered at `now` on
+    /// an `invite` provider: `InviteRequired` for no token, or one unknown,
+    /// expired, pinned to another handle, or used by another handle or for
+    /// a handle that is already an account.
+    async fn invite_for(
+        &self,
+        token: Option<&str>,
+        handle: &str,
+        now: i64,
+    ) -> Result<String, RegisterError> {
         let hash = token
             .and_then(token_hash)
             .ok_or(RegisterError::InviteRequired)?;
@@ -177,15 +198,71 @@ impl Accounts {
         now: i64,
     ) -> Result<User, RegisterError> {
         // 1. The mode and the invite, before anything else.
-        let hash = self
-            .usable_invite(req.invite_token.as_deref(), &req.handle, now)
-            .await?;
+        match self.registration {
+            // The configuration only holds known modes; an unknown one
+            // fails closed.
+            RegistrationMode::Closed | RegistrationMode::Other(_) => Err(RegisterError::Closed),
+            RegistrationMode::Open => self.register_open(req, now).await,
+            RegistrationMode::Invite => self.register_invited(req, now).await,
+        }
+    }
 
-        // 2. The handle and password, then hash. The lookup only spares a
-        // hash for a handle that is plainly taken: it holds nothing, and
-        // the pending create below is what decides.
+    /// Check the handle, password and recovery address of `req`: the
+    /// checks that need no state. Open mode runs them before charging the
+    /// creation budgets (`routes.rs`), so a request that cannot make an
+    /// account never spends them; `register` runs them again regardless.
+    pub(super) fn check_request(req: &RegistrationRequest) -> Result<(), RegisterError> {
         check_new_handle(&req.handle).map_err(RegisterError::Invalid)?;
         check_length(&req.password)?;
+        if let Some(e) = &req.recovery_email {
+            recovery_email::check(e).map_err(|e| RegisterError::Invalid(e.into()))?;
+        }
+        Ok(())
+    }
+
+    /// An `open` provider's registration: no invite is needed, and an
+    /// `inviteToken` sent anyway is ignored, whatever it is or pins
+    /// (§4.1.1). The account is the only object written, so a plain
+    /// `@unique` create decides a race for the handle (no pending row).
+    async fn register_open(
+        &self,
+        req: &RegistrationRequest,
+        now: i64,
+    ) -> Result<User, RegisterError> {
+        Self::check_request(req)?;
+        // Only spares a hash for a handle that is plainly taken; the create
+        // decides.
+        if self.store.find_user(&req.handle).await?.is_some() {
+            return Err(RegisterError::HandleTaken);
+        }
+        let password_hash = self.passwords.hash(&req.password).await?;
+        Ok(self
+            .store
+            .create_user(
+                &req.handle,
+                &req.handle,
+                &password_hash,
+                req.recovery_email.as_deref(),
+                now,
+            )
+            .await?)
+    }
+
+    /// An `invite` provider's registration: the invite is checked first,
+    /// then redeemed for the handle once it holds it (`pending.rs`).
+    async fn register_invited(
+        &self,
+        req: &RegistrationRequest,
+        now: i64,
+    ) -> Result<User, RegisterError> {
+        let hash = self
+            .invite_for(req.invite_token.as_deref(), &req.handle, now)
+            .await?;
+
+        // 2. The handle, password and recovery address, then hash. The
+        // lookup only spares a hash for a handle that is plainly taken: it
+        // holds nothing, and the pending create below is what decides.
+        Self::check_request(req)?;
         if self.store.find_user(&req.handle).await?.is_some() {
             return Err(RegisterError::HandleTaken);
         }
@@ -202,7 +279,14 @@ impl Accounts {
         // retry with this handle, invite and password finishes.
         let held = match self
             .store
-            .create_pending(&req.handle, &req.handle, &password_hash, &hash, now)
+            .create_pending(
+                &req.handle,
+                &req.handle,
+                &password_hash,
+                &hash,
+                req.recovery_email.as_deref(),
+                now,
+            )
             .await?
         {
             Held::Created(p) => p,

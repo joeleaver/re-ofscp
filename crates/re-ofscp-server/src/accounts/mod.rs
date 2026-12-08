@@ -1,7 +1,8 @@
 //! OFSCP accounts on this provider (spec §4.1–§4.7).
 //!
-//! Accounts are created by admins or by invitation only, never by open
-//! self-registration (docs/decisions/0004). A user proves their password
+//! Accounts are created by admins, or by registration (§4.1.1) in the mode
+//! the operator chose: by invitation (the default), open to anyone, or not
+//! at all (docs/decisions/0004). A user proves their password
 //! once per device ([`Accounts::login`]), receives a bootstrap token, and
 //! registers a device key with it; every request after that is signed.
 
@@ -10,8 +11,10 @@ pub mod guest_sweep;
 pub mod guests;
 pub mod invites;
 pub mod keys;
+pub mod limits;
 pub mod password;
 pub mod pending;
+pub mod recovery_email;
 pub mod register;
 pub mod routes;
 pub mod store;
@@ -29,13 +32,14 @@ pub use bootstrap::{BOOTSTRAP_TTL_SECS, BootstrapTokens, IssueError};
 pub use guests::GuestBinding;
 pub use invites::{InviteStore, InviteSummary, IssuedInvite, Revoked};
 pub use keys::ProviderKeys;
+pub use limits::{AuthLimits, Charge};
 pub use password::{PasswordError, Passwords};
 pub use pending::{Held, PENDING_LEASE_SECS, PendingAccount, Settlement};
 pub use register::{InviteError, RegisterError};
 pub use store::{AccountStore, AccountSummary, DeviceKey, StoreError, User};
 
 use crate::db::Db;
-use crate::ratelimit::{FailureBackoff, RateLimiter};
+use crate::ratelimit::FailureBackoff;
 use crate::signing::KeyResolver;
 
 /// Most active device keys one account may hold.
@@ -86,6 +90,9 @@ pub enum CreateError {
     /// The password is too short or too long.
     #[error(transparent)]
     Password(#[from] PasswordError),
+    /// The registration's `recoveryEmail` is not a plausible address.
+    #[error(transparent)]
+    RecoveryEmail(#[from] recovery_email::InvalidRecoveryEmail),
     /// The handle is taken, or storage failed.
     #[error(transparent)]
     Store(#[from] StoreError),
@@ -130,8 +137,8 @@ pub struct Accounts {
     pub tokens: BootstrapTokens,
     /// Key resolution (local accounts, then remote).
     pub keys: Arc<ProviderKeys>,
-    /// Per-client-address limiter for the unauthenticated auth endpoints.
-    pub per_source: RateLimiter,
+    /// Rate limits on the unauthenticated auth endpoints.
+    pub limits: AuthLimits,
     /// Per-handle progressive lockout after failed logins.
     pub login_backoff: FailureBackoff,
     /// Serializes device-key registration, so the per-account key cap holds
@@ -160,8 +167,7 @@ impl Accounts {
             passwords: Passwords::new(4),
             tokens: BootstrapTokens::new(100_000),
             keys,
-            // 10 requests at once per source, then 20 per minute.
-            per_source: RateLimiter::new(10, 20, 100_000),
+            limits: AuthLimits::default(),
             // 5 free failures, then 60 s doubling to 1 h.
             login_backoff: FailureBackoff::new(5, 60, 3600, 100_000),
             key_registration: Mutex::new(()),
@@ -169,8 +175,8 @@ impl Accounts {
         }
     }
 
-    /// Create an active account (admins and invitations only; there is no
-    /// open registration).
+    /// Create an active account for an admin (registration is
+    /// [`Self::register`]).
     pub async fn create_account(
         &self,
         handle: &str,
@@ -187,7 +193,7 @@ impl Accounts {
         let hash = self.passwords.hash(password).await?;
         Ok(self
             .store
-            .create_user(handle, display_name, &hash, now)
+            .create_user(handle, display_name, &hash, None, now)
             .await?)
     }
 

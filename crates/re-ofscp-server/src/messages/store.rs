@@ -358,6 +358,38 @@ impl MessageStore {
         )))
     }
 
+    /// Give back position `n` of one of `m`'s counters, if it is still the
+    /// last one taken: a compare-and-set from `n` to `n - 1`. Returns
+    /// whether it was.
+    pub(super) async fn give_back_counter(
+        &self,
+        id: &LocalId,
+        counter: Counter,
+        n: i64,
+    ) -> Result<bool, DbError> {
+        if n < 1 {
+            return Ok(false);
+        }
+        let (field, set): (&'static str, &'static str) = match counter {
+            Counter::Replies => (".reply_seq == ", ").update({ reply_seq: "),
+            Counter::Reactions => (".reaction_seq == ", ").update({ reaction_seq: "),
+        };
+        let q = Ql::new("Message.filter(.message_id == ")
+            .str(id.as_str())
+            .raw(" && ")
+            .raw(field)
+            .int(n)
+            .raw(set)
+            .int(n - 1)
+            .raw(" })");
+        Ok(!self
+            .db
+            .write_one_object(&q)
+            .await?
+            .into_objects()
+            .is_empty())
+    }
+
     /// Replace the body of message `id` (not a tombstone) with `doc`,
     /// edited at `now`, if it is still at `revision`: a compare-and-set,
     /// so an edit built from an older body never overwrites a newer one.

@@ -124,6 +124,20 @@ impl DbError {
     }
 }
 
+/// What a guarded re-key of one row did: a guest upgrade's (§4.8.1),
+/// moving a row from the guest to the target under the row's version as
+/// read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Rekeyed<T> {
+    /// Moved: the row as written.
+    Moved(T),
+    /// Not moved: the target already holds the row's re-keyed `@unique`
+    /// key.
+    Taken,
+    /// Not moved: the row changed or went meanwhile. Read it again.
+    Changed,
+}
+
 /// Whether `e`, the answer to a statement that writes **one** object, proves
 /// that the statement had no effect and never will.
 ///

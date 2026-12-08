@@ -55,6 +55,8 @@ struct LogRow {
     pending_id: Option<String>,
     #[serde(default)]
     pending_author: Option<String>,
+    #[serde(default)]
+    pending_parent: Option<String>,
 }
 
 impl LogRow {
@@ -76,6 +78,7 @@ impl LogRow {
             (Some(id), Some(author)) if !id.is_empty() => Some(Pending {
                 message_id: id.to_owned(),
                 author: author.to_owned(),
+                parent: self.pending_parent.clone().filter(|p| !p.is_empty()),
             }),
             _ => None,
         };
@@ -95,6 +98,10 @@ pub struct Pending {
     pub message_id: String,
     /// Its canonical author.
     pub author: String,
+    /// The id of the message it replies to, for a reply. `None` also for a
+    /// create recorded before the log kept it, whose reply position (if
+    /// any) is then never given back.
+    pub parent: Option<String>,
 }
 
 /// What an open log says about its channel's messages.
@@ -258,7 +265,7 @@ pub async fn open_range(
 fn new_counts(q: Ql) -> Ql {
     q.raw(", counted: ")
         .int(COUNTED)
-        .raw(", message_count: 0, pending_id: \"\", pending_author: \"\" })")
+        .raw(", message_count: 0, pending_id: \"\", pending_author: \"\", pending_parent: \"\" })")
 }
 
 /// Create the open log of `channel_id` if it has none. Returns the log as
@@ -309,17 +316,12 @@ pub async fn take(db: &Db, channel_id: &str) -> Result<Option<i64>, DbError> {
 }
 
 /// Take the next position and the next creation ordinal of the open,
-/// numbered log of `channel_id` for a create of message `message_id` by
-/// `author`, in one compare-and-set that leaves the create pending on the
-/// log. The caller then writes the message and settles the create: it
+/// numbered log of `channel_id` for the create `p` (its message id, author
+/// and parent), in one compare-and-set that leaves the create pending on
+/// the log. The caller then writes the message and settles the create: it
 /// clears the pending create ([`clear_pending`]) once the message is
 /// written, or gives the ordinal back ([`give_back`]) when it is not.
-pub async fn take_create(
-    db: &Db,
-    channel_id: &str,
-    message_id: &str,
-    author: &str,
-) -> Result<CreateTake, DbError> {
+pub async fn take_create(db: &Db, channel_id: &str, p: &Pending) -> Result<CreateTake, DbError> {
     for _ in 0..TAKE_ATTEMPTS {
         let Some(c) = read_counts(db, channel_id).await? else {
             return Ok(CreateTake::Closed);
@@ -342,9 +344,11 @@ pub async fn take_create(
             .raw(", message_count: ")
             .int(n)
             .raw(", pending_id: ")
-            .str(message_id)
+            .str(&p.message_id)
             .raw(", pending_author: ")
-            .str(author)
+            .str(&p.author)
+            .raw(", pending_parent: ")
+            .str(p.parent.as_deref().unwrap_or(""))
             .raw(" })");
         if !db.write_one_object(&q).await?.into_objects().is_empty() {
             return Ok(CreateTake::Taken { seq, n });
@@ -361,7 +365,7 @@ pub async fn clear_pending(db: &Db, channel_id: &str, message_id: &str) -> Resul
     let q = by_channel(channel_id)
         .raw(" && .pending_id == ")
         .str(message_id)
-        .raw(").update({ pending_id: \"\", pending_author: \"\" })");
+        .raw(").update({ pending_id: \"\", pending_author: \"\", pending_parent: \"\" })");
     Ok(!db.write_one_object(&q).await?.into_objects().is_empty())
 }
 
@@ -387,7 +391,7 @@ pub async fn give_back(db: &Db, channel_id: &str, message_id: &str) -> Result<bo
             .int(count)
             .raw(").update({ message_count: ")
             .int(count.saturating_sub(1).max(0))
-            .raw(", pending_id: \"\", pending_author: \"\" })");
+            .raw(", pending_id: \"\", pending_author: \"\", pending_parent: \"\" })");
         if !db.write_one_object(&q).await?.into_objects().is_empty() {
             return Ok(true);
         }
@@ -423,7 +427,7 @@ pub async fn mark_counted(
         .int(COUNTED)
         .raw(", message_count: ")
         .int(messages)
-        .raw(", pending_id: \"\", pending_author: \"\" })");
+        .raw(", pending_id: \"\", pending_author: \"\", pending_parent: \"\" })");
     Ok(!db.write_one_object(&q).await?.into_objects().is_empty())
 }
 

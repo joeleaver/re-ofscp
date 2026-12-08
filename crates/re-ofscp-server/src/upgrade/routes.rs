@@ -13,7 +13,7 @@ use super::{UpgradeError, claim, merge};
 use crate::AppState;
 use crate::accounts::password::BUSY_RETRY_SECS;
 use crate::accounts::routes::internal;
-use crate::client::{Peer, client_key};
+use crate::client::{Peer, client_keys_by};
 use crate::problem::Problem;
 use crate::secret_body::SecretBody;
 use crate::signing::Authenticated;
@@ -41,7 +41,7 @@ pub async fn merge(
     SecretBody(req): SecretBody<GuestMergeRequest>,
 ) -> Result<Json<GuestUpgradeResponse>, Problem> {
     let guest = auth.local_actor(&state.config.domain)?;
-    let source = client_key(&state.config, &headers, &peer);
+    let source = client_keys_by(state.config.client_ip_header.as_deref(), &headers, &peer);
     let handle = merge::merge(&state, guest, &source, &req)
         .await
         .map_err(problem)?;

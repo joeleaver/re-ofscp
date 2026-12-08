@@ -15,7 +15,9 @@
 //!
 //! An entry about a channel the user cannot read now is no entry (security
 //! requirements 5 and 7): never made, never listed, never counted and never
-//! marked, so nothing tells the user more than the channel would.
+//! marked, so nothing tells the user more than the channel would. Nor is an
+//! entry made about a message by an actor the user has blocked
+//! (docs/decisions/0030), of any kind, so it is never pushed either.
 
 mod all_mode;
 pub mod background;
@@ -40,6 +42,7 @@ use crate::accounts::store::AccountStore;
 use crate::db::{Db, DbError};
 use crate::groups::Groups;
 use crate::messages::store::MessageStore;
+use crate::privacy::Blocks;
 use crate::push::Push;
 use crate::timefmt;
 use crate::ws::Hub;
@@ -77,6 +80,8 @@ pub struct Notifications {
     settings: SettingStore,
     groups: Arc<Groups>,
     accounts: AccountStore,
+    /// Whom each user has blocked: no entry is made about their messages.
+    blocks: Arc<dyn Blocks>,
     /// The messages `message` entries are made for, read again when their
     /// turn comes.
     messages: MessageStore,
@@ -101,8 +106,13 @@ impl std::fmt::Debug for Notifications {
 
 impl Notifications {
     /// Feeds stored in `db`, for `accounts`' users, over `groups`'
-    /// channels.
-    pub fn new(db: Arc<Db>, groups: Arc<Groups>, accounts: AccountStore) -> Arc<Self> {
+    /// channels, leaving out messages by actors a user blocked (`blocks`).
+    pub fn new(
+        db: Arc<Db>,
+        groups: Arc<Groups>,
+        accounts: AccountStore,
+        blocks: Arc<dyn Blocks>,
+    ) -> Arc<Self> {
         Arc::new_cyclic(|this: &Weak<Self>| {
             // The queue's turns reach the feed weakly: the feed owns them.
             let this = this.clone();
@@ -121,6 +131,7 @@ impl Notifications {
                 home: groups.home().clone(),
                 groups,
                 accounts,
+                blocks,
                 hub: OnceLock::new(),
                 push: OnceLock::new(),
                 background: Background::new(run),

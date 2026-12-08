@@ -36,9 +36,9 @@ authenticated by that account's password.
 
 Merge verifies a password, so it gets login's limits and one more:
 
-- **Per source:** the same `accounts.per_source` bucket login charges,
-  keyed by the client address (`client_key`), so merges and logins from
-  one address share one budget.
+- **Per source:** the same `AuthLimits` `Charge::Auth` budgets login
+  charges (per client and per IPv6 /48, keyed by `ClientKeys`), so merges
+  and logins from one source share one budget.
 - **Per guest:** `Upgrades::per_guest`, 5 at once refilled at 5 a minute,
   keyed by the guest's canonical actor. Guests are cheap to make, so the
   per-source limit is what bounds a guesser who makes many; the per-guest
@@ -174,8 +174,23 @@ Re-keyed: `DeviceKey`, `PrivacySettings`, `Presence` (and third parties'
 allow and deny lists naming the guest), `Group.owner` and
 `transfer_from`, `Membership`, `JoinRequest`, `GroupInvite.created_by`,
 `GroupInviteUse.actor`, `Message`, `MessageTally`, `ChannelLog`,
-`Reaction`, `ReadMarker`, `Follow`, `GroupPointer`, `Notification`,
-`NotificationFeed`, `NotificationSetting`, `PushSubscription`.
+`Reaction`, `ReadMarker`, `Follow`, `GroupPointer`, `Block`,
+`ContactPair`, `DmPreferences`, `Notification`, `NotificationFeed`,
+`NotificationSetting`, `PushSubscription`.
+
+A step writes through the owning module's own writes wherever that
+module keeps rules on who writes its rows. Decision 0020 lets only
+`groups/row_write.rs` write a `Membership` row and only
+`groups/owner_store.rs` write a group's `owner`, each under the row's
+version or the group's revision (a test greps the source for any other
+writer). So the group steps call `rekey_row`/`delete_row` and
+`rekey_owner`/`rekey_transfer_from` there: a membership moves under its
+version as read and takes a fresh one, and an ownership moves as the
+group's next revision, so a transfer prepared against the guest's row or
+the group as it was meets a version it never read and stops. The
+contact and block stores likewise re-key a row under its `rev` and give
+it a new one. Every write of a table that stores a guest declares it
+(`Ql::actor`/`Ql::names`), for the fence above.
 
 Left as they are: the accounts' own rows (`User`, `GuestUpgrade`), the
 registration and settlement records (`RegistrationInvite`,
@@ -185,9 +200,8 @@ tables (an audit names who acted then), and tables that name no user
 `added_by` is an admin), `TimelineEvent`). Mentions inside message text
 are words a person wrote and are not rewritten.
 
-There are no DM, contact or block tables yet (0028, 0029). When they
-land, they add their steps, and the `dmId` re-derivation of §4.8.1 with
-them.
+There are no DM tables yet (0028). When they land, they add their
+steps, and the `dmId` re-derivation of §4.8.1 with them.
 
 ### Merge: the target wins
 
@@ -219,6 +233,29 @@ privacy and presence settings are kept and the guest's are deleted
   `pending` (a join in progress) makes the step wait and retry later.
 - **Privacy lists:** where a third party's allow and deny lists would
   both name the target after re-keying, deny wins.
+- **Blocks** (0030): the guest's blocks become the target's, and every
+  block of the guest becomes a block of the target, so an upgrade never
+  lifts a block. A block between the guest and the target would be a
+  block of oneself and is dropped; where both block the same user, or a
+  user blocks both, one block is kept, the target's. A moved block
+  deletes the contact row between the two, as blocking does.
+- **Contacts** (0030): the guest's rows become the target's, keeping
+  their state and direction (a request the guest sent is the target's
+  request). A row between the guest and the target is dropped. Where the
+  target already has a row with the same user, pending or accepted, the
+  target's wins: pending and accepted are never combined, so a merge
+  never turns a request into a contact. A moved row re-checks the blocks
+  after it is written, as a request does, and is dropped if either party
+  blocks the other.
+- **Caps:** the moves never leave the target past `MAX_BLOCKS` or
+  `MAX_CONTACTS`, past which listing them fails with `500`. After each
+  batch the target's rows are counted, and those the batch moved past
+  the cap are dropped (contacts: requests before accepted ones), with a
+  warning in the log. The pending-request caps are not enforced on the
+  move: past them the target can neither send nor receive a new request
+  until some are answered, which is the state those caps already allow.
+- **DM preferences:** the target's are kept and the guest's deleted, as
+  for the other settings; a claim renames them.
 - **Notifications** take new positions after the target's newest, oldest
   first, and the feed is cut back to its bound. The cut is made whenever
   the feed is past its bound, so a run resumed after the entries moved
@@ -237,8 +274,12 @@ No guest owns a group here: guests cannot create one (0031) and an
 invite never grants `owner` (0026), so the disputed-ownership `409` is
 unreachable. The fold of §4.8.1 is still implemented: a group the guest
 owns passes to the target; a target that was a member keeps its
-`joinedAt` and nickname as the owner's, its membership row ends, and
-`member.updated` is sent for it alone.
+`joinedAt` and nickname as the owner's, and `member.updated` is sent for
+it alone. Its membership row stays, dormant, as an owner's row does
+(`groups/members.rs`: every reader takes the owner from the group and
+ignores it; a later transfer rewrites it). Deleting it instead would
+need a sweep of every group the target owns to be resumable, and would
+touch rows of groups the merge never moved.
 
 ### What a claimed account keeps
 

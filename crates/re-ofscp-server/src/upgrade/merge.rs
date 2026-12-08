@@ -29,14 +29,17 @@ use re_ofscp_types::{Actor, is_valid_handle};
 use super::record::{Kind, Record};
 use super::{UpgradeError, run};
 use crate::AppState;
+use crate::accounts::limits::Charge;
+use crate::client::ClientKeys;
 
 /// Merge `guest`, whose request came from the client `source` (its
-/// rate-limit key, `client::client_key`), into the account `req.handle`.
+/// rate-limit keys, as login's: `client::client_keys_by`), into the
+/// account `req.handle`.
 /// Returns its handle.
 pub(super) async fn merge(
     state: &AppState,
     guest: &Actor,
-    source: &str,
+    source: &ClientKeys,
     req: &GuestMergeRequest,
 ) -> Result<String, UpgradeError> {
     let accounts = &state.accounts;
@@ -78,13 +81,16 @@ pub(super) async fn merge(
 async fn authenticate(
     state: &AppState,
     guest: &Actor,
-    source: &str,
+    source: &ClientKeys,
     req: &GuestMergeRequest,
     now: i64,
 ) -> Result<String, UpgradeError> {
     let accounts = &state.accounts;
     let limited = |l: crate::ratelimit::Limited| UpgradeError::Limited(l.retry_after);
-    accounts.per_source.check(source, now).map_err(limited)?;
+    accounts
+        .limits
+        .charge(source, Charge::Auth, now)
+        .map_err(limited)?;
     state
         .upgrades
         .per_guest

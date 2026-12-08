@@ -18,14 +18,20 @@
 //! [`RekeyStep`] in the module that owns the table (or here, using
 //! [`move_keyed`] when its `@unique` key embeds the actor) and add it to
 //! [`registry`]. A unit test below fails for a type in `schema.rhype` that
-//! no step covers and that is not listed as left as it is.
+//! no step covers and that is not listed as left as it is. Every write of
+//! the table that stores a guest's actor or handle must declare it with
+//! [`Ql::actor`] or [`Ql::names`], so that a write landing after the
+//! upgrade is re-keyed too (`fence.rs`; decision 0032, *Writes that land
+//! late*). Where the module that owns the table has rules for who writes
+//! it (decision 0020's groups), the step goes through that module's own
+//! writes.
 
 use futures_util::future::BoxFuture;
 use re_ofscp_types::Actor;
 use serde::Deserialize;
 
 use super::record::Kind;
-use super::{steps_accounts, steps_content, steps_groups, steps_personal};
+use super::{steps_accounts, steps_content, steps_groups, steps_personal, steps_relations};
 use crate::AppState;
 use crate::db::{Db, DbError, Ql};
 
@@ -79,7 +85,8 @@ pub trait RekeyStep: Send + Sync {
 /// Every step, in the order they run. Device keys come first, so that the
 /// guest's device signs as the target as soon as possible; messages before
 /// read markers, whose counts of the reader's own messages depend on who
-/// wrote what; the notification feed before push, which reads it.
+/// wrote what; blocks before contact pairs, which a moved pair re-checks
+/// against; the notification feed before push, which reads it.
 pub fn registry() -> &'static [&'static dyn RekeyStep] {
     &[
         &steps_accounts::DeviceKeys,
@@ -92,6 +99,9 @@ pub fn registry() -> &'static [&'static dyn RekeyStep] {
         &steps_personal::ReadMarkers,
         &steps_personal::Follows,
         &steps_personal::GroupPointers,
+        &steps_relations::Blocks,
+        &steps_relations::Contacts,
+        &steps_relations::DmPrefs,
         &steps_content::Notifications,
         &steps_personal::PushSubscriptions,
     ]

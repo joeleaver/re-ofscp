@@ -1,6 +1,8 @@
 //! Every write of a `Membership` row (docs/decisions/0020), but group
 //! deletion's `ended` (`ending.rs`) and the purge (`store.rs`): a test
-//! greps for any other.
+//! greps for any other. A guest upgrade's re-key (§4.8.1) moves and drops
+//! rows through the writes here too ([`GroupStore::rekey_row`],
+//! [`GroupStore::delete_row`]).
 //!
 //! **Versions.** A row's `transfer_id` is its version. Every write here
 //! sets a fresh one, built at the send and never reused: `u:` (unmarked) or
@@ -30,11 +32,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use re_ofscp_types::Actor;
 
-use super::legacy_transfer::{MARKED, UNMARKED};
+use super::legacy_transfer::{Form, MARKED, UNMARKED, form};
 use super::member_ops::joined_unix;
 use super::members::{MemberRow, StoredMember, member_key, written};
 use super::store::{GroupStore, status};
-use crate::db::{DbError, Ql, had_no_effect};
+use crate::db::{DbError, Ql, Rekeyed, had_no_effect};
 
 /// The `join_id` prefix of the row a transfer gives the former owner: no
 /// join's take-back ever matches it.
@@ -302,9 +304,10 @@ impl GroupStore {
     }
 
     /// Delete `actor`'s row of `group_id` if it is `leaving` (T3b, J1's,
-    /// W5): dead, so whichever it is may go. A delete does not say what it
-    /// did; an error is the caller's to judge ([`had_no_effect`]).
-    pub(super) async fn delete_leaving(
+    /// W5, and a guest upgrade's clash): dead, so whichever it is may go. A
+    /// delete does not say what it did; an error is the caller's to judge
+    /// ([`had_no_effect`]).
+    pub(crate) async fn delete_leaving(
         &self,
         group_id: &str,
         actor: &Actor,
@@ -329,6 +332,76 @@ impl GroupStore {
             .str(join_id)
             .raw(" && .status == ")
             .str(status::PENDING)
+            .raw(").delete()");
+        self.db.write_one_object(&q).await.map(drop)
+    }
+
+    /// `read` as a row with a version: itself, or stamped first
+    /// ([`Self::stamp`]). `None` when the stamp missed (the row changed).
+    async fn versioned(&self, read: &StoredMember) -> Result<Option<StoredMember>, DbError> {
+        if read.version.is_some() {
+            return Ok(Some(read.clone()));
+        }
+        Ok(match self.stamp(read).await? {
+            Wrote::Row(row) => Some(*row),
+            Wrote::Missed => None,
+        })
+    }
+
+    /// **R**, a guest upgrade's (§4.8.1): move the row `read` to `to`, with
+    /// role `role`, under its status and version as read, and with a fresh
+    /// version, marked as it was (a transfer prepared for the guest then
+    /// meets a version it never read, and stops). Status, `joinedAt`,
+    /// nickname and join are kept. [`Rekeyed::Taken`] when `to` has a row
+    /// of the group already; [`Rekeyed::Changed`] when `read` changed or
+    /// went.
+    pub(crate) async fn rekey_row(
+        &self,
+        read: &StoredMember,
+        to: &Actor,
+        role: &str,
+    ) -> Result<Rekeyed<StoredMember>, DbError> {
+        let Some(read) = self.versioned(read).await? else {
+            return Ok(Rekeyed::Changed);
+        };
+        let version = fresh_version(form(read.version.as_deref()) == Form::Marked)?;
+        let Some(q) = guarded(&read, &version) else {
+            return Ok(Rekeyed::Changed);
+        };
+        let q = q
+            .raw(", key: ")
+            .str(&member_key(&read.group_id, to))
+            .raw(", actor: ")
+            .actor(&to.to_string())
+            .raw(", role: ")
+            .str(role)
+            .raw(" })");
+        match self.db.write_one_object_as::<MemberRow>(&q).await {
+            Ok(rows) => Ok(written(rows)?.map_or(Rekeyed::Changed, Rekeyed::Moved)),
+            Err(DbError::Conflict(_)) => Ok(Rekeyed::Taken),
+            Err(e) if had_no_effect(&e) => Ok(Rekeyed::Changed),
+            Err(e) => match self.prove(&read.group_id, to, &version, e).await? {
+                Wrote::Row(row) => Ok(Rekeyed::Moved(*row)),
+                Wrote::Missed => Ok(Rekeyed::Changed),
+            },
+        }
+    }
+
+    /// **R**, a guest upgrade's (§4.8.1): delete the row `read` under its
+    /// status and version as read, when the target's record wins. A delete
+    /// does not say what it did: the caller reads again.
+    pub(crate) async fn delete_row(&self, read: &StoredMember) -> Result<(), DbError> {
+        let Some(read) = self.versioned(read).await? else {
+            return Ok(());
+        };
+        let Some(seen) = read.version.as_deref() else {
+            return Ok(());
+        };
+        let q = key(&read.group_id, &read.actor)
+            .raw(" && .status == ")
+            .str(&read.status)
+            .raw(" && .transfer_id == ")
+            .str(seen)
             .raw(").delete()");
         self.db.write_one_object(&q).await.map(drop)
     }

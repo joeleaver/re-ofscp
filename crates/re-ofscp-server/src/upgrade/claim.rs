@@ -78,7 +78,7 @@ pub(super) async fn claim(
         stage: Record::first_stage(Kind::Claim),
         password_hash: accounts.passwords.hash(&req.password).await?,
         display_name,
-        invite_hash: Some(invite_hash),
+        invite_hash,
     };
     // A claim already in flight for this guest is resumed if it is this
     // same one (an earlier request that failed part-way; its password
