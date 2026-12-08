@@ -51,6 +51,15 @@ impl Contacts for Fake {
         };
         Box::pin(async move { r })
     }
+
+    fn accepted_at<'a>(&'a self, a: &'a Actor, b: &'a Actor) -> RelFuture<'a, Option<i64>> {
+        let r = if self.fail {
+            Err(RelError("down".into()))
+        } else {
+            Ok(related(&self.contacts, a, b).then_some(0))
+        };
+        Box::pin(async move { r })
+    }
 }
 
 impl Blocks for Fake {

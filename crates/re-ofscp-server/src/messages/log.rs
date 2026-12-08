@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 
-use super::scope::DM_GROUP;
+use super::scope::{DM_GROUP, DM_PREFIX};
 use crate::db::lookup::lookup;
 use crate::db::{Db, DbError, Ql};
 
@@ -456,10 +456,11 @@ pub async fn mark_uncounted(db: &Db, channel_id: &str, last_seq: i64) -> Result<
 
 /// Close the log of `channel_id`, creating it closed if the channel never
 /// had one, so that nothing can be written to it from now on. Only a
-/// channel's log closes: a call naming [`DM_GROUP`] changes nothing, since
+/// channel's log closes: a call naming [`DM_GROUP`] or a `dmId` (`dm_…`,
+/// which no channel id is) changes nothing, whatever group it names, since
 /// a DM log is never closed (docs/decisions/0036).
 pub async fn close_channel(db: &Db, group_id: &str, channel_id: &str) -> Result<(), DbError> {
-    if group_id == DM_GROUP {
+    if group_id == DM_GROUP || channel_id.starts_with(DM_PREFIX) {
         return Ok(());
     }
     let close = by_channel(channel_id)

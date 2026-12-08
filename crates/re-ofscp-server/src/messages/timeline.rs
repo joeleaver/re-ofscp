@@ -1,6 +1,8 @@
 //! Replaying a channel's timeline after a resume cursor (§7.1 "Resuming
 //! after a disconnect"; decision 0017): the channel's access check here,
-//! the log's positions in [`super::ScopedLog::replay_after`].
+//! the log's positions in [`super::ScopedLog::replay_after`]. A direct
+//! conversation's log replays the same way (§7.4 *Real-time*), its
+//! participant rule checked by `dms::live`.
 //!
 //! A timeline position is taken by every create, edit and delete, and a
 //! live event carries its position as `cursor` (`t{n}`, the space REST
@@ -76,9 +78,10 @@ impl Messages {
         channel_id: &str,
         since: &str,
     ) -> Result<Replay, MessageError> {
-        let Some(after) = pager::decode_cursor(CursorKind::Timeline, since) else {
+        // A cursor that cannot be this channel's needs no lookup.
+        if pager::decode_cursor(CursorKind::Timeline, since).is_none() {
             return Ok(truncated());
-        };
+        }
         let Some(group_id) = self.groups.channel_group(channel_id).await? else {
             return Ok(truncated());
         };
@@ -91,7 +94,18 @@ impl Messages {
         let Some(scope) = Scope::channel(&group_id, channel_id) else {
             return Ok(truncated());
         };
-        let Some(replayed) = self.in_scope(&scope).replay_after(after).await? else {
+        self.replay_scope(&scope, since).await
+    }
+
+    /// The events of `scope`'s log after `since`, once the caller has
+    /// checked who may see them: a channel's above, a direct
+    /// conversation's participants (`dms::live`), whose events are
+    /// `dm.message`.
+    pub async fn replay_scope(&self, scope: &Scope, since: &str) -> Result<Replay, MessageError> {
+        let Some(after) = pager::decode_cursor(CursorKind::Timeline, since) else {
+            return Ok(truncated());
+        };
+        let Some(replayed) = self.in_scope(scope).replay_after(after).await? else {
             return Ok(truncated());
         };
         let now = self.now();

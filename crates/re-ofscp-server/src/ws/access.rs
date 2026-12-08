@@ -112,13 +112,13 @@ impl Hub {
 
     /// Check access, retrying an authorizer that cannot answer.
     async fn check_patiently(&self, actor: &Actor, topic: &str) -> Result<TopicAccess, SeamError> {
-        let mut result = self.seams.topics.check(actor, topic).await;
+        let mut result = self.topic_access(actor, topic).await;
         for wait in RECHECK_BACKOFF {
             if result.is_ok() {
                 break;
             }
             tokio::time::sleep(wait).await;
-            result = self.seams.topics.check(actor, topic).await;
+            result = self.topic_access(actor, topic).await;
         }
         result
     }

@@ -7,9 +7,10 @@ use ofscp_core::wire::ReactionPut;
 
 use super::error::MessageError;
 use super::fanout::{Live, Origin};
-use super::model::StoredReaction;
+use super::model::{StoredMessage, StoredReaction};
 use super::reactions::{Added, check_key, check_new_key, check_put};
 use super::scoped::{NO_MESSAGE, ScopedLog};
+use super::scoped_write::{Ungated, WriteGate};
 use super::store::Counter;
 use super::store_reactions::NewReaction;
 use super::validate::Invalid;
@@ -30,6 +31,22 @@ impl ScopedLog<'_> {
         put: Result<&ReactionPut, Invalid>,
         origin: Option<&Origin>,
     ) -> Result<Added, MessageError> {
+        self.add_reaction_gated(actor, message_id, key, put, origin, &Ungated)
+            .await
+    }
+
+    /// [`Self::add_reaction`], asking `gate` last: once the key and body
+    /// have passed and no reaction of the actor's with `key` was found,
+    /// just before it is written (spec §6.9, §7.4 *Write paths*).
+    pub async fn add_reaction_gated(
+        &self,
+        actor: &Actor,
+        message_id: &str,
+        key: &str,
+        put: Result<&ReactionPut, Invalid>,
+        origin: Option<&Origin>,
+        gate: &dyn WriteGate,
+    ) -> Result<Added, MessageError> {
         let m = self.messages;
         // Every check runs under the log's lock. A delete tombstones the
         // message under it, so an add that read the message before a
@@ -46,9 +63,13 @@ impl ScopedLog<'_> {
         check_new_key(key)?;
         let put = put?;
         check_put(put)?;
+        // A repeated add answers the reaction the actor holds whatever
+        // the gate would decide, as a DM delivery's duplicate lookup does
+        // (§6.9; spec §7.4 *Write paths*, lost-conn/ofscp#76).
         if let Some(r) = m.store.reaction(&message.id, actor, key).await? {
-            return Ok(self.existing_reaction(r, origin));
+            return Ok(self.existing_reaction(&message, r, origin));
         }
+        gate.check().await?;
         // An image that is one of the author's uploads here is claimed for
         // the reaction before it is written (§5.8 *Revocation*). One
         // removed meanwhile is no longer an upload: the image stays a
@@ -98,25 +119,28 @@ impl ScopedLog<'_> {
             // Added meanwhile by another process.
             Err(DbError::Conflict(e)) => {
                 return match m.store.reaction(&message.id, actor, key).await? {
-                    Some(r) => Ok(self.existing_reaction(r, origin)),
+                    Some(r) => Ok(self.existing_reaction(&message, r, origin)),
                     None => Err(DbError::Conflict(e).into()),
                 };
             }
             Err(e) => return Err(e.into()),
         };
-        if let Some(live) = Live::reaction_added(self.scope, &reaction) {
-            m.fanout.deliver(self.scope, live, origin).await;
-        }
+        let live = Live::reaction_added(&message, &reaction);
+        m.fanout.deliver(self.scope, live, origin).await;
         Ok(Added::New(reaction))
     }
 
     /// A repeated add (§7.1): nothing changes, and a WebSocket requester
     /// alone gets the existing reaction as `reaction.added`. The caller
     /// holds the log's lock.
-    fn existing_reaction(&self, r: StoredReaction, origin: Option<&Origin>) -> Added {
-        if let Some(origin) = origin
-            && let Some(live) = Live::reaction_added(self.scope, &r)
-        {
+    fn existing_reaction(
+        &self,
+        message: &StoredMessage,
+        r: StoredReaction,
+        origin: Option<&Origin>,
+    ) -> Added {
+        if let Some(origin) = origin {
+            let live = Live::reaction_added(message, &r);
             self.messages.fanout.answer(self.scope, live, origin);
         }
         Added::Existing(r)
@@ -166,16 +190,14 @@ impl ScopedLog<'_> {
             }
         }
         let removed = existing.is_some();
-        let live = Live::reaction_removed(self.scope, &message.id, key, actor);
+        let live = Live::reaction_removed(&message, key, actor);
         if !removed {
-            if let (Some(origin), Some(live)) = (origin, live) {
+            if let Some(origin) = origin {
                 m.fanout.answer(self.scope, live, origin);
             }
             return Ok(false);
         }
-        if let Some(live) = live {
-            m.fanout.deliver(self.scope, live, origin).await;
-        }
+        m.fanout.deliver(self.scope, live, origin).await;
         Ok(true)
     }
 }

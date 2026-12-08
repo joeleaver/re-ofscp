@@ -37,14 +37,24 @@ impl<'a> DmGate<'a> {
     }
 
     /// Decide a new DM from `sender` to the local user `recipient`, whose
-    /// entry for the conversation is `entry`, if any. The first rule of
-    /// §6.9 that applies wins; every refusal is the same whichever rule
-    /// caused it (§6.8 *What the blocked actor can observe*).
+    /// entry for the conversation is `entry`, if any, and who has received
+    /// `delivered` messages from `sender` in it. The first rule of §6.9
+    /// that applies wins; every refusal is the same whichever rule caused
+    /// it (§6.8 *What the blocked actor can observe*).
+    ///
+    /// `delivered` counts every message the sender has in the
+    /// recipient's inbox for the conversation. While it is a request, that
+    /// is the request count: a conversation once `accepted` or `declined`
+    /// never becomes a request again, and rule 5 is reached only for a
+    /// conversation that never was accepted (one delivered under `allow`
+    /// before `allow` narrowed and whose entry failed to record is counted
+    /// too, which errs on the side of refusing).
     pub async fn decide(
         &self,
         recipient: &Actor,
         sender: &Actor,
         entry: Option<&Entry>,
+        delivered: i64,
     ) -> Result<Verdict, RelError> {
         // 1. A block.
         if self.rel.blocks.blocked(recipient, sender).await? {
@@ -67,7 +77,6 @@ impl<'a> DmGate<'a> {
             return Ok(Verdict::Refused);
         }
         // 5. A message request, up to the limit.
-        let delivered = entry.map_or(0, |e| e.requests);
         if delivered >= MAX_REQUEST_MESSAGES {
             Ok(Verdict::Pending)
         } else {

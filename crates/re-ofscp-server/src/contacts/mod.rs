@@ -628,6 +628,24 @@ impl Contacts for ContactBook {
             Ok(row.is_some_and(|p| p.view(&a.to_string()) == Some(View::Accepted)))
         })
     }
+
+    /// The accepted row's `updated_at`, which only the accept sets (a
+    /// guest upgrade's re-key keeps it).
+    fn accepted_at<'a>(&'a self, a: &'a Actor, b: &'a Actor) -> RelFuture<'a, Option<i64>> {
+        Box::pin(async move {
+            let row = self
+                .store
+                .get(a, b)
+                .await
+                .map_err(|e| RelError(e.to_string()))?;
+            let Some(p) = row.filter(|p| p.view(&a.to_string()) == Some(View::Accepted)) else {
+                return Ok(None);
+            };
+            timefmt::unix(&p.updated_at)
+                .map(Some)
+                .ok_or_else(|| RelError(format!("contact {}: bad updated_at", p.key)))
+        })
+    }
 }
 
 /// `row` as `me` sees it (§6.7 `Contact`).

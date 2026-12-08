@@ -64,6 +64,12 @@ impl Notify for Notifications {
         message: StoredMessage,
         parent_author: Option<Actor>,
     ) -> NotifyFuture {
+        // Only a channel's message has feed entries (§10.1): a DM's never
+        // reaches the channel rules, whose scope it would fill with a
+        // `dmId` (DM push is §10.3's, `dms`).
+        if message.scope.as_channel().is_none() {
+            return Box::pin(async {});
+        }
         let direct = self.direct_candidates(&message, parent_author.as_ref());
         Box::pin(async move {
             if let Err(e) = self.make(&message, direct).await {
