@@ -88,8 +88,12 @@ pub fn document(config: &Config) -> DiscoveryDocument {
             // No calls are hosted yet (docs/decisions/0028): the §9.1
             // refusals apply.
             calls: None,
-            // Blocks (§6.8) and DM consent (§6.9) are not served yet
-            // (docs/decisions/0030; contacts and blocks land in PR #74).
+            // Blocking (§6.8): the routes exist (docs/decisions/0030), but
+            // their answers do not yet match the spec's shapes (each block
+            // and the DM settings lack `metadata`), and not every §6.8
+            // rule is enforced; the contacts §6.7 delivery PR turns it on.
+            // DM consent (§6.9) needs the DM conversation list, its
+            // `consent` and accept/decline: the DM core PR turns it on.
             blocking: Some(false),
             dm_consent: Some(false),
         },
