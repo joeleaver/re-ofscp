@@ -14,6 +14,8 @@ use super::store::Counter;
 use super::store_reactions::NewReaction;
 use super::validate::Invalid;
 use crate::db::DbError;
+use crate::db::doc::new_id;
+use crate::media::refs::{Claim, Holder, STALE_SECS};
 
 impl ScopedLog<'_> {
     /// Add `actor`'s reaction `key` to message `message_id`, in §7.1's
@@ -47,12 +49,40 @@ impl ScopedLog<'_> {
         if let Some(r) = m.store.reaction(&message.id, actor, key).await? {
             return Ok(self.existing_reaction(r, origin));
         }
+        // An image that is one of the author's uploads here is claimed for
+        // the reaction before it is written (§5.8 *Revocation*). One
+        // removed meanwhile is no longer an upload: the image stays a
+        // plain URL, as any other (§7.1).
+        let id = new_id("rct_")?;
+        let claim = match put.image.as_deref() {
+            Some(url) => match m.uploads.reaction_image(actor, url).await? {
+                Some(upload) => {
+                    let holder = Holder::Reaction {
+                        id: &id,
+                        scope: self.scope.log_key(),
+                    };
+                    m.uploads
+                        .claim(std::slice::from_ref(&upload), holder)
+                        .await?
+                        .unwrap_or_else(Claim::none)
+                }
+                None => Claim::none(),
+            },
+            None => Claim::none(),
+        };
         let n = m
             .store
             .take_counter(&message.id, Counter::Reactions)
             .await?
             .ok_or(MessageError::NotFound(NO_MESSAGE))?;
+        let now = m.now();
+        if !claim.fresh(now) {
+            return Err(MessageError::Db(DbError::Contended(
+                "the reaction took too long after claiming its image".to_owned(),
+            )));
+        }
         let new = NewReaction {
+            id: &id,
             message_id: &message.id,
             channel_id: self.scope.log_key(),
             group_id: self.scope.group_key(),
@@ -61,7 +91,7 @@ impl ScopedLog<'_> {
             key,
             unicode: put.unicode.as_deref(),
             image: put.image.as_deref(),
-            now: m.now(),
+            now,
         };
         let reaction = match m.store.insert_reaction(&new).await {
             Ok(r) => r,
@@ -108,7 +138,34 @@ impl ScopedLog<'_> {
         let message = self.message(message_id).await?;
         check_key(key)?;
         let _turn = m.locks.lock(self.scope.log_key()).await;
-        let removed = m.store.remove_reaction(&message.id, actor, key).await?;
+        let existing = m.store.reaction(&message.id, actor, key).await?;
+        // An image may be an upload it holds: the sweeper is told to
+        // recheck, ahead of the delete in case its later word is lost.
+        let holds = existing
+            .as_ref()
+            .is_some_and(|r| r.image.is_some() && actor.is_local_to(&m.home));
+        if let (Some(r), true) = (&existing, holds) {
+            let holder = Holder::Reaction {
+                id: r.id.as_str(),
+                scope: self.scope.log_key(),
+            };
+            m.uploads
+                .release_holder(holder, &[], m.now().saturating_add(STALE_SECS))
+                .await?;
+        }
+        if let Some(r) = &existing {
+            m.store.delete_reaction(&r.id).await?;
+        }
+        if let (Some(r), true) = (&existing, holds) {
+            let holder = Holder::Reaction {
+                id: r.id.as_str(),
+                scope: self.scope.log_key(),
+            };
+            if let Err(e) = m.uploads.release_holder(holder, &[], m.now()).await {
+                tracing::warn!(error = %e, "releasing a reaction's image failed");
+            }
+        }
+        let removed = existing.is_some();
         let live = Live::reaction_removed(self.scope, &message.id, key, actor);
         if !removed {
             if let (Some(origin), Some(live)) = (origin, live) {

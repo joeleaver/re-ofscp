@@ -231,16 +231,22 @@ allow and deny lists naming the guest), `Group.owner` and
 `Reaction`, `ReadMarker`, `Follow`, `GroupPointer`, `Block` and
 `BlockCount` (0038), `ContactPair`, `DmPreferences`, `Notification`, `NotificationFeed`,
 `NotificationSetting`, `PushSubscription`, `Upload.uploader` and
-`MediaUsage` (0029). A claim renames the guest's usage row; a merge adds
-its bytes to the target's, past the target's quota if need be, since
-the bytes are already stored. A crash between charging the target and
-emptying the guest's row charges the bytes twice on the rerun: an
-over-count, never an under-count, as 0029 requires of the quota.
-The usage moves before the uploads, the same charge-first order as an
-upload: a crash between the two leaves the target charged for uploads
-still the guest's, never an upload owned by a target with no
-`MediaUsage` row. Nothing corrects that over-count yet: a recount of
-`MediaUsage` from the uploads is planned in PR #95.
+`MediaUsage` (0029). The uploads move first; then the target's usage is
+recounted from the uploads it owns (past its quota if need be, since the
+bytes are already stored), the guest's is recounted, and the guest's row
+is deleted once it holds nothing. Usage is only ever recounted from
+`Upload` rows (0029), so charging the target before its rows moved
+could be wiped out by any recount in between (an upload undone or
+swept); recounting after the move cannot. A crash between the two
+leaves the target short of the guest's bytes until the rerun recounts
+it, as an uploader is between its upload's row and its charge, and no
+bytes are ever charged twice.
+The guest's avatar references (`UploadUse` holder `a {handle}`) then
+become the target's, made afresh and sent to the sweeper to recheck:
+a claimed account takes the guest's avatar and keeps holding the upload
+(its reservation holds what the guest's avatar holds until the claim
+finishes); a merged guest's avatar is dropped, so its upload is removed.
+Message and reaction references name ids, not actors, and stay.
 
 Message logs are found by their key (`channel_id`), which holds a
 channel id or a `dmId` (decision 0029, `messages::Scope`), so a direct

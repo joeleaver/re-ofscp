@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 
-use crate::db::{Db, DbError, Ql};
+use crate::db::{Db, DbError, Ql, key_range};
 
 /// Tries at a compare-and-set on a `MediaUsage` row that others write
 /// meanwhile.
@@ -15,6 +15,11 @@ const USAGE_ATTEMPTS: usize = 16;
 pub const STORING: &str = "storing";
 /// `Upload.state` once it can be used and served.
 pub const LIVE: &str = "live";
+/// `Upload.state` once the sweeper has begun removing it.
+pub const REMOVING: &str = "removing";
+
+/// `Upload` rows read per query when summing an account's usage.
+const SUM_PAGE: usize = 200;
 
 /// `MediaObject.role` of an upload's file.
 pub const ROLE_FILE: &str = "file";
@@ -65,6 +70,33 @@ struct Usage {
     bytes: i64,
 }
 
+/// An `Upload` row, as the references and the sweeper read it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct UploadRow {
+    pub upload_id: String,
+    pub uploader: String,
+    pub local: bool,
+    /// The hosted `Attachment`, JSON.
+    pub doc: String,
+    pub state: String,
+    pub bytes: i64,
+    pub sweep_at: i64,
+    pub claims: i64,
+}
+
+/// An upload the sweeper is due to visit ([`MediaRows::due`]).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Due {
+    pub upload_id: String,
+    pub sweep_at: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct Sized {
+    upload_id: String,
+    bytes: i64,
+}
+
 #[derive(Debug, Deserialize)]
 struct Uploader {
     uploader: String,
@@ -86,9 +118,6 @@ pub struct UsageRow {
     /// The bytes it is charged for.
     pub bytes: i64,
 }
-
-/// Upload rows summed per query by [`MediaRows::uploaded_bytes`].
-const SUM_PAGE: usize = 1000;
 
 /// The outcome of [`MediaRows::charge`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,6 +151,11 @@ impl MediaRows {
         Self { db }
     }
 
+    /// The database.
+    pub fn db(&self) -> &Db {
+        &self.db
+    }
+
     /// Add `bytes` to `owner`'s usage, unless that takes it past `quota`.
     pub async fn charge(&self, owner: &str, bytes: u64, quota: u64) -> Result<Charge, DbError> {
         let bytes = to_i64(bytes);
@@ -134,21 +168,6 @@ impl MediaRows {
             }
             if self.swap_usage(owner, current, next).await? {
                 return Ok(Charge::Charged);
-            }
-        }
-        Err(DbError::Contended("media usage".to_owned()))
-    }
-
-    /// Take `bytes` off `owner`'s usage (not below zero).
-    pub async fn credit(&self, owner: &str, bytes: u64) -> Result<(), DbError> {
-        let bytes = to_i64(bytes);
-        for _ in 0..USAGE_ATTEMPTS {
-            let Some(current) = self.usage(owner).await? else {
-                return Ok(());
-            };
-            let next = current.saturating_sub(bytes).max(0);
-            if self.swap_usage(owner, Some(current), next).await? {
-                return Ok(());
             }
         }
         Err(DbError::Contended("media usage".to_owned()))
@@ -210,8 +229,10 @@ impl MediaRows {
     }
 
     /// The uploaders of up to `limit` `Upload` rows from `offset`, one per
-    /// row, in no particular order (see [`Self::uploaded_bytes`] on paging
-    /// by offset).
+    /// row, in no particular order. The pinned rhypedb has no `order_by`,
+    /// so pages by offset over an unordered result can skip a row that is
+    /// created or deleted meanwhile; a later sweep reads it
+    /// (`media/recount.rs`).
     pub async fn uploaders(&self, offset: u64, limit: usize) -> Result<Vec<String>, DbError> {
         let q = Ql::new("Upload.offset(")
             .uint(offset)
@@ -245,34 +266,11 @@ impl MediaRows {
     }
 
     /// The bytes of every `Upload` row of `owner`, whatever its state: what
-    /// their usage should be once nothing is in flight.
-    ///
-    /// The pinned rhypedb has no `order_by`, so the pages are by offset over
-    /// an unordered result: a row created or deleted while it reads can
-    /// shift a page, skipping or repeating a row. That total is then off for
-    /// one look only, and the recount corrects nothing until two looks agree
-    /// (`media/recount.rs`).
+    /// their usage should be once nothing is in flight. Read by ranges of
+    /// `upload_id`, as a give-back's recount reads them, so each row that
+    /// stays put is counted exactly once.
     pub async fn uploaded_bytes(&self, owner: &str) -> Result<i64, DbError> {
-        let mut total: i64 = 0;
-        let mut offset: u64 = 0;
-        loop {
-            let q = Ql::new("Upload.filter(.uploader == ")
-                .str(owner)
-                .raw(").offset(")
-                .uint(offset)
-                .raw(").limit(")
-                .uint(SUM_PAGE as u64)
-                .raw(")");
-            let page = self.db.fetch::<Usage>(&q).await?;
-            let n = page.len();
-            total = page
-                .iter()
-                .fold(total, |t, r| t.saturating_add(r.data.bytes));
-            if n < SUM_PAGE {
-                return Ok(total);
-            }
-            offset += n as u64;
-        }
+        self.stored_bytes(owner).await
     }
 
     /// Mark `owner`'s usage recounted at `now`, setting it to `to` if it is
@@ -329,25 +327,201 @@ impl MediaRows {
             .int(u.sweep_at)
             .raw(", created_at: ")
             .int(u.created_at)
-            .raw(" })");
+            .raw(", claims: 0 })");
         self.db.write_one_object(&q).await.map(|_| ())
     }
 
-    /// Move upload `upload_id` from state `from` to `to`. Whether it was in
-    /// state `from`.
-    pub async fn set_state(&self, upload_id: &str, from: &str, to: &str) -> Result<bool, DbError> {
+    /// Move upload `upload_id` from [`STORING`] to [`LIVE`]: from then on
+    /// it can be used. A remote upload is never swept once live (§5.8
+    /// *Revocation*), so it loses its `sweep_at`. Whether it was storing.
+    pub async fn set_live(&self, upload_id: &str, local: bool) -> Result<bool, DbError> {
+        let q = upload(upload_id)
+            .raw(" && .state == ")
+            .str(STORING)
+            .raw(").update({ state: ")
+            .str(LIVE);
+        let q = if local { q } else { q.raw(", sweep_at: 0") };
+        self.wrote(q.raw(" })")).await
+    }
+
+    /// Move upload `upload_id` from state `from` to [`REMOVING`] if its
+    /// `claims` is still `claims`: no claim or release landed since the
+    /// caller read it. Whether it moved.
+    pub async fn start_removal(
+        &self,
+        upload_id: &str,
+        from: &str,
+        claims: i64,
+    ) -> Result<bool, DbError> {
         let q = upload(upload_id)
             .raw(" && .state == ")
             .str(from)
+            .raw(" && .claims == ")
+            .int(claims)
             .raw(").update({ state: ")
-            .str(to)
+            .str(REMOVING)
             .raw(" })");
+        self.wrote(q).await
+    }
+
+    /// Upload `upload_id`'s row, if it has one.
+    pub async fn upload_row(&self, upload_id: &str) -> Result<Option<UploadRow>, DbError> {
+        let q = upload(upload_id).raw(")");
+        Ok(self.db.fetch::<UploadRow>(&q).await?.pop().map(|r| r.data))
+    }
+
+    /// Every upload whose `sweep_at` has come by `now`, oldest `sweep_at`
+    /// first (ties by id), read by ranges of `upload_id`: rhypedb has no
+    /// ordering, so the sweeper's order is made here, and each due upload
+    /// is listed exactly once.
+    pub async fn due(&self, now: i64) -> Result<Vec<Due>, DbError> {
+        let db = &self.db;
+        let mut due = key_range::read_all(
+            SUM_PAGE,
+            |d: &Due| d.upload_id.as_str(),
+            |after, through, limit| async move {
+                let q = Ql::new("Upload.filter(.sweep_at > 0 && .sweep_at <= ")
+                    .int(now)
+                    .raw(" && .upload_id > ")
+                    .str(&after);
+                let q = match through {
+                    Some(t) => q.raw(" && .upload_id <= ").str(&t),
+                    None => q,
+                };
+                let q = q.raw(").limit(").uint(limit).raw(")");
+                Ok(db
+                    .fetch::<Due>(&q)
+                    .await?
+                    .into_iter()
+                    .map(|r| r.data)
+                    .collect())
+            },
+        )
+        .await?;
+        due.sort_unstable_by(|a, b| (a.sweep_at, &a.upload_id).cmp(&(b.sweep_at, &b.upload_id)));
+        Ok(due)
+    }
+
+    /// If upload `upload_id`'s `claims` is still `claims` (and its state
+    /// is `state`, when given), bump `claims`, and set `sweep_at` when
+    /// given: a claim passes none, a release a `sweep_at`. Whether it was
+    /// written.
+    pub async fn swap_claims(
+        &self,
+        upload_id: &str,
+        claims: i64,
+        state: Option<&str>,
+        sweep_at: Option<i64>,
+    ) -> Result<bool, DbError> {
+        let q = upload(upload_id).raw(" && .claims == ").int(claims);
+        let q = match state {
+            Some(s) => q.raw(" && .state == ").str(s),
+            None => q,
+        };
+        let q = q.raw(").update({ claims: ").int(claims.saturating_add(1));
+        let q = match sweep_at {
+            Some(at) => q.raw(", sweep_at: ").int(at),
+            None => q,
+        };
+        self.wrote(q.raw(" })")).await
+    }
+
+    /// Set upload `upload_id`'s `sweep_at` if its `claims` is still
+    /// `claims`, leaving `claims` as it is: the sweeper's write, which no
+    /// claim or release may have overtaken. Whether it was written.
+    pub async fn set_sweep_at(
+        &self,
+        upload_id: &str,
+        claims: i64,
+        sweep_at: i64,
+    ) -> Result<bool, DbError> {
+        let q = upload(upload_id)
+            .raw(" && .claims == ")
+            .int(claims)
+            .raw(").update({ sweep_at: ")
+            .int(sweep_at)
+            .raw(" })");
+        self.wrote(q).await
+    }
+
+    /// Run a guarded update of one object; whether it wrote it.
+    async fn wrote(&self, q: Ql) -> Result<bool, DbError> {
         Ok(!self
             .db
             .write_one_object(&q)
             .await?
             .into_objects()
             .is_empty())
+    }
+
+    /// Delete every `MediaObject` row of upload `upload_id`: from then on
+    /// none of its URLs is served.
+    pub async fn delete_objects_of(&self, upload_id: &str) -> Result<(), DbError> {
+        let q = Ql::new("MediaObject.filter(.upload_id == ")
+            .str(upload_id)
+            .raw(").delete()");
+        self.db.execute(&q).await
+    }
+
+    /// Delete every `UploadUse` row of upload `upload_id`.
+    pub async fn delete_uses_of(&self, upload_id: &str) -> Result<(), DbError> {
+        let q = Ql::new("UploadUse.filter(.upload_id == ")
+            .str(upload_id)
+            .raw(").delete()");
+        self.db.execute(&q).await
+    }
+
+    /// Set `owner`'s usage to the bytes of their `Upload` rows,
+    /// compare-and-set against charges landing meanwhile.
+    ///
+    /// Every upload creates its row before it charges (`upload.rs`), and
+    /// its bytes are given back only by a recount after its row is
+    /// deleted, so a recount never misses bytes an upload has charged or
+    /// is about to charge: a charge for a row the sum already counted only
+    /// makes usage over-count (the safe side) until the next recount.
+    pub async fn recount(&self, owner: &str) -> Result<(), DbError> {
+        for _ in 0..USAGE_ATTEMPTS {
+            let current = self.usage(owner).await?;
+            let sum = self.stored_bytes(owner).await?;
+            if current == Some(sum) || (current.is_none() && sum == 0) {
+                return Ok(());
+            }
+            if self.swap_usage(owner, current, sum).await? {
+                return Ok(());
+            }
+        }
+        Err(DbError::Contended("media usage".to_owned()))
+    }
+
+    /// The bytes of every `Upload` row of `owner`, read by ranges of
+    /// `upload_id`.
+    async fn stored_bytes(&self, owner: &str) -> Result<i64, DbError> {
+        let db = &self.db;
+        let rows = key_range::read_all(
+            SUM_PAGE,
+            |r: &Sized| r.upload_id.as_str(),
+            |after, through, limit| async move {
+                let q = Ql::new("Upload.filter(.uploader == ")
+                    .str(owner)
+                    .raw(" && .upload_id > ")
+                    .str(&after);
+                let q = match through {
+                    Some(t) => q.raw(" && .upload_id <= ").str(&t),
+                    None => q,
+                };
+                let q = q.raw(").limit(").uint(limit).raw(")");
+                Ok(db
+                    .fetch::<Sized>(&q)
+                    .await?
+                    .into_iter()
+                    .map(|r| r.data)
+                    .collect())
+            },
+        )
+        .await?;
+        Ok(rows
+            .iter()
+            .fold(0i64, |sum, r| sum.saturating_add(r.bytes.max(0))))
     }
 
     /// Delete upload `upload_id`'s row.
@@ -426,36 +600,22 @@ impl MediaRows {
         }
     }
 
-    /// Fold `from`'s usage (a guest's, §4.8.1) into `to`'s: the upgrade's
-    /// re-keying (docs/decisions/0032). Where `to` has no row (always, in
-    /// a claim), `from`'s is renamed. Otherwise its bytes are charged to
-    /// `to` past any quota, then its row is emptied if it still holds
-    /// them (set to 0, then deleted); a row changed meanwhile has the
-    /// charge taken back and is tried again. A crash between the charge
-    /// and emptying the row charges the bytes twice on the rerun: an
-    /// over-count, never an under-count, as for an upload (decision 0029).
-    pub async fn move_usage(&self, from: &str, to: &str) -> Result<(), DbError> {
-        for _ in 0..USAGE_ATTEMPTS {
-            let Some(bytes) = self.usage(from).await? else {
-                return Ok(());
-            };
-            let rename = usage_of(from)
-                .raw(").update({ owner: ")
-                .actor(to)
-                .raw(" })");
-            match self.db.write_one_object(&rename).await {
-                Ok(_) => return Ok(()),
-                Err(DbError::Conflict(_)) => {}
-                Err(e) => return Err(e),
-            }
-            let amount = u64::try_from(bytes).unwrap_or(0);
-            self.charge(to, amount, u64::MAX).await?;
-            if self.swap_usage(from, Some(bytes), 0).await? {
-                let q = usage_of(from).raw(" && .bytes == 0).delete()");
-                return self.db.write_one_object(&q).await.map(|_| ());
-            }
-            self.credit(to, amount).await?;
-        }
-        Err(DbError::Contended("media usage".to_owned()))
+    /// Charge `to` for the uploads [`MediaRows::move_uploads`] made its,
+    /// and let `from` (a guest, §4.8.1) go: the upgrade's re-keying
+    /// (docs/decisions/0032). It runs after the uploads move, never
+    /// before: each account is recounted from the `Upload` rows it owns
+    /// by then, so whatever ran in between (a recount of either account,
+    /// an upload undone or swept, a crash before this step), `to` ends up
+    /// charged for every upload it owns, past any quota (the bytes are
+    /// already stored). Until then `to` is short of the moved bytes, as an
+    /// uploader is between its upload's row and its charge (decision
+    /// 0029), and a rerun of the step recounts it again; nothing is ever
+    /// charged twice. `from`'s row is then deleted if it holds nothing, so
+    /// a claim and a merge alike leave the guest no usage. Idempotent.
+    pub async fn settle_moved_usage(&self, from: &str, to: &str) -> Result<(), DbError> {
+        self.recount(to).await?;
+        self.recount(from).await?;
+        let q = usage_of(from).raw(" && .bytes == 0).delete()");
+        self.db.execute(&q).await
     }
 }

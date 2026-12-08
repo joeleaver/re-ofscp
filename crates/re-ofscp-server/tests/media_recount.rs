@@ -35,8 +35,8 @@ async fn uploaded(env: &Env, party: &common::groups::Party) -> i64 {
     PNG_2X3.len() as i64
 }
 
-/// Charge `owner` `bytes` that no upload row stands for, as a crash between
-/// a charge and its row (or a half-done guest merge) would.
+/// Charge `owner` `bytes` that no upload row stands for, as a removal that
+/// deleted its row and died before its recount would.
 async fn drift_up(env: &Env, owner: &str, bytes: u64) {
     media(env)
         .rows()
@@ -85,7 +85,15 @@ async fn an_under_count_is_corrected_too() {
     let (env, _) = media_env(&[]).await;
     let alice = local(&env, "alice").await;
     let size = uploaded(&env, &alice).await;
-    media(&env).rows().credit(&alice.actor, 7).await.unwrap();
+    // Usage left short of the rows, as by an upload whose row exists but
+    // whose charge never landed.
+    let q = Ql::new("MediaUsage.filter(.owner == ")
+        .str(&alice.actor)
+        .raw(").update({ bytes: ")
+        .int(size - 7)
+        .raw(" })");
+    env.state.db.write_rows(&q).await.unwrap();
+    assert_eq!(usage(&env, &alice.actor).await, size - 7);
     media(&env).recount_usage(T).await.unwrap();
     media(&env)
         .recount_usage(T + RECOUNT_GRACE_SECS)
@@ -101,7 +109,7 @@ async fn a_difference_that_moves_between_looks_is_left_alone() {
     let size = uploaded(&env, &alice).await;
     drift_up(&env, &alice.actor, 500).await;
     media(&env).recount_usage(T).await.unwrap();
-    // A new upload has been charged and has not yet written its row.
+    // Usage moves again before the second look (a charge landing).
     drift_up(&env, &alice.actor, 100).await;
     let second = media(&env)
         .recount_usage(T + RECOUNT_GRACE_SECS)
@@ -109,7 +117,7 @@ async fn a_difference_that_moves_between_looks_is_left_alone() {
         .unwrap();
     assert_eq!(second.corrected, 0);
     assert_eq!(usage(&env, &alice.actor).await, size + 600);
-    // Had it never written its row, the new difference is corrected in turn.
+    // Once it stays put, the new difference is corrected in turn.
     media(&env)
         .recount_usage(T + 2 * RECOUNT_GRACE_SECS)
         .await
