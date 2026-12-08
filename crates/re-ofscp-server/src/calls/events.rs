@@ -85,6 +85,18 @@ pub enum Effect {
         /// `ringSeconds`.
         after: Duration,
     },
+    /// Connection `conn` is sent a snapshot of the channel call in
+    /// `channel_id` that includes every step so far: its `call.joined`
+    /// acknowledgement or `call.moved`. Channel events queued for the
+    /// fan-out until now are covered for it, so the worker never hands it
+    /// one late, after it left the call (`fanout.rs`, `snapshots.rs`).
+    /// Comes after the step's own events.
+    Covered {
+        /// The connection.
+        conn: ConnId,
+        /// The call's channel.
+        channel_id: LocalId,
+    },
     /// Send `call.moved` to `conn`: the call session it was moved into
     /// (§9.6). The shell adds the session's `iceServers`.
     Moved {

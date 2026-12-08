@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 use ofscp_core::LocalId;
-use ofscp_core::wire::{CallScope, IceServer, SessionId, Timestamp};
+use ofscp_core::wire::{IceServer, SessionId, Timestamp};
 use ofscp_core::ws::{Body as _, Event, ParticipantChange};
 use tokio::runtime::Handle;
 
@@ -197,14 +197,6 @@ impl CallHub {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// `conn` was sent `call`'s snapshot, with the book's lock held: no
-    /// event about its channel queued before now may reach it late.
-    pub(super) fn snapshot_sent(&self, conn: ConnId, call: &ofscp_core::wire::Call) {
-        if let CallScope::Channel { channel_id, .. } = &call.scope {
-            self.snapshots().sent(conn, channel_id);
-        }
-    }
-
     fn sessions_lock(&self) -> std::sync::MutexGuard<'_, HashMap<SessionId, Vec<IceServer>>> {
         self.sessions.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -255,6 +247,11 @@ impl CallHub {
                     hub.apply(effects, &HashMap::new());
                     drop(calls);
                 }),
+                // Under the book's lock, after the step's events took their
+                // step numbers (lock order: book, then snapshots).
+                Effect::Covered { conn, channel_id } => {
+                    self.snapshots().sent(conn, &channel_id);
+                }
                 Effect::Moved {
                     conn,
                     call,
@@ -262,7 +259,6 @@ impl CallHub {
                 } => {
                     let ice_servers = moved.get(&session).cloned().unwrap_or_default();
                     self.keep_servers(session.clone(), ice_servers.clone());
-                    self.snapshot_sent(conn, &call);
                     let event = Event::CallMoved(ofscp_core::wire::CallSession {
                         call: *call,
                         session,

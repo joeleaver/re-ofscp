@@ -262,6 +262,10 @@ impl Calls {
         }
         let snapshot = dest.snapshot();
         self.insert_call(dest);
+        effects.push(Effect::Covered {
+            conn: old.conn,
+            channel_id: to_channel.clone(),
+        });
         effects.push(Effect::Moved {
             conn: old.conn,
             call: Box::new(snapshot),
