@@ -68,3 +68,8 @@ domain = "re-ofscp-admin"
 "/media/*" = { service = "server", name = "app" }
 # Where the console used to be: the app answers 301 to the console's host.
 "/admin" = { service = "server", name = "app" }
+# Web pages (docs/decisions/0035): sign-up and recovery, and their files.
+# Checked against `web::paths()` by tests/scaffold.rs.
+"/register" = { service = "server", name = "app" }
+"/recover" = { service = "server", name = "app" }
+"/web/*" = { service = "server", name = "app" }

@@ -339,6 +339,90 @@ fn slow_consumers_and_overfull_holds_close_1013() {
     assert_eq!(shared.closing().map(|c| c.code), Some(close::TRY_AGAIN));
 }
 
+/// `close_subscribers` closes exactly the connections a publish of that
+/// kind on that topic would reach, less the spared ones.
+#[test]
+fn closing_a_topics_subscribers_spares_and_filters() {
+    let r = Registry::new(limits(), local());
+    let mut conns = Vec::new();
+    for (who, include) in [
+        ("alice@a.example", None),
+        ("bob@a.example", None),
+        ("carol@a.example", Some("message.created")),
+    ] {
+        let Admitted { id, shared, events } = r.admit(who).unwrap();
+        r.authenticate(id, &actor(who), "k").unwrap();
+        let include = include.map(|k| Arc::new(HashSet::from([k.to_owned()])));
+        let g = r
+            .hold_new(id, &["ch".to_owned()], include.clone())
+            .unwrap()
+            .unwrap()[0]
+            .generation;
+        r.grant(id, &[("ch".to_owned(), g)], include, |_| Vec::new())
+            .unwrap();
+        conns.push((id, shared, events));
+    }
+    let Admitted {
+        id: other,
+        shared: elsewhere,
+        events: _rx,
+    } = r.admit("dave").unwrap();
+    r.authenticate(other, &actor("dave@a.example"), "k")
+        .unwrap();
+    subscribe(&r, other, "other");
+
+    let spared = conns[1].0;
+    let close = Close::abandon(close::TRY_AGAIN, "backed up");
+    r.close_subscribers("ch", "call.ended", r.mark(), |id| id == spared, close);
+    let codes: Vec<_> = conns
+        .iter()
+        .map(|(_, s, _)| s.closing().map(|c| c.code))
+        .collect();
+    assert_eq!(
+        codes,
+        [Some(close::TRY_AGAIN), None, None],
+        "the subscriber closed; the spared one and one whose include drops the kind kept"
+    );
+    assert_eq!(elsewhere.closing(), None, "another topic's subscriber kept");
+}
+
+/// A marked publish or close reaches only subscriptions made before the
+/// mark: held then, even if acknowledged later (the event waits with the
+/// hold), but not one made after, nor one dropped and made again.
+#[test]
+fn a_mark_orders_subscriptions_against_an_event() {
+    let r = Registry::new(limits(), local());
+    let mut conns = Vec::new();
+    for who in ["alice@a.example", "bob@a.example", "carol@a.example"] {
+        let a = r.admit(who).unwrap();
+        r.authenticate(a.id, &actor(who), "k").unwrap();
+        conns.push(a);
+    }
+    let held = r.hold_new(conns[0].id, &["ch".to_owned()], None);
+    let held = held.unwrap().unwrap()[0].generation;
+    subscribe(&r, conns[1].id, "ch");
+    let mark = r.mark();
+    assert!(r.unsubscribe(conns[1].id, "ch"));
+    subscribe(&r, conns[1].id, "ch");
+    subscribe(&r, conns[2].id, "ch");
+
+    r.publish_marked("ch", "call.participant", &text("e"), mark, |_| true);
+    r.grant(conns[0].id, &[("ch".to_owned(), held)], None, |_| {
+        Vec::new()
+    })
+    .unwrap();
+    let got: Vec<_> = conns.iter_mut().map(|c| drain(&mut c.events)).collect();
+    assert_eq!(got, [vec!["e".to_owned()], vec![], vec![]]);
+
+    let close = Close::abandon(close::TRY_AGAIN, "missed");
+    r.close_subscribers("ch", "call.ended", mark, |_| false, close);
+    let codes: Vec<_> = conns
+        .iter()
+        .map(|c| c.shared.closing().map(|c| c.code))
+        .collect();
+    assert_eq!(codes, [Some(close::TRY_AGAIN), None, None]);
+}
+
 #[test]
 fn force_close_by_key_actor_remote_policy_and_shutdown() {
     let r = Registry::new(limits(), local());

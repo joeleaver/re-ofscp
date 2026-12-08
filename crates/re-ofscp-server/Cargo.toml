@@ -71,6 +71,8 @@ time = { workspace = true, features = ["macros"] }
 serde_json = { workspace = true }
 jsonschema = { version = "0.60", default-features = false }
 tempfile = "3"
+# Reads jkbase.toml, to check its routes against the web pages (tests/scaffold.rs).
+toml = "0.9"
 # A local https "remote provider" for the outbound and remote-key tests.
 rcgen = "0.14"
 # Paused time, for the shutdown's bounds.
