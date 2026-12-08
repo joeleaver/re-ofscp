@@ -3,7 +3,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{Timestamp, open_enum};
+use serde::Deserializer;
+
+use super::common::object_only;
+use super::{Call, Timestamp, open_enum, some};
 use crate::{Actor, LocalId};
 
 open_enum! {
@@ -22,7 +25,9 @@ open_enum! {
 /// The `call` member of a `call` channel (§9.6): a read-time projection
 /// of the channel's call, enough for a sidebar to show who is in which
 /// room. `id`, `startedAt` and `participants` are present when `state` is
-/// `active`.
+/// `active`. Decoding checks neither that nor that `state` is not
+/// `ringing` (which [`CallState`] can hold, for [`super::Call`]): a reader
+/// tolerates a sloppy summary, and a host builds one only from its call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CallSummary {
@@ -66,9 +71,91 @@ pub struct CallSummaryParticipant {
     pub screen: bool,
 }
 
+/// The answer to `GET .../channels/{channelId}/call` and
+/// `GET /api/dms/{dmId}/call` (§9.2): the call, or `{"state":"inactive"}`
+/// when there is none.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CallSnapshot {
+    /// The call.
+    Call(Box<Call>),
+    /// No call.
+    Inactive,
+}
+
+impl Serialize for CallSnapshot {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Call(call) => call.serialize(s),
+            Self::Inactive => CallSummary::inactive().serialize(s),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for CallSnapshot {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(d)?;
+        if value.get("state").and_then(serde_json::Value::as_str) == Some("inactive") {
+            Ok(Self::Inactive)
+        } else {
+            serde_json::from_value(value)
+                .map(|call| Self::Call(Box::new(call)))
+                .map_err(serde::de::Error::custom)
+        }
+    }
+}
+
+/// `POST .../call/participants/{userRef}/move` (§9.6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CallMoveRequest {
+    /// The `call` channel to move the participant to.
+    pub channel_id: LocalId,
+}
+
+/// `PATCH .../call/participants/{userRef}` (§9.6): at least one of the two.
+/// Only an object with one of them decodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CallParticipantUpdate {
+    /// Mute or unmute the participant.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_muted: Option<bool>,
+    /// Deafen or undeafen the participant.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_deafened: Option<bool>,
+}
+
+impl<'de> Deserialize<'de> for CallParticipantUpdate {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        /// The body's fields, read only from a map.
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Fields {
+            #[serde(default, deserialize_with = "some")]
+            server_muted: Option<bool>,
+            #[serde(default, deserialize_with = "some")]
+            server_deafened: Option<bool>,
+        }
+
+        let Fields {
+            server_muted,
+            server_deafened,
+        } = object_only(d)?;
+        if server_muted.is_none() && server_deafened.is_none() {
+            return Err(serde::de::Error::custom(
+                "a moderation update sets serverMuted or serverDeafened",
+            ));
+        }
+        Ok(Self {
+            server_muted,
+            server_deafened,
+        })
+    }
+}
+
 /// `capabilities.calls` in discovery (§9.1): present when the provider
 /// hosts calls, with at least one of `mesh` and `sfu`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CallsCapabilities {
     /// Peer-to-peer calls, and their caps.

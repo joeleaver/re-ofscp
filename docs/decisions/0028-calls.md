@@ -1,4 +1,4 @@
-# 0030: Real-time calls (§9), mesh and SFU
+# 0028: Real-time calls (§9), mesh and SFU
 
 **Status:** accepted, being built in stages (see *Delivery*). Spec: `ofscp` main 682e3a1 (§9 came in ofscp#62, `callLimit` in ofscp#63).
 
@@ -29,7 +29,7 @@ calls/
   turn/         embedded TURN server
 ```
 
-**Ordering.** §9.3 requires `call.participant joined` to reach the other participants before any `call.signal` from the new session. Both go through each connection's single outbound queue (`ConnShared::deliver`). The join's events are queued while the state lock is held, before the `call.joined` ack is sent to the joiner. The joiner can't send a signal before it has the ack, so every signal it sends is queued after the event at every peer.
+**Ordering.** §9.3 requires `call.participant joined` to reach the other participants before any `call.signal` from the new session. Both go through each connection's single outbound queue (`ConnShared::deliver`). The join's events are queued while the state lock is held, before the `call.joined` ack is sent to the joiner. A connection's commands are handled one at a time, in order, so any signal from the new session is handled after its join has finished queueing those events. That holds whether the signal goes to a peer or to `sfu`, and whether or not the client waited for the ack (a channel call's id is already public in the channel's summary). So at every peer, every signal the joiner sends is queued after the event.
 
 **Audience** (§9.8). Channel-call events go to the channel's subscribers (registry topic `channel:{id}`) plus every participant's connection, de-duplicated per connection. Direct-call events go to every authenticated connection of either participant (`send_to_actor`). `call.signal` goes to the one bound connection of `to`.
 
@@ -105,7 +105,7 @@ calls/
 3. **Moderation:** `call:*` actions, the participant routes (mute, deafen, remove, move), and `call/end`.
 4. **SFU:** str0m forwarding, enforcement and simulcast. Tests use real str0m peers over loopback UDP.
 5. **TURN:** embedded, with participation-scoped credentials.
-6. **Direct calls** (§9.7): after the `dms-contacts` DM model lands. Ringing, `call.ring` on authenticate, and ring, missed and ring-ended pushes.
+6. **Direct calls** (§9.7): after the DM model lands (docs/decisions/0036-direct-messages.md; contacts, blocks and consent in 0030). Ringing, `call.ring` on authenticate, and ring, missed and ring-ended pushes.
 
 ## Testing
 

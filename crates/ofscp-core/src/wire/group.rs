@@ -1,12 +1,14 @@
 //! Groups, channels, roles and permissions (spec §5.2, §5.5).
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU32;
 
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use super::{
-    CallSummary, Membership, MessageType, MetadataObject, Tier, Timestamp, object_struct, open_enum,
+    CallSummary, Membership, MessageType, MetadataObject, Patch, Tier, Timestamp, object_struct,
+    open_enum,
 };
 use crate::{Actor, LocalId};
 
@@ -236,6 +238,10 @@ pub struct Channel {
     /// Which roles may do what here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permissions: Option<ChannelPermissions>,
+    /// The most participants its call may hold: `call` channels only
+    /// (§9.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_limit: Option<NonZeroU32>,
     /// The call summary: present on a `call` channel, absent on a `text`
     /// channel (§9.6).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -260,6 +266,7 @@ pub struct ChannelsResponse {
 
 /// `POST /api/groups/{groupId}/channels` (§5.5).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ChannelCreateRequest {
     /// Its name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -279,6 +286,10 @@ pub struct ChannelCreateRequest {
     /// Which roles may do what here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permissions: Option<ChannelPermissions>,
+    /// The most participants its call may hold: `call` channels only
+    /// (§9.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_limit: Option<NonZeroU32>,
     /// Extension data.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Vec<MetadataObject>>,
@@ -287,6 +298,7 @@ pub struct ChannelCreateRequest {
 /// `PATCH /api/groups/{groupId}/channels/{channelId}` (§5.5). Fields left
 /// `None` are unchanged; a channel's kind cannot change.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ChannelUpdateRequest {
     /// Its name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -303,6 +315,11 @@ pub struct ChannelUpdateRequest {
     /// Which roles may do what here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permissions: Option<ChannelPermissions>,
+    /// The most participants its call may hold, or `null` to remove the
+    /// limit: `call` channels only (§9.6). A provider refuses the member on
+    /// a `text` channel, `null` included (§5.5).
+    #[serde(default, skip_serializing_if = "Patch::is_keep")]
+    pub call_limit: Patch<NonZeroU32>,
     /// Extension data.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Vec<MetadataObject>>,

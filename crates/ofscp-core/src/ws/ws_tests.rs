@@ -5,16 +5,16 @@ use super::*;
 #[test]
 fn an_unknown_type_is_kept_as_received() {
     let text =
-        r#"{"id":"e1","type":"call.started","ts":"2026-01-01T12:00:00Z","data":{"callId":"c1"}}"#;
+        r#"{"id":"e1","type":"x.future","ts":"2026-01-01T12:00:00Z","data":{"futureId":"f1"}}"#;
     let frame = Envelope::<Event>::decode(text).unwrap();
     assert_eq!(
         frame.body,
         Event::Other {
-            kind: "call.started".into(),
-            data: json!({"callId": "c1"}),
+            kind: "x.future".into(),
+            data: json!({"futureId": "f1"}),
         }
     );
-    assert_eq!(frame.body.kind(), "call.started");
+    assert_eq!(frame.body.kind(), "x.future");
     let back: serde_json::Value = serde_json::from_str(&frame.encode().unwrap()).unwrap();
     assert_eq!(
         back,

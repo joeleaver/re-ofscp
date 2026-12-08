@@ -148,7 +148,7 @@ async fn discovery_validates_against_the_spec_schema() {
         serde_json::json!(["private", "group", "public", "discoverable"])
     );
     // Unbuilt: no metadata schemas, no uploads to limit, no calls hosted
-    // (§9.1, docs/decisions/0030).
+    // (§9.1, docs/decisions/0028).
     for absent in ["metadataSchemas", "limits", "calls"] {
         assert!(caps.get(absent).is_none(), "{absent}");
     }

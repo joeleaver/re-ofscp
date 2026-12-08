@@ -163,11 +163,18 @@ open_enum! {
         Message = "message",
         /// A private message.
         Dm = "dm",
+        /// A direct call is ringing you (§9.7).
+        Call = "call",
+        /// A direct call that rang you ended before you answered.
+        CallEnded = "callEnded",
+        /// A direct call to you rang out unanswered.
+        MissedCall = "missedCall",
     }
 }
 
 /// Where a push leads (§10.3): `group_id`, `channel_id` and `message_id`
-/// for channel activity, or `dm_id` and `message_id` for a DM.
+/// for channel activity, `dm_id` and `message_id` for a DM, or `call_id`
+/// and `dm_id` (with `video`, and `reason` for `callEnded`) for a call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PushData {
@@ -186,6 +193,15 @@ pub struct PushData {
     /// The conversation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dm_id: Option<DmId>,
+    /// The call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<LocalId>,
+    /// Whether the call is a video call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video: Option<bool>,
+    /// Why the call ended, for `callEnded` (a §9.8 end reason).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     /// Provider additions, such as a `targetUrl` for its own client.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -200,7 +216,8 @@ pub struct PushPayload {
     pub title: String,
     /// The preview.
     pub body: String,
-    /// What it collapses with: `chan:<groupId>` or `dm:<dmId>`.
+    /// What it collapses with: `chan:<groupId>`, `dm:<dmId>` or
+    /// `call:<callId>`.
     pub tag: String,
     /// Where it leads.
     pub data: PushData,

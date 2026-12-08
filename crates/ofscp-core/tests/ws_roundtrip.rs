@@ -1,5 +1,4 @@
-//! Every WebSocket sample in the spec's `tests/` (`ws-*`, except the call
-//! signalling of §9, a later wave) decodes as a known command or event and
+//! Every WebSocket sample in the spec's `tests/` (`ws-*`) decodes as a known command or event and
 //! encodes back to the same JSON, which validates against the envelope of
 //! its direction (`ws/command-envelope.json` for commands,
 //! `ws/event-envelope.json` for events, both for `ping` and `pong`) and the
@@ -90,11 +89,18 @@ fn frame<T: Body>(name: &str, kinds: &[&str], envelopes: &[&str]) -> Option<Stri
         .iter()
         .flat_map(|e| schema_errors(e, &back))
         .collect();
-    errors.extend(schema_errors(
-        &format!("{}.json", kind.replace('.', "-")),
-        &back,
-    ));
+    errors.extend(schema_errors(&type_schema(kind, envelopes), &back));
     (!errors.is_empty()).then(|| format!("{name}: {}", errors.join("; ")))
+}
+
+/// The schema of a frame's `type`. `call.signal` is both a command and an
+/// event (§9.4), each with its own schema.
+fn type_schema(kind: &str, envelopes: &[&str]) -> String {
+    if kind == "call.signal" && envelopes == EVENT_ENVELOPES {
+        "call-signal-event.json".to_owned()
+    } else {
+        format!("{}.json", kind.replace('.', "-"))
+    }
 }
 
 /// The envelopes a client's command must satisfy.
@@ -112,6 +118,14 @@ const EITHER_ENVELOPES: &[&str] = &[
 /// The samples a client sends.
 const COMMANDS: &[&str] = &[
     "ws-authenticate.sample.json",
+    "ws-call-decline.sample.json",
+    "ws-call-join-direct.sample.json",
+    "ws-call-join-resume.sample.json",
+    "ws-call-join.sample.json",
+    "ws-call-leave.sample.json",
+    "ws-call-signal-ice.sample.json",
+    "ws-call-signal.sample.json",
+    "ws-call-update.sample.json",
     "ws-command-ts-ignored.sample.json",
     "ws-message-create.sample.json",
     "ws-message-delete.sample.json",
@@ -135,9 +149,23 @@ const EITHER: &[&str] = &["ws-ping.sample.json", "ws-pong.sample.json"];
 const EVENTS: &[&str] = &[
     "ws-auth-challenge.sample.json",
     "ws-authenticated.sample.json",
+    "ws-call-declined.sample.json",
+    "ws-call-ended-missed.sample.json",
+    "ws-call-ended.sample.json",
+    "ws-call-joined.sample.json",
+    "ws-call-left.sample.json",
+    "ws-call-moved.sample.json",
+    "ws-call-participant-moved.sample.json",
+    "ws-call-participant.sample.json",
+    "ws-call-ring.sample.json",
+    "ws-call-signal-event-sfu.sample.json",
+    "ws-call-signal-event.sample.json",
+    "ws-call-started.sample.json",
+    "ws-call-updated.sample.json",
     "ws-channel-typing.sample.json",
     "ws-dm-conversation.sample.json",
     "ws-dm-message.sample.json",
+    "ws-dm-reaction-removed.sample.json",
     "ws-dm-reaction.sample.json",
     "ws-dm-typing.sample.json",
     "ws-error-subscribe-partial.sample.json",
@@ -154,6 +182,7 @@ const EVENTS: &[&str] = &[
     "ws-reaction-added.sample.json",
     "ws-reaction-removed.sample.json",
     "ws-read-updated.sample.json",
+    "ws-subscribed-truncated.sample.json",
     "ws-subscribed.sample.json",
     "ws-unsubscribed-revoked.sample.json",
     "ws-unsubscribed.sample.json",
@@ -161,11 +190,27 @@ const EVENTS: &[&str] = &[
 
 /// The frames the spec's schemas refuse.
 const INVALID: &[&str] = &[
+    // §9: each command below is also refused while decoding
+    // (`call_commands_that_break_their_schema_are_refused`).
+    "ws-call-join.both-targets.invalid.json",
+    "ws-call-join.deafened-unmuted.invalid.json",
+    "ws-call-participant.left-no-reason.invalid.json",
+    "ws-call-signal.kind-mismatch.invalid.json",
+    "ws-call-signal.offer-no-tracks.invalid.json",
+    "ws-call-update.deafened-unmuted.invalid.json",
+    // §7.4: an addition carries its reaction, a removal its key and
+    // author. Events, so read leniently; the schema refuses them.
+    "ws-dm-reaction.added-no-reaction.invalid.json",
+    "ws-dm-reaction.removed-no-author.invalid.json",
     "ws-ping.data-not-object.invalid.json",
     // §7.1: a reaction key may not be `.` or `..` (lost-conn/ofscp#59).
     "ws-reaction-add.dot-dot-key.invalid.json",
     "ws-reaction-add.dot-key.invalid.json",
     "ws-subscribe.no-id.invalid.json",
+    // §7.1: `truncated` lists distinct channels, and is left out when
+    // empty. Events, so read leniently; the schema refuses them.
+    "ws-subscribed.duplicate-truncated.invalid.json",
+    "ws-subscribed.empty-truncated.invalid.json",
     "ws-subscribed.no-ts.invalid.json",
 ];
 
@@ -194,13 +239,12 @@ fn ws_samples_round_trip() {
 }
 
 /// The names in the spec's `tests/` that start with `ws-` and end with
-/// `suffix`, but the call signalling of §9.
+/// `suffix`.
 fn on_disk(suffix: &str) -> BTreeSet<String> {
     std::fs::read_dir(tests_dir())
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
         .filter(|n| n.starts_with("ws-") && n.ends_with(suffix))
-        .filter(|n| !n.starts_with("ws-call-"))
         .collect()
 }
 
@@ -304,11 +348,25 @@ fn set(kinds: &[&str]) -> BTreeSet<String> {
 #[test]
 fn the_kinds_are_the_spec_types() {
     assert_eq!(set(Command::KINDS), spec_types("WsCommandType"));
-    // The call signalling events of §9 are left out on purpose: calls are a
-    // later wave, so they decode as `Event::Other` for now. Adding them to
-    // `Event` must also drop them from this list.
-    let calls = set(&["call.started", "call.ended", "call.participant"]);
-    let spec = spec_types("WsEventType");
-    assert!(calls.is_subset(&spec), "the spec no longer lists {calls:?}");
-    assert_eq!(set(Event::KINDS), &spec - &calls);
+    assert_eq!(set(Event::KINDS), spec_types("WsEventType"));
+}
+
+/// The spec's invalid call commands break a rule `ws/call-*.json` states,
+/// so a provider must answer them `bad_request` (§9.3): each is refused
+/// while decoding, with its `id` to answer.
+#[test]
+fn call_commands_that_break_their_schema_are_refused() {
+    for name in [
+        "ws-call-join.both-targets.invalid.json",
+        "ws-call-join.deafened-unmuted.invalid.json",
+        "ws-call-signal.kind-mismatch.invalid.json",
+        "ws-call-signal.offer-no-tracks.invalid.json",
+        "ws-call-update.deafened-unmuted.invalid.json",
+    ] {
+        let decoded = Envelope::<Command>::decode(&read(name));
+        assert!(
+            matches!(decoded, Err(DecodeError::Data { .. })),
+            "{name}: {decoded:?}"
+        );
+    }
 }

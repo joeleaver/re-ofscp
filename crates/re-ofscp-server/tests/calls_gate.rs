@@ -3,7 +3,7 @@
 //! command as an unsupported standard command, and answers every call REST
 //! route with `404`. A `call` channel an earlier release created still
 //! carries its (always inactive) `call` summary (§9.6).
-//! (docs/decisions/0030.)
+//! (docs/decisions/0028.)
 
 mod common;
 
@@ -90,6 +90,53 @@ async fn a_stored_call_channel_reads_with_an_inactive_summary() {
     assert_eq!(s, StatusCode::OK, "{u}");
     assert_valid(&channel, &u);
     assert_eq!(u["call"], json!({"state": "inactive"}));
+}
+
+/// `callLimit` belongs to `call` channels (§9.6): on a `text` channel it is
+/// refused whatever its value, `null` included (§5.5), and while no calls
+/// are hosted it cannot be set on a stored `call` channel either. Nothing
+/// changes on a refusal.
+#[tokio::test]
+async fn a_call_limit_is_refused() {
+    let env = env_with_remotes(&[]).await;
+    let alice = local(&env, "alice").await;
+    let g = create_group(&env, &alice, group_body("G", "public")).await;
+    let gid = id(&g);
+    let base = format!("/api/groups/{gid}/channels");
+
+    let text = json!({"type": "text", "name": "general", "callLimit": 5});
+    let (s, body) = call(&env, Some(&alice), "POST", &base, Some(text)).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["errorCode"], "bad_request");
+    let (_, list) = call(&env, Some(&alice), "GET", &base, None).await;
+    assert_eq!(list["items"], json!([]), "nothing was created");
+
+    let (s, text) = call(
+        &env,
+        Some(&alice),
+        "POST",
+        &base,
+        Some(json!({"type": "text", "name": "general"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{text}");
+    let voice = stored_call_channel(&env, &gid).await;
+    for (cid, limit) in [
+        (id(&text), json!(5)),
+        (id(&text), Value::Null),
+        (voice.clone(), json!(5)),
+        (voice, Value::Null),
+    ] {
+        let path = format!("{base}/{cid}");
+        let (_, before) = call(&env, None, "GET", &path, None).await;
+        let patch = json!({"topic": "changed", "callLimit": limit});
+        let (s, body) = call(&env, Some(&alice), "PATCH", &path, Some(patch)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{cid} {limit}: {body}");
+        assert_eq!(body["errorCode"], "bad_request");
+        let (_, after) = call(&env, None, "GET", &path, None).await;
+        assert_eq!(after, before, "{cid} {limit}: unchanged");
+        assert!(after.get("callLimit").is_none());
+    }
 }
 
 #[tokio::test]

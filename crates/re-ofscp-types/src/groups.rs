@@ -6,6 +6,9 @@
 //! PATCH must not confuse "leave unchanged" with "clear".
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU32;
+
+use ofscp_core::wire::Patch;
 
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
@@ -204,6 +207,10 @@ pub struct Channel {
     /// Per-channel permissions (§5.2.1), when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permissions: Option<PermissionMap>,
+    /// The most participants its call may hold: `call` channels only
+    /// (§9.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_limit: Option<NonZeroU32>,
     /// The call summary (§9.6): present on a `call` channel, absent on a
     /// `text` channel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -299,6 +306,10 @@ pub struct ChannelCreateRequest {
     /// Per-channel permissions (§5.2.1).
     #[serde(default, deserialize_with = "present")]
     pub permissions: Option<PermissionMap>,
+    /// The most participants its call may hold: `call` channels only
+    /// (§9.6); refused on a `text` channel.
+    #[serde(default, deserialize_with = "present")]
+    pub call_limit: Option<NonZeroU32>,
     /// Metadata objects.
     #[serde(default, deserialize_with = "present")]
     pub metadata: Option<Vec<MetadataObject>>,
@@ -327,6 +338,11 @@ pub struct ChannelUpdateRequest {
     /// New per-channel permissions (replace the old ones).
     #[serde(default, deserialize_with = "present")]
     pub permissions: Option<PermissionMap>,
+    /// A new call limit, or `null` to remove it: `call` channels only
+    /// (§9.6). On a `text` channel the member is refused whatever its
+    /// value, `null` included (§5.5).
+    #[serde(default, skip_serializing_if = "Patch::is_keep")]
+    pub call_limit: Patch<NonZeroU32>,
     /// New metadata.
     #[serde(default, deserialize_with = "present")]
     pub metadata: Option<Vec<MetadataObject>>,

@@ -79,6 +79,9 @@ impl Notifications {
                 channel_id: Some(m.channel_id),
                 message_id: Some(m.id),
                 dm_id: None,
+                call_id: None,
+                video: None,
+                reason: None,
                 extra: Map::new(),
             },
         }))
