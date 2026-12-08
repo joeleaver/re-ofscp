@@ -29,9 +29,11 @@ use re_ofscp_types::profile::{
 };
 use serde_json::Map;
 
+use super::avatar::{self, AvatarClaim};
 use super::validate::{self, Invalid};
 use super::{SetPresenceError, StoredProfile, render_privacy, user_ref};
 use crate::AppState;
+use crate::media::refs::STALE_SECS;
 use crate::object_body::Object;
 use crate::privacy::Viewer;
 use crate::problem::Problem;
@@ -101,7 +103,21 @@ pub async fn update_profile(
 ) -> Result<Json<UserProfile>, Problem> {
     let actor = auth.local_actor(&state.config.domain)?;
     let changes = validate::profile_update(&update).map_err(bad_request)?;
+    let media = state.media.as_deref();
+    // A new avatar is claimed before it is written; any change of avatar
+    // has the sweeper recheck the other uploads the avatar held, first shortly
+    // after the write (in case the word after it is lost), then at once.
+    let claim = match changes.avatar.as_deref() {
+        Some(url) if !url.is_empty() => avatar::claim(media, actor, url).await?,
+        _ => AvatarClaim::none(),
+    };
+    let changes_avatar = changes.avatar.is_some();
+    if changes_avatar {
+        let later = state.verifier.now().saturating_add(STALE_SECS);
+        avatar::release(media, actor.handle(), &claim, later).await?;
+    }
     let now = state.verifier.now();
+    avatar::check_fresh(&claim, now)?;
     let profile = state
         .profiles
         .store
@@ -109,6 +125,10 @@ pub async fn update_profile(
         .await
         .map_err(internal)?
         .ok_or_else(|| Problem::unauthorized().with_detail("this account is not active"))?;
+    if changes_avatar && let Err(e) = avatar::release(media, actor.handle(), &claim, now).await {
+        // Already told to recheck shortly: only the removal is delayed.
+        tracing::warn!(status = %e.status(), "releasing a former avatar failed");
+    }
     Ok(Json(state.profiles.render(profile, true)))
 }
 

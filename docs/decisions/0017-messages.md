@@ -233,7 +233,8 @@ writing also removes its own row.
   a local author is refused `400`. A remote author's attachments get only
   the checks for attachments this provider does not host (https,
   `expiresAt`). The media module will replace `NoUploads` through
-  `AppStateBuilder::uploads`.
+  `AppStateBuilder::uploads`. *Superseded by decision 0029: with media
+  configured the provider runs `media::HostedUploads`.*
 
 ### Scopes
 

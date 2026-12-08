@@ -32,7 +32,8 @@ use serde::Deserialize;
 
 use super::record::Kind;
 use super::{
-    steps_accounts, steps_content, steps_groups, steps_media, steps_personal, steps_relations,
+    steps_accounts, steps_blocks, steps_content, steps_groups, steps_media, steps_personal,
+    steps_relations,
 };
 use crate::AppState;
 use crate::db::{Db, DbError, Ql};
@@ -101,7 +102,7 @@ pub fn registry() -> &'static [&'static dyn RekeyStep] {
         &steps_personal::ReadMarkers,
         &steps_personal::Follows,
         &steps_personal::GroupPointers,
-        &steps_relations::Blocks,
+        &steps_blocks::Blocks,
         &steps_relations::Contacts,
         &steps_relations::DmPrefs,
         &steps_content::Notifications,

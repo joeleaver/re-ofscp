@@ -158,8 +158,9 @@ impl AppStateBuilder {
         self
     }
 
-    /// Check message attachments' local media ids against `uploads`
-    /// instead of knowing none (§5.8).
+    /// Check message attachments' local media ids against `uploads`, and
+    /// record their references there, instead of the provider's own
+    /// media (or none, without it) (§5.8).
     #[must_use]
     pub fn uploads(mut self, uploads: Arc<dyn Uploads>) -> Self {
         self.uploads = Some(uploads);
@@ -387,7 +388,10 @@ impl AppStateBuilder {
         let messages = Arc::new(Messages::new(
             db.clone(),
             groups.clone(),
-            self.uploads.unwrap_or_else(|| Arc::new(NoUploads)),
+            self.uploads.unwrap_or_else(|| match &media {
+                Some(m) => Arc::new(media::HostedUploads::new(m.clone())),
+                None => Arc::new(NoUploads),
+            }),
             fanout.clone(),
             notifications.clone(),
             clock,

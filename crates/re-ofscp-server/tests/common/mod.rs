@@ -21,6 +21,7 @@ pub mod legacy;
 pub mod lost;
 pub mod mail;
 pub mod media;
+pub mod media_refs;
 pub mod members;
 pub mod messages;
 pub mod my_groups;

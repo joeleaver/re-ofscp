@@ -27,6 +27,7 @@ pub mod rekey;
 pub mod routes;
 mod run;
 mod steps_accounts;
+mod steps_blocks;
 mod steps_content;
 mod steps_groups;
 mod steps_media;

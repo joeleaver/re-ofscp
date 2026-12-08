@@ -31,8 +31,8 @@ re-ofscp means to implement the whole spec, optional parts included, so no item 
 
 | Section | Items | Done | In progress | Partial | Missing | N/A |
 |---|---|---|---|---|---|---|
-| Provider MUST | 75 | 58 | 17 | 0 | 0 | 0 |
-| Provider SHOULD | 4 | 3 | 1 | 0 | 0 | 0 |
+| Provider MUST | 75 | 60 | 15 | 0 | 0 | 0 |
+| Provider SHOULD | 4 | 4 | 0 | 0 | 0 | 0 |
 | Provider MAY (optional) | 20 | 6 | 14 | 0 | 0 | 0 |
 | Client MUST | 21 | 0 | 0 | 0 | 0 | 21 |
 | Client SHOULD | 12 | 0 | 0 | 0 | 0 | 12 |
@@ -77,7 +77,7 @@ re-ofscp means to implement the whole spec, optional parts included, so no item 
 | M32 | Refuse with `403`, after the authorization checks and changing nothing,… | Done | Role changes, transfers and group creation by a guest refused (`src/groups/guests.rs`, `src/groups/transfer.rs`; `tests/guests.rs::a_guest_joins_only_its_own_group_and_only_as_guest`; decision 0031). No guest account can own a group here, so the guest-owner clauses cannot arise (decision 0026) | `2f608e475ce4` |
 | M33 | Treat the user in the group's `owner` field as its… | Done | `src/groups/transfer.rs`, `src/groups/owner_store.rs`; `tests/groups_transfer.rs`, `tests/groups_transfer_races.rs`; decision 0026 | `8d7f71936fe6` |
 | M34 | While the ownership is disputed (the user in the `owner`… | In progress | The disputed state cannot arise without guests or legacy data (decision 0026, "Extra owners and disputed ownership"); the guest-merge refusal and the operator's settle path come with guest accounts (session `optional-items`) | `5e8b560fec0a` |
-| M35 | Support message creation of every type (`message`, `memo`, `article`) with… | In progress | Text, reference, tags, metadata, `post:<type>` and `replyOnly` done: `src/messages/ops.rs`, `src/messages/validate.rs`; `tests/messages.rs`. Local authors' attachments are refused until session `media` lands (`src/messages/uploads.rs`; decision 0017) | `fb2ce9e29dbe` |
+| M35 | Support message creation of every type (`message`, `memo`, `article`) with… | Done | Text, reference, tags, metadata, `post:<type>` and `replyOnly`: `src/messages/ops.rs`, `src/messages/validate.rs`; `tests/messages.rs`. Attachments: a local author's own uploads (`src/messages/uploads.rs`, `src/media/hosted.rs`; `tests/media_refs.rs::a_local_author_attaches_only_their_own_uploads_here`; decisions 0017, 0029) | `fb2ce9e29dbe` |
 | M36 | Treat a `reference.provider` as a canonical authority (§2.2), and one… | In progress | Channel references done (`src/messages/validate.rs`); the conversation-pointer exception comes with DMs (session `dms-contacts`) | `77d0d71346b0` |
 | M37 | Serve a `Reaction` whose `reference.provider`, if present, is its own… | Done | `src/messages/reactions.rs`, `src/messages/store_reactions.rs`; `tests/messages_read.rs` | `9d311351b51e` |
 | M38 | Treat `(author, channelId, clientMessageId)` as idempotent, running only authentication, visibility… | Done | `src/messages/ops.rs`, `src/messages/store.rs`; `tests/messages.rs` | `edb380876d2b` |
@@ -93,11 +93,11 @@ re-ofscp means to implement the whole spec, optional parts included, so no item 
 | M48 | Accept `text/plain` and `text/markdown` bodies for every message type; store… | Done | `src/messages/validate.rs`, `src/messages/sanitize.rs`; decision 0017 | `d5560381c2d9` |
 | M49 | Support single-step media upload at `POST /api/media`, recording its `target`… | In progress | Session `media` | `b03c3e12ef35` |
 | M50 | Serve attachments as capability URLs: `https`, at least 128 bits… | In progress | Session `media` | `da5423fcbe0e` |
-| M51 | Check each attachment in a stored message: for one it… | In progress | Remote-hosted attachment checks done (`src/messages/validate.rs`, `src/messages/validate_tests.rs`); hosted uploads with session `media` | `be8446d8cc5a` |
+| M51 | Check each attachment in a stored message: for one it… | In progress | Remote-hosted attachment checks and uploads from `POST /api/media` done (`src/messages/validate.rs`, `src/messages/validate_tests.rs`, `src/media/hosted.rs`; `tests/media_refs.rs::a_local_author_attaches_only_their_own_uploads_here`; decision 0029); completed `POST /api/media/uploads` uploads come with pre-signed uploads (session `media`) | `be8446d8cc5a` |
 | M52 | Serve attachments with `Content-Disposition: attachment` (or `Content-Security-Policy: sandbox` where the… | In progress | Session `media` | `02cb33c62c62` |
 | M53 | Give remote uploads a stable `url` without `expiresAt`, and never… | In progress | Session `media` | `12d17b46fa7d` |
 | M54 | Keep each user's group list at `GET`/`PUT`/`DELETE /api/me/groups` (its own… | Done | `src/my_groups/`; `tests/my_groups.rs`, `tests/my_groups_ws.rs`; decision 0018 | `a1cc4ce04857` |
-| M55 | Answer `PATCH /api/me/profile` with the updated `UserProfile`, clear the avatar… | In progress | Profile PATCH done (`src/profiles/routes.rs`, `src/profiles/validate.rs`; `tests/profiles.rs`); avatars are refused until session `media` lands (decision 0009) | `1e9baac6857c` |
+| M55 | Answer `PATCH /api/me/profile` with the updated `UserProfile`, clear the avatar… | Done | `src/profiles/routes.rs`, `src/profiles/validate.rs`, `src/profiles/avatar.rs`; `tests/profiles.rs`, `tests/media_refs_holders.rs::an_avatar_is_an_image_of_yours_uploaded_here`. An avatar must be the stable attachment URL of the caller's own local `image/*` upload here; every other URL is refused (decisions 0009, 0029) | `1e9baac6857c` |
 | M56 | Refuse with `400` `bad_request` a C0, DEL or C1 control… | In progress | Display names and overrides done: `src/person_name.rs` (unit tests there), `src/profiles/validate.rs`; decision 0009. Guest creation and claim come with guest accounts (session `optional-items`) | `fc8bfe89e217` |
 | M57 | Serve `GET /api/users/{userRef}/profile`, `…/presence` and `…/groups` to signed and anonymous… | Done | `src/router.rs`, `src/privacy/`; `tests/privacy_http.rs`, `tests/profiles.rs` | `ad055f3dea3a` |
 | M58 | Treat `PUT /api/me/presence` as a full replace that rejects `offline`… | Done | `src/profiles/routes.rs`; `tests/profiles.rs`; decision 0009 | `31ddee91b7b6` |
@@ -124,7 +124,7 @@ re-ofscp means to implement the whole spec, optional parts included, so no item 
 | ID | Item | Status | Evidence | Spec text |
 |---|---|---|---|---|
 | S1 | Include the caller's `membership` in `GET /api/groups/{groupId}` for a signed… | Done | `src/groups/routes.rs` (`private, no-cache`); `tests/groups.rs` | `503014fe7d3e` |
-| S2 | Not mark attachments publicly cacheable unless all their messages are… | In progress | Attachments are served `Cache-Control: private` (`src/media/`; `tests/media_serve.rs::an_attachment_is_served_unsigned_with_every_required_header`; decision 0029). Stopping service of unreferenced uploads comes with the media sweeper (session `media`) | `27a9d35edfc9` |
+| S2 | Not mark attachments publicly cacheable unless all their messages are… | Done | Attachments are served `Cache-Control: private` (`src/media/`; `tests/media_serve.rs::an_attachment_is_served_unsigned_with_every_required_header`). The sweeper removes a local upload within minutes once no message version, avatar or reaction image of its uploader references it (`src/media/refs.rs`, `src/media/sweep.rs`; `tests/media_refs.rs`, `tests/media_refs_holders.rs`; decision 0029). There are no group avatars or provider icon to reference one | `27a9d35edfc9` |
 | S3 | Serve attachments from an origin other than that of the… | Done | Attachments come from a host that serves no client: the console has its own host (`ADMIN_BASE_URL`), `src/hosts.rs` keeps each host to its own surfaces, and `MEDIA_BASE_URL` can give attachments a host of their own (`tests/hosts.rs::the_domain_serves_the_api_and_moves_the_old_console`, `tests/media_serve.rs::a_separate_media_host_serves_attachments_and_nothing_else`; decisions 0005, 0029). A single-host setup (console on `DOMAIN`) is for local development only | `0e680a4fdb6d` |
 | S4 | Give `article` messages a longer edit window than chat, or… | Done | `edit_window` in `src/messages/mod.rs` (articles have none); `tests/messages_edit.rs` | `e0c65820ebf5` |
 
