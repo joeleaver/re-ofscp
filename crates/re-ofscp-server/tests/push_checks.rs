@@ -115,7 +115,10 @@ async fn queued_then_the_account_is_disabled() {
     queued_then(async |p, _| {
         let store = &p.cast.env.state.accounts.store;
         let bob = store.find_user("bob").await.unwrap().unwrap();
-        assert!(store.disable(&bob).await.unwrap());
+        assert_eq!(
+            store.disable(&bob).await.unwrap(),
+            re_ofscp_server::accounts::Disabled::Done
+        );
     })
     .await;
 }

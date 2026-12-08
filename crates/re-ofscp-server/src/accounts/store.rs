@@ -13,6 +13,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
 use serde::Deserialize;
 
+use super::Disabled;
 use super::guests::{GuestBinding, GuestFields};
 use super::pending::Resolution;
 use ofscp_core::wire::Timestamp;
@@ -335,11 +336,11 @@ impl AccountStore {
             .map(|r| r.data.into()))
     }
 
-    /// Disable an account (or confirm it disabled). `false`, changing
-    /// nothing, while it is a guest being upgraded ([`status::UPGRADING`]):
-    /// the upgrade decides what becomes of it, and a disable must not be
-    /// lost under it (docs/decisions/0032, *Revoked guests*).
-    pub async fn disable(&self, user: &User) -> Result<bool, StoreError> {
+    /// Disable an account (or confirm it disabled). While it is a guest
+    /// being upgraded ([`status::UPGRADING`]) nothing changes: the upgrade
+    /// decides what becomes of it, and a disable must not be lost under it
+    /// (docs/decisions/0032, *Expired guests may upgrade*).
+    pub async fn disable(&self, user: &User) -> Result<Disabled, StoreError> {
         let q = Ql::new("User.filter(.handle == ")
             .str(&user.handle)
             .raw(" && .status != ")
@@ -347,12 +348,21 @@ impl AccountStore {
             .raw(").update({ status: ")
             .str(status::DISABLED)
             .raw(" })");
-        Ok(!self
+        if !self
             .db
             .write_one_object(&q)
             .await?
             .into_objects()
-            .is_empty())
+            .is_empty()
+        {
+            return Ok(Disabled::Done);
+        }
+        // Nothing matched: the row is frozen, or gone (deleted, or a guest
+        // whose upgrade finished, meanwhile).
+        Ok(match self.find_user(&user.handle).await? {
+            Some(_) => Disabled::Upgrading,
+            None => Disabled::Gone,
+        })
     }
 
     /// Register a key for `user`. Returns the new key.
@@ -371,7 +381,7 @@ impl AccountStore {
             let q = Ql::new("DeviceKey.create({ key_id: ")
                 .str(&key_id)
                 .raw(", handle: ")
-                .str(&user.handle)
+                .actor(&user.handle)
                 .raw(", public_key: ")
                 .str(public_key)
                 .raw(", algorithm: ")

@@ -109,6 +109,8 @@ pub enum Disabled {
     Done,
     /// Nothing: the account is a guest being upgraded.
     Upgrading,
+    /// Nothing: the account no longer exists.
+    Gone,
 }
 
 /// Account services shared by the routes and the admin API.
@@ -202,8 +204,9 @@ impl Accounts {
     /// it became is the one to disable, or is refused, and the guest can be
     /// disabled again (docs/decisions/0032, *Revoked guests*).
     pub async fn disable_account(&self, user: &User, now: i64) -> Result<Disabled, StoreError> {
-        if !self.store.disable(user).await? {
-            return Ok(Disabled::Upgrading);
+        match self.store.disable(user).await? {
+            Disabled::Done => {}
+            other => return Ok(other),
         }
         self.tokens.revoke_handle(&user.handle);
         self.keys.invalidate(&user.handle);

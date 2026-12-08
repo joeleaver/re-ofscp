@@ -231,7 +231,7 @@ impl GroupStore {
             let q = Ql::new("Group.create({ group_id: ")
                 .str(&new_id("grp_")?)
                 .raw(", owner: ")
-                .str(&owner.to_string())
+                .actor(&owner.to_string())
                 .raw(", name: ")
                 .str(&fields.name)
                 .raw(", tier: ")

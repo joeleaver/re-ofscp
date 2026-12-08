@@ -122,6 +122,11 @@ async fn main() -> anyhow::Result<()> {
     let resume_upgrades = tokio::spawn(re_ofscp_server::upgrade::Upgrades::sweep_forever(
         state.clone(),
     ));
+    // Writes that land under an upgraded guest's name (docs/decisions/0032,
+    // *Writes that land late*).
+    let fence_upgrades = tokio::spawn(re_ofscp_server::upgrade::Upgrades::fence_forever(
+        state.clone(),
+    ));
     let ws_recheck = tokio::spawn(state.ws.clone().recheck_forever());
     // Known providers' discovery feeds (docs/decisions/0034).
     let peer_feeds = tokio::spawn(state.discover.feeds().clone().refresh_forever());
@@ -182,6 +187,7 @@ async fn main() -> anyhow::Result<()> {
     sweep_messages.abort();
     number_messages.abort();
     resume_upgrades.abort();
+    fence_upgrades.abort();
     Ok(())
 }
 

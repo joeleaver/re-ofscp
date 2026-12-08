@@ -69,6 +69,7 @@ pub async fn take(db: &Db, channel_id: &str, author: &str) -> Result<i64, DbErro
         match current {
             None => {
                 let q = Ql::new("MessageTally.create({ key: ")
+                    .names(author)
                     .str(&key(channel_id, author))
                     .raw(", channel_id: ")
                     .str(channel_id)
@@ -116,6 +117,7 @@ pub async fn set(db: &Db, channel_id: &str, author: &str, count: i64) -> Result<
             }
             None => {
                 let q = Ql::new("MessageTally.create({ key: ")
+                    .names(author)
                     .str(&key(channel_id, author))
                     .raw(", channel_id: ")
                     .str(channel_id)

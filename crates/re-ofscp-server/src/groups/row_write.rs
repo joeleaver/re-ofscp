@@ -192,7 +192,7 @@ impl GroupStore {
             .raw(", group_id: ")
             .str(group_id)
             .raw(", actor: ")
-            .str(&actor.to_string())
+            .actor(&actor.to_string())
             .raw(", role: ")
             .str(role)
             .raw(", status: ")

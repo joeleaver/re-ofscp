@@ -144,7 +144,7 @@ impl FeedStore {
             let next = last.saturating_add(1);
             let written = if last == 0 {
                 let q = Ql::new("NotificationFeed.create({ owner: ")
-                    .str(owner)
+                    .actor(owner)
                     .raw(", last_n: 1 })");
                 match self.db.execute(&q).await {
                     Ok(()) => true,
@@ -187,7 +187,7 @@ impl FeedStore {
             .raw(", source_key: ")
             .str(&source_key(entry.owner, entry.message_id))
             .raw(", owner: ")
-            .str(entry.owner)
+            .actor(entry.owner)
             .raw(", n: ")
             .int(n)
             .raw(", kind: ")
@@ -199,7 +199,7 @@ impl FeedStore {
             .raw(", group_id: ")
             .str(entry.group_id)
             .raw(", author: ")
-            .str(entry.author)
+            .actor(entry.author)
             .raw(", created_at: ")
             .int(entry.now)
             .raw(", seen_at: 0, read_at: 0 })");

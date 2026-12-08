@@ -221,6 +221,13 @@ fn actors_from(json: &str) -> Result<Vec<Actor>, DbError> {
         .collect()
 }
 
+/// `q`, declaring that it stores each of `actors` ([`Ql::names`]), so a
+/// guest put on a list after its upgrade re-keyed the lists is re-keyed
+/// again (docs/decisions/0032, *Writes that land late*).
+fn naming_all(q: Ql, actors: &[Actor]) -> Ql {
+    actors.iter().fold(q, |q, a| q.names(&a.to_string()))
+}
+
 fn actors_json(actors: &[Actor]) -> String {
     let list: Vec<String> = actors.iter().map(ToString::to_string).collect();
     serde_json::to_string(&list).unwrap_or_else(|_| "[]".to_owned())
@@ -400,6 +407,7 @@ impl ProfileStore {
                 .str(&actors_json(allow))
                 .raw(", deny_list: ")
                 .str(&actors_json(deny));
+            q = naming_all(naming_all(q, allow), deny);
         }
         if let Some(metadata) = &changes.metadata {
             q = q.raw(", metadata: ").str(&metadata_json(metadata));
@@ -410,7 +418,7 @@ impl ProfileStore {
         }
         let new = changes.apply(seen.clone());
         let q = Ql::new("PrivacySettings.create({ handle: ")
-            .str(handle)
+            .actor(handle)
             .raw(", presence_visibility: ")
             .str(new.presence.as_str())
             .raw(", profile_visibility: ")
@@ -426,6 +434,7 @@ impl ProfileStore {
             .raw(", updated_at: ")
             .unix_seconds(now)
             .raw(" })");
+        let q = naming_all(naming_all(q, &new.allow), &new.deny);
         match self.db.write_one_object_as::<PrivacyRow>(&q).await {
             Ok(mut rows) => match rows.pop() {
                 Some(row) => row.data.into_privacy(handle).map(Some),
@@ -481,7 +490,7 @@ impl ProfileStore {
                 return row.data.into_presence(handle);
             }
             let q = Ql::new("Presence.create({ handle: ")
-                .str(handle)
+                .actor(handle)
                 .raw(", availability: ")
                 .str(availability.as_str())
                 .raw(", status: ")

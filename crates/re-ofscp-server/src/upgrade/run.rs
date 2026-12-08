@@ -14,34 +14,31 @@
 //! 5. **Rekeying**: the guest's WebSocket connections close with `4003`,
 //!    and every step of the registry runs, twice: the second pass picks up
 //!    what a request verified before the freeze wrote during the first.
-//! 6. **Finishing**: a claim's reservation becomes the account, keeping the
-//!    guest's profile; the guest row is deleted.
-//! 7. **Settling**: once nothing the guest started can still write under
-//!    its name, the sweeper runs the registry a last time and deletes the
-//!    record ([`settle`]).
+//! 6. **Finishing**: the guest's tombstone is written (what it became,
+//!    kept for good: `tombstone.rs`); a claim's reservation becomes the
+//!    account, keeping the guest's profile; the guest row is deleted.
+//! 7. **Settling**: the registry runs once more, by the sweeper once the
+//!    record has been idle for [`super::RESUME_AFTER_SECS`] (or by the
+//!    fence at once), and the record is deleted ([`settle`]). Writes that
+//!    land under the guest's name later still are re-keyed by the fence
+//!    (`fence.rs`).
 //!
 //! A refusal (only before re-keying) is first recorded as the record's
 //! stage, then undone: the reservation released, the guest thawed, and the
 //! record deleted. A run that finds the refusal recorded only finishes the
 //! undoing, so a refused upgrade never completes later.
 
-use std::time::Duration;
-
 use re_ofscp_types::Actor;
 
 use super::UpgradeError;
 use super::record::{self, Created, Kind, Record, Refusal, Stage};
 use super::rekey::{Rekey, registry};
+use super::tombstone;
 use crate::AppState;
 use crate::accounts::upgrades::Freeze;
 
 /// Passes over the registry while re-keying.
 const PASSES: usize = 2;
-
-/// How long settling waits for the notification queue to take what was
-/// queued before it: a queue that stays busier than this is waited for on
-/// the sweeper's next pass instead.
-const FLUSH_WAIT: Duration = Duration::from_secs(10);
 
 impl From<Refusal> for UpgradeError {
     fn from(r: Refusal) -> Self {
@@ -220,9 +217,12 @@ async fn rekey(state: &AppState, rec: &Record) -> Result<(), UpgradeError> {
     run_registry(&r, PASSES).await
 }
 
-/// Stage 6.
+/// Stage 6. The tombstone comes first, so the fence can resolve a write
+/// that names the guest from the moment its row is gone.
 async fn finish(state: &AppState, rec: &Record) -> Result<(), UpgradeError> {
     let accounts = &state.accounts;
+    let now = state.verifier.now();
+    tombstone::create(&state.db, &rec.guest, rec.kind, &rec.target, now).await?;
     match rec.kind {
         Kind::Claim => {
             accounts
@@ -240,28 +240,14 @@ async fn finish(state: &AppState, rec: &Record) -> Result<(), UpgradeError> {
     Ok(())
 }
 
-/// Stage 7, run by the sweeper once the finished upgrade `rec` has been
-/// idle for [`super::RESUME_AFTER_SECS`]: if no request or connection of
-/// the guest is still being handled in this process, and the notification
-/// queue has taken what was queued so far, run the registry once more,
-/// re-keying what landed late under the guest's name, and delete the
-/// record. `false` if something of the guest's is still running: the
-/// sweeper tries again on its next pass (docs/decisions/0032, *Writes
-/// that land late*).
-pub(super) async fn settle(state: &AppState, rec: &Record) -> Result<bool, UpgradeError> {
-    let r = context(state, rec)?;
-    if state.upgrades.in_flight().busy(&r.guest) || state.ws.registry().is_connected(&r.guest) {
-        return Ok(false);
-    }
-    if tokio::time::timeout(FLUSH_WAIT, state.notifications.flush())
-        .await
-        .is_err()
-    {
-        return Ok(false);
-    }
-    run_registry(&r, 1).await?;
+/// Stage 7, the settling pass: run the registry once more, re-keying what
+/// landed under the guest's name after the two passes, and delete the
+/// record. It waits for nothing: what lands later still is the fence's
+/// (docs/decisions/0032, *Writes that land late*).
+pub(super) async fn settle(state: &AppState, rec: &Record) -> Result<(), UpgradeError> {
+    run_registry(&context(state, rec)?, 1).await?;
     record::delete(&state.db, &rec.guest).await?;
-    Ok(true)
+    Ok(())
 }
 
 /// Undo an upgrade whose refusal is recorded, the record last: a crash

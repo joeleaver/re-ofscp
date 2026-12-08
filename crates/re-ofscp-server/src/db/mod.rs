@@ -18,6 +18,7 @@
 pub mod doc;
 pub mod key_range;
 pub mod lookup;
+pub mod named;
 pub mod ql;
 pub mod stored_json;
 pub mod unreadable;
@@ -188,6 +189,8 @@ pub struct Db {
     config: DbConfig,
     slots: Vec<Mutex<Option<Pooled>>>,
     next: AtomicUsize,
+    /// The guest actors applied writes named ([`named`]).
+    named: Arc<named::Named>,
 }
 
 impl std::fmt::Debug for Db {
@@ -208,7 +211,14 @@ impl Db {
             config,
             slots,
             next: AtomicUsize::new(0),
+            named: Arc::default(),
         }
+    }
+
+    /// The guest actors applied writes named, for the guest upgrade's
+    /// fence ([`named`]).
+    pub fn named(&self) -> &Arc<named::Named> {
+        &self.named
     }
 
     /// A connection from the next slot: reused if fresh (pinged first if it
@@ -303,7 +313,20 @@ impl Db {
             }
             let text = q.as_str().to_owned();
             let task_client = client.clone();
-            let outcome = tokio::spawn(async move { task_client.query(&text).await }).await;
+            // Noted in the round trip's own task, once it is over, so a
+            // cancelled caller cannot skip it ([`named`]). A failed write
+            // is noted too (one that broke mid-exchange may have applied);
+            // only a closed connection sent nothing.
+            let names = q.named().to_vec();
+            let named = self.named.clone();
+            let outcome = tokio::spawn(async move {
+                let r = task_client.query(&text).await;
+                if !matches!(r, Err(ClientError::Closed)) {
+                    named.note(&names);
+                }
+                r
+            })
+            .await;
             let result = match outcome {
                 Ok(r) => r,
                 Err(join) => {

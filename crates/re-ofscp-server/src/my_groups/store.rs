@@ -160,7 +160,7 @@ impl PointerStore {
         let q = Ql::new("GroupPointer.create({ key: ")
             .str(&key(owner, group))
             .raw(", owner: ")
-            .str(&owner.to_string())
+            .actor(&owner.to_string())
             .raw(", group: ")
             .str(group)
             .raw(", role: ")

@@ -145,11 +145,7 @@ pub fn harness_policy(
             }),
         )
         .layer(middleware::from_fn_with_state(
-            SignatureLayer::new(
-                verifier.clone(),
-                client_ip_header.map(str::to_owned),
-                Default::default(),
-            ),
+            SignatureLayer::new(verifier.clone(), client_ip_header.map(str::to_owned)),
             authenticate,
         ))
         .layer(middleware::map_response_with_state(

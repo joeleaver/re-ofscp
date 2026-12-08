@@ -236,8 +236,13 @@ impl Hub {
     }
 
     /// Close every connection of `actor` with `4003`: its credentials were
-    /// revoked (a guest claimed or merged, §4.8; an account deleted).
+    /// revoked (a guest claimed or merged, §4.8; an account deleted). The
+    /// access epoch moves first, as for a key revocation, so a handshake
+    /// that verified before and registers after checks its key again and
+    /// is closed then (`handshake.rs`): no connection of `actor` outlives
+    /// this.
     pub fn revoke_actor(&self, actor: &Actor) -> usize {
+        self.bump_epoch();
         self.registry.close_actor(
             actor,
             None,

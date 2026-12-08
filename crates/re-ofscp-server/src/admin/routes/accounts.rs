@@ -184,6 +184,10 @@ pub async fn disable_account(
             entry.failed(detail).await;
             Err(Problem::conflict().with_detail(detail))
         }
+        Ok(Disabled::Gone) => {
+            entry.failed("no such account").await;
+            Err(Problem::not_found().with_detail("no such account"))
+        }
         Err(e) => {
             entry.failed(SERVER_ERROR).await;
             Err(internal(e))

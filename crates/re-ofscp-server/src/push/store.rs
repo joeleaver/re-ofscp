@@ -197,7 +197,7 @@ impl SubscriptionStore {
         let rev = doc::new_id("rev_")?;
         let fields = |q: Ql| {
             q.raw("owner: ")
-                .str(&owner)
+                .actor(&owner)
                 .raw(", endpoint: ")
                 .str(&endpoint.url())
                 .raw(", p256dh: ")

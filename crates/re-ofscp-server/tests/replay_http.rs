@@ -147,7 +147,7 @@ async fn replay_refused_through_the_last_acceptable_second() {
     let app = Router::new()
         .route(PATH, post(|_: Authenticated| async { "ok" }))
         .layer(middleware::from_fn_with_state(
-            SignatureLayer::new(verifier, None, Default::default()),
+            SignatureLayer::new(verifier, None),
             authenticate,
         ));
     let mut r = Req::vector();

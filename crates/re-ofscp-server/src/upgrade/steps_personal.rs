@@ -127,9 +127,15 @@ async fn merge_markers(r: &Rekey<'_>) -> Result<Vec<String>, DbError> {
 }
 
 /// The target holds the marker `key` for the scope of the guest's marker
-/// `g`: move it up to `g` if `g` is further forward. Returns whether it
-/// moved. Its `own` is the guest's for now; [`recount_markers`] counts it
-/// afresh.
+/// `g`: move it up to `g` if `g` is further forward. Returns whether the
+/// target is to be told its marker moved. Its `own` is the guest's for
+/// now; [`recount_markers`] counts it afresh.
+///
+/// A run that crashed after moving the target's marker and before
+/// deleting the guest's finds the two at the same message: that also
+/// counts as moved, so the rerun still sends `read.updated`. (Where the
+/// two were at the same message before the merge, the target is told its
+/// unchanged marker again, which is harmless.)
 async fn keep_further(r: &Rekey<'_>, key: &str, g: &MarkerRow) -> Result<bool, DbError> {
     let theirs = Ql::new("ReadMarker.filter(.key == ").str(key).raw(")");
     for _ in 0..CLASH_ATTEMPTS {
@@ -137,6 +143,9 @@ async fn keep_further(r: &Rekey<'_>, key: &str, g: &MarkerRow) -> Result<bool, D
             // Purged meanwhile with its channel: the guest's goes too.
             return Ok(false);
         };
+        if t.data.n == g.n && t.data.message_id == g.message_id {
+            return Ok(true);
+        }
         if t.data.n >= g.n {
             return Ok(false);
         }

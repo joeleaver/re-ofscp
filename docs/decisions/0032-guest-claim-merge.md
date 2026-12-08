@@ -76,11 +76,12 @@ handle):
 3. **Redeeming** (claim on an `"invite"` provider): the invite use is
    recorded under the claimed handle.
 4. **Rekeying**: every step of the registry (below), twice.
-5. **Finishing**: the claimed account becomes active (taking the guest's
-   profile, creation time and disabled state), or the merged guest is
-   deleted. The request answers here.
-6. **Settling**: the record stays for one more registry pass by the
-   sweeper (below), then is deleted.
+5. **Finishing**: the guest's tombstone (`UpgradedGuest`) is written,
+   then the claimed account becomes active (taking the guest's profile,
+   creation time and disabled state), or the merged guest is deleted. The
+   request answers here.
+6. **Settling**: the record stays for one more registry pass (below),
+   then is deleted. The tombstone stays for good.
 
 Before any step the guest is frozen: its status becomes `upgrading`, so
 it cannot sign, its keys are dropped from the verifier's cache and its
@@ -100,17 +101,67 @@ in flight gets `409`. `Upgrades::sweep_forever`, started by `main`,
 resumes every record idle for more than two minutes. A frozen guest
 cannot retry by itself, so after a crash the sweeper finishes for it.
 
+The sweeper reads unfinished upgrades and settling ones apart, the
+unfinished first, a batch of each per pass, and touches each record it
+takes before working on it. So no number of settling records can keep a
+crashed upgrade from being resumed, and a record whose attempt fails
+leaves the two-minute window, letting the next pass reach the others
+(rhypedb at our pinned commit cannot order by `updated_at`, so the touch
+is what makes the batches fair).
+
 ### Writes that land late
 
-A request already past its signature check when the freeze began can
-write one more record under the guest's name, after the two passes. The
-settling pass covers it: the sweeper runs one more registry pass once
-the record has been idle for two minutes and nothing can still write for
-the guest on this node, that is, no HTTP request signed by the guest is
-in flight (the signing middleware counts them, `signing::in_flight`), it
-has no WebSocket connection, and the notification queue has flushed
-(waiting at most 10 s). Until then the sweeper leaves the record. A
-request on another node is bounded only by the two minutes.
+A request already past its signature check when the freeze began, a
+WebSocket command already running, or a notification job that read a
+membership before the re-keying, can write a row naming the guest after
+both passes, or after the guest is gone. Nothing an upgrade can wait for
+bounds this: a notification queue that is never empty on a busy provider
+(waiting for it to drain may never end), a request on another node. So
+correctness does not wait. Late writes resolve through a **fence** at
+the store layer:
+
+- **Every write that stores an actor declares it** (`Ql::actor`, or
+  `Ql::names` for actors inside a JSON list, such as privacy lists). The
+  database notes the guest actors a write declared once its round trip
+  is over, in the task that ran it, so a caller cancelled mid-write
+  cannot skip the note (`db::named`). The rekey registry's tables are
+  the ones whose writes declare: a new table that names actors adds a
+  step and declares its writes.
+- **The fence** (`upgrade/fence.rs`, `Upgrades::fence_forever`, started
+  by `main`) takes the notes in batches and looks the local guests up:
+  one with an upgrade in flight, or a tombstone, gets one more registry
+  pass under its turn. Because the note is made after the write, the
+  look-up comes after it: either the upgrade had not begun when the
+  write landed, and its own passes re-key the row, or the fence finds it
+  and its pass comes after the write. An upgrade still in flight is
+  driven on (its passes come after the write); a finished one is given a
+  `Settling` record first, so a crash mid-pass leaves it to the sweeper.
+- **The tombstone** (`UpgradedGuest`, written before the guest's row is
+  deleted) maps the guest to the account it became, for good, so a write
+  however late still resolves. No new guest is ever given a tombstoned
+  handle.
+
+Two alternatives were set aside. Refusing or rewriting the write at
+write time needs a look-up before every write that names a guest, on
+every hot path; and a write rewritten to the target skips the target's
+own rules (its follow cap, a clashing reaction), which the re-keying
+steps already apply. Re-keying after the write reuses those steps.
+
+**The settling pass** remains, bounded: the sweeper runs one registry
+pass once the finished upgrade's record has been idle for two minutes,
+and waits for nothing else. It is the durable backstop for the fence's
+notes, which live in memory: a write that lands in that window and whose
+note a crash loses is still re-keyed. A late write noted after the
+settling pass, by a process that then dies before the fence handles the
+note, is the one case left; it is re-keyed by the fence the next time
+any write names that guest.
+
+**Connections.** Re-keying, and finishing again, close the guest's
+WebSocket connections (`Hub::revoke_actor`), which moves the access
+epoch first, as a key revocation does. A handshake that verified before
+the freeze and registers after the close sees the epoch moved, checks
+its key again, finds it gone, and is closed with `4003`. No guest
+connection outlives its upgrade, and none holds anything up.
 
 ### The re-keying registry
 
@@ -201,6 +252,11 @@ so §5.7 can tell a claimed account from one of its own guests.
 - An upgrade's record lives on two minutes after the request answers,
   for the settling pass. A second claim or merge by the same guest is
   impossible meanwhile (it no longer exists as a guest).
+- Every upgraded guest leaves a small `UpgradedGuest` row for good.
+- A write that names a guest costs one note, and the fence one batched
+  look-up of the guests noted; only an upgraded guest's costs a pass.
+- An admin disabling a guest merged or claimed meanwhile gets `404`;
+  one being upgraded, `409`.
 - An upgrade holds a per-guest lock in memory. Two nodes could run one
   upgrade at once; every step is idempotent and the record's stage moves
   by compare-and-set, so they converge.

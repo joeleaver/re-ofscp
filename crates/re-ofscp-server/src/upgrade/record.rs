@@ -22,14 +22,14 @@ pub enum Kind {
 }
 
 impl Kind {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Kind::Claim => "claim",
             Kind::Merge => "merge",
         }
     }
 
-    fn parse(s: &str) -> Result<Self, DbError> {
+    pub(crate) fn parse(s: &str) -> Result<Self, DbError> {
         match s {
             "claim" => Ok(Kind::Claim),
             "merge" => Ok(Kind::Merge),
@@ -67,8 +67,11 @@ pub enum Stage {
     Rekeying,
     /// Making the account that is left, and deleting the guest.
     Finishing,
-    /// Finished: waiting until nothing the guest started before its freeze
-    /// can still write under its name, for one last pass (`run::settle`).
+    /// Finished: one more registry pass is due, for writes that landed
+    /// under the guest's name after re-keying (`run::settle`). The sweeper
+    /// runs it once the record has been idle for
+    /// [`super::RESUME_AFTER_SECS`]; the fence runs it at once for a late
+    /// write it saw.
     Settling,
     /// Refused before re-keying began, and being undone. Written before
     /// anything is undone, so a crash part-way through the undoing never
@@ -268,15 +271,53 @@ pub async fn delete(db: &Db, guest: &str) -> Result<(), DbError> {
     db.execute(&by_guest(guest).raw(").delete()")).await
 }
 
-/// Up to `limit` upgrades nobody has worked on since `cutoff`: what the
-/// sweeper resumes.
-pub async fn stale(db: &Db, cutoff: i64, limit: usize) -> Result<Vec<Record>, DbError> {
+/// Which records [`stale`] reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pending {
+    /// Upgrades not yet finished (and refusals not yet undone): resumed.
+    Unfinished,
+    /// Finished upgrades waiting for their settling pass.
+    Settling,
+}
+
+/// Up to `limit` records of `which` nobody has worked on since `cutoff`:
+/// what the sweeper resumes. Each record the sweeper takes is touched
+/// first, so one that does not end leaves the window for
+/// [`super::RESUME_AFTER_SECS`] and the next batch reaches others.
+pub async fn stale(
+    db: &Db,
+    which: Pending,
+    cutoff: i64,
+    limit: usize,
+) -> Result<Vec<Record>, DbError> {
     let q = Ql::new("GuestUpgrade.filter(.updated_at <= ")
         .unix_seconds(cutoff)
+        .raw(match which {
+            Pending::Unfinished => " && .stage != ",
+            Pending::Settling => " && .stage == ",
+        })
+        .str(Stage::Settling.as_str())
         .raw(").limit(")
         .uint(limit as u64)
         .raw(")");
     db.fetch::<Row>(&q)
+        .await?
+        .into_iter()
+        .map(|r| r.data.decode())
+        .collect()
+}
+
+/// The upgrades in flight of any of `guests` (handles, at most a few
+/// hundred).
+pub async fn find_many(db: &Db, guests: &[String]) -> Result<Vec<Record>, DbError> {
+    let Some((first, rest)) = guests.split_first() else {
+        return Ok(Vec::new());
+    };
+    let mut q = by_guest(first);
+    for g in rest {
+        q = q.raw(" || .guest == ").str(g);
+    }
+    db.fetch::<Row>(&q.raw(")"))
         .await?
         .into_iter()
         .map(|r| r.data.decode())

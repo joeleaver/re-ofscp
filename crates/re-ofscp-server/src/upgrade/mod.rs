@@ -11,12 +11,16 @@
 //!
 //! * `claim.rs`, `merge.rs`: the requests and their order of checks.
 //! * `run.rs`: the stages: freeze the guest, reserve and redeem (a claim),
-//!   re-key, finish.
+//!   re-key, finish, settle.
 //! * `rekey.rs`: the registry of per-table re-keying steps, and the
 //!   `steps_*.rs` files that make it up.
+//! * `tombstone.rs`: what a finished upgrade leaves, for good.
+//! * `fence.rs`: re-keying writes that land under a guest's name after its
+//!   upgrade re-keyed it.
 //! * `routes.rs`: the endpoints.
 
 mod claim;
+mod fence;
 mod merge;
 pub mod record;
 pub mod rekey;
@@ -26,8 +30,8 @@ mod steps_accounts;
 mod steps_content;
 mod steps_groups;
 mod steps_personal;
+pub mod tombstone;
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::OwnedMutexGuard;
@@ -35,7 +39,6 @@ use tokio::sync::OwnedMutexGuard;
 use crate::AppState;
 use crate::messages::locks::ChannelLocks;
 use crate::ratelimit::RateLimiter;
-use crate::signing::in_flight::InFlight;
 
 /// How long an upgrade may go unworked before the sweeper resumes it: far
 /// longer than one step of a live run, which touches its record before
@@ -45,7 +48,8 @@ pub const RESUME_AFTER_SECS: i64 = 120;
 /// How often the sweeper looks for upgrades to resume.
 pub const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
-/// Upgrades the sweeper resumes per pass.
+/// Upgrades the sweeper resumes per pass, and settling passes it runs per
+/// pass, apart: settling records never stand in the way of a resume.
 const SWEEP_BATCH: usize = 20;
 
 /// Why an upgrade was refused.
@@ -119,9 +123,6 @@ impl From<crate::accounts::PasswordError> for UpgradeError {
 #[derive(Debug)]
 pub struct Upgrades {
     turns: ChannelLocks,
-    /// Guests' signed requests being handled, which an upgrade waits for
-    /// before its last pass (`run::settle`).
-    in_flight: Arc<InFlight>,
     /// Merge attempts per guest actor: what keeps one guest from trying
     /// passwords against many handles (the per-handle backoff cannot).
     pub per_guest: RateLimiter,
@@ -134,7 +135,6 @@ impl Default for Upgrades {
     fn default() -> Self {
         Self {
             turns: ChannelLocks::default(),
-            in_flight: Arc::default(),
             per_guest: RateLimiter::new(MERGES_PER_GUEST.0, MERGES_PER_GUEST.1, 100_000),
         }
     }
@@ -146,45 +146,67 @@ impl Upgrades {
         self.turns.lock(guest).await
     }
 
-    /// The guests' signed requests being handled: the signature layer
-    /// counts them here.
-    pub fn in_flight(&self) -> &Arc<InFlight> {
-        &self.in_flight
-    }
-
     /// Resume every upgrade nobody has worked on since `now -
-    /// RESUME_AFTER_SECS`, a batch at a time, and settle every finished one
-    /// that has waited that long (`run::settle`). Returns how many ended
-    /// (their records are gone, or settling).
+    /// RESUME_AFTER_SECS`, and run the settling pass of every finished one
+    /// that has waited that long (`run::settle`), a batch of each at a
+    /// time. Unfinished upgrades come first and are read apart from
+    /// settling ones, so no number of the latter delays a resume; and each
+    /// record taken is touched first, so one that does not end leaves the
+    /// window and the next pass reaches the others. Returns how many ended
+    /// (finished or refused, or settled).
     pub async fn resume_stale(state: &AppState, now: i64) -> Result<usize, crate::db::DbError> {
         let cutoff = now.saturating_sub(RESUME_AFTER_SECS);
         let mut ended = 0;
-        for stale in record::stale(&state.db, cutoff, SWEEP_BATCH).await? {
-            let _turn = state.upgrades.turn(&stale.guest).await;
-            // Read again under the turn: a run here may have just ended it.
-            let Some(mut rec) = record::get(&state.db, &stale.guest).await? else {
-                continue;
-            };
-            if rec.stage == record::Stage::Settling {
-                match run::settle(state, &rec).await {
-                    Ok(true) => ended += 1,
-                    Ok(false) => {}
-                    Err(e) => {
-                        tracing::warn!(error = %e, guest = %rec.guest, "settling a guest upgrade failed");
-                    }
+        // One attempt per upgrade and sweep: one just finished is settled
+        // on a later sweep, once idle.
+        let mut seen = std::collections::BTreeSet::new();
+        for which in [record::Pending::Unfinished, record::Pending::Settling] {
+            for stale in record::stale(&state.db, which, cutoff, SWEEP_BATCH).await? {
+                if seen.insert(stale.guest.clone())
+                    && Self::resume_one(state, &stale.guest, now).await
+                {
+                    ended += 1;
                 }
-                continue;
-            }
-            match run::drive(state, &mut rec).await {
-                Ok(()) => ended += 1,
-                Err(UpgradeError::Internal(e)) => {
-                    tracing::warn!(error = %e, guest = %rec.guest, "resuming a guest upgrade failed");
-                }
-                // Refused (and undone) before re-keying began.
-                Err(_) => ended += 1,
             }
         }
         Ok(ended)
+    }
+
+    /// Resume `guest`'s upgrade, as [`Self::resume_stale`] does: whether
+    /// it ended.
+    async fn resume_one(state: &AppState, guest: &str, now: i64) -> bool {
+        let _turn = state.upgrades.turn(guest).await;
+        // Read again under the turn: a run here may have just ended it.
+        let mut rec = match record::get(&state.db, guest).await {
+            Ok(Some(rec)) => rec,
+            Ok(None) => return false,
+            Err(e) => {
+                tracing::warn!(error = %e, guest, "reading a guest upgrade failed");
+                return false;
+            }
+        };
+        if let Err(e) = record::touch(&state.db, guest, now).await {
+            tracing::warn!(error = %e, guest, "touching a guest upgrade failed");
+            return false;
+        }
+        if rec.stage == record::Stage::Settling {
+            return match run::settle(state, &rec).await {
+                Ok(()) => true,
+                Err(e) => {
+                    tracing::warn!(error = %e, guest, "settling a guest upgrade failed");
+                    false
+                }
+            };
+        }
+        match run::drive(state, &mut rec).await {
+            Ok(()) => true,
+            Err(UpgradeError::Internal(e)) => {
+                tracing::warn!(error = %e, guest, "resuming a guest upgrade failed");
+                false
+            }
+            // Refused (and undone) before re-keying began.
+            Err(_) => true,
+        }
     }
 
     /// Run [`Self::resume_stale`] now and every [`SWEEP_INTERVAL`] until

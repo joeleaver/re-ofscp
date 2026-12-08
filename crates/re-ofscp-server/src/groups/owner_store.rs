@@ -69,7 +69,7 @@ impl GroupStore {
     ) -> Result<Option<StoredGroup>, DbError> {
         let q = guarded(group)
             .raw(", owner: ")
-            .str(&to.to_string())
+            .actor(&to.to_string())
             .raw(", owner_joined_at: ")
             .unix_seconds(joined_at)
             .raw(", owner_since: ")
