@@ -1,5 +1,5 @@
 //! The federation contacts route (spec §6.7 *Federation*;
-//! docs/decisions/0028 *Federation route*; spec Q108–Q111; security
+//! docs/decisions/0030 *Federation route*; spec Q108–Q111; security
 //! requirements 1 and 4), and contacts with guests (§4.8), on a real
 //! rhypedb-server. The harness runs one provider, so the flow is tested
 //! from this side: a remote user signs to `POST /api/federation/contacts`

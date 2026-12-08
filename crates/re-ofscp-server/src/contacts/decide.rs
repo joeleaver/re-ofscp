@@ -1,4 +1,4 @@
-//! The contact state machine (§6.7; docs/decisions/0028, the table under
+//! The contact state machine (§6.7; docs/decisions/0030, the table under
 //! *Local endpoints*), as a pure function of what one party does and what
 //! the pair's row says from that party's side. The local endpoints and the
 //! federation route both go through it, so the two cannot disagree; the
@@ -62,7 +62,7 @@ pub fn decide(action: Action, view: Option<View>) -> Step {
 mod tests {
     use super::*;
 
-    /// Every row of decision 0028's table, and the federation route's
+    /// Every row of decision 0030's table, and the federation route's
     /// (which acts for `from` exactly as the local endpoint acts for the
     /// caller).
     #[test]

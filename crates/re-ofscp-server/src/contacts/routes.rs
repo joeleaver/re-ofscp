@@ -1,4 +1,4 @@
-//! HTTP endpoints for contacts (spec §6.7; docs/decisions/0028).
+//! HTTP endpoints for contacts (spec §6.7; docs/decisions/0030).
 //!
 //! | Route | Auth | Answers |
 //! | --- | --- | --- |

@@ -15,7 +15,7 @@
 //! 3. message by message, in creation order, the checked owners less its
 //!    author, less those who already have an entry for it (a mention or
 //!    reply made directly), less those who blocked its author
-//!    (docs/decisions/0028), get a `message` entry, and each is announced.
+//!    (docs/decisions/0030), get a `message` entry, and each is announced.
 
 use ofscp_core::Actor;
 

@@ -1,4 +1,4 @@
-//! HTTP endpoints for blocks and DM preferences (docs/decisions/0028).
+//! HTTP endpoints for blocks and DM preferences (docs/decisions/0030).
 //!
 //! | Route | Auth | Answers |
 //! | --- | --- | --- |

@@ -117,9 +117,9 @@ pub struct AppState {
     pub follows: Arc<follows::Follows>,
     /// Contacts (§6.7).
     pub contacts: Arc<contacts::ContactBook>,
-    /// Blocks (docs/decisions/0028).
+    /// Blocks (docs/decisions/0030).
     pub blocks: Arc<blocks::BlockList>,
-    /// DM preferences (docs/decisions/0028).
+    /// DM preferences (docs/decisions/0030).
     pub dm_settings: Arc<blocks::DmSettings>,
     /// Read markers and unread counts (§7.7).
     pub read_markers: Arc<read_markers::ReadMarkers>,

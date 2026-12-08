@@ -13,9 +13,9 @@
 //! own, reached through two seams, [`GroupMemberships`] and [`Contacts`].
 //! The app answers group memberships from its groups (`groups::Groups`,
 //! docs/decisions/0014) and contacts from its contact book
-//! (`contacts::ContactBook`, docs/decisions/0028). A third seam,
+//! (`contacts::ContactBook`, docs/decisions/0030). A third seam,
 //! [`Blocks`], makes a viewer the subject has blocked count as if in the
-//! subject's deny list (decision 0028). [`NoGroupsHosted`], [`NoContacts`]
+//! subject's deny list (decision 0030). [`NoGroupsHosted`], [`NoContacts`]
 //! and [`NoBlocks`] stay the defaults of a bare [`Relationships`].
 
 pub mod dm_prefs;
@@ -79,7 +79,7 @@ impl Policy<'_> {
     ///
     /// In order: the subject always sees their own data (even under
     /// `nobody`); then a viewer the subject has blocked is refused as if in
-    /// the deny list (docs/decisions/0028), the deny list refuses and the
+    /// the deny list (docs/decisions/0030), the deny list refuses and the
     /// allow list admits; then the tier decides. Lists match users only, so they never apply to
     /// anonymous viewers. A relationship lookup that fails is an
     /// error, never an admission (fail closed).

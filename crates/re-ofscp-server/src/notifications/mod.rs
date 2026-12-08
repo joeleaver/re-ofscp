@@ -17,7 +17,7 @@
 //! requirements 5 and 7): never made, never listed, never counted and never
 //! marked, so nothing tells the user more than the channel would. Nor is an
 //! entry made about a message by an actor the user has blocked
-//! (docs/decisions/0028), of any kind, so it is never pushed either.
+//! (docs/decisions/0030), of any kind, so it is never pushed either.
 
 mod all_mode;
 pub mod background;

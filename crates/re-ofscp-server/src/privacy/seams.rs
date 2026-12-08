@@ -1,6 +1,6 @@
 //! What the visibility policy, and the DM gate built on it, need to know
 //! from other parts of the provider: group memberships (§5.7), contacts
-//! (§6.7), blocks and DM preferences (docs/decisions/0028) and connection
+//! (§6.7), blocks and DM preferences (docs/decisions/0030) and connection
 //! liveness (§7.5). Each is a trait object in [`Relationships`], so the
 //! module that owns the state plugs in its implementation with one line in
 //! `AppStateBuilder::build`.
@@ -50,7 +50,7 @@ pub trait Contacts: Send + Sync {
     fn are_contacts<'a>(&'a self, a: &'a Actor, b: &'a Actor) -> RelFuture<'a, bool>;
 }
 
-/// The actors local users have blocked (docs/decisions/0028, *Blocking*).
+/// The actors local users have blocked (docs/decisions/0030, *Blocking*).
 /// A block is the owner's alone: it is never federated, and only this
 /// provider, which holds the owner's data, enforces it.
 pub trait Blocks: Send + Sync {
@@ -65,7 +65,7 @@ pub trait Blocks: Send + Sync {
     ) -> RelFuture<'a, Vec<Actor>>;
 }
 
-/// Local users' DM preferences (docs/decisions/0028, *DM consent*), for
+/// Local users' DM preferences (docs/decisions/0030, *DM consent*), for
 /// the DM gate.
 pub trait DmPreferencesSource: Send + Sync {
     /// `owner`'s preferences: the defaults when they never set any.
@@ -87,9 +87,9 @@ pub struct Relationships {
     /// Contacts.
     pub contacts: Arc<dyn Contacts>,
     /// Blocks: a blocked viewer is treated as if in the subject's deny
-    /// list (docs/decisions/0028).
+    /// list (docs/decisions/0030).
     pub blocks: Arc<dyn Blocks>,
-    /// DM preferences, for the DM gate (decision 0029).
+    /// DM preferences, for the DM gate (decision 0036).
     pub dm_preferences: Arc<dyn DmPreferencesSource>,
 }
 

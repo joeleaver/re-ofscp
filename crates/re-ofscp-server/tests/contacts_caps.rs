@@ -1,4 +1,4 @@
-//! The contact caps (docs/decisions/0028 *Caps*), on a real
+//! The contact caps (docs/decisions/0030 *Caps*), on a real
 //! rhypedb-server: an asker over their own caps gets `409`, and an asked
 //! user who is full refuses with `403 contact_refused`. Rows are seeded
 //! straight into the store, as other providers' users' requests would be.

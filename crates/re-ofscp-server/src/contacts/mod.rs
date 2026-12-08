@@ -1,4 +1,4 @@
-//! Contacts (spec §6.7; docs/decisions/0028): mutually consented
+//! Contacts (spec §6.7; docs/decisions/0030): mutually consented
 //! relationships between two users, which back the `contacts` visibility
 //! tier (§6.1).
 //!
@@ -242,7 +242,7 @@ impl ContactBook {
     /// `POST /api/me/contacts` (`Request`) or `…/{userRef}/accept`
     /// (`Accept`) by local `caller` about `user`, at `now`. The caller's
     /// `400` checks are the route's; this answers the rest in decision
-    /// 0028's order.
+    /// 0030's order.
     pub async fn local(
         &self,
         caller: &Actor,
@@ -266,7 +266,7 @@ impl ContactBook {
     }
 
     /// `POST /api/federation/contacts` from `signer`: `event` as decision
-    /// 0028 *Federation route* steps 2–6 answer it (spec Q108–Q111). Step
+    /// 0030 *Federation route* steps 2–6 answer it (spec Q108–Q111). Step
     /// 1, the body, is the route's. The pair's row afterwards, or `None`
     /// after a removal.
     pub async fn federated(
@@ -386,7 +386,7 @@ impl ContactBook {
     ///
     /// - a block made meanwhile in either direction (the blocker creates
     ///   the block first, then deletes the pair's row, so one of the two
-    ///   always sees the other: decision 0028, *Blocking*);
+    ///   always sees the other: decision 0030, *Blocking*);
     /// - a limit, counted with this row included. Every creator counts
     ///   after its own create and takes its row back when over, so
     ///   concurrent requests can be refused together but never leave more

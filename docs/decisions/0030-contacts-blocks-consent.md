@@ -1,4 +1,4 @@
-# 0028: Contacts, blocking and DM consent
+# 0030: Contacts, blocking and DM consent
 
 - **Status:** accepted (blocking and consent proposed upstream; see
   *Upstream*)
@@ -19,7 +19,7 @@ nobody was anyone's contact. §6.7 defines contacts and how two providers
 mirror them. Spec v0.1 has no blocking and no DM consent, and a provider
 that accepts every DM from anyone is an open spam and harassment channel
 (security requirement 9). This record designs all three. DMs themselves
-are decision 0029; this record defines the gate they pass through.
+are decision 0036; this record defines the gate they pass through.
 
 The code is in `crates/re-ofscp-server/src/contacts/` (contacts and their
 federation route), `src/blocks/` (blocks and DM preferences) and
@@ -162,7 +162,7 @@ When B blocks A:
    mirrors `remove` to A's provider, as for any removal. A's contact
    requests to B are refused `403` `contact_refused`.
 2. **DMs to B:** every delivery from A to B (messages, edits, reactions,
-   typing, decision 0029) is refused `403` `dm_refused`; typing over
+   typing, decision 0036) is refused `403` `dm_refused`; typing over
    WebSocket gets an `error` `forbidden`, correlated. A may still delete
    messages A already sent (a sender can always retract), and both keep
    reading the conversation's history: a block stops new contact, it does
@@ -213,7 +213,7 @@ only marked as a request.
 
 ### Message requests
 
-The recipient's conversation entry (decision 0029, `DmEntry`) holds a
+The recipient's conversation entry (decision 0036, `DmEntry`) holds a
 `consent` state: `accepted`, `request` or `declined`. It is decided at
 each delivery, in this order:
 
@@ -243,7 +243,7 @@ a §5.4 metadata object in the `DmConversation`'s `metadata`,
 
 with `state` one of `accepted`, `request` or `declined`. §5.4 requires
 the schema to be public, so the provider serves it at
-`GET /schemas/dm-consent` (decision 0029 builds that route).
+`GET /schemas/dm-consent` (decision 0036 builds that route).
 
 The entry becomes `accepted` when the recipient:
 
@@ -271,7 +271,7 @@ the caller has no entry for is `404`.
 
 `dms::gate::DmGate::check(sender, recipient, entry)` applies the order
 above and returns `Deliver { consent }` or a refusal. It is the one place
-consent is decided: DM delivery, reactions and typing (0029), and direct
+consent is decided: DM delivery, reactions and typing (0036), and direct
 calls (§9.7) all call it.
 
 ## Guests

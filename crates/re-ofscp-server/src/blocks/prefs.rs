@@ -1,4 +1,4 @@
-//! DM preferences (docs/decisions/0028, *DM consent*): `GET|PUT
+//! DM preferences (docs/decisions/0030, *DM consent*): `GET|PUT
 //! /api/me/dm-settings`, stored as one `DmPreferences` row per user
 //! (`owner` `@unique`). A user with no row has the defaults.
 

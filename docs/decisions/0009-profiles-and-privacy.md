@@ -158,10 +158,10 @@ implementation for a provider that has none of the thing:
 | Trait | Used by | Today |
 | --- | --- | --- |
 | `GroupMemberships` (`share_a_group`, `groups_visible_to`) | the `sharedGroups` tier, `GET …/groups` | `NoGroupsHosted`: no groups exist here, so false / empty |
-| `Contacts` (`are_contacts`) | the `contacts` tier | `NoContacts` (replaced by `contacts::ContactBook`, decision 0028) |
+| `Contacts` (`are_contacts`) | the `contacts` tier | `NoContacts` (replaced by `contacts::ContactBook`, decision 0030) |
 | `Liveness` (`is_connected`) | presence | `NoConnections` |
-| `Blocks` (`blocked`, `owners_blocking`) | the deny step, notifications | `NoBlocks` (replaced by `blocks::BlockList`, decision 0028) |
-| `DmPreferencesSource` (`preferences`) | DM consent | `DefaultDmPreferences` (replaced by `blocks::DmSettings`, decision 0028) |
+| `Blocks` (`blocked`, `owners_blocking`) | the deny step, notifications | `NoBlocks` (replaced by `blocks::BlockList`, decision 0030) |
+| `DmPreferencesSource` (`preferences`) | DM consent | `DefaultDmPreferences` (replaced by `blocks::DmSettings`, decision 0030) |
 
 `AppStateBuilder` takes each (`group_memberships`, `contacts`,
 `liveness`), so the groups, contacts and WebSocket work each swap in a
@@ -172,7 +172,7 @@ requirement 5). Only groups this provider hosts can be known; a remote
 group's membership is never claimed.
 
 **Contacts (§6.7)** came later, with blocking and DM consent: see
-decision 0028. A blocked viewer is treated as if in the subject's
+decision 0030. A blocked viewer is treated as if in the subject's
 `denyList`.
 
 ### Storage and migration

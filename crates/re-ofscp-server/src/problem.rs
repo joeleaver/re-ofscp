@@ -189,7 +189,7 @@ pub const GATEWAY_TIMEOUT: ErrorCode = ErrorCode {
     description: "An upstream service did not answer in time.",
 };
 
-/// Extension code (docs/decisions/0028): a DM refused by the recipient's
+/// Extension code (docs/decisions/0030): a DM refused by the recipient's
 /// block, their decline of the conversation, or their `others: refuse`
 /// setting. One code for all three, so a block cannot be told apart.
 pub const DM_REFUSED: ErrorCode = ErrorCode {
@@ -199,7 +199,7 @@ pub const DM_REFUSED: ErrorCode = ErrorCode {
     description: "The recipient does not accept direct messages from you. Do not retry.",
 };
 
-/// Extension code (docs/decisions/0028): the sender's conversation with the
+/// Extension code (docs/decisions/0030): the sender's conversation with the
 /// recipient is still a message request, and this is past what a request
 /// may do (more messages than the request limit, or a reaction).
 pub const DM_REQUEST_PENDING: ErrorCode = ErrorCode {
@@ -209,7 +209,7 @@ pub const DM_REQUEST_PENDING: ErrorCode = ErrorCode {
     description: "Your conversation with the recipient is a message request they have not accepted; you may send no more until they do.",
 };
 
-/// Extension code (docs/decisions/0028): a contact request (§6.7) the
+/// Extension code (docs/decisions/0030): a contact request (§6.7) the
 /// recipient will not take: they blocked the requester, or hold as many
 /// requests or contacts as the provider allows.
 pub const CONTACT_REFUSED: ErrorCode = ErrorCode {
@@ -290,15 +290,15 @@ impl Problem {
     pub fn federation_denied() -> Self {
         Self::new(&FEDERATION_DENIED)
     }
-    /// 403 `dm_refused` (extension, docs/decisions/0028).
+    /// 403 `dm_refused` (extension, docs/decisions/0030).
     pub fn dm_refused() -> Self {
         Self::new(&DM_REFUSED)
     }
-    /// 403 `dm_request_pending` (extension, docs/decisions/0028).
+    /// 403 `dm_request_pending` (extension, docs/decisions/0030).
     pub fn dm_request_pending() -> Self {
         Self::new(&DM_REQUEST_PENDING)
     }
-    /// 403 `contact_refused` (extension, docs/decisions/0028).
+    /// 403 `contact_refused` (extension, docs/decisions/0030).
     pub fn contact_refused() -> Self {
         Self::new(&CONTACT_REFUSED)
     }

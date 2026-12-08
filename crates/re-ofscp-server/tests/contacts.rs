@@ -1,4 +1,4 @@
-//! Contacts on the local endpoints (spec §6.7; docs/decisions/0028; spec
+//! Contacts on the local endpoints (spec §6.7; docs/decisions/0030; spec
 //! Q108–Q111; security requirement 1), on a real rhypedb-server:
 //! `GET`/`POST /api/me/contacts`, `POST /api/me/contacts/{userRef}/accept`
 //! and `DELETE /api/me/contacts/{userRef}`, and the `contacts` tier they

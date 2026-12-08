@@ -659,7 +659,7 @@ type PushSubscription {
     updated_at: i64
 }
 
-// A contact relationship (§6.7, docs/decisions/0028), one row per pair of
+// A contact relationship (§6.7, docs/decisions/0030), one row per pair of
 // actors this provider knows. `key` is "{lo} {hi}", the two canonical
 // actors sorted; `a` and `b` are the same two, sorted. When both are local
 // the row is both users' entry; when one is remote it is the local user's
@@ -678,7 +678,7 @@ type ContactPair {
     updated_at: DateTime
 }
 
-// A block (docs/decisions/0028): `owner` (local) blocked `blocked` (any
+// A block (docs/decisions/0030): `owner` (local) blocked `blocked` (any
 // actor). `key` is "{owner} {blocked}". Never federated. `rev` is new on
 // every create, as for `ContactPair`.
 type Block {
@@ -689,7 +689,7 @@ type Block {
     created_at: DateTime
 }
 
-// A local user's DM preferences (docs/decisions/0028): `allow` is
+// A local user's DM preferences (docs/decisions/0030): `allow` is
 // "authenticated", "sharedGroups", "contacts" or "nobody"; `others` is
 // "requests" or "refuse". A user with no row has the defaults
 // (sharedGroups, requests).

@@ -1,4 +1,4 @@
-# 0029: Direct messages
+# 0036: Direct messages
 
 - **Status:** accepted
 - **Date:** 2026-12-07
@@ -9,7 +9,7 @@
   on this); lost-conn/ofscp#60 (resume, single message), #63
   (`dm.reaction.messageId`)
 - **Security requirements:** 1 (identity is `(handle, domain)`), 3
-  (outbound rules), 9 (blocking and consent: decision 0028)
+  (outbound rules), 9 (blocking and consent: decision 0030)
 - **Replaces:** the "DMs are not built" notes of decisions 0010 and 0024
 
 ## Context
@@ -17,7 +17,7 @@
 The wire types have long been in `ofscp-core` (`wire/dm.rs`, `dm.rs`,
 `ws/event.rs`); the provider had no DM routes. This record covers the
 whole of §7.4 and §8.3 on this provider. Consent and blocking are decision
-0028; every DM delivery passes its `DmGate`.
+0030; every DM delivery passes its `DmGate`.
 
 The code is in `crates/re-ofscp-server/src/dms/`. It reuses the channel
 message log (`messages/`, decision 0017) through a *scope*.
@@ -68,7 +68,7 @@ readers as today and a DM scope as below.
     `lastMessage` (the canonical `Message` JSON) and when this provider
     stored it, or `""`/`0`;
   - `pointer`: 1 once the owner has a conversation pointer;
-  - `consent`: `accepted`, `request` or `declined` (decision 0028);
+  - `consent`: `accepted`, `request` or `declined` (decision 0030);
     `request_count`;
   - `updated_at` (µs): the newer of the last delivery and the last
     pointer write; the listing's order, with `activity` = a sortable
@@ -97,7 +97,7 @@ A `DmEntry` is listed when it has a received message or a pointer.
 When `to` is given, the check is the spec's: `to` is an active local user
 and `dmId == derive(author, to)`; otherwise `400`.
 
-**Guests are never federated** (§4.8; decision 0028 *Guests*): for a
+**Guests are never federated** (§4.8; decision 0030 *Guests*): for a
 remote caller, a local guest is never resolved as recipient or
 participant, neither through `to` nor by derivation. A delivery naming
 one is `400` (as an unknown recipient), and reads answer as for an
@@ -113,7 +113,7 @@ author; the single send path. Order of checks:
    is ignored; the stored type is `message`.
 2. The recipient: `to` checked, or found by derivation (above); failing,
    `400` (inbox poisoning). The author as recipient: `400`.
-3. Consent (`DmGate`, decision 0028): `403` `dm_refused` /
+3. Consent (`DmGate`, decision 0030): `403` `dm_refused` /
    `dm_request_pending`.
 4. Duplicate lookup on `(author, dmId, clientMessageId)`: `200` with the
    existing message.
@@ -159,7 +159,7 @@ present, a valid `Message` authored by the caller, whose
 federation policy for `with`'s provider: `403` `federation_denied`. Then
 the `DmPair` and the caller's `DmEntry` are written (`sent_doc`/`sent_at`
 only when `lastMessage` is present; `updated_at` always), consent becomes
-`accepted` (writing to someone is consent, 0028), and `dm.conversation`
+`accepted` (writing to someone is consent, 0030), and `dm.conversation`
 goes to all of the caller's connections. `200` with the
 `DmConversation`. Idempotent.
 
@@ -170,7 +170,7 @@ goes to all of the caller's connections. `200` with the
   `DmConversation` with `participants` (the owner and `peer`, sorted),
   `updatedAt`, and `lastMessage` = the newer by *stored* time of the
   received message (read live, so an edit or delete shows) and the cached
-  sent message; a tie goes to the received one. The consent state (0028) travels
+  sent message; a tie goes to the received one. The consent state (0030) travels
   in `metadata` as a §5.4 metadata object, `{ "schema":
   "https://{DOMAIN}/schemas/dm-consent", "version": "1.0", "data": {
   "state": "accepted" | "request" | "declined" } }`, until the spec adopts
@@ -235,7 +235,7 @@ always allowed); a reaction from a requester is `dm_request_pending`.
   for is an unknown scope (ignored, decision 0022).
 - Web Push (§10.3): a delivery to a user with no live connection pushes
   `data.type = "dm"`, `dmId`, `messageId`, tag `dm:<dmId>`; never for a
-  message request (0028).
+  message request (0030).
 
 ## For the direct-calls work (§9.7)
 
@@ -263,4 +263,4 @@ the guest, the only time a counterparty may change (§7.4):
 
 Where the target already has a pointer for the same counterparty, the
 existing pointer is kept and the guest's dropped. The contact, block and
-DM-preference fields are listed in decision 0028 *What names an actor*.
+DM-preference fields are listed in decision 0030 *What names an actor*.

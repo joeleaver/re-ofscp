@@ -1,4 +1,4 @@
-//! Blocks and DM preferences (docs/decisions/0028 *Blocking*, *DM
+//! Blocks and DM preferences (docs/decisions/0030 *Blocking*, *DM
 //! consent*; security requirement 9), on a real rhypedb-server: the
 //! `/api/me/blocks` and `/api/me/dm-settings` endpoints, and what a block
 //! does to contacts, privacy (§6.1) and notifications (§10.1).

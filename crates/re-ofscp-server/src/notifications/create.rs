@@ -17,7 +17,7 @@
 //! Each candidate gets at most one entry, of the highest-precedence type
 //! that applies (mention, then reply, then message), and only if, at that
 //! moment, they are not the author, they have not blocked the author
-//! (docs/decisions/0028), they can read the channel (security requirement
+//! (docs/decisions/0030), they can read the channel (security requirement
 //! 7), their account exists and is active, and their effective mode for
 //! the channel is not `none` (and is `all` for a `message` entry).
 //! The checks run in that order, each one batched over every candidate
@@ -154,7 +154,7 @@ impl Notifications {
     }
 
     /// Those of `work` whose owner has not blocked `author`, in one batched
-    /// lookup (docs/decisions/0028: no entry, of any kind, and so no push,
+    /// lookup (docs/decisions/0030: no entry, of any kind, and so no push,
     /// about a blocked actor's message).
     pub(super) async fn unblocked(
         &self,

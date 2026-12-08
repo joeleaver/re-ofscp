@@ -1,4 +1,4 @@
-//! A user's DM preferences (docs/decisions/0028, *DM consent*): who may DM
+//! A user's DM preferences (docs/decisions/0030, *DM consent*): who may DM
 //! them directly, and what happens to everyone else. This provider's
 //! extension until the spec adopts consent; the DM gate reads them through
 //! [`super::DmPreferencesSource`].

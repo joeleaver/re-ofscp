@@ -1,4 +1,4 @@
-//! Blocking and DM preferences (docs/decisions/0028): this provider's
+//! Blocking and DM preferences (docs/decisions/0030): this provider's
 //! extensions for security requirement 9, proposed upstream.
 //!
 //! - [`store`]: the `Block` rows.
@@ -107,7 +107,7 @@ impl BlockList {
     /// The block is written first, then the pair's contact row is deleted:
     /// a contact request racing the block re-checks blocks after writing
     /// its row (`contacts::ContactBook`), so one of the two always sees the
-    /// other and no row survives (docs/decisions/0028). An existing block
+    /// other and no row survives (docs/decisions/0030). An existing block
     /// deletes the row again, which heals a block whose earlier delete
     /// failed.
     pub async fn block(
