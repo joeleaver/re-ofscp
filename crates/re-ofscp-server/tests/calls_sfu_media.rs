@@ -157,6 +157,7 @@ fn a_muted_presenter_keeps_its_screen_audio_until_server_muted() {
         r.clients[&a].connected && r.clients[&b].forwarded.len() == 3
     });
     r.run(STREAM);
+    assert!(r.clients[&b].got(&a, MIC) > 0);
     assert!(r.clients[&b].got(&a, SCREEN_AUDIO) > 0);
     r.set(
         &a,

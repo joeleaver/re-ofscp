@@ -22,6 +22,10 @@ pub const SETTLE: Duration = Duration::from_secs(15);
 pub const MIC: TrackSource = TrackSource::Microphone;
 /// A camera.
 pub const CAM: TrackSource = TrackSource::Camera;
+/// A screen share.
+pub const SCREEN: TrackSource = TrackSource::Screen;
+/// A screen share's audio.
+pub const SCREEN_AUDIO: TrackSource = TrackSource::ScreenAudio;
 
 /// One participant: its connection, its media peer and its session.
 pub struct Member {
@@ -41,8 +45,20 @@ impl Member {
     /// Join `w`'s call with the camera on, then offer a microphone and a
     /// camera to the forwarding unit.
     pub async fn join(w: &World, who: &Party, ip: &str) -> (Self, String) {
+        Self::join_with(w, who, ip, json!({"camera": true}), &[MIC, CAM]).await
+    }
+
+    /// Join `w`'s call with the `call.join` fields `flags`, then offer
+    /// `sources` to the forwarding unit.
+    pub async fn join_with(
+        w: &World,
+        who: &Party,
+        ip: &str,
+        flags: Value,
+        sources: &[TrackSource],
+    ) -> (Self, String) {
         let mut ws = w.connect(who, ip).await;
-        let ack = w.join_call(&mut ws, json!({"camera": true})).await;
+        let ack = w.join_call(&mut ws, flags).await;
         assert_eq!(ack["data"]["call"]["topology"], "sfu", "{ack}");
         let call = ack["data"]["call"]["id"].as_str().unwrap().to_owned();
         let session = SessionId::new(ack["data"]["session"].as_str().unwrap()).unwrap();
@@ -53,7 +69,7 @@ impl Member {
             from_host: Vec::new(),
             events: Vec::new(),
         };
-        let offer = m.peer.offer(&[MIC, CAM]);
+        let offer = m.peer.offer(sources);
         m.signal(&call, offer).await;
         (m, call)
     }
@@ -136,8 +152,11 @@ pub async fn run_until(
         tag = tag.wrapping_add(1);
         for m in members.iter_mut() {
             m.peer.pump();
+            // A source the peer did not offer is skipped by `send`.
             m.peer.send(MIC, &opus_frame(tag));
             m.peer.send(CAM, &vp8_frame(tag));
+            m.peer.send(SCREEN, &vp8_frame(tag));
+            m.peer.send(SCREEN_AUDIO, &opus_frame(tag));
             m.drain(call).await;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
