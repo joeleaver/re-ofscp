@@ -363,15 +363,18 @@ each delivery, in this order:
    as normal, and the entry becomes (or stays) `accepted`.
 4. `others` is `refuse`: refuse `dm_refused`.
 5. Otherwise it is a request. A sender may have at most
-   `MAX_REQUEST_MESSAGES` (3) messages delivered while the entry is
-   `request`; past that, `403` `dm_request_pending`. Reactions from a
-   requester are `403` `dm_request_pending`; their typing is dropped
-   without an answer (a successful `typing.start` has none anyway, §7.4).
+   `MAX_REQUEST_MESSAGES` (3) messages in the conversation while the
+   entry is `request`; past that, `403` `dm_request_pending`. Edits and
+   reaction adds are judged by the same verdict (merged spec §7.4
+   *Write paths*, lost-conn/ofscp#76, decision 0036): allowed under the
+   limit, `dm_request_pending` past it, `dm_refused` where a delivery
+   would be refused. A requester's `typing.start` is dropped without an
+   answer (a successful `typing.start` has none anyway, §7.4).
 
-The limit counts the messages delivered while the entry is `request`
-(`DmEntry.requests`); it is not reset, so a conversation that goes back
-to `request` never does (only `accepted` and `declined` are set by
-hand).
+The limit counts the sender's messages in the conversation's log (its
+`MessageTally`), so a delivery whose entry write failed still counts.
+It is not reset, so a conversation that goes back to `request` never
+does (only `accepted` and `declined` are set by hand).
 
 A request is stored, delivered (`dm.message`) and listed like any DM, as
 §7.4's MUSTs require. What differs: the `DmConversation`'s top-level
@@ -403,7 +406,8 @@ The entry becomes `accepted` when the recipient:
   guest merge that moves an accepted contact to the target is not a new
   acceptance: the guest's entry became `accepted` when the guest became
   the contact, and merging the entries keeps the stronger state (§6.9
-  *Guest accounts*);
+  *Guest accounts*). See *Contacts settle a DM's consent* below for the
+  case where that write was lost;
 - or the sender comes inside `allow` (at their next delivery, rule 3).
 
 `POST /api/me/dms/{dmId}/decline` sets `declined`: later deliveries from
@@ -417,6 +421,25 @@ the caller's connections when the state changed; a `dmId` not in the
 caller's list (no entry, or one with neither a received message nor a
 pointer) is `404`.
 
+### Contacts settle a DM's consent
+
+The acceptance step above writes the entries after the contact row, so
+a failed or raced entry write would leave a contact whose DMs are still
+requests. Every read of an entry for the gate or the listing therefore
+settles it first (`dms::contacts::settle_contact`), through the
+`Contacts::accepted_at(a, b)` seam (when the pair's row became
+`accepted`, unix seconds, from its `updated_at`):
+
+- a `request` entry of an accepted pair becomes `accepted`;
+- a `declined` entry becomes `accepted` only if the contact was
+  accepted after the decline: each entry keeps `consent_at` (µs), when
+  its consent last changed. Contacts are timed in whole seconds, so a
+  decline in the same second as the acceptance stands (the conservative
+  reading: a decline is never overridden by doubt).
+
+Settling writes the entry back (compare-and-set) and sends
+`dm.conversation` as the acceptance step would.
+
 ### The seam: `DmGate`
 
 `privacy::seams` gains:
@@ -425,7 +448,8 @@ pointer) is `404`.
   `NoBlocks` for bare states.
 - `DmPreferencesSource` (`preferences(owner)`), implemented by `blocks`.
 
-`dms::gate::DmGate::decide(recipient, sender, entry)` applies the order
+`dms::gate::DmGate::decide(recipient, sender, entry, delivered)`
+(`delivered`: the sender's message count, for the limit) applies the order
 above and returns `Verdict::Deliver(consent)`, `Refused` or `Pending`. It is the one place
 consent is decided: DM delivery, reactions and typing (0036), and direct
 calls (§9.7) all call it.
