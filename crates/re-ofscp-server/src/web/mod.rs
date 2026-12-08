@@ -81,6 +81,9 @@ pub fn paths() -> Vec<String> {
 }
 
 /// The pages' routes, with [`secure`] around each.
+///
+/// A page added here must be added to [`paths`] too: axum cannot list a
+/// router's routes, so that list is what the jkbase routes check reads.
 pub fn router() -> Router<AppState> {
     let assets = ASSETS
         .iter()
