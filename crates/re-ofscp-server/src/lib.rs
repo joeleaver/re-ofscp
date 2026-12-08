@@ -378,6 +378,7 @@ impl AppStateBuilder {
             config.registration.clone(),
             db.clone(),
             remote_keys,
+            self.clock.clone(),
         ));
         let mail_sender = match self.mail_sender {
             Some(sender) => Some(sender),

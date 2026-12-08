@@ -10,7 +10,7 @@
 //! * `POST /api/auth/recover/confirm` ([`Recovery::confirm`]) checks the new
 //!   password, then the token, hashes, spends the token, stores the hash,
 //!   and revokes everything the old password could have led to
-//!   ([`super::Accounts::password_was_reset`]).
+//!   ([`super::Accounts::reset_password`]).
 //! * An admin can issue a token for an account without mail
 //!   ([`Recovery::issue_for_admin`]); it is spent the same way.
 //!
@@ -256,7 +256,7 @@ impl Recovery {
     /// spending the token first only loses the token; storing the new hash
     /// and a fresh credential stamp, in one write, is the commit point,
     /// after which no older key verifies and no older bootstrap token
-    /// registers one; what follows only tidies up.
+    /// registers one ([`Accounts::reset_password`]).
     pub async fn confirm(
         &self,
         token: &str,
@@ -283,12 +283,13 @@ impl Recovery {
         if spent.as_deref() != Some(handle.as_str()) {
             return Err(ConfirmError::Invalid);
         }
-        // The commit point. Disabled meanwhile: the guarded write refuses,
-        // and so do we.
-        if !accounts.store.set_password(&handle, &phc).await? {
+        // The commit point, and the revocation after it, detached from this
+        // request: neither a disconnected client nor an error answered
+        // after the write landed can skip the revocation. Disabled
+        // meanwhile: the guarded write refuses, and so do we.
+        if !accounts.reset_password(&handle, phc, now).await? {
             return Err(ConfirmError::Invalid);
         }
-        accounts.password_was_reset(&handle, now).await;
         Ok(handle)
     }
 

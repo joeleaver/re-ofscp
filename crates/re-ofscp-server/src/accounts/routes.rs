@@ -255,9 +255,23 @@ pub async fn login(
     accounts.login_backoff.succeed(&user.handle);
     // Keys a password reset killed but did not get to mark revoked
     // (docs/decisions/0033) are marked now. They verify nowhere already,
-    // so a failure here costs nothing but the tidy-up.
-    if let Err(e) = accounts.store.revoke_stale_keys(&user.handle, now).await {
-        tracing::warn!(error = %e, "marking keys killed by a password reset failed");
+    // so a failure here costs nothing but the tidy-up. Finding any means
+    // the reset's in-process revocation did not run here (it ran in
+    // another process, or this one stopped): run it now, which closes a
+    // connection on such a key at once rather than at its lease's end.
+    match accounts.store.revoke_stale_keys(&user.handle, now).await {
+        Ok(marked) => {
+            if !marked.is_empty() {
+                accounts.keys.invalidate(&user.handle);
+            }
+            for key_id in marked {
+                accounts.announce(Revocation {
+                    handle: user.handle.clone(),
+                    key_id: Some(key_id),
+                });
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "marking keys killed by a password reset failed"),
     }
     Ok(Json(issue_bootstrap(accounts, &user, now)?))
 }

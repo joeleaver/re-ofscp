@@ -17,10 +17,11 @@ pub mod pending;
 pub mod recovery;
 pub mod recovery_email;
 pub mod register;
+pub mod revocation;
 pub mod routes;
 pub mod store;
 
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, RwLock};
 
 use re_ofscp_types::auth::RegistrationMode;
 use re_ofscp_types::{Authority, is_valid_handle};
@@ -36,11 +37,12 @@ pub use limits::{AuthLimits, Charge};
 pub use password::{PasswordError, Passwords};
 pub use pending::{Held, PENDING_LEASE_SECS, PendingAccount, Settlement};
 pub use register::{InviteError, RegisterError};
+pub use revocation::{Revocation, RevocationListener};
 pub use store::{AccountStore, AccountSummary, DeviceKey, StoreError, User};
 
 use crate::db::Db;
 use crate::ratelimit::FailureBackoff;
-use crate::signing::KeyResolver;
+use crate::signing::{Clock, KeyResolver};
 
 /// Most active device keys one account may hold.
 pub const MAX_DEVICE_KEYS: usize = 20;
@@ -54,23 +56,6 @@ pub const MAX_DISPLAY_NAME_CHARS: usize = 100;
 /// Handles beginning with this are reserved for provider-minted guests
 /// (§2.2.1, §4.8).
 pub const GUEST_PREFIX: &str = "guest_";
-
-/// A key was revoked (or all of an account's keys were). WebSocket
-/// connections authenticated with it must close with `4003` (§4.7.1).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Revocation {
-    /// The account.
-    pub handle: String,
-    /// The key, or `None` for every key of the account.
-    pub key_id: Option<String>,
-}
-
-/// Told of every [`Revocation`], synchronously, as it is announced (the
-/// WebSocket layer, which closes the connections it concerns).
-pub trait RevocationListener: Send + Sync + std::fmt::Debug {
-    /// `r` took effect: the key no longer verifies.
-    fn revoked(&self, r: &Revocation);
-}
 
 /// Why an account could not be created.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -140,17 +125,24 @@ pub struct Accounts {
 
 impl Accounts {
     /// Account services over `db` for `domain`, registering by
-    /// `registration` and resolving remote actors' keys with `remote`.
+    /// `registration`, resolving remote actors' keys with `remote`, and
+    /// timing local key lookups by `clock`.
     pub fn new(
         domain: Authority,
         registration: RegistrationMode,
         db: Arc<Db>,
         remote: Arc<dyn KeyResolver>,
+        clock: Arc<dyn Clock>,
     ) -> Self {
         let invites = InviteStore::new(db.clone());
         let resets = recovery::tokens::ResetStore::new(db.clone());
         let store = AccountStore::new(db);
-        let keys = Arc::new(ProviderKeys::new(domain.clone(), store.clone(), remote));
+        let keys = Arc::new(ProviderKeys::new(
+            domain.clone(),
+            store.clone(),
+            remote,
+            clock,
+        ));
         Self {
             domain,
             registration,
@@ -188,75 +180,6 @@ impl Accounts {
             .store
             .create_user(handle, display_name, &hash, None, now)
             .await?)
-    }
-
-    /// Disable an account: it can no longer log in, its keys stop
-    /// verifying, outstanding bootstrap tokens die, and its keys are revoked.
-    ///
-    /// The status change is what takes effect (logins and key lookups check
-    /// it), so once it is stored the in-process effects run unconditionally,
-    /// before the fallible bulk revocation: a failure there leaves the keys
-    /// marked active but unusable, and calling this again finishes the job.
-    pub async fn disable_account(&self, user: &User, now: i64) -> Result<(), StoreError> {
-        self.store.set_status(user, store::status::DISABLED).await?;
-        self.tokens.revoke_handle(&user.handle);
-        self.keys.invalidate(&user.handle);
-        self.announce(Revocation {
-            handle: user.handle.clone(),
-            key_id: None,
-        });
-        self.store.revoke_all_keys(&user.handle, now).await?;
-        // A recovery token for it is dead already (confirm wants an active
-        // account); spending it keeps it dead whatever happens later.
-        self.resets.invalidate(&user.handle, now).await?;
-        Ok(())
-    }
-
-    /// The account `handle`'s password was just reset (§4.1.3): its new
-    /// hash and credential stamp are stored, and that one write already
-    /// killed every device key and bootstrap token issued under the old
-    /// stamp (docs/decisions/0033). This makes the rest of the process and
-    /// the stored rows agree: in memory, unconditionally, the bootstrap
-    /// tokens go, cached keys are dropped, live connections are told
-    /// (§4.7.1) and the login backoff is cleared (the person has just
-    /// proved they hold the mailbox); then every key row is marked
-    /// revoked. A failure of that last write is logged, not returned: the
-    /// keys verify nowhere already, and the next login marks them
-    /// ([`AccountStore::revoke_stale_keys`]).
-    pub async fn password_was_reset(&self, handle: &str, now: i64) {
-        self.tokens.revoke_handle(handle);
-        self.login_backoff.succeed(handle);
-        self.keys.invalidate(handle);
-        self.announce(Revocation {
-            handle: handle.to_owned(),
-            key_id: None,
-        });
-        if let Err(e) = self.store.revoke_all_keys(handle, now).await {
-            tracing::error!(
-                error = %e,
-                "marking device keys revoked after a password reset failed; \
-                 they no longer verify, and the next login marks them"
-            );
-        }
-    }
-
-    /// Tell `listener` of every revocation from now on (§4.7.1).
-    pub fn on_revocation(&self, listener: Arc<dyn RevocationListener>) {
-        self.listeners
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(listener);
-    }
-
-    /// Announce `r` once it has taken effect (the key no longer resolves).
-    fn announce(&self, r: Revocation) {
-        let listeners = self
-            .listeners
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
-        for l in listeners.iter() {
-            l.revoked(&r);
-        }
     }
 }
 

@@ -73,7 +73,7 @@ timing. A failing transport is invisible too: the answer has already gone.
   latest token works" a single guarded write, with no list of tokens to
   invalidate.
 
-### What a reset does (`Recovery::confirm`, `Accounts::password_was_reset`)
+### What a reset does (`Recovery::confirm`, `Accounts::reset_password`)
 
 The spec requires the reset to revoke all device keys and to invalidate
 unused bootstrap tokens and other recovery tokens, all as one atomic
@@ -105,24 +105,88 @@ carry the whole effect, the **credential stamp**:
   the key never verifies.
 
 `confirm` runs: check the password and peek at the token; hash; spend the
-token; **store the hash and a fresh stamp (the commit point)**; then, in
-memory and unconditionally, drop the user's bootstrap tokens and cached
-keys, announce the revocation and clear the backoff; finally mark every
-key row revoked. A failure or crash at each point:
+token; then, in a task detached from the request
+(`Accounts::reset_password`), **store the hash and a fresh stamp (the
+commit point)** and, unless the guarded write matched nothing, revoke in
+memory (drop the user's bootstrap tokens and cached keys, announce the
+revocation, which closes their WebSockets with `4003`, clear the backoff)
+and mark every key row revoked.
+
+The stored stamp is what revokes. Everything in memory is an optimisation
+that makes the revocation immediate where it runs; correctness never
+depends on it running. Two mechanisms make that so:
+
+1. **The work after the commit can't be skipped in this process.** The
+   write and the revocation run in their own task (`tokio::spawn`), so
+   dropping the request (a client that disconnects) leaves both running.
+   The revocation runs when the write answers `Ok(true)` *and* when it
+   answers an error, since an error can follow a write that landed (an
+   answer lost after the commit, a query timeout). Revoking in memory when
+   the write in fact had no effect only signs the user out early, during a
+   reset they asked for. Only `Ok(false)` (no active account matched)
+   skips it: nothing changed.
+2. **Every process re-reads a local key from the store at least every
+   `LOCAL_KEY_TTL_SECS` (60 s).** The key cache (`accounts/keys.rs`) is
+   timed on the verifier's clock and keeps an entry for 60 s after the
+   read that found it. Each answer carries `Lifetime::Until(read + 60)`,
+   so a WebSocket connection on a local key re-confirms it against the
+   store (a `fresh` read) before then, from halfway on, and closes `4003`
+   if the key no longer resolves or `4001` if the store can't be read by
+   the deadline (`ws/lease.rs`; it used to hold local keys
+   `Unbounded`, relying on the announcement alone). So a key killed by a
+   commit that no announcement reached stops verifying, and its
+   connections close, within 60 s of the commit.
+
+A failure or crash at each point:
 
 - **Before the spend:** nothing changed; the token still works.
 - **After the spend, before the commit:** the token is lost and nothing
   else changed. The old password and keys stay as they were, which is
   safe; the user requests another mail. (Spending first is what makes two
   racing confirms of one token resolve to exactly one.)
-- **After the commit:** the stored row alone already kills every older
-  key and bootstrap token, whatever happens next. A crash also clears the
-  process's memory (key cache, bootstrap tokens, connections). A failure
-  marking the rows revoked is logged and the confirm still answers `204`,
-  since the reset has taken effect; the rows are tidied by the next
-  successful login (`AccountStore::revoke_stale_keys`), which reads the
-  keys before the account so it never mistakes a post-reset key for a
-  stale one.
+- **The request is cancelled around the commit** (the client goes away):
+  the detached task finishes the write and the revocation. Effect is
+  immediate in this process.
+- **The write answers an error after landing:** the confirm answers `500`,
+  and the revocation has already run. Effect is immediate in this process.
+  If the write lands *later* than its error (held in the network), the
+  revocation ran first: a lookup between the two could cache the old key
+  again, and a connection opened between them is not announced. Both are
+  covered by mechanism 2: within 60 s.
+- **The process crashes after the commit:** its memory (cache, bootstrap
+  tokens, connections) goes with it. Rows not yet marked revoked are
+  tidied by the next successful login (`AccountStore::revoke_stale_keys`),
+  which reads the keys before the account so it never mistakes a
+  post-reset key for a stale one. A login that marks keys also
+  invalidates the cache and announces each key, so it closes connections
+  on them in its own process at once.
+- **Another process over the same database:** today the provider runs as
+  one process (decisions 0018, 0022, 0028), and `Revocation` is an
+  in-process announcement (`Accounts::announce` to the WebSocket hub and
+  push); nothing carries it between processes. Were there several, the
+  others would learn of the reset by mechanism 2: their cached keys stop
+  verifying and their connections close within 60 s. Making it immediate
+  across processes would need a shared change feed (a rhypedb
+  subscription on `User.credential_stamp` and `User.status`); that is the
+  seam to add when re-ofscp runs several instances, and it would only
+  shorten the 60 s, not decide correctness.
+
+In every case the paths that read keys from the store (signature
+verification on a cache miss, the published key list, `GET
+/api/auth/device-keys`, the per-account key cap, push) filter on the
+stamp, so they are exact from the commit on, in every process.
+
+The 60 s bound is the same one the key cache already had for
+invalidations that never ran. It costs one store read per cached key a
+minute for HTTP, and two reads per local WebSocket connection about every
+30 s; a shorter TTL trades more reads for a smaller window. Failing closed
+when the store is unreadable for a whole TTL matches the HTTP path, which
+answers `503` once its cache entry is spent.
+
+**Disabling an account** shares this: `Accounts::disable_account` stores
+the status and revokes in memory in a detached task, revoking even after
+an error, and key resolution refuses a disabled account, so the same
+bound applies.
 
 This is the spec's suggested binding, with a random stamp standing in for
 a password generation. A random value needs no read-modify-write, so two

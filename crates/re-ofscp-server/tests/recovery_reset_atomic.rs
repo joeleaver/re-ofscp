@@ -17,6 +17,8 @@ use common::harness::*;
 use common::recovery::*;
 use ed25519_dalek::SigningKey;
 use re_ofscp_server::accounts::User;
+use re_ofscp_server::accounts::keys::LOCAL_KEY_TTL_SECS;
+use re_ofscp_server::signing::Clock as _;
 use serde_json::Value;
 
 const OLD_PASSWORD: &str = "correct horse battery";
@@ -139,10 +141,10 @@ async fn a_key_inserted_after_a_reset_under_the_old_stamp_never_verifies() {
     );
 }
 
-/// The confirm step stops right after its commit point (the process dies,
-/// or marking the keys fails): the stored write alone already kills the
-/// old keys and the outstanding bootstrap token, and the next login tidies
-/// the rows.
+/// The confirm step stops right after its commit point, or another
+/// process made it: the stored write alone already kills the old keys
+/// (within the key cache's TTL) and the outstanding bootstrap token, and
+/// the next login tidies the rows.
 #[tokio::test]
 async fn a_reset_that_stops_after_storing_the_password_fails_closed() {
     let (env, _) = mail_env().await;
@@ -160,9 +162,13 @@ async fn a_reset_that_stops_after_storing_the_password_fails_closed() {
     let accounts = &env.state.accounts;
     let phc = accounts.passwords.hash(NEW_PASSWORD).await.unwrap();
     assert!(accounts.store.set_password("alice", &phc).await.unwrap());
-    // What a crash leaves of memory: nothing cached (a restart starts
-    // empty). The bootstrap token is deliberately left outstanding.
-    accounts.keys.invalidate("alice");
+    // Nothing in memory is touched: the key stays cached and the
+    // bootstrap token outstanding, as in a process that never heard of
+    // the reset. The cached key is relied on for at most its TTL
+    // (tests/recovery_revocation.rs covers live connections).
+    let start = env.clock.now();
+    env.clock
+        .set(start + time::Duration::seconds(LOCAL_KEY_TTL_SECS));
 
     let (s, j) = list_as_alice(&env, &device, &key_id).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED, "{j}");

@@ -24,7 +24,7 @@ impl Accounts {
     /// Revoke up to a batch of guests whose `expiresAt` has passed at
     /// `now`. Returns how many were revoked. One guest failing is logged
     /// and the rest still revoked; it is tried again next pass.
-    pub async fn revoke_expired_guests(&self, now: i64) -> Result<usize, StoreError> {
+    pub async fn revoke_expired_guests(self: &Arc<Self>, now: i64) -> Result<usize, StoreError> {
         let handles = self.store.expired_guests(now, GUEST_SWEEP_BATCH).await?;
         let mut revoked = 0;
         for handle in &handles {
@@ -40,7 +40,11 @@ impl Accounts {
     /// Revoke the guest `handle` if it is still an active guest past its
     /// expiry: it may have been disabled, claimed or merged since it was
     /// listed.
-    async fn revoke_if_expired(&self, handle: &str, now: i64) -> Result<bool, StoreError> {
+    async fn revoke_if_expired(
+        self: &Arc<Self>,
+        handle: &str,
+        now: i64,
+    ) -> Result<bool, StoreError> {
         let Some(user) = self.store.find_user(handle).await? else {
             return Ok(false);
         };
