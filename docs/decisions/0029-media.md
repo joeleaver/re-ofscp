@@ -84,8 +84,9 @@ refuses to start, naming what is missing.
     mismatch).
 
   So nobody without a local account's key can make the provider buffer an
-  upload. The only change from §4.5's order is which answer a request
-  failing both the digest and the signature gets.
+  upload. The changes from §4.5's order: a request failing both the
+  digest and the signature gets the digest's answer last, and a body that
+  does not match its digest has already used its (verified) nonce.
 - **Body size, memory and time.**
   - The limit is two files plus 64 KiB of form overhead, instead of
     1 MiB.
@@ -94,7 +95,10 @@ refuses to start, naming what is missing.
     body, the multipart parser's copy, and the parts it hands out.
   - A request that would overdraw the budget is answered `503` with
     `Retry-After` at once rather than waiting, so a crowd of slow uploads
-    cannot deadlock it. The budget is held until the response is made.
+    cannot deadlock it. The budget is held until the response is made, or
+    until the upload task finishes if the client has gone.
+  - Each account may have two bodies in flight at once (`429` beyond), so
+    one account cannot hold the whole budget.
   - A body must keep arriving: `408` after 30 s without a byte, or once it
     averages below 64 KiB/s (beyond a 30 s allowance), so a 25 MiB file
     has about 7 minutes.

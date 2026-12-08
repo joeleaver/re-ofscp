@@ -6,7 +6,7 @@ use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 
 use super::config::SERVE_PREFIX;
 use super::upload::UploadError;
@@ -14,7 +14,7 @@ use super::{form, serve};
 use crate::AppState;
 use crate::db::DbError;
 use crate::problem::Problem;
-use crate::signing::Authenticated;
+use crate::signing::{Authenticated, HeldBody};
 
 /// The upload path.
 pub const UPLOAD_PATH: &str = "/api/media";
@@ -56,6 +56,7 @@ async fn unavailable() -> Problem {
 pub async fn upload(
     State(state): State<AppState>,
     auth: Authenticated,
+    held: Option<Extension<HeldBody>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, Problem> {
@@ -66,15 +67,20 @@ pub async fn upload(
     let content_type = headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok());
     let form = form::parse(content_type, body, media.max_upload_bytes()).await?;
     // Run to completion even if the client goes away: a dropped future
-    // would leave the quota charged and a `storing` row behind.
+    // would leave the quota charged and a `storing` row behind. The task
+    // keeps the body's share of the upload budget while it holds the form.
     let (media, actor) = (media.clone(), actor.clone());
-    let attachment = tokio::spawn(async move { media.upload(&actor, form).await })
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "an upload task failed");
-            Problem::internal()
-        })?
-        .map_err(problem)?;
+    let attachment = tokio::spawn(async move {
+        let result = media.upload(&actor, form).await;
+        drop(held);
+        result
+    })
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, "an upload task failed");
+        Problem::internal()
+    })?
+    .map_err(problem)?;
     Ok((StatusCode::CREATED, Json(attachment)).into_response())
 }
 

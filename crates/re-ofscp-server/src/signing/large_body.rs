@@ -12,11 +12,14 @@
 //!
 //! The signature layer verifies the signer before reading such a body
 //! (`Verifier::authenticate_before_body`), so only a local account can
-//! hold the budget. A body must keep arriving: `408` after
+//! hold the budget, and each account at most [`PER_HOLDER`] bodies at once
+//! (`429` beyond), so one account cannot take all of it. A body must keep
+//! arriving: `408` after
 //! [`IDLE_TIMEOUT`] without a byte, or once it falls below
 //! [`MIN_BYTES_PER_SEC`] overall.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
@@ -28,6 +31,9 @@ use tokio::time::{Instant, timeout_at};
 /// How many times a large body's size is charged: the buffered body, the
 /// multipart parser's copy of it, and the parts it hands out.
 const COPIES: usize = 3;
+
+/// Bodies one holder (a signing account) may have buffered at once.
+pub const PER_HOLDER: usize = 2;
 
 /// Longest wait for the next piece of a body.
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -49,6 +55,8 @@ pub struct LargeBodyRoute {
     limit: usize,
     budget: Arc<Semaphore>,
     budget_bytes: usize,
+    /// Bodies being read or held, per holder.
+    holders: Arc<Mutex<HashMap<String, usize>>>,
 }
 
 impl std::fmt::Debug for LargeBodyRoute {
@@ -73,12 +81,53 @@ pub enum LargeBodyError {
     Unreadable,
     /// The body stopped arriving, or arrived too slowly: `408`.
     TimedOut,
+    /// The holder already has [`PER_HOLDER`] bodies in flight: `429`.
+    HolderBusy,
 }
 
-/// The budget a buffered body holds until it is dropped.
+/// The budget, and the holder's slot, a buffered body holds until it is
+/// dropped.
 #[derive(Debug)]
 pub struct Held {
     _permit: Option<OwnedSemaphorePermit>,
+    _slot: Slot,
+}
+
+/// One of a holder's [`PER_HOLDER`] places, given back on drop.
+#[derive(Debug)]
+struct Slot {
+    holders: Arc<Mutex<HashMap<String, usize>>>,
+    holder: String,
+}
+
+impl Slot {
+    fn take(
+        holders: &Arc<Mutex<HashMap<String, usize>>>,
+        holder: &str,
+    ) -> Result<Self, LargeBodyError> {
+        let mut map = holders.lock().unwrap_or_else(PoisonError::into_inner);
+        let count = map.entry(holder.to_owned()).or_insert(0);
+        if *count >= PER_HOLDER {
+            return Err(LargeBodyError::HolderBusy);
+        }
+        *count += 1;
+        Ok(Self {
+            holders: holders.clone(),
+            holder: holder.to_owned(),
+        })
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut map = self.holders.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = map.get_mut(&self.holder) {
+            *count -= 1;
+            if *count == 0 {
+                map.remove(&self.holder);
+            }
+        }
+    }
 }
 
 impl LargeBodyRoute {
@@ -92,6 +141,7 @@ impl LargeBodyRoute {
             limit,
             budget: Arc::new(Semaphore::new(permits)),
             budget_bytes,
+            holders: Arc::default(),
         }
     }
 
@@ -105,12 +155,15 @@ impl LargeBodyRoute {
         self.limit
     }
 
-    /// Read `body`, sent with `headers`, charging it to the budget.
+    /// Read `body`, sent with `headers` by `holder` (the verified signer),
+    /// charging it to the budget and to one of the holder's slots.
     pub async fn read(
         &self,
+        holder: &str,
         headers: &HeaderMap,
         mut body: Body,
     ) -> Result<(Bytes, Held), LargeBodyError> {
+        let slot = Slot::take(&self.holders, holder)?;
         let declared = headers
             .get(CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok())
@@ -144,7 +197,13 @@ impl LargeBodyRoute {
             buf.extend_from_slice(&chunk);
             self.charge(&mut held, &mut charged_units, buf.len())?;
         }
-        Ok((Bytes::from(buf), Held { _permit: held }))
+        Ok((
+            Bytes::from(buf),
+            Held {
+                _permit: held,
+                _slot: slot,
+            },
+        ))
     }
 
     /// Hold enough of the budget for a body of `len` bytes.
@@ -198,13 +257,13 @@ mod tests {
     async fn bodies_within_the_limit_are_read() {
         let r = route(10_000, 1 << 20);
         let (bytes, _held) = r
-            .read(&sized(5000), Body::from(vec![7u8; 5000]))
+            .read("alice", &sized(5000), Body::from(vec![7u8; 5000]))
             .await
             .unwrap();
         assert_eq!(bytes.len(), 5000);
         // Chunked, with no length.
         let (bytes, _held) = r
-            .read(&HeaderMap::new(), Body::from(vec![7u8; 9000]))
+            .read("alice", &HeaderMap::new(), Body::from(vec![7u8; 9000]))
             .await
             .unwrap();
         assert_eq!(bytes.len(), 9000);
@@ -213,10 +272,13 @@ mod tests {
     #[tokio::test]
     async fn bodies_over_the_limit_are_refused() {
         let r = route(100, 1 << 20);
-        let e = r.read(&sized(101), Body::empty()).await.unwrap_err();
+        let e = r
+            .read("alice", &sized(101), Body::empty())
+            .await
+            .unwrap_err();
         assert_eq!(e, LargeBodyError::TooLarge);
         let e = r
-            .read(&HeaderMap::new(), Body::from(vec![0u8; 101]))
+            .read("alice", &HeaderMap::new(), Body::from(vec![0u8; 101]))
             .await
             .unwrap_err();
         assert_eq!(e, LargeBodyError::TooLarge);
@@ -227,21 +289,21 @@ mod tests {
         // Room for one 4 KiB body (charged three times) at a time.
         let r = route(1 << 20, 12 * 1024);
         let first = r
-            .read(&sized(4096), Body::from(vec![0u8; 4096]))
+            .read("alice", &sized(4096), Body::from(vec![0u8; 4096]))
             .await
             .unwrap();
         let e = r
-            .read(&sized(4096), Body::from(vec![0u8; 4096]))
+            .read("alice", &sized(4096), Body::from(vec![0u8; 4096]))
             .await
             .unwrap_err();
         assert_eq!(e, LargeBodyError::Busy);
         let e = r
-            .read(&HeaderMap::new(), Body::from(vec![0u8; 4096]))
+            .read("alice", &HeaderMap::new(), Body::from(vec![0u8; 4096]))
             .await
             .unwrap_err();
         assert_eq!(e, LargeBodyError::Busy);
         drop(first);
-        r.read(&sized(4096), Body::from(vec![0u8; 4096]))
+        r.read("alice", &sized(4096), Body::from(vec![0u8; 4096]))
             .await
             .unwrap();
     }
@@ -252,7 +314,7 @@ mod tests {
         let (tx, body) = body_channel();
         tx.send(vec![0u8; 10]).await.unwrap();
         // Never finished: the next piece never comes.
-        let e = r.read(&sized(100), body).await.unwrap_err();
+        let e = r.read("alice", &sized(100), body).await.unwrap_err();
         assert_eq!(e, LargeBodyError::TimedOut);
         drop(tx);
     }
@@ -271,9 +333,33 @@ mod tests {
                 }
             }
         });
-        let e = r.read(&sized(len), body).await.unwrap_err();
+        let e = r.read("alice", &sized(len), body).await.unwrap_err();
         assert_eq!(e, LargeBodyError::TimedOut);
         sender.abort();
+    }
+
+    #[tokio::test]
+    async fn each_holder_has_a_few_bodies_at_once() {
+        let r = route(1 << 20, 1 << 20);
+        let headers = sized(10);
+        let mut kept = Vec::new();
+        for _ in 0..PER_HOLDER {
+            let read = r.read("alice", &headers, Body::from(vec![0u8; 10]));
+            kept.push(read.await.unwrap());
+        }
+        let e = r
+            .read("alice", &sized(10), Body::from(vec![0u8; 10]))
+            .await
+            .unwrap_err();
+        assert_eq!(e, LargeBodyError::HolderBusy);
+        // Others are not held up, and a slot comes back with its body.
+        r.read("bob", &sized(10), Body::from(vec![0u8; 10]))
+            .await
+            .unwrap();
+        kept.pop();
+        r.read("alice", &sized(10), Body::from(vec![0u8; 10]))
+            .await
+            .unwrap();
     }
 
     #[test]

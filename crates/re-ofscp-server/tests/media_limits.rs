@@ -158,3 +158,14 @@ async fn the_budget_is_held_until_the_upload_is_answered() {
     assert_eq!(status, StatusCode::CREATED, "{body}");
     next.await.unwrap();
 }
+
+#[tokio::test]
+async fn without_storage_an_upload_is_refused_before_its_body_is_read() {
+    let env = common::accounts::env().await;
+    let alice = local(&env, "alice").await;
+    let req = signed_with_body(&env, &alice, small_form(), never_arrives());
+    let (status, _, _) = tokio::time::timeout(Duration::from_secs(10), fetch(&env, req))
+        .await
+        .expect("answered without reading the body");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+}

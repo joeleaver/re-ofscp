@@ -207,18 +207,32 @@ async fn authenticate_large(
         Ok(verified) => verified,
         Err(e) => return reject(&e, parts.uri.path()),
     };
-    let (bytes, held) = match route.read(&parts.headers, body).await {
+    let holder = verified.actor.to_string();
+    let (bytes, held) = match route.read(&holder, &parts.headers, body).await {
         Ok(read) => read,
         Err(e) => return large_body_problem(e, route.limit()).into_response(),
     };
     if let Err(e) = Verifier::check_digest(&pre, &bytes) {
         return reject(&e, parts.uri.path());
     }
+    let held = HeldBody {
+        _held: Arc::new(held),
+    };
     let mut req = Request::from_parts(parts, Body::from(bytes));
     req.extensions_mut().insert(verified);
+    req.extensions_mut().insert(held.clone());
     let res = next.run(req).await;
     drop(held);
     res
+}
+
+/// A large body's share of the budget, as a request extension: the
+/// handler keeps a clone for as long as it still holds the body's bytes
+/// (past the response, if the client goes away while it works), and the
+/// share comes back when the last clone is dropped.
+#[derive(Debug, Clone)]
+pub struct HeldBody {
+    _held: Arc<large_body::Held>,
 }
 
 /// Buffer a signed body of at most [`MAX_SIGNED_BODY`] bytes.
@@ -248,6 +262,8 @@ fn large_body_problem(e: LargeBodyError, limit: usize) -> Problem {
         LargeBodyError::Unreadable => {
             Problem::bad_request().with_detail("could not read request body")
         }
+        LargeBodyError::HolderBusy => Problem::too_many_requests(BUSY_RETRY_SECS)
+            .with_detail("you already have uploads in progress; finish one first"),
         LargeBodyError::TimedOut => Problem::request_timeout()
             .with_detail("the request body stopped arriving, or arrived too slowly"),
     }
