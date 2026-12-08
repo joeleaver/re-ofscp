@@ -13,8 +13,15 @@
 //! and the subscribers' memberships afresh, after the event's own commit,
 //! and delivers only to those who can read the channel now. Any change
 //! committed before that read is therefore seen, whether or not its
-//! follower has run. If the read fails, the event goes to no subscriber
-//! (fail closed); they backfill through history.
+//! follower has run.
+//!
+//! If the read fails or never settles, no subscriber can be judged, so the
+//! event goes to none (fail closed), and every connection it might have
+//! reached is closed with `1013` ([`Registry::close_missed`]), as the call
+//! fan-out does (decision 0028): the client reconnects, subscribes again
+//! (checked afresh) and re-reads, rather than miss the event unaware. Only
+//! subscriptions made before the event are closed; a later one re-reads
+//! after it anyway.
 //!
 //! Every channel-event publisher uses it: message events through
 //! [`HubFanout`] (decision 0017, which publishes under the channel's
@@ -51,8 +58,8 @@
 //! (subscribers, channels, group, roles) runs again from the start, at most
 //! [`CHECK_ATTEMPTS`] times, after a pause that grows ([`CHECK_BACKOFF`],
 //! 75 ms in all). If they changed every time, the event goes to
-//! no subscriber: no check can say who may read it (fail closed, logged;
-//! they backfill through history). Every check that decides is thus a
+//! no subscriber: no check can say who may read it (fail closed, logged,
+//! and the subscribers closed as above). Every check that decides is thus a
 //! complete one over settings that held while the roles were read, and
 //! nothing is ever combined across checks.
 
@@ -62,13 +69,14 @@ use std::time::Duration;
 
 use re_ofscp_types::Actor;
 
-use super::{ConnId, Hub, protocol};
+use super::{ConnId, Hub, SubMark, Topics, protocol};
 use crate::db::DbError;
 use crate::groups::access::{self, ChannelPolicy, GroupPolicy, Standing};
 use crate::groups::model::{StoredChannel, StoredGroup};
 use crate::groups::{Groups, Listing, MAX_CHANNELS_PER_GROUP, MembershipPrivacy};
 use crate::messages::Scope as LogScope;
 use crate::messages::fanout::{Fanout, FanoutFuture, Live, Origin};
+use crate::ws::protocol::{Close, close};
 
 /// [`Fanout`] into a [`Hub`], over the provider's groups.
 ///
@@ -147,8 +155,9 @@ impl Hub {
     ///
     /// Every publisher of channel events goes through this rather than
     /// [`Hub::publish`]: message events ([`HubFanout`], decision 0017) and
-    /// `member.updated` (decision 0020). If the read fails, the event goes
-    /// to no subscriber (fail closed, logged).
+    /// `member.updated` (decision 0020). If the read fails or never
+    /// settles, the event goes to no subscriber and those it might have
+    /// reached are closed (fail closed, logged; the module docs).
     pub async fn publish_to_readers(
         &self,
         groups: &Groups,
@@ -158,25 +167,37 @@ impl Hub {
         text: &Arc<str>,
         own: Option<(ConnId, &Arc<str>)>,
     ) {
+        let mark = self.registry().mark();
         let readers = match self.channel_readers(groups, group_id, channel_id).await {
-            Ok(Some(r)) => r,
+            Ok(Some(r)) => Some(r),
             Ok(None) => {
                 warn_unsettled(group_id);
-                HashSet::new()
+                None
             }
             Err(e) => {
                 tracing::warn!(
                     error = %e,
                     channel = channel_id,
-                    "access check for live delivery failed; delivering to no subscriber"
+                    "access check for live delivery failed; closing its subscribers"
                 );
-                HashSet::new()
+                None
             }
         };
+        let none = HashSet::new();
         // `own` still gets its copy, subscribed or not: its command caused
         // the event, after passing that command's own access checks.
-        self.registry()
-            .publish_to(channel_id, kind, text, |id| readers.contains(&id), own);
+        self.registry().publish_to(
+            channel_id,
+            kind,
+            text,
+            |id| readers.as_ref().unwrap_or(&none).contains(&id),
+            own,
+        );
+        if readers.is_none() {
+            let topics = [channel_id.to_owned()];
+            let own = own.map(|(id, _)| id);
+            self.missed(Topics::These(&topics), kind, mark, |id, _| Some(id) == own);
+        }
     }
 
     /// [`Hub::publish_to_readers`] of an event of type `kind` with `data`
@@ -186,8 +207,14 @@ impl Hub {
     /// `member` (`member.updated`): only to subscribers the member list
     /// shows `member` to ([`Groups::member_listing`], with `privacy` for a
     /// non-member's view, §5.7). The group and the subscribers' roles are
-    /// read once for all its channels, not once per channel. If a read
-    /// fails, the event goes to no subscriber (fail closed, logged).
+    /// read once for all its channels, not once per channel.
+    ///
+    /// If a read fails or never settles, the event goes to no subscriber,
+    /// and those of the group's channels are closed (the module docs),
+    /// except `member`'s own connections, which the caller tells directly.
+    /// If even the group's channels cannot be listed, every subscription
+    /// that takes `kind` is closed: which of them are on this group's
+    /// channels is unknown, and an unaware miss is what this prevents.
     pub async fn publish_to_group_readers(
         &self,
         groups: &Groups,
@@ -197,23 +224,64 @@ impl Hub {
         kind: &str,
         data: &serde_json::Value,
     ) {
+        let mark = self.registry().mark();
         let scope = Scope::Members { member, privacy };
-        let channels = match self.group_readers(groups, group_id, scope).await {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    group_id,
-                    "access check for live delivery failed; delivering to no subscriber"
-                );
+        let mut known = None;
+        let failed = match self
+            .group_readers(groups, group_id, scope, &mut known)
+            .await
+        {
+            Ok(Some(channels)) => {
+                for (channel, readers) in channels {
+                    let text: Arc<str> =
+                        protocol::event(kind, None, data.clone(), self.now()).into();
+                    self.registry().publish_to(
+                        &channel,
+                        kind,
+                        &text,
+                        |id| readers.contains(&id),
+                        None,
+                    );
+                }
                 return;
             }
+            Ok(None) => {
+                warn_unsettled(group_id);
+                None
+            }
+            Err(e) => Some(e),
         };
-        for (channel, readers) in channels {
-            let text: Arc<str> = protocol::event(kind, None, data.clone(), self.now()).into();
-            self.registry()
-                .publish_to(&channel, kind, &text, |id| readers.contains(&id), None);
+        if known.is_none() {
+            known = groups.store.channel_ids(group_id).await.ok();
         }
+        if let Some(e) = failed {
+            tracing::warn!(
+                error = %e,
+                group_id,
+                channels_known = known.is_some(),
+                "access check for live delivery failed; closing its subscribers"
+            );
+        }
+        let topics = match &known {
+            Some(ids) => Topics::These(ids),
+            None => Topics::Every,
+        };
+        self.missed(topics, kind, mark, |_, actor| actor == Some(member));
+    }
+
+    /// Close the connections an undeliverable `kind` event at `mark` would
+    /// have reached on `topics`, except those `spare` keeps.
+    fn missed(
+        &self,
+        topics: Topics<'_>,
+        kind: &str,
+        mark: SubMark,
+        spare: impl Fn(ConnId, Option<&Actor>) -> bool,
+    ) {
+        let why = "a live event could not be checked for access; reconnect and re-read";
+        let close = Close::abandon(close::TRY_AGAIN, why);
+        self.registry()
+            .close_missed(topics, kind, mark, spare, close);
     }
 
     /// Which subscribers of channel `channel_id` of `group_id` can read it
@@ -251,16 +319,21 @@ impl Hub {
     }
 
     /// Each active channel of `group_id` that has subscribers, and which of
-    /// them receive an event of `scope` (about one of its members) now.
+    /// them receive an event of `scope` (about one of its members) now, or
+    /// `None` when the group kept changing through every attempt. `known`
+    /// is set to the group's channels once they are read, for a caller
+    /// that must close their subscribers when this does not decide.
     async fn group_readers(
         &self,
         groups: &Groups,
         group_id: &str,
         scope: Scope<'_>,
-    ) -> Result<Vec<(String, HashSet<ConnId>)>, DbError> {
+        known: &mut Option<Vec<String>>,
+    ) -> Result<Option<Vec<(String, HashSet<ConnId>)>>, DbError> {
         let store = &groups.store;
         for attempt in 1..=CHECK_ATTEMPTS {
             let channels = store.channels(group_id, MAX_CHANNELS_PER_GROUP).await?;
+            *known = Some(channels.iter().map(|c| c.id.clone()).collect());
             let subscribed: Vec<(StoredChannel, Vec<(ConnId, Actor)>)> = channels
                 .into_iter()
                 .map(|c| {
@@ -270,26 +343,27 @@ impl Hub {
                 .filter(|(_, subscribers)| !subscribers.is_empty())
                 .collect();
             if subscribed.is_empty() {
-                return Ok(Vec::new());
+                return Ok(Some(Vec::new()));
             }
             let views: Vec<Subscribed<'_>> =
                 subscribed.iter().map(|(c, s)| (c, s.as_slice())).collect();
             let Some(group) = store.group(group_id).await? else {
                 // Gone: nobody reads its channels.
-                return Ok(Vec::new());
+                return Ok(Some(Vec::new()));
             };
             let audience = Audience::read(groups, group, scope, &views).await?;
             let now = store.channels(group_id, MAX_CHANNELS_PER_GROUP).await?;
             if unchanged(groups, &audience.group, &views, &now).await? {
-                return Ok(views
-                    .into_iter()
-                    .map(|(c, s)| (c.id.clone(), audience.readers(c, s)))
-                    .collect());
+                return Ok(Some(
+                    views
+                        .into_iter()
+                        .map(|(c, s)| (c.id.clone(), audience.readers(c, s)))
+                        .collect(),
+                ));
             }
             back_off(attempt).await;
         }
-        warn_unsettled(group_id);
-        Ok(Vec::new())
+        Ok(None)
     }
 }
 
@@ -340,7 +414,7 @@ fn warn_unsettled(group_id: &str) {
     tracing::warn!(
         group_id,
         "the group kept changing during the access check for live delivery; \
-         delivering to no subscriber"
+         closing its subscribers"
     );
 }
 

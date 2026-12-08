@@ -22,8 +22,8 @@ impl Hub {
     /// channel and whose actor the member list shows `member` to (judged
     /// with `privacy` for a non-member, [`Hub::publish_to_group_readers`]),
     /// and to the member's own connections. If the access check cannot be
-    /// read, only the member is told (logged); clients re-fetch member
-    /// lists on reconnect anyway.
+    /// read, only the member is told, and the other subscribers are closed
+    /// so they reconnect and re-fetch member lists (logged).
     pub async fn member_updated(
         self: &Arc<Self>,
         groups: &Groups,

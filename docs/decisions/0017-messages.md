@@ -191,8 +191,10 @@ after the event's commit, only to the subscribers who can read the channel
 at that moment. It reads the group, the channel and those subscribers'
 memberships afresh. A revoking change committed before the event is
 therefore seen even if its follower has not yet held the subscription. If
-the read fails, the event goes to no subscriber (fail closed), and they
-backfill through history. An ownership transfer between the reads makes
+the read fails or never settles, the event goes to no subscriber (fail
+closed), and the connections it might have reached are closed with `1013`,
+so they reconnect, subscribe again and re-read through history rather than
+miss it unaware (`ws/live.rs`). An ownership transfer between the reads makes
 it check again (decision 0020, "`member.updated` and the commit→hold
 window"). `a_revoked_reader_gets_nothing_before_its_subscription_is_held`
 removes a member with no announcement, so no follower ever runs, and
