@@ -99,6 +99,12 @@ impl BlockList {
     /// block exists already) gives its place back; one whose outcome is
     /// unknown keeps it, an over-count the count's reconcile corrects.
     ///
+    /// A block that meets one an unblock has marked (docs/decisions/0038)
+    /// does not answer with it, since that unblock is about to delete it:
+    /// it deletes the marked row itself, as that unblock would, and makes a
+    /// new block. The unblock gives the old place back; this block reserved
+    /// its own.
+    ///
     /// The block is written, then the pair's contact row is deleted:
     /// a contact request racing the block re-checks blocks after writing
     /// its row (`contacts::ContactBook`), so one of the two always sees the
@@ -114,13 +120,26 @@ impl BlockList {
         if owner == actor {
             return Err(BlockError::SelfBlock);
         }
+        let mut finished_unblock = false;
         for _ in 0..ATTEMPTS {
             if let Some(existing) = self.store.get(owner, actor).await? {
+                if existing.rev.starts_with(UNBLOCKING) {
+                    // An unblock marked it and is about to delete it: this
+                    // block comes after that unblock, so finish it and
+                    // write a block of its own.
+                    self.store.delete_exact(&existing).await?;
+                    finished_unblock = true;
+                    continue;
+                }
                 self.clear_pair(&existing, owner, actor).await?;
                 return Ok((to_wire(&existing)?, false));
             }
-            if self.counts.reserve(owner, MAX_BLOCKS, now).await? == Reserve::Full {
-                return Err(BlockError::Limit);
+            match self.counts.reserve(owner, MAX_BLOCKS, now).await? {
+                Reserve::Reserved => {}
+                // The unblock this finished has not given its place back
+                // yet: retry rather than refuse a block there is room for.
+                Reserve::Full if finished_unblock => return Err(BlockError::Contended),
+                Reserve::Full => return Err(BlockError::Limit),
             }
             match self.store.create(owner, actor, now).await? {
                 Created::Written(row) => {

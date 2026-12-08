@@ -166,3 +166,71 @@ async fn a_count_that_moved_is_looked_at_again() {
     ));
     assert!(list.block(&alice, &new, at + GRACE_SECS).await.unwrap().1);
 }
+
+/// A block that meets a row an unblock has marked, before that unblock
+/// deletes it, comes after the unblock: the block still stands once the
+/// unblock's delete and give-back land, and the count is the rows.
+#[tokio::test]
+async fn a_block_outlasts_an_unblock_it_meets_half_done() {
+    let env = env_with_remotes(&[]).await;
+    let alice = local(&env, "alice").await.id();
+    let bob = actor("bob@b.example");
+    let now = SIGNED_AT.unix_timestamp();
+    let (list, store, counts) = (
+        list(&env),
+        BlockStore::new(env.state.db.clone()),
+        counts(&env),
+    );
+    list.block(&alice, &bob, now).await.unwrap();
+
+    // An unblock marks the row, and stops there for now.
+    let row = store.get(&alice, &bob).await.unwrap().unwrap();
+    let marked = store.mark_unblocking(&row).await.unwrap().unwrap();
+
+    let (block, made) = list.block(&alice, &bob, now).await.unwrap();
+    assert_eq!(block.user, bob);
+    assert!(
+        made,
+        "the marked row is the unblock's; the block makes its own"
+    );
+
+    // The unblock's delete and give-back land.
+    store.delete_exact(&marked).await.unwrap();
+    counts.release(&alice).await.unwrap();
+    assert!(
+        store.get(&alice, &bob).await.unwrap().is_some(),
+        "the block stands"
+    );
+    assert_eq!(held(&env, &alice).await, (1, 1));
+}
+
+/// At the limit, a block that finishes an unblock still waiting to give
+/// its place back answers 409 rather than refusing at the limit; once the
+/// place is back, the retry is made.
+#[tokio::test]
+async fn a_block_that_finishes_an_unblock_at_the_limit_asks_for_a_retry() {
+    let env = env_with_remotes(&[]).await;
+    let alice = local(&env, "alice").await.id();
+    seed_blocks(&env, &alice, MAX_BLOCKS, |i| {
+        actor(&format!("user{i}@b.example"))
+    })
+    .await;
+    let now = SIGNED_AT.unix_timestamp();
+    let (list, store, counts) = (
+        list(&env),
+        BlockStore::new(env.state.db.clone()),
+        counts(&env),
+    );
+    let again = actor("user7@b.example");
+    counts.ensure(&alice).await.unwrap();
+    let row = store.get(&alice, &again).await.unwrap().unwrap();
+    store.mark_unblocking(&row).await.unwrap().unwrap();
+
+    let raced = list.block(&alice, &again, now).await;
+    assert!(matches!(raced, Err(BlockError::Contended)), "{raced:?}");
+    assert!(store.get(&alice, &again).await.unwrap().is_none());
+
+    counts.release(&alice).await.unwrap();
+    assert!(list.block(&alice, &again, now).await.unwrap().1);
+    assert_eq!(held(&env, &alice).await, (MAX_BLOCKS, MAX_BLOCKS as i64));
+}

@@ -49,6 +49,14 @@ One `BlockCount` row per account (`owner` `@unique`, `count`, `rev`),
   place back keeps missing. In the second case the block is already
   gone, a retry answers `204`, and the place stays counted until the
   reconcile below (an over-count).
+- **A block that meets a marked row** comes after that unblock: it does
+  not answer with the row (the unblock is about to delete it, so the
+  block would answer 200 and then not stand). It deletes the marked row
+  itself, as a second unblock would, giving nothing back, and makes a new
+  block, reserving its own place; the unblock whose mark won gives the old
+  place back as usual. If that reservation finds the account full, the
+  place it is waiting on is the unblock's not yet given back, so the
+  block answers `409` (retry) rather than the limit's refusal.
 - **Invariant:** every write that adds or removes an owner's row runs
   after that owner's count exists, and moves the count on its safe side:
   up before a row is added, down after one is removed. A crash or a lost
