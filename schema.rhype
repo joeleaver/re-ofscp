@@ -1,5 +1,12 @@
 // re-ofscp database schema (rhypedb SDL). Deployed by jkbase via `[database]`.
-// Starter types only — the build grows this to the full OFSCP data model.
+//
+// One file by necessity: the pinned rhypedb server takes a single `--schema`
+// file and its SDL has no include, and jkbase's `[database] schema` is one
+// path. It is therefore exempt from the ~700-line source-file limit
+// (docs/decisions/0003). Keep it navigable instead: every type sits under a
+// `// ---- Section ----` heading for its area of the spec.
+
+// ---- Accounts and device keys (spec §4, §5.1; docs/decisions/0004) ----
 
 // An OFSCP account on this provider (spec §5.1). Admins are a separate
 // identity system (CLAUDE.md) and are not stored here. Accounts are created
@@ -111,6 +118,8 @@ type AccountSettlement {
     settled_at: DateTime
 }
 
+// ---- Replay protection (spec §4.4, §4.5; docs/decisions/0001) ----
+
 // The persistent replay ledger (spec §4.5 "Restarts"; docs/decisions/0001).
 // One row per accepted nonce, written before the request is accepted and
 // purged once expired. `key` is SHA-256 over (signer kind, key id, nonce).
@@ -137,6 +146,8 @@ type ReplayClock {
     name: String @unique
     high_water: DateTime
 }
+
+// ---- Admin console: admins, sessions and audit (docs/decisions/0005) ----
 
 // An admin of this provider (docs/decisions/0005). Admins are a separate
 // identity system from `User`: they are not OFSCP actors, are never
@@ -208,6 +219,8 @@ type AdminAudit {
     source: String
     detail: String
 }
+
+// ---- Groups, channels, memberships and invites (spec §5.2, §5.6, §5.7; docs/decisions/0014, 0019, 0020) ----
 
 // A group (spec §5.2), hosted here. Channels and memberships refer to it by
 // `group_id` (its local id), not by a relation field: rhypedb at the pinned
@@ -366,6 +379,8 @@ type GroupClaim {
     expires_at: DateTime @indexed
 }
 
+// ---- Federation policy and known providers (spec §8, §8.6; docs/decisions/0008, 0034) ----
+
 // The federation policy's mode (spec §8 Authorization,
 // docs/decisions/0008). One row, "federation"; absent means "open".
 type FederationSetting {
@@ -417,6 +432,8 @@ type KnownProvider {
     // or when it was added.
     last_seen_at: DateTime
 }
+
+// ---- Privacy and presence (spec §6.1, §7.5; docs/decisions/0009) ----
 
 // A user's privacy settings (§6.1, §6.6; docs/decisions/0009). One row per
 // account, created on its first `PUT /api/me/privacy`; an account without
@@ -616,6 +633,8 @@ type Reaction {
     created_at: DateTime
 }
 
+// ---- Pointers, follows and read markers (spec §7.6, §7.7; docs/decisions/0018, 0022) ----
+
 // A membership pointer (§5.7 *My groups*, docs/decisions/0018): a remote
 // group one of the owner's clients recorded. Never written for a group this
 // provider hosts. `key` is "{owner} {group}"; `group` is the canonical
@@ -658,6 +677,8 @@ type ReadMarker {
     own: i64
     updated_at: DateTime
 }
+
+// ---- Notifications and Web Push (spec §10; docs/decisions/0023, 0024) ----
 
 // The notification feed (§10.1, docs/decisions/0023). Each local user's
 // entries are numbered 1, 2, 3… by a compare-and-set on
@@ -726,6 +747,8 @@ type PushSubscription {
     updated_at: i64
 }
 
+// ---- Media (spec §5.8; docs/decisions/0029) ----
+
 // An upload (§5.8, docs/decisions/0029). `doc` is the hosted `Attachment`
 // JSON. `target` is the canonical authority the upload is for; `local` is
 // whether that is this provider. `state` is "storing" (bytes being
@@ -766,6 +789,8 @@ type MediaUsage {
     owner: String @unique
     bytes: i64
 }
+
+// ---- Contacts, blocks and DM preferences (spec §6.7; docs/decisions/0030) ----
 
 // A contact relationship (§6.7, docs/decisions/0030), one row per pair of
 // actors this provider knows. `key` is "{lo} {hi}", the two canonical

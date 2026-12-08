@@ -1,8 +1,8 @@
 //! Sign-in, device keys and the keys endpoint (spec §4.1–§4.7).
 //!
 //! These payloads use snake_case, the deliberate exception of §2.5 (OAuth
-//! conventions), except the login and registration requests, whose fields
-//! are single words or camelCase.
+//! conventions), except the login, registration and recovery requests,
+//! whose fields are single words or camelCase.
 //!
 //! A `public_key` is kept as the string received; decode it with
 //! [`crate::signing::decode_public_key`]. It is the raw 32-byte key in
@@ -58,6 +58,38 @@ pub struct RegistrationRequest {
     /// [`RegistrationMode::Invite`](super::RegistrationMode::Invite).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invite_token: Option<String>,
+}
+
+/// `POST /api/auth/recover` (§4.1.3): asks the provider to mail a recovery
+/// token. A provider answers every handle matching §2.2.1 with 202 `{}`,
+/// whether or not it sends mail, and anything else with 400; check the
+/// handle with [`crate::actor::is_valid_handle`], never rewrite it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoverRequest {
+    /// A bare handle (§2.2.1), not an actor.
+    pub handle: String,
+}
+
+/// `POST /api/auth/recover/confirm` (§4.1.3): spends a recovery token to
+/// set a new password. Success is 204 with no body; an unusable token is
+/// 400 `recovery_token_invalid`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoverConfirmRequest {
+    /// The opaque token from the recovery mail.
+    pub token: String,
+    /// The new password, checked against the password rules (§4.1.4)
+    /// before the token is spent.
+    pub new_password: String,
+}
+
+impl fmt::Debug for RecoverConfirmRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RecoverConfirmRequest")
+            .field("token", &REDACTED)
+            .field("new_password", &REDACTED)
+            .finish()
+    }
 }
 
 impl fmt::Debug for LoginRequest {
@@ -203,6 +235,13 @@ mod tests {
             expires_in: 300,
         };
         assert!(!format!("{token:?}").contains("tok_secret"));
+
+        let confirm = RecoverConfirmRequest {
+            token: "rt_secret".into(),
+            new_password: "hunter22".into(),
+        };
+        let shown = format!("{confirm:?}");
+        assert!(!shown.contains("rt_secret") && !shown.contains("hunter22"));
     }
 
     #[test]

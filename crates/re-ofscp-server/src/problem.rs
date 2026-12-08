@@ -47,6 +47,13 @@ pub const BAD_REQUEST: ErrorCode = ErrorCode {
     title: "Bad Request",
     description: "The request was malformed, failed schema validation, or its body did not match X-OFSCP-Content-Digest.",
 };
+/// `recovery_token_invalid` (§4.1.3): one code for every unusable token.
+pub const RECOVERY_TOKEN_INVALID: ErrorCode = ErrorCode {
+    code: "recovery_token_invalid",
+    status: 400,
+    title: "Recovery Token Invalid",
+    description: "The account-recovery token is unknown, expired, already used, superseded, or for an account since disabled or deleted. Request a new recovery mail.",
+};
 /// `unauthorized`.
 pub const UNAUTHORIZED: ErrorCode = ErrorCode {
     code: "unauthorized",
@@ -259,6 +266,7 @@ pub const EXTENSIONS: &[ErrorCode] = &[
 /// Every registered code (§7.3).
 pub const REGISTRY: &[ErrorCode] = &[
     BAD_REQUEST,
+    RECOVERY_TOKEN_INVALID,
     UNAUTHORIZED,
     FORBIDDEN,
     FEDERATION_DENIED,
