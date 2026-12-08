@@ -431,4 +431,23 @@ impl Fanout for HubFanout {
     ) -> FanoutFuture<'a> {
         Box::pin(self.deliver_now(scope, live, origin))
     }
+
+    fn answer(&self, scope: &LogScope, live: Live, origin: &Origin) {
+        let Some(hub) = self.hub.get().and_then(Weak::upgrade) else {
+            return;
+        };
+        let kind = live.kind();
+        let own: Arc<str> =
+            protocol::event(kind, Some(&origin.correlation_id), live.data(), hub.now()).into();
+        // No subscriber is admitted: only the origin's copy goes out, on
+        // the same path (and through the same holds) as its other events
+        // of the log, whose topic is its log key (a channel id or a dmId).
+        hub.registry().publish_to(
+            scope.log_key(),
+            kind,
+            &own,
+            |_| false,
+            Some((origin.conn, &own)),
+        );
+    }
 }

@@ -7,6 +7,7 @@ use ofscp_core::wire::ReactionPut;
 
 use super::error::MessageError;
 use super::fanout::{Live, Origin};
+use super::model::StoredReaction;
 use super::reactions::{Added, check_key, check_new_key, check_put};
 use super::scoped::{NO_MESSAGE, ScopedLog};
 use super::store::Counter;
@@ -36,10 +37,12 @@ impl ScopedLog<'_> {
         check_new_key(key)?;
         let put = put?;
         check_put(put)?;
-        if let Some(r) = m.store.reaction(&message.id, actor, key).await? {
-            return Ok(Added::Existing(r));
-        }
+        // The existing reaction is looked for under the lock, so that its
+        // answer is ordered as a change found then (§7.1, Q104).
         let _turn = m.locks.lock(self.scope.log_key()).await;
+        if let Some(r) = m.store.reaction(&message.id, actor, key).await? {
+            return Ok(self.existing_reaction(r, origin));
+        }
         let n = m
             .store
             .take_counter(&message.id, Counter::Reactions)
@@ -61,7 +64,7 @@ impl ScopedLog<'_> {
             // Added meanwhile by another process.
             Err(DbError::Conflict(e)) => {
                 return match m.store.reaction(&message.id, actor, key).await? {
-                    Some(r) => Ok(Added::Existing(r)),
+                    Some(r) => Ok(self.existing_reaction(r, origin)),
                     None => Err(DbError::Conflict(e).into()),
                 };
             }
@@ -73,9 +76,23 @@ impl ScopedLog<'_> {
         Ok(Added::New(reaction))
     }
 
+    /// A repeated add (§7.1): nothing changes, and a WebSocket requester
+    /// alone gets the existing reaction as `reaction.added`. The caller
+    /// holds the log's lock.
+    fn existing_reaction(&self, r: StoredReaction, origin: Option<&Origin>) -> Added {
+        if let Some(origin) = origin
+            && let Some(live) = Live::reaction_added(self.scope, &r)
+        {
+            self.messages.fanout.answer(self.scope, live, origin);
+        }
+        Added::Existing(r)
+    }
+
     /// Remove `actor`'s reaction `key` from message `message_id`. Removing
     /// a reaction the actor does not hold changes nothing and fans out
-    /// nothing. Whether one was removed.
+    /// nothing; on a WebSocket the requester alone gets its answer, sent
+    /// under the log's lock so it is ordered with the reaction's events
+    /// (§7.1, Q104). Whether one was removed.
     pub async fn remove_reaction(
         &self,
         actor: &Actor,
@@ -87,10 +104,15 @@ impl ScopedLog<'_> {
         let message = self.message(message_id).await?;
         check_key(key)?;
         let _turn = m.locks.lock(self.scope.log_key()).await;
-        if !m.store.remove_reaction(&message.id, actor, key).await? {
+        let removed = m.store.remove_reaction(&message.id, actor, key).await?;
+        let live = Live::reaction_removed(self.scope, &message.id, key, actor);
+        if !removed {
+            if let (Some(origin), Some(live)) = (origin, live) {
+                m.fanout.answer(self.scope, live, origin);
+            }
             return Ok(false);
         }
-        if let Some(live) = Live::reaction_removed(self.scope, &message.id, key, actor) {
+        if let Some(live) = live {
             m.fanout.deliver(self.scope, live, origin).await;
         }
         Ok(true)

@@ -28,20 +28,27 @@ pub enum Action {
     EditFederationRules,
     /// Switch the federation mode (open, allowlist, denylist).
     SetFederationMode,
+    /// Read the known-providers list.
+    ViewKnownProviders,
+    /// Add, pin and remove known providers.
+    EditKnownProviders,
 }
 
 impl Action {
     /// The least role that may do this.
     pub fn required(self) -> AdminRole {
         match self {
-            Self::ViewAccounts | Self::ViewInvites | Self::ViewAudit | Self::ViewFederation => {
-                AdminRole::ReadOnly
-            }
+            Self::ViewAccounts
+            | Self::ViewInvites
+            | Self::ViewAudit
+            | Self::ViewFederation
+            | Self::ViewKnownProviders => AdminRole::ReadOnly,
             Self::CreateAccount
             | Self::DisableAccount
             | Self::CreateInvite
             | Self::RevokeInvite
-            | Self::EditFederationRules => AdminRole::Operator,
+            | Self::EditFederationRules
+            | Self::EditKnownProviders => AdminRole::Operator,
             Self::ManageAdmins | Self::SetFederationMode => AdminRole::Owner,
         }
     }
@@ -81,6 +88,8 @@ pub enum Section {
     Admins,
     /// The federation allow/deny policy.
     Federation,
+    /// The known-providers list.
+    KnownProviders,
     /// The audit log.
     Audit,
     /// The signed-in admin's own settings.
@@ -88,11 +97,12 @@ pub enum Section {
 }
 
 /// The navigation, in order.
-pub const SECTIONS: [Section; 6] = [
+pub const SECTIONS: [Section; 7] = [
     Section::Accounts,
     Section::Invites,
     Section::Admins,
     Section::Federation,
+    Section::KnownProviders,
     Section::Audit,
     Section::Profile,
 ];
@@ -105,6 +115,7 @@ impl Section {
             Self::Invites => "Invites",
             Self::Admins => "Admins",
             Self::Federation => "Federation",
+            Self::KnownProviders => "Known providers",
             Self::Audit => "Audit log",
             Self::Profile => "Your password",
         }
@@ -117,6 +128,7 @@ impl Section {
             Self::Invites => Some(Action::ViewInvites),
             Self::Admins => Some(Action::ManageAdmins),
             Self::Federation => Some(Action::ViewFederation),
+            Self::KnownProviders => Some(Action::ViewKnownProviders),
             Self::Audit => Some(Action::ViewAudit),
             Self::Profile => None,
         }
@@ -147,11 +159,16 @@ mod tests {
             ViewFederation,
             EditFederationRules,
             SetFederationMode,
+            ViewKnownProviders,
+            EditKnownProviders,
         ];
         let allowed = |role| all.iter().filter(|a| can(role, **a)).count();
-        assert_eq!(allowed(AdminRole::ReadOnly), 4);
-        assert_eq!(allowed(AdminRole::Operator), 9);
-        assert_eq!(allowed(AdminRole::Owner), 11);
+        assert_eq!(allowed(AdminRole::ReadOnly), 5);
+        assert_eq!(allowed(AdminRole::Operator), 11);
+        assert_eq!(allowed(AdminRole::Owner), 13);
+        assert!(can(AdminRole::ReadOnly, ViewKnownProviders));
+        assert!(!can(AdminRole::ReadOnly, EditKnownProviders));
+        assert!(can(AdminRole::Operator, EditKnownProviders));
         assert!(can(AdminRole::ReadOnly, ViewFederation));
         assert!(can(AdminRole::Operator, EditFederationRules));
         assert!(!can(AdminRole::ReadOnly, EditFederationRules));
@@ -193,6 +210,7 @@ mod tests {
                 Section::Accounts,
                 Section::Invites,
                 Section::Federation,
+                Section::KnownProviders,
                 Section::Audit,
                 Section::Profile
             ]

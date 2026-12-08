@@ -40,6 +40,15 @@ const STALE_INVITE: &str =
     "this invite no longer grants anything: its role, or its creator's authority, is gone";
 const NOT_A_ROLE: &str = "`owner` cannot be granted by an invite; ownership is transferred";
 
+/// Who a redemption joins as (§5.6, §4.8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum By {
+    /// Anyone but a guest account: the invite's role.
+    Invite,
+    /// A guest account bound to the group: `guest`.
+    Guest,
+}
+
 /// What a redemption did (§5.6).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Redeemed {
@@ -194,9 +203,46 @@ impl Groups {
     /// - An invite whose role no longer exists, or whose creator no longer
     ///   holds `manage` and a superset of the role's permissions, is `403`
     ///   (decision 0019).
+    /// - A guest account (§4.8) not bound to the group, or expired, is
+    ///   `403`. One bound to it joins as `guest`, whatever the invite's
+    ///   role, which then need not still be granted: only the invite's
+    ///   creator must still hold `manage` (docs/decisions/0031).
     /// - Otherwise the caller joins with the invite's role, `409` if the
     ///   last slot went to a concurrent redemption.
     pub async fn redeem_invite(&self, actor: &Actor, token: &str) -> Result<Redeemed, GroupError> {
+        let (invite, group) = self.usable_invite(token).await?;
+        let placed = self.place_to_act(actor, group).await?;
+        if let Some(m) = placed.member()? {
+            return self.redeemed(&invite, m.role, false).await;
+        }
+        let group = placed.group;
+        let by = if self.joins_as_guest(actor, &group.id).await? {
+            self.still_grants_guest(&invite, &group).await?;
+            By::Guest
+        } else {
+            self.still_grants(&invite, &group).await?;
+            By::Invite
+        };
+        let joined = self.use_invite(&invite, actor, by).await?;
+        // Re-read the group: an ownership change meanwhile.
+        let now = self.live_group(&group.id).await?;
+        let member = self
+            .member_of(&now, actor)
+            .await?
+            .ok_or(GroupError::Conflict(
+                "the membership changed meanwhile; retry",
+            ))?;
+        self.redeemed(&invite, member.role, joined).await
+    }
+
+    /// The invite `token` names and its group, while a redemption may
+    /// still use it: `404` for an unknown, revoked or expired token or one
+    /// whose group is gone, then `409` for a limited invite with every slot
+    /// taken (§5.6; lost-conn/ofscp#35).
+    pub(super) async fn usable_invite(
+        &self,
+        token: &str,
+    ) -> Result<(StoredInvite, StoredGroup), GroupError> {
         let hash = invite_model::token_hash(token).ok_or(GroupError::NotFound(NO_INVITE))?;
         let invite = self
             .store
@@ -213,43 +259,30 @@ impl Groups {
         {
             return Err(GroupError::Conflict(EXHAUSTED));
         }
-        let placed = self.place_to_act(actor, group).await?;
-        if let Some(m) = placed.member()? {
-            return self.redeemed(&invite, m.role, false).await;
-        }
-        let group = placed.group;
-        self.still_grants(&invite, &group).await?;
-        let joined = self.use_invite(&invite, actor).await?;
-        // Re-read the group: an ownership change meanwhile.
-        let now = self.live_group(&group.id).await?;
-        let member = self
-            .member_of(&now, actor)
-            .await?
-            .ok_or(GroupError::Conflict(
-                "the membership changed meanwhile; retry",
-            ))?;
-        self.redeemed(&invite, member.role, joined).await
+        Ok((invite, group))
     }
 
     /// [`Self::spend_use`] in a task of its own: a request dropped meanwhile
     /// (the client went away) cannot leave a slot taken by a use that
     /// admitted no one, nor a use uncounted. A shutdown waits for it
-    /// ([`Groups::flush`]).
+    /// ([`Groups::flush`]). A failure says whether it is known to have
+    /// admitted no one ([`Unjoined::Out`]).
     pub(super) async fn use_invite(
         &self,
         invite: &StoredInvite,
         actor: &Actor,
-    ) -> Result<bool, GroupError> {
-        let permit = self.begin_join(Some(actor))?;
+        by: By,
+    ) -> Result<bool, Unjoined> {
+        let permit = self.begin_join(Some(actor)).map_err(Unjoined::Out)?;
         let (this, invite, actor) = (self.clone(), invite.clone(), actor.clone());
         let task = self.tasks.spawn(async move {
-            let used = this.spend_use(&invite, &actor).await;
+            let used = this.spend_use(&invite, &actor, by).await;
             drop(permit);
             used
         });
         task.await.unwrap_or_else(|e| {
-            Err(GroupError::Unknown(DbError::Query(format!(
-                "redeeming an invite failed: {e}"
+            Err(Unjoined::Unknown(GroupError::Unknown(DbError::Query(
+                format!("redeeming an invite failed: {e}"),
             ))))
         })
     }
@@ -257,17 +290,23 @@ impl Groups {
     /// Take a use of `invite` (a slot, if it is limited) and join by it:
     /// whether `actor` joined. The use is given back if it is known to have
     /// admitted no one, and counted if it did.
-    async fn spend_use(&self, invite: &StoredInvite, actor: &Actor) -> Result<bool, GroupError> {
+    async fn spend_use(
+        &self,
+        invite: &StoredInvite,
+        actor: &Actor,
+        by: By,
+    ) -> Result<bool, Unjoined> {
         let slot = match invite.max_uses {
             None => None,
             Some(_) => Some(
                 self.store
                     .take_slot(invite, actor, self.now())
-                    .await?
-                    .ok_or(GroupError::Conflict(EXHAUSTED))?,
+                    .await
+                    .map_err(|e| Unjoined::Out(e.into()))?
+                    .ok_or(Unjoined::Out(GroupError::Conflict(EXHAUSTED)))?,
             ),
         };
-        let joined = self.join_by_invite(invite, actor).await;
+        let joined = self.join_by_invite(invite, actor, by).await;
         // Given back only when this use is known to have admitted no one
         // (a join taken back: as far as `removal.rs` can tell). A slot kept
         // in doubt, as one whose giving back fails, only ever admits fewer.
@@ -296,28 +335,32 @@ impl Groups {
         Ok(joined)
     }
 
-    /// Join `invite`'s group with its role, once its slot (if any) is
-    /// held. `Ok(false)`: the caller already belonged (a concurrent
-    /// redemption or join). An invite revoked meanwhile is `404`: a slot
-    /// taken after the revocation's deletes must not admit anyone (and the
-    /// same is asked again around the join's write).
-    async fn join_by_invite(&self, invite: &StoredInvite, actor: &Actor) -> Result<bool, Unjoined> {
+    /// Join `invite`'s group with its role (`guest` for a guest account),
+    /// once its slot (if any) is held. `Ok(false)`: the caller already
+    /// belonged (a concurrent redemption or join). An invite revoked
+    /// meanwhile is `404`: a slot taken after the revocation's deletes must
+    /// not admit anyone (and the same is asked again around the join's
+    /// write).
+    async fn join_by_invite(
+        &self,
+        invite: &StoredInvite,
+        actor: &Actor,
+        by: By,
+    ) -> Result<bool, Unjoined> {
         self.unrevoked(invite).await.map_err(Unjoined::Out)?;
+        let boxed = Box::new(invite.clone());
+        let (role, admission) = match by {
+            By::Invite => (invite.role.as_str(), Admission::Invite(boxed)),
+            By::Guest => (roles::GUEST, Admission::GuestInvite(boxed)),
+        };
         // Under the redemption's own permit.
-        self.join_permitted(
-            &invite.group_id,
-            actor,
-            &invite.role,
-            self.now(),
-            Admission::Invite(Box::new(invite.clone())),
-            None,
-        )
-        .await
+        self.join_permitted(&invite.group_id, actor, role, self.now(), admission, None)
+            .await
     }
 
     /// `404` if `invite` has been revoked, or has expired, since it was
     /// read (§5.6: such a token is unknown).
-    async fn unrevoked(&self, invite: &StoredInvite) -> Result<(), GroupError> {
+    pub(super) async fn unrevoked(&self, invite: &StoredInvite) -> Result<(), GroupError> {
         self.store
             .invite(&invite.group_id, &invite.id)
             .await?
@@ -343,7 +386,7 @@ impl Groups {
     /// removed leaves no invite behind that outranks them. Judged again
     /// around the join's write ([`Admission::Invite`]), so a role dropped
     /// meanwhile leaves no member holding it.
-    async fn still_grants(
+    pub(super) async fn still_grants(
         &self,
         invite: &StoredInvite,
         group: &StoredGroup,
@@ -369,7 +412,7 @@ impl Groups {
     /// the invite's channel while it still exists. An invite whose channel
     /// has since been deleted still joins the group, and the answer omits
     /// `channelId` (lost-conn/ofscp#40).
-    async fn redeemed(
+    pub(super) async fn redeemed(
         &self,
         invite: &StoredInvite,
         role: String,

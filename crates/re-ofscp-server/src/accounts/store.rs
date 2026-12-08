@@ -13,6 +13,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
 use serde::Deserialize;
 
+use super::guests::{GuestBinding, GuestFields};
 use super::pending::Resolution;
 use ofscp_core::wire::Timestamp;
 
@@ -46,12 +47,28 @@ pub struct User {
     pub password_hash: String,
     /// [`status::ACTIVE`] or [`status::DISABLED`].
     pub status: String,
+    /// Set for a guest account (§4.8): its binding and expiry.
+    pub guest: Option<GuestBinding>,
 }
 
 impl User {
-    /// Whether the account may log in and sign.
+    /// Whether the account may sign. A guest past its `expiresAt` still
+    /// may until the sweeper revokes it (§4.8; docs/decisions/0031): see
+    /// [`User::is_current`] for the stricter test.
     pub fn is_active(&self) -> bool {
         self.status == status::ACTIVE
+    }
+
+    /// Whether the account is active and, if a guest, not past its
+    /// `expiresAt` at `now` (§10.3: such a guest is not an active account,
+    /// whether or not it has been revoked yet).
+    pub fn is_current(&self, now: i64) -> bool {
+        self.is_active() && self.guest.as_ref().is_none_or(|g| !g.expired(now))
+    }
+
+    /// Whether this is a guest account (§4.8).
+    pub fn is_guest(&self) -> bool {
+        self.guest.is_some()
     }
 }
 
@@ -93,6 +110,8 @@ struct UserRow {
     // pending first.
     #[serde(default)]
     pending: Option<bool>,
+    #[serde(flatten)]
+    guest: GuestFields,
 }
 
 impl UserRow {
@@ -109,6 +128,7 @@ impl UserRow {
             display_name: self.display_name,
             password_hash: self.password_hash,
             status: self.status,
+            guest: self.guest.binding(),
         })
     }
 }
@@ -121,11 +141,14 @@ struct SummaryRow {
     created_at: String,
     #[serde(default)]
     pending: Option<bool>,
+    #[serde(flatten)]
+    guest: GuestFields,
 }
 
 impl From<SummaryRow> for AccountSummary {
     fn from(r: SummaryRow) -> Self {
         Self {
+            guest: r.guest.binding(),
             handle: r.handle,
             display_name: r.display_name,
             status: if r.pending == Some(true) {
@@ -150,6 +173,8 @@ pub struct AccountSummary {
     pub status: String,
     /// RFC 3339 creation time.
     pub created_at: String,
+    /// Set for a guest account (§4.8).
+    pub guest: Option<GuestBinding>,
 }
 
 #[derive(Deserialize)]

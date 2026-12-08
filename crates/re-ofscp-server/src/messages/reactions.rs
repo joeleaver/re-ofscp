@@ -113,8 +113,9 @@ impl Messages {
 
     /// `DELETE …/reactions/{key}` and `reaction.remove`. Removing a
     /// reaction the caller does not hold changes nothing and fans out
-    /// nothing; on a WebSocket the requester still gets its answer.
-    /// Whether one was removed.
+    /// nothing; on a WebSocket the requester alone gets its answer, sent
+    /// under the channel's lock so it is ordered with the reaction's
+    /// events (§7.1, Q104). Whether one was removed.
     pub async fn remove_reaction(
         &self,
         actor: &Actor,

@@ -126,6 +126,16 @@ waits forever:
 - adding a reaction already held: `reaction.added`;
 - removing a reaction not held: `reaction.removed`.
 
+The two reaction answers are ordered as changes (§7.1 "Order",
+lost-conn/ofscp#63 Q104): the state they report is read under the
+channel's lock, and the answer is handed to the requester's connection
+before the lock is released, through the fan-out's `answer`, on the same
+path as the connection's other events of the channel (a copy for a held
+subscription waits with its other events). So a change to the same
+reaction made meanwhile reaches that connection wholly before the answer
+or wholly after it, never in between. A REST request has no connection to
+answer and sends nothing.
+
 When something does change, the requesting connection gets exactly one
 copy with the `correlationId`, whether it is subscribed or not. If it is
 subscribed, that copy is its subscribed copy, not a second one.
@@ -208,7 +218,9 @@ the shared core: positions, the pending create and ordinals, edits,
 deletes and tombstones, reactions, paging and replay, and fan-out under
 the log's lock, all for already-authorized callers. The channel
 operations (`ops.rs`, `reactions.rs`, `timeline.rs`) keep the §11.3 and
-permission checks and call it. `Fanout::deliver` takes the scope. The
+permission checks and call it. `Fanout::deliver` and `Fanout::answer`
+take the scope, and the reaction answers above are read and sent under
+the log's lock in a DM log as in a channel. The
 design, and what DMs add on top, is docs/decisions/0029 ("A conversation
 is a log scope").
 
