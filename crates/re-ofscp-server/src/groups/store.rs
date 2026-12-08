@@ -450,9 +450,8 @@ impl GroupStore {
                 .raw(", status: ")
                 .str(status::PENDING)
                 .raw(", revision: 0, doc: ")
-                .str(&json(&fields.doc)?)
-                .raw(", call_limit: ")
-                .uint_or_null(fields.call_limit.map(|n| u64::from(n.get())))
+                .str(&json(&fields.doc)?);
+            let q = with_call_limit(q, fields.call_limit, false)
                 .raw(", created_at: ")
                 .unix_seconds(now)
                 .raw(", updated_at: ")
@@ -631,9 +630,8 @@ impl GroupStore {
             .raw(", revision: ")
             .int(channel.revision.saturating_add(1))
             .raw(", doc: ")
-            .str(&json(&fields.doc)?)
-            .raw(", call_limit: ")
-            .uint_or_null(fields.call_limit.map(|n| u64::from(n.get())))
+            .str(&json(&fields.doc)?);
+        let q = with_call_limit(q, fields.call_limit, channel.call_limit.is_some())
             .raw(", updated_at: ")
             .unix_seconds(now)
             .raw(" })");
@@ -655,36 +653,21 @@ impl GroupStore {
     }
 }
 
+/// Append `, call_limit: …` to a channel write when it matters: when a limit
+/// is set, or when `clearing` one that is stored. Absent means no limit
+/// (§9.6), so other writes leave the column unnamed, and still apply to a
+/// database whose schema predates it.
+fn with_call_limit(q: Ql, limit: Option<NonZeroU32>, clearing: bool) -> Ql {
+    match limit {
+        Some(n) => q.raw(", call_limit: ").uint(u64::from(n.get())),
+        None if clearing => q.raw(", call_limit: null"),
+        None => q,
+    }
+}
+
 #[path = "store_discoverable.rs"]
 mod discoverable;
 
 #[cfg(test)]
-mod tests {
-    use std::cell::Cell;
-
-    use super::*;
-
-    /// `read_whole` over `n` rows starting at `first`: the rows it returned
-    /// and how many reads it took.
-    async fn whole(n: usize, first: usize) -> (usize, usize) {
-        let reads = Cell::new(0);
-        let rows = read_whole(first, |cap| {
-            reads.set(reads.get() + 1);
-            async move { Ok::<_, DbError>((0..n.min(cap)).collect::<Vec<_>>()) }
-        })
-        .await
-        .unwrap();
-        (rows.len(), reads.get())
-    }
-
-    #[tokio::test]
-    async fn a_whole_read_returns_every_row_however_many() {
-        assert_eq!(whole(0, 101).await, (0, 1));
-        assert_eq!(whole(100, 101).await, (100, 1));
-        // Exactly the cap: the full read may hide more, so read again.
-        assert_eq!(whole(101, 101).await, (101, 2));
-        assert_eq!(whole(102, 101).await, (102, 2));
-        assert_eq!(whole(1_000, 101).await, (1_000, 5));
-        assert_eq!(whole(3, 0).await, (3, 3));
-    }
-}
+#[path = "store_tests.rs"]
+mod tests;

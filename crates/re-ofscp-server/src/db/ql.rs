@@ -63,16 +63,6 @@ impl Ql {
         self
     }
 
-    /// Append an unsigned integer literal, or `null` for `None` (a column
-    /// that may be cleared).
-    #[must_use]
-    pub fn uint_or_null(self, value: Option<u64>) -> Self {
-        match value {
-            Some(v) => self.uint(v),
-            None => self.raw("null"),
-        }
-    }
-
     /// Append a boolean literal.
     #[must_use]
     pub fn bool(mut self, value: bool) -> Self {
