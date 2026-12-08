@@ -314,7 +314,7 @@ async fn channels_are_created_read_updated_and_deleted_by_managers() {
         (Some("text"), Some("public"))
     );
     assert_eq!(c["tags"], json!(["a"]));
-    let bare = create_channel(&env, &alice, &gid, json!({"type": "call"})).await;
+    let bare = create_channel(&env, &alice, &gid, json!({"type": "text"})).await;
     valid_channel(&bare);
     assert_eq!(bare["tier"], "private", "the default channel tier");
     assert!(bare.get("name").is_none());
@@ -322,6 +322,8 @@ async fn channels_are_created_read_updated_and_deleted_by_managers() {
     for bad in [
         json!({}),
         json!({"type": "video"}),
+        // No calls are hosted (§9.1): tests/calls_gate.rs.
+        json!({"type": "call"}),
         json!({"type": "text", "permissions": {"replyOnlyTo": ["member"]}}),
     ] {
         let (s, _) = call(&env, Some(&alice), "POST", &base, Some(bad)).await;
