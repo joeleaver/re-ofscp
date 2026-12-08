@@ -9,7 +9,7 @@ use ofscp_core::ws::{ReactionAdded, ReactionRemoved};
 use super::Messages;
 use super::error::MessageError;
 use super::fanout::{Live, Origin};
-use super::model::StoredReaction;
+use super::model::{StoredMessage, StoredReaction};
 use super::pager::{self, CursorKind, PageRequest};
 use super::store::Counter;
 use super::store_reactions::NewReaction;
@@ -117,10 +117,12 @@ impl Messages {
         check_new_key(key)?;
         let put = put?;
         check_put(put)?;
-        if let Some(r) = self.store.reaction(&message.id, actor, key).await? {
-            return Ok(Added::Existing(r));
-        }
+        // The existing reaction is looked for under the lock, so that its
+        // answer is ordered as a change found then (§7.1, Q104).
         let _turn = self.locks.lock(channel_id).await;
+        if let Some(r) = self.store.reaction(&message.id, actor, key).await? {
+            return Ok(self.existing_reaction(&message, r, origin));
+        }
         let n = self
             .store
             .take_counter(&message.id, Counter::Reactions)
@@ -142,7 +144,7 @@ impl Messages {
             // Added meanwhile by another process.
             Err(DbError::Conflict(e)) => {
                 return match self.store.reaction(&message.id, actor, key).await? {
-                    Some(r) => Ok(Added::Existing(r)),
+                    Some(r) => Ok(self.existing_reaction(&message, r, origin)),
                     None => Err(DbError::Conflict(e).into()),
                 };
             }
@@ -159,10 +161,32 @@ impl Messages {
         Ok(Added::New(reaction))
     }
 
+    /// A repeated add (§7.1): nothing changes, and a WebSocket requester
+    /// alone gets the existing reaction as `reaction.added`. The caller
+    /// holds the channel's lock.
+    fn existing_reaction(
+        &self,
+        message: &StoredMessage,
+        r: StoredReaction,
+        origin: Option<&Origin>,
+    ) -> Added {
+        if let Some(origin) = origin {
+            let live = Live::ReactionAdded(ReactionAdded {
+                group_id: message.group_id.clone(),
+                channel_id: message.channel_id.clone(),
+                reaction: r.to_wire(),
+            });
+            self.fanout
+                .answer(message.channel_id.as_str(), live, origin);
+        }
+        Added::Existing(r)
+    }
+
     /// `DELETE …/reactions/{key}` and `reaction.remove`. Removing a
     /// reaction the caller does not hold changes nothing and fans out
-    /// nothing; on a WebSocket the requester still gets its answer.
-    /// Whether one was removed.
+    /// nothing; on a WebSocket the requester alone gets its answer, sent
+    /// under the channel's lock so it is ordered with the reaction's
+    /// events (§7.1, Q104). Whether one was removed.
     pub async fn remove_reaction(
         &self,
         actor: &Actor,
@@ -177,9 +201,7 @@ impl Messages {
         let message = self.existing(channel_id, message_id).await?;
         check_key(key)?;
         let _turn = self.locks.lock(channel_id).await;
-        if !self.store.remove_reaction(&message.id, actor, key).await? {
-            return Ok(false);
-        }
+        let removed = self.store.remove_reaction(&message.id, actor, key).await?;
         let live = Live::ReactionRemoved(ReactionRemoved {
             group_id: message.group_id.clone(),
             channel_id: message.channel_id.clone(),
@@ -187,6 +209,13 @@ impl Messages {
             key: key.to_owned(),
             author: actor.clone(),
         });
+        if !removed {
+            if let Some(origin) = origin {
+                self.fanout
+                    .answer(message.channel_id.as_str(), live, origin);
+            }
+            return Ok(false);
+        }
         self.fanout
             .deliver(group_id, channel_id, live, origin)
             .await;

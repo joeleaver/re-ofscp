@@ -122,13 +122,26 @@ Each of these was a real bug, or a gap a by-the-letter implementation would ship
 
 ## Workflow
 
-- Work on a branch, open PRs to `main`, and keep CI green.
+- Work on a branch and open PRs to `develop` (the default branch), never to `main`. Merge your own PR into `develop` once it is reviewed and green on the per-PR tier. Nobody pushes to `main` or `develop` directly; `main` moves only by promotion (see "CI").
 - When the work exposes a spec gap, open a spec PR on `lost-conn/ofscp` from the `joeleaver/ofscp` fork. You only have read access upstream.
 
 ## CI
 
-`.github/workflows/ci.yml` runs on every pull request and every push to `main`. The `server` job runs fmt, clippy, the wasm32 check and clippy of `ofscp-core` and `re-ofscp-types`, and the tests against a built rhypedb. The `admin-web` job runs fmt, clippy, tests and the build. A run takes about 5–25 minutes.
+Work lands on `develop`, and only commits whose full suite passed are promoted to `main` (`~/.claude/rules/batched-ci.md`). `.github/workflows/ci.yml` runs two jobs, `server (fmt, clippy, test)` and `admin-web (fmt, clippy, test, trunk build)`, in one of two tiers:
 
-- **Per PR and per landing:** the same full run. The PR's own green run is the landing gate; there's no batching.
+- **Per PR** (pull requests to `develop`, roughly 6–12 minutes): everything except the sampled stall suites. That is fmt, clippy, the wasm32 check and clippy of `ofscp-core` and `re-ofscp-types`, `scripts/check-landing-status.sh`, every unit, conformance and integration test against a built rhypedb (`scripts/ci-test.sh per-pr`), and the whole admin-web job. The two job names are `develop`'s required checks, so a PR merges on them.
+- **Per landing** (every push to `develop`): the same jobs with the full suite (`scripts/ci-test.sh landing`), which adds `tests/protocol_one_stall.rs` and `tests/protocol_two_stalls.rs`, the sampled model checks of the membership protocol (decision 0020, about 9 minutes of run time). A newer push cancels a run in progress, and the newer run covers both. When both jobs succeed, the `landing gate` job posts the commit status **`landing`** = success on that `develop` commit; otherwise it posts failure. A cancelled run posts nothing.
+- **Per release:** nothing automated yet. The long by-name runs of the stall suites (`#[ignore = "long: run by name"]`) are run by hand (`cargo test --test protocol_one_stall -- --ignored <name>`).
 - **Not covered by CI:** doctests. If you touch one, run `cargo test --doc` locally.
-- Global rules: `~/.claude/rules/git-autonomy.md`, `batched-ci.md`.
+
+**Protections** (enforced for admins too):
+- `develop` takes changes only through pull requests whose two per-PR checks passed (pinned to the GitHub Actions app). No direct push, no force push, not even for a revert.
+- `main` requires the `landing` status from the GitHub Actions app and refuses force pushes, so it only fast-forwards to a commit the landing run passed. Only the landing gate posts `landing`: no job anywhere may be named `landing`, and `scripts/check-landing-status.sh` (run per PR) fails if one is, so no PR head carries it by accident. **Limit:** a pull request runs its own copy of the workflows, and any workflow's token can post a status, so a PR that edits a workflow to post `landing` would get it on its head, and GitHub would then accept a push of that head to `main`. Review is what stops that: treat any workflow change that touches `landing` as a blocker unless it is this setup's own. `scripts/promote.sh` also refuses any commit that is not on `develop`. Never push to `main` except through it.
+- A pull request to `main` (the urgent-fix path of `batched-ci.md`, item 5) runs the full suite, but it cannot carry `landing`, so merging one needs Joe to lift `main`'s protection. Prefer landing the fix on `develop` and promoting.
+
+**Promotion** fast-forwards `main` to a `develop` commit with `landing` green: `scripts/promote.sh [<sha>]` (default: the tip of `develop`). It checks that the commit is on `develop`, that its `landing` status is success from GitHub Actions, and that `main` fast-forwards to it, then runs `git push origin <sha>:refs/heads/main`. GitHub enforces the same rules on its side. Promotion does not deploy.
+
+**Who does what:**
+- Authors merge their PRs into `develop`; their CI watch ends there (`~/.claude/rules/ci-watching.md`).
+- The **master session** watches each landing run on `develop`, promotes green commits (at least daily while work lands, and before every deploy), and deploys from `main`. When `develop` goes red, it reverts the breaking merge through a PR and sends the failure to its author (`batched-ci.md`, item 4).
+- Global rules: `~/.claude/rules/git-autonomy.md`, `batched-ci.md`, `ci-watching.md`.
