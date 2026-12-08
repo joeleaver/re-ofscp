@@ -10,6 +10,7 @@ pub mod audit;
 pub mod auth;
 pub mod claims;
 pub mod manage;
+pub mod origin;
 pub mod routes;
 pub mod sessions;
 pub mod store;

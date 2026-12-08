@@ -104,6 +104,9 @@ fn config(
             "REGISTRATION" => registration.map(str::to_owned),
             "ADMIN_SECRET_KEY" if admin => Some(ADMIN_SECRET_KEY.into()),
             "ADMIN_SETUP_TOKEN" => Some(SETUP_TOKEN.into()),
+            // The console on the provider's own host, unless a test names
+            // one of its own (tests/hosts.rs).
+            "ADMIN_BASE_URL" => Some("https://providera.com".into()),
             _ => None,
         }
     })

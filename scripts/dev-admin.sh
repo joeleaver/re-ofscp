@@ -5,7 +5,7 @@
 #   scripts/dev-admin.sh setup    # (in another shell) create the first owner
 #
 # Values come from scripts/dev-admin.env. The console is served at
-# http://localhost:$DEV_UI_PORT/admin/ by `trunk serve`, which proxies
+# http://localhost:$DEV_UI_PORT/ by `trunk serve`, which proxies
 # /api/ to the provider, so the browser sees one origin. The provider runs
 # with ADMIN_LOOPBACK_HTTP=true, which it accepts only for a localhost
 # DOMAIN (docs/decisions/0005). Data lives in target/dev-admin and is
