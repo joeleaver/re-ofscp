@@ -2,6 +2,7 @@
 //! and the errors [`AppStateBuilder::build`] can return.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::accounts::Accounts;
 use crate::admin::{AdminSecrets, Admins};
@@ -21,9 +22,9 @@ use crate::signing::{Clock, KeyResolver, SystemClock, Verifier};
 use crate::ws::live::HubFanout;
 use crate::ws::{GroupTopics, Hub, Seams, WsConfig};
 use crate::{
-    AppState, Config, MAX_SKEW_SECS, accounts, blocks, contacts, discover, discovery, follows,
-    mail, media, my_groups, notifications, outbound, peers, push, read_markers, registrable,
-    upgrade, ws,
+    AppState, Config, MAX_SKEW_SECS, accounts, blocks, calls, contacts, discover, discovery,
+    follows, mail, media, my_groups, notifications, outbound, peers, push, read_markers,
+    registrable, upgrade, ws,
 };
 
 /// Why [`AppStateBuilder::build`] failed.
@@ -41,6 +42,8 @@ pub enum BuildError {
     NoRuntime,
     #[error("setting up the media object store: {0}")]
     Media(#[from] media::s3::S3BuildError),
+    #[error("setting up calls: {0}")]
+    Calls(#[from] calls::host::SetupError),
 }
 
 /// Builds an [`AppState`]. Defaults: the wall clock, local keys from the
@@ -70,6 +73,8 @@ pub struct AppStateBuilder {
     push_pace: push::Pace,
     push_limits: push::queue::Limits,
     push_allow_hosts: Vec<re_ofscp_types::Authority>,
+    call_grace: Duration,
+    cloudflare_client: Option<outbound::service::ServiceClient>,
     mail_sender: Option<Arc<dyn mail::MailSender>>,
 }
 
@@ -197,6 +202,23 @@ impl AppStateBuilder {
         self
     }
 
+    /// Keep a dropped call participant suspended for `grace` instead of
+    /// [`calls::DEFAULT_GRACE`] (§9.3; tests).
+    #[must_use]
+    pub fn call_grace(mut self, grace: Duration) -> Self {
+        self.call_grace = grace;
+        self
+    }
+
+    /// Reach Cloudflare's TURN API through `client` instead of its real
+    /// origin, when the configuration names Cloudflare as the ICE provider
+    /// (tests, against a local stand-in; docs/decisions/0028).
+    #[must_use]
+    pub fn cloudflare_client(mut self, client: outbound::service::ServiceClient) -> Self {
+        self.cloudflare_client = Some(client);
+        self
+    }
+
     /// Send recovery mail with `sender` instead of the transport the
     /// config names (tests).
     #[must_use]
@@ -321,6 +343,7 @@ impl AppStateBuilder {
         let keys: Arc<dyn KeyResolver> = self.keys.unwrap_or_else(|| accounts.keys.clone());
         let clock = self.clock.clone();
         let push_clock = self.clock.clone();
+        let calls_clock = self.clock.clone();
         let media = media_store.map(|store| {
             Arc::new(media::Media::new(
                 config.domain.clone(),
@@ -412,6 +435,15 @@ impl AppStateBuilder {
         groups.on_membership(hub_presence.clone());
         // Subscriptions whose access a group change revokes end at once.
         ws::follow_groups(&runtime, &ws, &groups);
+        let calls = calls::host::host(calls::host::Parts {
+            config: &config.calls,
+            grace: self.call_grace,
+            cloudflare_client: self.cloudflare_client,
+            groups: &groups,
+            ws: &ws,
+            clock: calls_clock,
+            runtime: &runtime,
+        })?;
         // Hosted membership changes reach the member's group list (§5.7).
         my_groups::events::follow(&runtime, &ws, &groups, self.group_list_backlog);
         let my_groups = Arc::new(my_groups::MyGroups::new(
@@ -480,6 +512,7 @@ impl AppStateBuilder {
             media,
             peers: known,
             discover,
+            calls,
         })
     }
 }
@@ -506,6 +539,8 @@ impl AppState {
             push_pace: push::Pace::default(),
             push_limits: push::queue::Limits::default(),
             push_allow_hosts: Vec::new(),
+            call_grace: calls::DEFAULT_GRACE,
+            cloudflare_client: None,
             mail_sender: None,
         }
     }

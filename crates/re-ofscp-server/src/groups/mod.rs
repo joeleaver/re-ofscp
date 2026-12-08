@@ -21,6 +21,8 @@
 //! - `deletion.rs`: deleting a group.
 //! - `detached.rs`: the task, permit and announcing guard every group
 //!   change runs under; `entries.rs`: the public operations, each run so.
+//! - [`calls`]: hosting calls in `call` channels: the live summary and
+//!   the call permissions (§9.4, §9.6).
 //! - `ending.rs`: ending a deleted group's memberships, announcing each to
 //!   the [`MembershipListener`]s, before the purge.
 //!
@@ -32,6 +34,7 @@
 pub mod access;
 mod admission;
 mod belonging;
+pub mod calls;
 mod claims;
 mod deletion;
 mod detached;
@@ -75,7 +78,7 @@ pub use detached::MemberEvents;
 pub use member_ops::Updated;
 pub use roster_view::{Listing, MembershipPrivacy};
 
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 use std::time::Duration;
 
 use re_ofscp_types::{Actor, Authority};
@@ -83,6 +86,7 @@ use tokio::sync::{Semaphore, broadcast};
 use tokio_util::task::TaskTracker;
 
 use crate::accounts::AccountStore;
+use crate::calls::live::CallBook;
 use crate::db::{Db, DbError};
 use crate::signing::Clock;
 use store::GroupStore;
@@ -206,6 +210,9 @@ pub struct Groups {
     edits: Arc<Semaphore>,
     /// Each caller's share of [`Self::edits`].
     edit_shares: Arc<shares::Shares>,
+    /// The live calls, set once at startup when this provider hosts calls
+    /// (`calls.rs`; §9.1).
+    calls: OnceLock<Arc<CallBook>>,
 }
 
 impl std::fmt::Debug for Groups {
@@ -238,6 +245,7 @@ impl Groups {
                 shares::MAX_EDITS_PER_ACTOR,
                 shares::MAX_EDITS_PER_PROVIDER,
             )),
+            calls: OnceLock::new(),
             home,
         }
     }

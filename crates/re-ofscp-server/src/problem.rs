@@ -372,6 +372,14 @@ impl Problem {
     pub fn conflict() -> Self {
         Self::new(&CONFLICT)
     }
+    /// 409 `call_full` (§9.3, §9.6).
+    pub fn call_full() -> Self {
+        Self::new(&CALL_FULL)
+    }
+    /// 409 `video_limit` (§9.5).
+    pub fn video_limit() -> Self {
+        Self::new(&VIDEO_LIMIT)
+    }
     /// 413 `payload_too_large`.
     pub fn payload_too_large() -> Self {
         Self::new(&PAYLOAD_TOO_LARGE)
