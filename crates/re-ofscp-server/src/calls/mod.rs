@@ -34,8 +34,20 @@ pub use self::signal::SignalRoute;
 pub use self::state::Calls;
 
 #[cfg(test)]
+#[path = "direct_tests.rs"]
+mod direct_tests;
+#[cfg(test)]
 #[path = "join_tests.rs"]
 mod join_tests;
+#[cfg(test)]
+#[path = "moderation_tests.rs"]
+mod moderation_tests;
+#[cfg(test)]
+#[path = "session_tests.rs"]
+mod session_tests;
+#[cfg(test)]
+#[path = "snapshot_tests.rs"]
+mod snapshot_tests;
 #[cfg(test)]
 #[path = "test_support.rs"]
 mod test_support;
