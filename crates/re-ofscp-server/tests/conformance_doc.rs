@@ -46,12 +46,12 @@ fn spec_checklist(spec: &str) -> Vec<(String, Vec<String>)> {
             let (_, items) = sections.last_mut().expect("a §12 item before any heading");
             items.push(item.replace("**", ""));
         } else {
-            // Anything else in §12 that looks like a list item or a deeper
-            // heading would be silently dropped; make the spec's shape change
-            // loud instead.
-            let t = line.trim_start();
+            // §12 holds only headings, one-line items, rules and blank lines.
+            // Anything else (a wrapped continuation of an item, another list
+            // form, a deeper heading) would be dropped from the item text and
+            // its hash, so a change there must be loud instead.
             assert!(
-                !(t.starts_with("- ") || t.starts_with("* ") || t.starts_with("####")),
+                line.trim().is_empty() || line.trim() == "---",
                 "a §12 line this test does not understand: {line}"
             );
         }
