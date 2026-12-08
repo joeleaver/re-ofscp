@@ -262,3 +262,16 @@ fn an_event_a_later_snapshot_covers_skips_a_former_participant() {
     assert_eq!(x.received(), ["1"], "a later event still reaches it");
     assert_eq!(x.closed(), None);
 }
+
+/// Blocker: the worker tells "nobody can read the channel" from "who can
+/// read it is unknown": an access read that failed or never settled
+/// closes the subscribers rather than dropping the event unseen.
+#[test]
+fn an_unsettled_or_failed_access_read_is_unknown_not_nobody() {
+    assert_eq!(access(Ok(Some(HashSet::new()))), Access::Nobody);
+    let some = HashSet::from([ConnId(4)]);
+    assert_eq!(access(Ok(Some(some.clone()))), Access::Readers(some));
+    assert!(matches!(access(Ok(None)), Access::Unknown(why) if why.contains("kept changing")));
+    let failed = access(Err(DbError::Unavailable("down".to_owned())));
+    assert!(matches!(failed, Access::Unknown(why) if why.contains("down")));
+}

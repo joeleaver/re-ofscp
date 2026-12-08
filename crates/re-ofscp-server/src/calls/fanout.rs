@@ -27,7 +27,8 @@
 //!   ([`Registry::close_subscribers`]). They reconnect and re-read the
 //!   channel's `call` summary or the snapshot, as a connection that falls
 //!   behind is closed (`ws/registry.rs`). That happens when the queue is
-//!   full ([`FanOutQueue::offer`]), or when the access read fails: the
+//!   full ([`FanOutQueue::offer`]), or when the access read fails or never
+//!   settles (the group kept changing through every attempt): the
 //!   event cannot be delivered to anyone safely then (fail closed), and
 //!   closing tells no one anything about the channel.
 //!
@@ -56,6 +57,7 @@ use tokio::sync::mpsc::error::TrySendError;
 use super::hub::CallHub;
 use super::snapshots::Snapshots;
 use super::state::Calls;
+use crate::db::DbError;
 use crate::ws::protocol::{Close, close};
 use crate::ws::{ConnId, Registry, SubMark};
 
@@ -167,19 +169,41 @@ pub async fn run(hub: Weak<CallHub>, mut jobs: mpsc::Receiver<FanOut>) {
     }
 }
 
+/// Who may receive a job's event, from the channel access read.
+#[derive(Debug, PartialEq, Eq)]
+enum Access {
+    /// No subscriber can read the channel: nothing to deliver.
+    Nobody,
+    /// These subscribers can.
+    Readers(HashSet<ConnId>),
+    /// Unknown (the read failed, or the group never settled), so the
+    /// subscribers are closed rather than left to miss the event unaware.
+    Unknown(String),
+}
+
+fn access(read: Result<Option<HashSet<ConnId>>, DbError>) -> Access {
+    match read {
+        Ok(Some(readers)) if readers.is_empty() => Access::Nobody,
+        Ok(Some(readers)) => Access::Readers(readers),
+        Ok(None) => Access::Unknown(
+            "the group kept changing during the access check for a call event".to_owned(),
+        ),
+        Err(e) => Access::Unknown(format!("access check for a call event failed: {e}")),
+    }
+}
+
 async fn deliver(hub: &CallHub, job: FanOut) {
     let Some(ws) = hub.ws() else {
         return;
     };
     let (group_id, channel_id) = (job.group_id.as_str(), job.channel_id.as_str());
-    let readers = match ws.channel_readers(&hub.groups, group_id, channel_id).await {
-        Ok(readers) if readers.is_empty() => return,
-        Ok(readers) => Some(readers),
-        Err(e) => {
+    let readers = match access(ws.channel_readers(&hub.groups, group_id, channel_id).await) {
+        Access::Nobody => return,
+        Access::Readers(readers) => Some(readers),
+        Access::Unknown(why) => {
             tracing::warn!(
-                error = %e,
                 channel = channel_id,
-                "access check for a call event failed; closing the channel's subscribers"
+                "{why}; closing the channel's subscribers"
             );
             None
         }

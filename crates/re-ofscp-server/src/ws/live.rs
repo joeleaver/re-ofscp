@@ -159,7 +159,11 @@ impl Hub {
         own: Option<(ConnId, &Arc<str>)>,
     ) {
         let readers = match self.channel_readers(groups, group_id, channel_id).await {
-            Ok(r) => r,
+            Ok(Some(r)) => r,
+            Ok(None) => {
+                warn_unsettled(group_id);
+                HashSet::new()
+            }
             Err(e) => {
                 tracing::warn!(
                     error = %e,
@@ -213,35 +217,37 @@ impl Hub {
     }
 
     /// Which subscribers of channel `channel_id` of `group_id` can read it
-    /// now.
+    /// now, or `None` when the group kept changing through every attempt,
+    /// so who can read it is unknown. A caller with no other way to bring a
+    /// subscriber up to date (the call fan-out) must not take that as
+    /// "nobody".
     pub(crate) async fn channel_readers(
         &self,
         groups: &Groups,
         group_id: &str,
         channel_id: &str,
-    ) -> Result<HashSet<ConnId>, DbError> {
+    ) -> Result<Option<HashSet<ConnId>>, DbError> {
         let store = &groups.store;
         for attempt in 1..=CHECK_ATTEMPTS {
             let subscribers = self.registry().subscribers(channel_id);
             if subscribers.is_empty() {
-                return Ok(HashSet::new());
+                return Ok(Some(HashSet::new()));
             }
             let (Some(group), Some(channel)) = (
                 store.group(group_id).await?,
                 store.channel(group_id, channel_id).await?,
             ) else {
-                return Ok(HashSet::new());
+                return Ok(Some(HashSet::new()));
             };
             let views = [(&channel, subscribers.as_slice())];
             let audience = Audience::read(groups, group, Scope::Channel, &views).await?;
             let now = store.channel(group_id, channel_id).await?;
             if unchanged(groups, &audience.group, &views, now.as_slice()).await? {
-                return Ok(audience.readers(&channel, &subscribers));
+                return Ok(Some(audience.readers(&channel, &subscribers)));
             }
             back_off(attempt).await;
         }
-        warn_unsettled(group_id);
-        Ok(HashSet::new())
+        Ok(None)
     }
 
     /// Each active channel of `group_id` that has subscribers, and which of
