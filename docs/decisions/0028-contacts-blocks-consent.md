@@ -63,14 +63,37 @@ forms, as on the profile routes.
 | `GET /api/me/contacts` | | every row of the caller, both directions: **`200`** |
 
 - `user` equal to the caller, or not a canonical actor, is `400`.
+- A local `user` (or `{userRef}`) that is not an active local account is
+  `404`, as on the profile routes.
 - A `user` on a provider the federation policy denies is `403`
-  `federation_denied`, after the `400` checks, as for follows.
+  `federation_denied`, after the `400` checks, as for follows. The same
+  holds for `accept`: accepting a user whose provider is now denied would
+  start a relationship the policy forbids. `DELETE` is never refused, so
+  a user can always end a relationship.
 - A request to a local user who has blocked the caller is `403`
-  `contact_refused` (*Blocking*). So is a request whose target holds more
-  than `MAX_INCOMING_PENDING` (1,000) incoming requests.
+  `contact_refused` (*Blocking*). So is a request whose target is full:
+  more than `MAX_INCOMING_PENDING` (1,000) incoming requests, or more than
+  `MAX_CONTACTS` rows in all.
+- A request to someone the caller has blocked is `409`: no row may exist
+  while either side blocks the other, so the caller must unblock first.
 - A caller holds at most `MAX_OUTGOING_PENDING` (200) outgoing requests
   and `MAX_CONTACTS` (5,000) rows in all; past either, a new request is
-  `409`. Requests are also rate-limited per caller (`ratelimit.rs`).
+  `409`. The same caps count a remote asker's rows here.
+- Requests (`POST`, `accept`, and the federation route) are rate-limited
+  per actor, and the federation route also per remote provider
+  (`ratelimit.rs`). Past either, `429` with `Retry-After`.
+- `GET` lists the caller's rows oldest first.
+
+### Exact caps
+
+rhypedb has no count aggregate and no multi-row transaction, so a cap
+cannot be checked and the row written atomically. Instead a new row is
+created first, the counts are taken *with it included*, and if any cap is
+exceeded the request deletes its own row (by `key` and `rev`, a fresh
+random id per create) and fails. Two racing requests may both take theirs
+back, but no count ever settles above its cap, and a guarded delete never
+touches a later row of the same pair. `Block` rows use the same scheme
+for `MAX_BLOCKS`.
 
 ### Crossed requests
 
@@ -122,7 +145,16 @@ A local user may block any actor, local or remote.
 - `DELETE /api/me/blocks/{userRef}` → **`204`**, idempotent.
 - At most `MAX_BLOCKS` (10,000) per user; past that `409`.
 - Signed local-account endpoints, as above. Stored as `Block` rows keyed
-  `"{owner} {blocked}"` (`@unique`), `owner` `@indexed`.
+  `"{owner} {blocked}"` (`@unique`), `owner` and `blocked` `@indexed`.
+- `PUT` and `DELETE` define no body and ignore one (§2.5).
+- Blocking someone already blocked deletes the pair's contact row again
+  (so a request that raced the first block cannot survive it).
+  Unblocking restores nothing: a deleted contact stays deleted.
+
+**A block racing a contact request.** The blocker creates the `Block`,
+then deletes the pair's row. A request creates its row, then checks for a
+block in either direction and takes its row back (by `rev`) if it finds
+one. Whichever order the steps interleave in, no row survives both.
 
 When B blocks A:
 
@@ -140,8 +172,9 @@ When B blocks A:
 4. **Privacy:** A is treated as if in B's `denyList` (§6.1 step 2), so A
    sees B's profile without extras, B's presence as `offline`, and none
    of B's memberships.
-5. **Notifications:** A's mentions and replies make no feed entry, and no
-   push, for B.
+5. **Notifications:** nothing A writes makes a feed entry, or a push,
+   for B: all entry kinds (mentions, replies and `all`-mode message
+   entries) are dropped, after the read-access check.
 6. **Not affected:** channel messages in groups both belong to (hiding
    them is the client's business), and anything B sends to A.
 
@@ -171,7 +204,8 @@ Each local user has DM preferences, `GET|PUT /api/me/dm-settings`:
   message is delivered as a *message request*) or `refuse` (`403`
   `dm_refused`). Default **`requests`**.
 - `PUT` replaces both (each required); unknown values are `400`. Stored
-  as a `DmPreferences` row per user; a user with no row has the defaults.
+  as a `DmPreferences` row per user (`blocks::DmSettings`, behind the
+  `DmPreferencesSource` seam); a user with no row has the defaults.
 
 Defaults never refuse a well-formed DM, so a client that knows nothing of
 this extension interoperates: the first message from a stranger arrives,
@@ -239,6 +273,40 @@ the caller has no entry for is `404`.
 above and returns `Deliver { consent }` or a refusal. It is the one place
 consent is decided: DM delivery, reactions and typing (0029), and direct
 calls (§9.7) all call it.
+
+## Guests
+
+Guest accounts (§4.8) are never federated:
+
+- A local guest's contact request naming a remote user is `403`
+  `forbidden` ("guest accounts are not federated").
+- A federation request whose `to` is a local guest is `404`, as if the
+  guest were not local; a remote party never learns a guest exists.
+- Between local users, guests ask, accept, remove and block like anyone.
+
+Until the guest-accounts work lands, `accounts::is_guest(actor, home)`
+decides who is a guest (a local handle with the guest prefix); that
+function is the seam the guest-accounts PR replaces.
+
+## What names an actor
+
+Every stored field that names an actor holds its canonical
+`handle@domain` (security requirement 1):
+
+| Type | Fields |
+| --- | --- |
+| `ContactPair` | `key` (`"{lo} {hi}"`), `a`, `b`, `requester` |
+| `Block` | `key` (`"{owner} {blocked}"`), `owner`, `blocked` |
+| `DmPreferences` | `owner` |
+
+Guest claim or merge (§4.8), which re-keys an account, must rewrite all
+of them. Where the rewrite clashes:
+
+- A merged guest's contact row yields to the target's existing row for
+  the same other party (the target's is kept, the guest's deleted).
+- A row that would pair the target with itself is dropped.
+- A guest's block of someone the target already blocks is dropped; the
+  target's `DmPreferences` row, if any, wins over the guest's.
 
 ## Errors
 

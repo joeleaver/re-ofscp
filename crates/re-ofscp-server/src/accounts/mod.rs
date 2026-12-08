@@ -47,6 +47,18 @@ pub const MAX_DISPLAY_NAME_CHARS: usize = 100;
 /// (§2.2.1, §4.8).
 pub const GUEST_PREFIX: &str = "guest_";
 
+/// Whether `actor` is a guest of this provider (§4.8): a local actor whose
+/// handle begins with [`GUEST_PREFIX`], which registration never gives out
+/// (§2.2.1). A guest is provider-local and never federated, so callers
+/// keep remote parties away from guests with this.
+///
+/// This is the seam the guest-accounts work replaces: until guests are
+/// minted here, the reserved prefix is the only thing that marks one, and
+/// no account carries it. A remote `guest_…@b.com` is never a guest here.
+pub fn is_guest(actor: &re_ofscp_types::Actor, home: &Authority) -> bool {
+    actor.is_local_to(home) && actor.handle().starts_with(GUEST_PREFIX)
+}
+
 /// A key was revoked (or all of an account's keys were). WebSocket
 /// connections authenticated with it must close with `4003` (§4.7.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -218,6 +230,17 @@ impl Accounts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guests_are_local_actors_with_the_reserved_prefix() {
+        let home = Authority::parse_canonical("a.com").unwrap();
+        let actor = |s: &str| re_ofscp_types::Actor::parse_canonical(s).unwrap();
+        assert!(is_guest(&actor("guest_7f3a@a.com"), &home));
+        assert!(!is_guest(&actor("guestbob@a.com"), &home));
+        assert!(!is_guest(&actor("bob@a.com"), &home));
+        // Identity is (handle, domain): a remote guest is not ours.
+        assert!(!is_guest(&actor("guest_7f3a@b.com"), &home));
+    }
 
     #[test]
     fn new_handles_follow_the_grammar_and_avoid_the_guest_prefix() {

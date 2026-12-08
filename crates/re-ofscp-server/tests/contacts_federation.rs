@@ -1,0 +1,222 @@
+//! The federation contacts route (spec §6.7 *Federation*;
+//! docs/decisions/0028 *Federation route*; spec Q108–Q111; security
+//! requirements 1 and 4), and contacts with guests (§4.8), on a real
+//! rhypedb-server. The harness runs one provider, so the flow is tested
+//! from this side: a remote user signs to `POST /api/federation/contacts`
+//! as their client would.
+
+mod common;
+
+use axum::http::StatusCode;
+use common::contacts::{FEDERATION, accept, ask, entry, event, list, states};
+use common::groups::{call, env_with_remotes, local, remote};
+use common::ws::denying;
+use re_ofscp_types::Authority;
+use serde_json::{Value, json};
+
+const ALICE: &str = "alice@providera.com";
+const BOB: &str = "bob@b.example";
+
+fn assert_problem(status: StatusCode, body: &Value, want: StatusCode, code: &str) {
+    assert_eq!(status, want, "{body}");
+    assert_eq!(body["errorCode"], code, "{body}");
+}
+
+#[tokio::test]
+async fn a_remote_request_answered_locally() {
+    let bob = remote("bob", "b.example");
+    let env = env_with_remotes(&[&bob]).await;
+    let alice = local(&env, "alice").await;
+
+    // `request` answers 200 with `to`'s Contact (spec Q108–Q111).
+    let (s, c) = event(&env, &bob, "request", BOB, ALICE).await;
+    assert_eq!(s, StatusCode::OK, "{c}");
+    assert_eq!(c["user"], BOB);
+    assert_eq!(c["state"], "pending");
+    assert_eq!(c["direction"], "incoming");
+    // Repeated: unchanged.
+    let (s, again) = event(&env, &bob, "request", BOB, ALICE).await;
+    assert_eq!((s, &again), (StatusCode::OK, &c));
+    assert_eq!(
+        states(&env, &alice).await,
+        [entry(BOB, "pending", "incoming")]
+    );
+
+    // Bob cannot accept his own request (requirement 4): 404, unchanged.
+    let (s, b) = event(&env, &bob, "accept", BOB, ALICE).await;
+    assert_problem(s, &b, StatusCode::NOT_FOUND, "not_found");
+    assert_eq!(
+        states(&env, &alice).await,
+        [entry(BOB, "pending", "incoming")]
+    );
+
+    // Alice accepts here (her client then mirrors `accept` to b.example).
+    let (s, c) = accept(&env, &alice, BOB).await;
+    assert_eq!((s, c["state"].as_str()), (StatusCode::OK, Some("accepted")));
+    // A later `request` never downgrades it.
+    let (s, c) = event(&env, &bob, "request", BOB, ALICE).await;
+    assert_eq!((s, c["state"].as_str()), (StatusCode::OK, Some("accepted")));
+
+    // `remove` is 204, and again 204 when nothing is left.
+    let (s, b) = event(&env, &bob, "remove", BOB, ALICE).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
+    assert!(list(&env, &alice).await.is_empty());
+    let (s, _) = event(&env, &bob, "remove", BOB, ALICE).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn a_remote_accept_answers_only_an_outgoing_request() {
+    let bob = remote("bob", "b.example");
+    let env = env_with_remotes(&[&bob]).await;
+    let alice = local(&env, "alice").await;
+
+    // No row at all: 404, and nothing is created.
+    let (s, b) = event(&env, &bob, "accept", BOB, ALICE).await;
+    assert_problem(s, &b, StatusCode::NOT_FOUND, "not_found");
+    assert!(list(&env, &alice).await.is_empty());
+
+    // Alice asked bob: his accept is valid.
+    assert_eq!(ask(&env, &alice, BOB).await.0, StatusCode::CREATED);
+    let (s, c) = event(&env, &bob, "accept", BOB, ALICE).await;
+    assert_eq!(s, StatusCode::OK, "{c}");
+    assert_eq!(c["user"], BOB);
+    assert_eq!(c["state"], "accepted");
+    assert!(c.get("direction").is_none(), "{c}");
+    assert_eq!(states(&env, &alice).await, [entry(BOB, "accepted", "-")]);
+    // Accepting an accepted pair is 404 too, and changes nothing.
+    let (s, b) = event(&env, &bob, "accept", BOB, ALICE).await;
+    assert_problem(s, &b, StatusCode::NOT_FOUND, "not_found");
+    assert_eq!(states(&env, &alice).await, [entry(BOB, "accepted", "-")]);
+}
+
+#[tokio::test]
+async fn a_remote_request_crossing_an_outgoing_one_is_an_acceptance() {
+    let bob = remote("bob", "b.example");
+    let env = env_with_remotes(&[&bob]).await;
+    let alice = local(&env, "alice").await;
+    assert_eq!(ask(&env, &alice, BOB).await.0, StatusCode::CREATED);
+    let (s, c) = event(&env, &bob, "request", BOB, ALICE).await;
+    assert_eq!((s, c["state"].as_str()), (StatusCode::OK, Some("accepted")));
+    assert_eq!(states(&env, &alice).await, [entry(BOB, "accepted", "-")]);
+}
+
+#[tokio::test]
+async fn checks_come_in_the_decided_order() {
+    let bob = remote("bob", "b.example");
+    let carol = remote("carol", "b.example");
+    let env = env_with_remotes(&[&bob, &carol]).await;
+    let alice = local(&env, "alice").await;
+
+    // 1. A bad body is 400, before anything else.
+    for body in [
+        json!({}),
+        json!({"action": "block", "from": BOB, "to": ALICE}),
+        json!({"action": "request", "from": "bob@B.example", "to": ALICE}),
+        json!({"action": "request", "from": BOB, "to": "alice"}),
+        json!({"action": "request", "from": "carol@b.example"}),
+    ] {
+        let (s, b) = call(&env, Some(&bob), "POST", FEDERATION, Some(body)).await;
+        assert_problem(s, &b, StatusCode::BAD_REQUEST, "bad_request");
+    }
+    // 2. The signer must be `from` (§6.7 MUST).
+    let (s, b) = event(&env, &carol, "request", BOB, ALICE).await;
+    assert_problem(s, &b, StatusCode::FORBIDDEN, "forbidden");
+    let (s, b) = event(&env, &alice, "accept", BOB, ALICE).await;
+    assert_problem(s, &b, StatusCode::FORBIDDEN, "forbidden");
+    // 3. `to` must be an active local user; `from` and `to` must differ.
+    for to in ["dave@providera.com", "alice@b.example", "carol@b.example"] {
+        let (s, b) = event(&env, &bob, "request", BOB, to).await;
+        assert_problem(s, &b, StatusCode::NOT_FOUND, "not_found");
+    }
+    let (s, b) = event(&env, &alice, "request", ALICE, ALICE).await;
+    assert_problem(s, &b, StatusCode::BAD_REQUEST, "bad_request");
+    assert!(list(&env, &alice).await.is_empty());
+    // Unsigned: 401.
+    let body = json!({"action": "request", "from": BOB, "to": ALICE});
+    let (s, b) = call(&env, None, "POST", FEDERATION, Some(body)).await;
+    assert_problem(s, &b, StatusCode::UNAUTHORIZED, "unauthorized");
+}
+
+#[tokio::test]
+async fn a_denied_provider_is_refused_before_the_route() {
+    let bob = remote("bob", "b.example");
+    let env = env_with_remotes(&[&bob]).await;
+    let alice = local(&env, "alice").await;
+    let policy = env.state.federation.policy();
+    policy.install(denying(&Authority::parse_canonical("b.example").unwrap()));
+    let (s, b) = event(&env, &bob, "request", BOB, ALICE).await;
+    assert_problem(s, &b, StatusCode::FORBIDDEN, "federation_denied");
+    assert!(list(&env, &alice).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_local_from_acts_as_the_local_endpoint() {
+    let env = env_with_remotes(&[]).await;
+    let alice = local(&env, "alice").await;
+    let bob = local(&env, "bob").await;
+    let (s, c) = event(&env, &alice, "request", ALICE, "bob@providera.com").await;
+    assert_eq!(s, StatusCode::OK, "{c}");
+    // The answer is `to`'s view.
+    assert_eq!(
+        (c["user"].as_str(), c["direction"].as_str()),
+        (Some(ALICE), Some("incoming"))
+    );
+    assert_eq!(
+        states(&env, &alice).await,
+        [entry("bob@providera.com", "pending", "outgoing")]
+    );
+    let (s, c) = event(&env, &bob, "accept", "bob@providera.com", ALICE).await;
+    assert_eq!((s, c["state"].as_str()), (StatusCode::OK, Some("accepted")));
+    assert_eq!(
+        states(&env, &alice).await,
+        [entry("bob@providera.com", "accepted", "-")]
+    );
+}
+
+#[tokio::test]
+async fn requests_are_rate_limited_per_actor() {
+    let bob = remote("bob", "b.example");
+    let env = env_with_remotes(&[&bob]).await;
+    local(&env, "alice").await;
+    // The harness clock stands still, so nothing refills.
+    let mut statuses = Vec::new();
+    for _ in 0..31 {
+        statuses.push(event(&env, &bob, "remove", BOB, ALICE).await.0);
+    }
+    assert!(
+        statuses[..30].iter().all(|s| *s == StatusCode::NO_CONTENT),
+        "{statuses:?}"
+    );
+    assert_eq!(statuses[30], StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn guests_are_never_federated() {
+    let bob = remote("bob", "b.example");
+    let env = env_with_remotes(&[&bob]).await;
+    let guest = local(&env, "guest_7f3a").await;
+    let alice = local(&env, "alice").await;
+    const GUEST: &str = "guest_7f3a@providera.com";
+
+    // A remote party cannot reach a local guest: as if not local.
+    let (s, b) = event(&env, &bob, "request", BOB, GUEST).await;
+    assert_problem(s, &b, StatusCode::NOT_FOUND, "not_found");
+    // A guest cannot ask a remote user.
+    let (s, b) = ask(&env, &guest, BOB).await;
+    assert_problem(s, &b, StatusCode::FORBIDDEN, "forbidden");
+    assert!(
+        b["detail"].as_str().unwrap().contains("not federated"),
+        "{b}"
+    );
+    assert!(list(&env, &guest).await.is_empty());
+
+    // Between local users, guests are like anyone.
+    assert_eq!(ask(&env, &guest, ALICE).await.0, StatusCode::CREATED);
+    let (s, c) = accept(&env, &alice, GUEST).await;
+    assert_eq!((s, c["state"].as_str()), (StatusCode::OK, Some("accepted")));
+    assert_eq!(states(&env, &guest).await, [entry(ALICE, "accepted", "-")]);
+    let (s, b) = common::contacts::block(&env, &guest, ALICE).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    assert!(list(&env, &guest).await.is_empty());
+}

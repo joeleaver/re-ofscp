@@ -189,6 +189,36 @@ pub const GATEWAY_TIMEOUT: ErrorCode = ErrorCode {
     description: "An upstream service did not answer in time.",
 };
 
+/// Extension code (docs/decisions/0028): a DM refused by the recipient's
+/// block, their decline of the conversation, or their `others: refuse`
+/// setting. One code for all three, so a block cannot be told apart.
+pub const DM_REFUSED: ErrorCode = ErrorCode {
+    code: "dm_refused",
+    status: 403,
+    title: "DM Refused",
+    description: "The recipient does not accept direct messages from you. Do not retry.",
+};
+
+/// Extension code (docs/decisions/0028): the sender's conversation with the
+/// recipient is still a message request, and this is past what a request
+/// may do (more messages than the request limit, or a reaction).
+pub const DM_REQUEST_PENDING: ErrorCode = ErrorCode {
+    code: "dm_request_pending",
+    status: 403,
+    title: "DM Request Pending",
+    description: "Your conversation with the recipient is a message request they have not accepted; you may send no more until they do.",
+};
+
+/// Extension code (docs/decisions/0028): a contact request (§6.7) the
+/// recipient will not take: they blocked the requester, or hold as many
+/// requests or contacts as the provider allows.
+pub const CONTACT_REFUSED: ErrorCode = ErrorCode {
+    code: "contact_refused",
+    status: 403,
+    title: "Contact Refused",
+    description: "The user does not accept this contact request. Do not retry.",
+};
+
 /// Codes this provider uses beyond the registry.
 pub const EXTENSIONS: &[ErrorCode] = &[
     METHOD_NOT_ALLOWED,
@@ -198,6 +228,9 @@ pub const EXTENSIONS: &[ErrorCode] = &[
     NOT_IMPLEMENTED,
     BAD_GATEWAY,
     GATEWAY_TIMEOUT,
+    DM_REFUSED,
+    DM_REQUEST_PENDING,
+    CONTACT_REFUSED,
 ];
 
 /// Every registered code (§7.3).
@@ -256,6 +289,18 @@ impl Problem {
     /// policy, and nothing else (§8 *Authorization*).
     pub fn federation_denied() -> Self {
         Self::new(&FEDERATION_DENIED)
+    }
+    /// 403 `dm_refused` (extension, docs/decisions/0028).
+    pub fn dm_refused() -> Self {
+        Self::new(&DM_REFUSED)
+    }
+    /// 403 `dm_request_pending` (extension, docs/decisions/0028).
+    pub fn dm_request_pending() -> Self {
+        Self::new(&DM_REQUEST_PENDING)
+    }
+    /// 403 `contact_refused` (extension, docs/decisions/0028).
+    pub fn contact_refused() -> Self {
+        Self::new(&CONTACT_REFUSED)
     }
     /// 404 `not_found`.
     pub fn not_found() -> Self {
@@ -509,6 +554,9 @@ mod tests {
             Problem::too_many_requests(1),
             Problem::internal(),
             Problem::service_unavailable(1),
+            Problem::dm_refused(),
+            Problem::dm_request_pending(),
+            Problem::contact_refused(),
         ] {
             let c = lookup(p.code()).unwrap();
             assert_eq!(p.status().as_u16(), c.status);

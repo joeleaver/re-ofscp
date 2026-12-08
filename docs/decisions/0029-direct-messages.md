@@ -97,6 +97,13 @@ A `DmEntry` is listed when it has a received message or a pointer.
 When `to` is given, the check is the spec's: `to` is an active local user
 and `dmId == derive(author, to)`; otherwise `400`.
 
+**Guests are never federated** (§4.8; decision 0028 *Guests*): for a
+remote caller, a local guest is never resolved as recipient or
+participant, neither through `to` nor by derivation. A delivery naming
+one is `400` (as an unknown recipient), and reads answer as for an
+unknown `dmId`. A guest's pointer `PUT` whose `with` is remote is `403`
+`forbidden` ("guest accounts are not federated").
+
 ## Sending (§7.4 *Sending*, §8.3)
 
 `POST /api/federation/dms/{dmId}/messages`, user-signed, local or remote
@@ -242,6 +249,18 @@ always allowed); a reaction from a requester is `dm_request_pending`.
 
 ## Guests
 
-When guest claim/merge (§4.8.1) lands, it re-keys `DmEntry.owner` (and
-the `key`) and `DmPair` participants, the only time a counterparty may
-change (§7.4).
+When guest claim/merge (§4.8.1) lands, it re-keys every field that names
+the guest, the only time a counterparty may change (§7.4):
+
+- `DmPair.a` and `.b` (and so which pair a `dmId` maps to);
+- `DmEntry.owner`, `.peer` and `key`;
+- in the shared channel tables, every row whose `channel_id` is the old
+  `dmId` (`Message`, `Reaction`, `TimelineEvent`, `ChannelLog`,
+  `MessageTally`): `channel_id` itself, and the keys built from it
+  (`pos`, `client_key`, `apos`, `reply_pos`, `rpos`, and the log and
+  tally keys), since the `dmId` is derived from the two actors and
+  changes with them.
+
+Where the target already has a pointer for the same counterparty, the
+existing pointer is kept and the guest's dropped. The contact, block and
+DM-preference fields are listed in decision 0028 *What names an actor*.

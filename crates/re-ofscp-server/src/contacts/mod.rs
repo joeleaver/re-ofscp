@@ -1,0 +1,482 @@
+//! Contacts (spec §6.7; docs/decisions/0028): mutually consented
+//! relationships between two users, which back the `contacts` visibility
+//! tier (§6.1).
+//!
+//! - [`decide`]: the state machine, a pure function.
+//! - [`store`]: the `ContactPair` rows, one per pair.
+//! - [`request`]: reading bodies (`400`s).
+//! - [`routes`]: `GET`/`POST /api/me/contacts`,
+//!   `POST /api/me/contacts/{userRef}/accept`,
+//!   `DELETE /api/me/contacts/{userRef}` and
+//!   `POST /api/federation/contacts`.
+//!
+//! The local endpoints and the federation route both act through
+//! [`ContactBook::apply`], for the caller or for `from`. Behaviour beyond
+//! the v0.1 text (crossed requests, no downgrade, the federation route's
+//! answers) is what the OFSCP oracle accepted for the spec as questions
+//! Q108–Q111 ("spec Q108–Q111" below). The provider never sends a contact
+//! request itself: §6.7 makes the client mirror its changes, so nothing
+//! here contacts another provider.
+
+pub mod decide;
+pub mod request;
+pub mod routes;
+pub mod store;
+
+use std::sync::Arc;
+
+use ofscp_core::wire::{Contact, ContactDirection, ContactState};
+use re_ofscp_types::{Actor, Authority};
+
+use crate::accounts::{self, AccountStore, StoreError};
+use crate::db::DbError;
+use crate::federation::{Decision, FederationPolicy};
+use crate::privacy::RelError;
+use crate::privacy::seams::{Blocks, Contacts, RelFuture};
+use crate::ratelimit::{Limited, RateLimiter};
+use crate::timefmt;
+use decide::{Action, Step, View, decide};
+use store::{Created, PairStore, StoredPair};
+
+/// Most rows (pending or accepted, both directions) one actor may have on
+/// this provider. A request past it is `409` for the asker and `403`
+/// `contact_refused` when it is the asked party who is full.
+pub const MAX_CONTACTS: usize = 5_000;
+/// Most outgoing pending requests one actor may have here (`409` past it).
+pub const MAX_OUTGOING_PENDING: usize = 200;
+/// Most incoming pending requests one actor may have here; a request past
+/// it is `403` `contact_refused`.
+pub const MAX_INCOMING_PENDING: usize = 1_000;
+/// How often an operation decides again when the row changed under it,
+/// before answering `409`.
+const ATTEMPTS: usize = 8;
+
+/// Requests (and accepts) one actor may make at once, and per minute.
+const PER_ACTOR_BURST: u32 = 30;
+const PER_ACTOR_PER_MINUTE: u32 = 60;
+/// Federation contact events one remote provider's users may send at once,
+/// and per minute, in all.
+const PER_PROVIDER_BURST: u32 = 300;
+const PER_PROVIDER_PER_MINUTE: u32 = 600;
+/// Keys each limiter tracks before refusing new ones (fail closed).
+const LIMITER_CAPACITY: usize = 100_000;
+
+/// Why a contact operation failed.
+#[derive(Debug, thiserror::Error)]
+pub enum ContactError {
+    /// The request is malformed (`400`).
+    #[error("{0}")]
+    Invalid(String),
+    /// Not allowed for this caller (`403` `forbidden`).
+    #[error("{0}")]
+    Forbidden(&'static str),
+    /// Federation with the other party's provider is not permitted (`403`
+    /// `federation_denied`).
+    #[error("federation with {0} is not permitted")]
+    Denied(Authority),
+    /// The federation policy is not loaded yet (`503`).
+    #[error("the federation policy is not loaded yet")]
+    PolicyUnknown,
+    /// The asked user blocked the asker, or holds as many requests or
+    /// contacts as this provider allows (`403` `contact_refused`).
+    #[error("this user does not accept your contact request")]
+    Refused,
+    /// No such local user, or nothing to accept (`404`).
+    #[error("{0}")]
+    NotFound(&'static str),
+    /// The asker blocked the user they ask (`409`).
+    #[error("you have blocked this user; unblock them first")]
+    Blocking,
+    /// The asker holds as many requests or contacts as allowed (`409`).
+    #[error("{0}")]
+    Limit(&'static str),
+    /// The row kept changing under the write (`409`).
+    #[error("the contact kept changing; retry")]
+    Contended,
+    /// Too many requests (`429`).
+    #[error("too many contact requests")]
+    RateLimited(Limited),
+    /// An actor holds more rows than [`MAX_CONTACTS`] (`500`): requests
+    /// refuse the writes that would do it, so the list is refused rather
+    /// than shown with some left out.
+    #[error("{0} holds more contacts than this provider allows")]
+    TooMany(Actor),
+    /// The database failed (`500`).
+    #[error(transparent)]
+    Db(#[from] DbError),
+    /// A block lookup failed (`500`).
+    #[error(transparent)]
+    Rel(#[from] RelError),
+}
+
+impl From<StoreError> for ContactError {
+    fn from(e: StoreError) -> Self {
+        match e {
+            StoreError::Db(e) => Self::Db(e),
+            e @ StoreError::HandleTaken => Self::Db(DbError::Query(e.to_string())),
+        }
+    }
+}
+
+/// A change to a pair that keeps a row: what the local `POST` endpoints
+/// and the federation `request` and `accept` do. (A removal deletes.)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    /// Ask, or accept a crossed request.
+    Request,
+    /// Accept an incoming request.
+    Accept,
+}
+
+/// Contacts.
+pub struct ContactBook {
+    store: PairStore,
+    home: Authority,
+    accounts: AccountStore,
+    blocks: Arc<dyn Blocks>,
+    policy: Arc<FederationPolicy>,
+    per_actor: RateLimiter,
+    per_provider: RateLimiter,
+}
+
+impl std::fmt::Debug for ContactBook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ContactBook")
+            .field("home", &self.home)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ContactBook {
+    /// Contacts kept in `store`, for `home`'s users (`accounts`), refusing
+    /// blocked askers (`blocks`) and denied providers (`policy`).
+    pub fn new(
+        store: PairStore,
+        home: Authority,
+        accounts: AccountStore,
+        blocks: Arc<dyn Blocks>,
+        policy: Arc<FederationPolicy>,
+    ) -> Self {
+        Self {
+            store,
+            home,
+            accounts,
+            blocks,
+            policy,
+            per_actor: RateLimiter::new(PER_ACTOR_BURST, PER_ACTOR_PER_MINUTE, LIMITER_CAPACITY),
+            per_provider: RateLimiter::new(
+                PER_PROVIDER_BURST,
+                PER_PROVIDER_PER_MINUTE,
+                LIMITER_CAPACITY,
+            ),
+        }
+    }
+
+    /// Take a request token for `actor` at `now`, and one for their
+    /// provider when it is not this one: both or neither.
+    pub fn throttle(&self, actor: &Actor, now: i64) -> Result<(), ContactError> {
+        let me = actor.to_string();
+        let provider = (!actor.is_local_to(&self.home)).then(|| actor.domain().to_string());
+        self.per_actor
+            .peek(&me, now)
+            .map_err(ContactError::RateLimited)?;
+        if let Some(p) = &provider {
+            self.per_provider
+                .check(p, now)
+                .map_err(ContactError::RateLimited)?;
+        }
+        self.per_actor
+            .check(&me, now)
+            .map_err(ContactError::RateLimited)
+    }
+
+    /// `GET /api/me/contacts`: every row of `actor`, both directions, as
+    /// `actor` sees them, oldest first.
+    pub async fn list(&self, actor: &Actor) -> Result<Vec<Contact>, ContactError> {
+        let mut rows = self.store.of(actor, MAX_CONTACTS + 1).await?;
+        if rows.len() > MAX_CONTACTS {
+            return Err(ContactError::TooMany(actor.clone()));
+        }
+        rows.sort_by(|x, y| {
+            let at = |p: &StoredPair| timefmt::unix(&p.created_at).unwrap_or(i64::MAX);
+            at(x).cmp(&at(y)).then_with(|| x.key.cmp(&y.key))
+        });
+        let me = actor.to_string();
+        rows.iter()
+            .filter(|p| p.view(&me).is_some())
+            .map(|p| to_wire(p, &me))
+            .collect()
+    }
+
+    /// Whether `actor` is an active local user who may have contacts with
+    /// `other`: a guest is never federated (§4.8), so to a remote `other`
+    /// a local guest is no user at all.
+    async fn reachable(&self, actor: &Actor, other: &Actor) -> Result<bool, ContactError> {
+        if !actor.is_local_to(&self.home) {
+            return Ok(false);
+        }
+        if accounts::is_guest(actor, &self.home) && !other.is_local_to(&self.home) {
+            return Ok(false);
+        }
+        Ok(self
+            .accounts
+            .find_user(actor.handle())
+            .await?
+            .is_some_and(|u| u.is_active()))
+    }
+
+    /// Whether this provider may take up a relationship with `other`
+    /// (§8 *Authorization*): local users always; a remote one only while
+    /// federation with their provider is permitted.
+    fn permitted(&self, other: &Actor) -> Result<(), ContactError> {
+        if other.is_local_to(&self.home) {
+            return Ok(());
+        }
+        match self.policy.decide(other.domain()) {
+            Decision::Permitted => Ok(()),
+            Decision::Denied => Err(ContactError::Denied(other.domain().clone())),
+            Decision::Unknown => Err(ContactError::PolicyUnknown),
+        }
+    }
+
+    /// `POST /api/me/contacts` (`Request`) or `…/{userRef}/accept`
+    /// (`Accept`) by local `caller` about `user`, at `now`. The caller's
+    /// `400` checks are the route's; this answers the rest in decision
+    /// 0028's order.
+    pub async fn local(
+        &self,
+        caller: &Actor,
+        user: &Actor,
+        action: Change,
+        now: i64,
+    ) -> Result<(StoredPair, bool), ContactError> {
+        if user == caller {
+            return Err(ContactError::Invalid(
+                "you cannot be your own contact".to_owned(),
+            ));
+        }
+        if accounts::is_guest(caller, &self.home) && !user.is_local_to(&self.home) {
+            return Err(ContactError::Forbidden("guest accounts are not federated"));
+        }
+        self.permitted(user)?;
+        if user.is_local_to(&self.home) && !self.reachable(user, caller).await? {
+            return Err(ContactError::NotFound("no such user"));
+        }
+        self.apply(caller, user, action, now).await
+    }
+
+    /// `POST /api/federation/contacts` from `signer`: `event` as decision
+    /// 0028 *Federation route* steps 2–6 answer it (spec Q108–Q111). Step
+    /// 1, the body, is the route's. The pair's row afterwards, or `None`
+    /// after a removal.
+    pub async fn federated(
+        &self,
+        signer: &Actor,
+        event: &request::Event,
+        now: i64,
+    ) -> Result<Option<StoredPair>, ContactError> {
+        // §6.7 MUST: the signer is `from`.
+        if *signer != event.from {
+            return Err(ContactError::Forbidden(
+                "the request must be signed by `from`",
+            ));
+        }
+        // `to` must be an active local user; a local guest is not one to a
+        // remote `from` (§4.8: guests are never federated).
+        if !self.reachable(&event.to, &event.from).await? {
+            return Err(ContactError::NotFound(
+                "`to` is not a user of this provider",
+            ));
+        }
+        if event.from == event.to {
+            return Err(ContactError::Invalid(
+                "`from` and `to` must be different users".to_owned(),
+            ));
+        }
+        // The signer's provider passed the policy at the signature layer;
+        // a local `from` needs none. A local `from` asking a local `to` is
+        // exactly the local endpoint (spec Q108–Q111).
+        let change = match event.action {
+            Action::Request => Change::Request,
+            Action::Accept => Change::Accept,
+            Action::Remove => {
+                self.store.delete(&event.from, &event.to).await?;
+                return Ok(None);
+            }
+        };
+        let (row, _) = self.apply(&event.from, &event.to, change, now).await?;
+        Ok(Some(row))
+    }
+
+    /// `DELETE /api/me/contacts/{userRef}` by `caller`: whatever the row
+    /// holds, and whatever the federation policy, so a user can always
+    /// clean up. Idempotent.
+    pub async fn remove(&self, caller: &Actor, user: &Actor) -> Result<(), ContactError> {
+        Ok(self.store.delete(caller, user).await?)
+    }
+
+    /// Do `change` for `actor` on the pair with `other`, at `now`: decide
+    /// on the row as read, persist with a compare-and-set, and decide
+    /// again if the row changed meanwhile. The row afterwards, and whether
+    /// this created it.
+    async fn apply(
+        &self,
+        actor: &Actor,
+        other: &Actor,
+        change: Change,
+        now: i64,
+    ) -> Result<(StoredPair, bool), ContactError> {
+        let action = match change {
+            Change::Request => Action::Request,
+            Change::Accept => Action::Accept,
+        };
+        if change == Change::Request {
+            self.check_blocks(actor, other).await?;
+        }
+        let me = actor.to_string();
+        for _ in 0..ATTEMPTS {
+            let row = self.store.get(actor, other).await?;
+            let view = row.as_ref().and_then(|p| p.view(&me));
+            match (decide(action, view), row) {
+                (Step::Create, _) => match self.store.create(actor, other, now).await? {
+                    Created::Written(row) => {
+                        self.settle_new(&row, actor, other).await?;
+                        return Ok((row, true));
+                    }
+                    // Another request made the row first: decide again.
+                    Created::Taken => {}
+                },
+                (Step::Keep, Some(row)) => return Ok((row, false)),
+                (Step::Accept, Some(row)) => {
+                    if let Some(row) = self.store.accept(&row, now).await? {
+                        return Ok((row, false));
+                    }
+                    // The row changed meanwhile: decide again.
+                }
+                (Step::NotFound, _) => {
+                    return Err(ContactError::NotFound("no incoming request to accept"));
+                }
+                // `Keep` and `Accept` are decided only about a row, and
+                // `Delete` only for a removal, which is no `Change`.
+                (Step::Keep | Step::Accept | Step::Delete, _) => {
+                    return Err(ContactError::Contended);
+                }
+            }
+        }
+        Err(ContactError::Contended)
+    }
+
+    /// Refuse a request between two parties one of whom blocked the other:
+    /// `contact_refused` when the asked party blocked the asker, `409` when
+    /// the asker blocked the party they ask (no row may exist while either
+    /// blocks the other).
+    async fn check_blocks(&self, asker: &Actor, asked: &Actor) -> Result<(), ContactError> {
+        if self.blocks.blocked(asked, asker).await? {
+            return Err(ContactError::Refused);
+        }
+        if self.blocks.blocked(asker, asked).await? {
+            return Err(ContactError::Blocking);
+        }
+        Ok(())
+    }
+
+    /// After creating `row` (asker `asker`, asked `asked`), check what a
+    /// concurrent operation may have changed since the checks before it,
+    /// and take the row back if it may not stand:
+    ///
+    /// - a block made meanwhile in either direction (the blocker creates
+    ///   the block first, then deletes the pair's row, so one of the two
+    ///   always sees the other: decision 0028, *Blocking*);
+    /// - a limit, counted with this row included. Every creator counts
+    ///   after its own create and takes its row back when over, so
+    ///   concurrent requests can be refused together but never leave more
+    ///   rows than a limit allows.
+    async fn settle_new(
+        &self,
+        row: &StoredPair,
+        asker: &Actor,
+        asked: &Actor,
+    ) -> Result<(), ContactError> {
+        let refusal = match self.check_blocks(asker, asked).await {
+            Err(e @ (ContactError::Refused | ContactError::Blocking)) => Some(e),
+            Err(e) => return self.take_back(row, e).await,
+            Ok(()) => self.over_limit(asker, asked).await?,
+        };
+        match refusal {
+            Some(e) => self.take_back(row, e).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Delete `row`, which this operation created, then fail with `e`.
+    async fn take_back(&self, row: &StoredPair, e: ContactError) -> Result<(), ContactError> {
+        self.store.delete_exact(row).await?;
+        Err(e)
+    }
+
+    /// The limit a new request from `asker` to `asked` exceeds, counting
+    /// it, if any.
+    async fn over_limit(
+        &self,
+        asker: &Actor,
+        asked: &Actor,
+    ) -> Result<Option<ContactError>, ContactError> {
+        if self.store.of(asker, MAX_CONTACTS + 1).await?.len() > MAX_CONTACTS {
+            return Ok(Some(ContactError::Limit(
+                "you hold the most contacts and requests this provider allows",
+            )));
+        }
+        if self.store.outgoing(asker, MAX_OUTGOING_PENDING + 1).await? > MAX_OUTGOING_PENDING {
+            return Ok(Some(ContactError::Limit(
+                "you have the most outstanding contact requests this provider allows",
+            )));
+        }
+        if self.store.of(asked, MAX_CONTACTS + 1).await?.len() > MAX_CONTACTS
+            || self.store.incoming(asked, MAX_INCOMING_PENDING + 1).await? > MAX_INCOMING_PENDING
+        {
+            return Ok(Some(ContactError::Refused));
+        }
+        Ok(None)
+    }
+
+    /// `row` as `viewer`, one of its two parties, sees it (§6.7 `Contact`).
+    pub fn view_of(&self, row: &StoredPair, viewer: &Actor) -> Result<Contact, ContactError> {
+        to_wire(row, &viewer.to_string())
+    }
+}
+
+impl Contacts for ContactBook {
+    /// The `contacts` tier (§6.1): true only when the pair's row is
+    /// accepted. A remote viewer passes once the local side is accepted,
+    /// which §6.7 reaches only after the reverse `accept`.
+    fn are_contacts<'a>(&'a self, a: &'a Actor, b: &'a Actor) -> RelFuture<'a, bool> {
+        Box::pin(async move {
+            let row = self
+                .store
+                .get(a, b)
+                .await
+                .map_err(|e| RelError(e.to_string()))?;
+            Ok(row.is_some_and(|p| p.view(&a.to_string()) == Some(View::Accepted)))
+        })
+    }
+}
+
+/// `row` as `me` sees it (§6.7 `Contact`).
+fn to_wire(row: &StoredPair, me: &str) -> Result<Contact, ContactError> {
+    let bad = |what: &str| DbError::Decode(format!("contact {}: bad {what}", row.key));
+    let other = row.other(me).ok_or_else(|| bad("party"))?;
+    let (state, direction) = match row.view(me).ok_or_else(|| bad("state"))? {
+        View::Accepted => (ContactState::Accepted, None),
+        View::Outgoing => (ContactState::Pending, Some(ContactDirection::Outgoing)),
+        View::Incoming => (ContactState::Pending, Some(ContactDirection::Incoming)),
+    };
+    let at = |t: &str, what| timefmt::parse_timestamp(t).ok_or_else(|| bad(what));
+    Ok(Contact {
+        user: Actor::parse_canonical(other).map_err(|_| bad("user"))?,
+        state,
+        direction,
+        created_at: at(&row.created_at, "created_at")?,
+        updated_at: at(&row.updated_at, "updated_at")?,
+        metadata: Vec::new(),
+    })
+}
