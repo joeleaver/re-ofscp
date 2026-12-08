@@ -1,3 +1,5 @@
+//! Tests of `config.rs`.
+
 use super::*;
 
 /// A test seed (bytes 0..32), base64.

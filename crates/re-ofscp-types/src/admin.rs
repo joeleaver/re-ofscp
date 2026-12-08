@@ -225,6 +225,30 @@ pub struct InviteCreated {
     pub expires_at: String,
 }
 
+/// A password-reset token an admin issued for an account
+/// (docs/decisions/0033). The token appears only here; the user spends it
+/// at `POST /api/auth/recover/confirm` (§4.1.3). `Debug` redacts it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PasswordResetIssued {
+    /// The account it resets.
+    pub handle: String,
+    /// The token (`rt_…`).
+    pub token: String,
+    /// RFC 3339 expiry.
+    pub expires_at: String,
+}
+
+impl std::fmt::Debug for PasswordResetIssued {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PasswordResetIssued")
+            .field("handle", &self.handle)
+            .field("token", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
 /// An outstanding invite (never its token).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

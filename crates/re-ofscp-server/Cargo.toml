@@ -52,6 +52,7 @@ rustls = { workspace = true }
 webpki-roots = { workspace = true }
 url = { workspace = true }
 ammonia = { workspace = true }
+lettre = { workspace = true }
 tokio-util = { version = "0.7", default-features = false, features = ["rt"] }
 percent-encoding = "2"
 # The URL Standard's `application/x-www-form-urlencoded` parser, for query

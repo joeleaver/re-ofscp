@@ -34,6 +34,14 @@ pub fn router(state: AppState) -> Router {
             post(accounts::routes::login).layer(auth_body_limit()),
         )
         .route(
+            crate::discovery::RECOVER_PATH,
+            post(accounts::recovery::routes::recover).layer(auth_body_limit()),
+        )
+        .route(
+            "/api/auth/recover/confirm",
+            post(accounts::recovery::routes::confirm).layer(auth_body_limit()),
+        )
+        .route(
             "/api/auth/device-keys",
             post(accounts::routes::register_device_key)
                 .layer(auth_body_limit())

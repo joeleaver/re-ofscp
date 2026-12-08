@@ -56,13 +56,19 @@ struct Shared {
     contention: Mutex<Option<Contention>>,
     /// How many copies contention refused.
     refused: AtomicUsize,
+    /// How many distinct statements contention refused (a statement and
+    /// the copies of it sent again back to back count once).
+    statements_refused: AtomicUsize,
 }
 
 /// The next query containing `needle` refused as a write conflict, and
-/// every copy of it sent again back to back (`copy`, once it came).
+/// every copy of it sent again back to back (`copy`, once it came); or,
+/// `until_stopped`, every query containing `needle` until
+/// [`Proxy::stop_contending`] (`copy` then holds the last one refused).
 struct Contention {
     needle: String,
     copy: Option<Vec<u8>>,
+    until_stopped: bool,
 }
 
 /// rhypedb's message for a write that lost a race (`src/db/mod.rs`
@@ -175,7 +181,30 @@ impl Proxy {
         *self.shared.contention.lock().unwrap() = Some(Contention {
             needle: needle.to_owned(),
             copy: None,
+            until_stopped: false,
         });
+    }
+
+    /// Answer every query containing `needle` for the database as a write
+    /// conflict, the query never reaching it, until
+    /// [`Self::stop_contending`]: a write that loses every race.
+    pub fn contend_always(&self, needle: &str) {
+        *self.shared.contention.lock().unwrap() = Some(Contention {
+            needle: needle.to_owned(),
+            copy: None,
+            until_stopped: true,
+        });
+    }
+
+    /// Disarm any contention.
+    pub fn stop_contending(&self) {
+        *self.shared.contention.lock().unwrap() = None;
+    }
+
+    /// How many distinct statements contention has refused: copies sent
+    /// again back to back count once.
+    pub fn statements_refused(&self) -> usize {
+        self.shared.statements_refused.load(Ordering::SeqCst)
     }
 
     /// How many copies [`Self::contend`] has refused.
@@ -258,9 +287,21 @@ impl Shared {
         let mut armed = self.contention.lock().unwrap();
         let contention = armed.as_mut()?;
         let body = bytes.get(FRAME_HEAD..)?;
+        if contention.until_stopped {
+            if !String::from_utf8_lossy(body).contains(contention.needle.as_str()) {
+                return None;
+            }
+            if contention.copy.as_deref() != Some(body) {
+                contention.copy = Some(body.to_vec());
+                self.statements_refused.fetch_add(1, Ordering::SeqCst);
+            }
+            self.refused.fetch_add(1, Ordering::SeqCst);
+            return Some(conflict_frame(bytes));
+        }
         match &contention.copy {
             None if String::from_utf8_lossy(body).contains(contention.needle.as_str()) => {
                 contention.copy = Some(body.to_vec());
+                self.statements_refused.fetch_add(1, Ordering::SeqCst);
             }
             None => return None,
             Some(copy) if copy.as_slice() == body => {}

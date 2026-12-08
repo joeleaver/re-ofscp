@@ -157,8 +157,12 @@ it (`signing::Lifetime`). `ws::lease` decides when to re-confirm:
 - **A completed fetch that no longer publishes the key** (dropped, a
   `404`, or the id now naming another key) closes `4003` at once. Failures,
   suppressed fetches and outbound refusals are never treated as revocation.
-- **`Unbounded` (local accounts):** never re-confirmed. Revocation is
-  pushed instead (below).
+- **Local accounts:** held `Until` the store read that found the key plus
+  60 s (`LOCAL_KEY_TTL_SECS`), and re-confirmed by a fresh store read like
+  any `Until` key. Revocation in this process is also pushed (below), which
+  closes at once; the lease bounds a revocation the push never reached, such
+  as a password reset committed by another process (decision 0033).
+- **`Unbounded` (static keys):** never re-confirmed.
 
 A connection wakes when its next attempt or `cache_until` is due, and at
 least every 5 s, so an expiry is acted on within a second of it.

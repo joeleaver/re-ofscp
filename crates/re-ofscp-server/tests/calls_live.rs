@@ -74,7 +74,7 @@ fn a_configured_sfu_is_not_advertised() {
     );
     // Never `sfu` at the source, which gates hosting as well as discovery.
     assert_eq!(config.calls.capabilities().unwrap().sfu, None);
-    let doc = serde_json::to_value(document(&config, None)).unwrap();
+    let doc = serde_json::to_value(document(&config, false, None)).unwrap();
     assert_valid(&schema("provider-discovery.json"), &doc);
     assert_eq!(
         doc["capabilities"]["calls"],

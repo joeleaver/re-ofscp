@@ -56,6 +56,10 @@ pub struct User {
     pub status: String,
     /// Set for a guest account (§4.8): its binding and expiry.
     pub guest: Option<GuestBinding>,
+    /// The credential stamp (empty until the first password reset): a key
+    /// or bootstrap token is good only while it matches
+    /// (docs/decisions/0033).
+    pub credential_stamp: String,
 }
 
 impl User {
@@ -77,6 +81,12 @@ impl User {
     pub fn is_guest(&self) -> bool {
         self.guest.is_some()
     }
+
+    /// Whether `key` was registered under this account's current
+    /// credential stamp, so a password reset since has not killed it.
+    pub fn owns_current(&self, key: &DeviceKey) -> bool {
+        key.handle == self.handle && key.credential_stamp == self.credential_stamp
+    }
 }
 
 /// A device key.
@@ -94,6 +104,8 @@ pub struct DeviceKey {
     pub device_name: String,
     /// Creation time.
     pub created_at: Timestamp,
+    /// The account's credential stamp when the key was registered.
+    pub credential_stamp: String,
 }
 
 /// An account-store failure.
@@ -119,6 +131,9 @@ struct UserRow {
     pending: Option<bool>,
     #[serde(flatten)]
     guest: GuestFields,
+    // Absent until the account's first password reset.
+    #[serde(default)]
+    credential_stamp: String,
 }
 
 impl UserRow {
@@ -136,6 +151,7 @@ impl UserRow {
             password_hash: self.password_hash,
             status: self.status,
             guest: self.guest.binding(),
+            credential_stamp: self.credential_stamp,
         })
     }
 }
@@ -210,6 +226,9 @@ struct KeyRow {
     algorithm: String,
     device_name: String,
     created_at: Timestamp,
+    // Absent on keys registered before the field existed.
+    #[serde(default)]
+    credential_stamp: String,
 }
 
 impl From<KeyRow> for DeviceKey {
@@ -221,6 +240,7 @@ impl From<KeyRow> for DeviceKey {
             algorithm: r.algorithm,
             device_name: r.device_name,
             created_at: r.created_at,
+            credential_stamp: r.credential_stamp,
         }
     }
 }
@@ -231,6 +251,13 @@ fn new_key_id() -> Result<String, DbError> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).map_err(|e| DbError::Query(format!("random source: {e}")))?;
     Ok(format!("dk_{}", B64URL.encode(bytes)))
+}
+
+/// A fresh credential stamp: 128 random bits, base64url.
+fn new_credential_stamp() -> Result<String, DbError> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|e| DbError::Query(format!("random source: {e}")))?;
+    Ok(B64URL.encode(bytes))
 }
 
 /// Account and device-key storage.
@@ -399,7 +426,38 @@ impl AccountStore {
         })
     }
 
-    /// Register a key for `user`. Returns the new key.
+    /// Replace the password hash of the active account `handle` (a
+    /// recovery, §4.1.3) and give it a fresh credential stamp, in one write
+    /// guarded on its status. That write alone kills every device key and
+    /// bootstrap token issued under the old stamp (docs/decisions/0033).
+    /// `false` if no active account has that handle (gone, pending or
+    /// disabled).
+    pub async fn set_password(
+        &self,
+        handle: &str,
+        password_hash: &str,
+    ) -> Result<bool, StoreError> {
+        let stamp = new_credential_stamp()?;
+        let q = Ql::new("User.filter(.handle == ")
+            .str(handle)
+            .raw(" && .status == ")
+            .str(status::ACTIVE)
+            .raw(").update({ password_hash: ")
+            .str(password_hash)
+            .raw(", credential_stamp: ")
+            .str(&stamp)
+            .raw(" })");
+        Ok(!self
+            .db
+            .write_one_object(&q)
+            .await?
+            .into_objects()
+            .is_empty())
+    }
+
+    /// Register a key for `user`, under `user.credential_stamp` (which the
+    /// caller has checked is the stamp its authorization was issued under).
+    /// Returns the new key.
     pub async fn add_device_key(
         &self,
         user: &User,
@@ -412,7 +470,7 @@ impl AccountStore {
         // @unique constraint makes it harmless, and one retry covers it.
         for _ in 0..2 {
             let key_id = new_key_id()?;
-            let q = Ql::new("DeviceKey.create({ key_id: ")
+            let mut q = Ql::new("DeviceKey.create({ key_id: ")
                 .str(&key_id)
                 .raw(", handle: ")
                 .actor(&user.handle)
@@ -423,8 +481,14 @@ impl AccountStore {
                 .raw(", device_name: ")
                 .str(device_name)
                 .raw(", created_at: ")
-                .unix_seconds(now)
-                .raw(", revoked: false })");
+                .unix_seconds(now);
+            // The empty stamp (an account never reset) is left absent,
+            // which reads the same, so a key row is written exactly as
+            // before the field existed until the account's first reset.
+            if !user.credential_stamp.is_empty() {
+                q = q.raw(", credential_stamp: ").str(&user.credential_stamp);
+            }
+            let q = q.raw(", revoked: false })");
             match self.db.write_one::<KeyRow>(&q).await {
                 Ok(row) => return Ok(row.data.into()),
                 Err(DbError::Conflict(_)) => continue,
@@ -434,17 +498,14 @@ impl AccountStore {
         Err(DbError::Query("could not allocate a unique key id".to_owned()).into())
     }
 
-    /// `handle`'s active (non-revoked) keys, oldest first.
-    pub async fn active_keys(&self, handle: &str) -> Result<Vec<DeviceKey>, StoreError> {
-        let q = Ql::new("DeviceKey.filter(.handle == ")
-            .str(handle)
-            .raw(" && .revoked == false)");
+    /// `user`'s active keys, oldest first: not revoked, and registered
+    /// under its current credential stamp ([`User::owns_current`]).
+    pub async fn active_keys(&self, user: &User) -> Result<Vec<DeviceKey>, StoreError> {
         let mut keys: Vec<DeviceKey> = self
-            .db
-            .fetch::<KeyRow>(&q)
+            .unrevoked_keys(&user.handle)
             .await?
             .into_iter()
-            .map(|r| r.data.into())
+            .filter(|k| user.owns_current(k))
             .collect();
         keys.sort_by(|a, b| {
             a.created_at
@@ -454,15 +515,10 @@ impl AccountStore {
         Ok(keys)
     }
 
-    /// `handle`'s active key `key_id`, if any.
-    pub async fn active_key(
-        &self,
-        handle: &str,
-        key_id: &str,
-    ) -> Result<Option<DeviceKey>, StoreError> {
-        let q = Ql::new("DeviceKey.filter(.key_id == ")
-            .str(key_id)
-            .raw(" && .handle == ")
+    /// `handle`'s keys not marked revoked, including any a password reset
+    /// killed but did not get to mark (see [`Self::revoke_stale_keys`]).
+    async fn unrevoked_keys(&self, handle: &str) -> Result<Vec<DeviceKey>, StoreError> {
+        let q = Ql::new("DeviceKey.filter(.handle == ")
             .str(handle)
             .raw(" && .revoked == false)");
         Ok(self
@@ -470,8 +526,54 @@ impl AccountStore {
             .fetch::<KeyRow>(&q)
             .await?
             .into_iter()
-            .next()
-            .map(|r| r.data.into()))
+            .map(|r| r.data.into())
+            .collect())
+    }
+
+    /// `user`'s active key `key_id`, if any (as [`Self::active_keys`]).
+    pub async fn active_key(
+        &self,
+        user: &User,
+        key_id: &str,
+    ) -> Result<Option<DeviceKey>, StoreError> {
+        let q = Ql::new("DeviceKey.filter(.key_id == ")
+            .str(key_id)
+            .raw(" && .handle == ")
+            .str(&user.handle)
+            .raw(" && .revoked == false)");
+        Ok(self
+            .db
+            .fetch::<KeyRow>(&q)
+            .await?
+            .into_iter()
+            .map(|r| DeviceKey::from(r.data))
+            .find(|k| user.owns_current(k)))
+    }
+
+    /// Mark revoked every key of `handle` that a password reset killed
+    /// (its stamp is not the account's) but left unmarked, because the
+    /// reset failed or the process stopped after storing the new password
+    /// (docs/decisions/0033). Such keys already verify nowhere; this only
+    /// makes the rows say so. The account is read here, after its keys, so
+    /// the stamp compared against is never older than the keys: a caller's
+    /// earlier read could predate a reset and take the new keys for stale
+    /// ones. Returns the key ids it marked.
+    pub async fn revoke_stale_keys(
+        &self,
+        handle: &str,
+        now: i64,
+    ) -> Result<Vec<String>, StoreError> {
+        let keys = self.unrevoked_keys(handle).await?;
+        let Some(user) = self.find_user(handle).await? else {
+            return Ok(Vec::new());
+        };
+        let mut marked = Vec::new();
+        for key in keys {
+            if !user.owns_current(&key) && self.revoke_key(handle, &key.key_id, now).await? {
+                marked.push(key.key_id);
+            }
+        }
+        Ok(marked)
     }
 
     /// Revoke `handle`'s active key `key_id` in one conditional update.

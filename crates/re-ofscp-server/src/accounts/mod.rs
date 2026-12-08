@@ -14,13 +14,15 @@ pub mod keys;
 pub mod limits;
 pub mod password;
 pub mod pending;
+pub mod recovery;
 pub mod recovery_email;
 pub mod register;
+pub mod revocation;
 pub mod routes;
 pub mod store;
 pub mod upgrades;
 
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, RwLock};
 
 use re_ofscp_types::auth::RegistrationMode;
 use re_ofscp_types::{Authority, is_valid_handle};
@@ -36,11 +38,12 @@ pub use limits::{AuthLimits, Charge};
 pub use password::{PasswordError, Passwords};
 pub use pending::{Held, PENDING_LEASE_SECS, PendingAccount, Settlement};
 pub use register::{InviteError, RegisterError};
+pub use revocation::{Revocation, RevocationListener};
 pub use store::{AccountStore, AccountSummary, DeviceKey, StoreError, User};
 
 use crate::db::Db;
 use crate::ratelimit::FailureBackoff;
-use crate::signing::KeyResolver;
+use crate::signing::{Clock, KeyResolver};
 
 /// Most active device keys one account may hold.
 pub const MAX_DEVICE_KEYS: usize = 20;
@@ -54,23 +57,6 @@ pub const MAX_DISPLAY_NAME_CHARS: usize = 100;
 /// Handles beginning with this are reserved for provider-minted guests
 /// (§2.2.1, §4.8).
 pub const GUEST_PREFIX: &str = "guest_";
-
-/// A key was revoked (or all of an account's keys were). WebSocket
-/// connections authenticated with it must close with `4003` (§4.7.1).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Revocation {
-    /// The account.
-    pub handle: String,
-    /// The key, or `None` for every key of the account.
-    pub key_id: Option<String>,
-}
-
-/// Told of every [`Revocation`], synchronously, as it is announced (the
-/// WebSocket layer, which closes the connections it concerns).
-pub trait RevocationListener: Send + Sync + std::fmt::Debug {
-    /// `r` took effect: the key no longer verifies.
-    fn revoked(&self, r: &Revocation);
-}
 
 /// Why an account could not be created.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -131,6 +117,8 @@ pub struct Accounts {
     pub store: AccountStore,
     /// Account invites.
     pub invites: InviteStore,
+    /// Recovery tokens (§4.1.3; docs/decisions/0033).
+    pub resets: recovery::tokens::ResetStore,
     /// Password hashing.
     pub passwords: Passwords,
     /// Outstanding bootstrap tokens.
@@ -149,21 +137,30 @@ pub struct Accounts {
 
 impl Accounts {
     /// Account services over `db` for `domain`, registering by
-    /// `registration` and resolving remote actors' keys with `remote`.
+    /// `registration`, resolving remote actors' keys with `remote`, and
+    /// timing local key lookups by `clock`.
     pub fn new(
         domain: Authority,
         registration: RegistrationMode,
         db: Arc<Db>,
         remote: Arc<dyn KeyResolver>,
+        clock: Arc<dyn Clock>,
     ) -> Self {
         let invites = InviteStore::new(db.clone());
+        let resets = recovery::tokens::ResetStore::new(db.clone());
         let store = AccountStore::new(db);
-        let keys = Arc::new(ProviderKeys::new(domain.clone(), store.clone(), remote));
+        let keys = Arc::new(ProviderKeys::new(
+            domain.clone(),
+            store.clone(),
+            remote,
+            clock,
+        ));
         Self {
             domain,
             registration,
             store,
             invites,
+            resets,
             passwords: Passwords::new(4),
             tokens: BootstrapTokens::new(100_000),
             keys,
@@ -195,52 +192,6 @@ impl Accounts {
             .store
             .create_user(handle, display_name, &hash, None, now)
             .await?)
-    }
-
-    /// Disable an account: it can no longer log in, its keys stop
-    /// verifying, outstanding bootstrap tokens die, and its keys are revoked.
-    ///
-    /// The status change is what takes effect (logins and key lookups check
-    /// it), so once it is stored the in-process effects run unconditionally,
-    /// before the fallible bulk revocation: a failure there leaves the keys
-    /// marked active but unusable, and calling this again finishes the job.
-    ///
-    /// A guest being claimed or merged (§4.8.1) is not disabled:
-    /// [`Disabled::Upgrading`]. Its upgrade either finishes, and the account
-    /// it became is the one to disable, or is refused, and the guest can be
-    /// disabled again (docs/decisions/0032, *Revoked guests*).
-    pub async fn disable_account(&self, user: &User, now: i64) -> Result<Disabled, StoreError> {
-        match self.store.disable(user).await? {
-            Disabled::Done => {}
-            other => return Ok(other),
-        }
-        self.tokens.revoke_handle(&user.handle);
-        self.keys.invalidate(&user.handle);
-        self.announce(Revocation {
-            handle: user.handle.clone(),
-            key_id: None,
-        });
-        self.store.revoke_all_keys(&user.handle, now).await?;
-        Ok(Disabled::Done)
-    }
-
-    /// Tell `listener` of every revocation from now on (§4.7.1).
-    pub fn on_revocation(&self, listener: Arc<dyn RevocationListener>) {
-        self.listeners
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(listener);
-    }
-
-    /// Announce `r` once it has taken effect (the key no longer resolves).
-    fn announce(&self, r: Revocation) {
-        let listeners = self
-            .listeners
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
-        for l in listeners.iter() {
-            l.revoked(&r);
-        }
     }
 }
 

@@ -12,6 +12,8 @@ pub enum Action {
     CreateAccount,
     /// Disable an account.
     DisableAccount,
+    /// Issue a one-time password-reset token for an account.
+    ResetPassword,
     /// List outstanding invites.
     ViewInvites,
     /// Issue an invite.
@@ -45,6 +47,7 @@ impl Action {
             | Self::ViewKnownProviders => AdminRole::ReadOnly,
             Self::CreateAccount
             | Self::DisableAccount
+            | Self::ResetPassword
             | Self::CreateInvite
             | Self::RevokeInvite
             | Self::EditFederationRules
@@ -151,6 +154,7 @@ mod tests {
             ViewAccounts,
             CreateAccount,
             DisableAccount,
+            ResetPassword,
             ViewInvites,
             CreateInvite,
             RevokeInvite,
@@ -164,8 +168,10 @@ mod tests {
         ];
         let allowed = |role| all.iter().filter(|a| can(role, **a)).count();
         assert_eq!(allowed(AdminRole::ReadOnly), 5);
-        assert_eq!(allowed(AdminRole::Operator), 11);
-        assert_eq!(allowed(AdminRole::Owner), 13);
+        assert_eq!(allowed(AdminRole::Operator), 12);
+        assert_eq!(allowed(AdminRole::Owner), 14);
+        assert!(!can(AdminRole::ReadOnly, ResetPassword));
+        assert!(can(AdminRole::Operator, ResetPassword));
         assert!(can(AdminRole::ReadOnly, ViewKnownProviders));
         assert!(!can(AdminRole::ReadOnly, EditKnownProviders));
         assert!(can(AdminRole::Operator, EditKnownProviders));

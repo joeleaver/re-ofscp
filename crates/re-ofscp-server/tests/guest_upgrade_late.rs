@@ -14,7 +14,7 @@ use common::groups::{Env, Party, join};
 use common::messages::Chan;
 use common::upgrade::{PASSWORD, account, handle_of, merge, say, setup, stage};
 use re_ofscp_server::db::Ql;
-use re_ofscp_server::upgrade::record::{self, Stage};
+use re_ofscp_server::upgrade::record::{self, Created, Kind, Record, Stage};
 use re_ofscp_server::upgrade::{RESUME_AFTER_SECS, Upgrades};
 use serde_json::Value;
 
@@ -122,6 +122,49 @@ async fn a_fence_after_the_final_pass_began_keeps_the_record_for_another() {
         .await
         .unwrap();
     assert_eq!(stage(&env, handle_of(&guest)).await, Some(Stage::Settling));
+}
+
+/// The settling record a fence makes for `guest`, merged into bob, once
+/// its record is gone (`fence.rs`).
+fn rebuilt(guest: &str) -> Record {
+    Record {
+        guest: guest.to_owned(),
+        kind: Kind::Merge,
+        target: "bob".to_owned(),
+        stage: Stage::Settling,
+        password_hash: String::new(),
+        display_name: None,
+        invite_hash: None,
+    }
+}
+
+#[tokio::test]
+async fn a_final_pass_that_read_a_deleted_record_keeps_the_one_a_fence_made_since() {
+    let (env, guest, _bob, _chan, _g1) = merged().await;
+    let db = &env.state.db;
+    let g = handle_of(&guest);
+    let now = env.state.verifier.now();
+    // Its settling records all gone (merging fenced the guest's message).
+    record::delete(db, g).await.unwrap();
+    // A fence makes a settling record; one sweeper's final pass reads it,
+    // and another's deletes it meanwhile.
+    assert!(matches!(
+        record::create(db, &rebuilt(g), now).await.unwrap(),
+        Created::New
+    ));
+    let stale = record::freshness(db, g).await.unwrap().unwrap();
+    record::delete_settled(db, g, &stale.rev).await.unwrap();
+    assert_eq!(stage(&env, g).await, None);
+    // A later write is fenced: a new record, under a revision of its own.
+    assert!(matches!(
+        record::create(db, &rebuilt(g), now).await.unwrap(),
+        Created::New
+    ));
+    let made = record::freshness(db, g).await.unwrap().unwrap();
+    assert_ne!(made.rev, stale.rev);
+    // The first pass's delete, on the revision it read, keeps it.
+    record::delete_settled(db, g, &stale.rev).await.unwrap();
+    assert_eq!(stage(&env, g).await, Some(Stage::Settling));
 }
 
 #[tokio::test]

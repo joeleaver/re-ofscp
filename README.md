@@ -48,6 +48,9 @@ jkbase secret set DOMAIN=<public host>
 jkbase secret set PROVIDER_SIGNING_KEY=$(openssl rand -base64 32)
 jkbase secret set VAPID_PRIVATE_KEY=$(openssl rand -base64 32)   # optional: Web Push
 jkbase secret set SHARE_KNOWN_PROVIDERS=true                      # optional: share known providers
+jkbase secret set MAIL_TRANSPORT=resend                           # optional: password recovery mail
+jkbase secret set MAIL_FROM='re-ofscp <no-reply@m.jkbase.app>'
+jkbase secret set RESEND_API_KEY=<key from Resend>
 jkbase deploy
 ```
 
@@ -68,6 +71,21 @@ Calls (§9, `docs/decisions/0028-calls.md`) are configured by optional secrets. 
 | `CALLS_SFU_MAX_PARTICIPANTS`, `CALLS_SFU_MAX_VIDEO_TRACKS` | SFU caps. Defaults 25 and 16. |
 | `CALLS_SFU_EGRESS_BPS` | SFU egress budget in **bytes** per second. Default 25165824 (24 MiB/s). |
 | `CALLS_SFU_MONTHLY_BYTES` | SFU monthly egress ceiling in bytes. Default 64424509440 (60 GiB). Once a month reaches it, new SFU joins are refused, so calls can't exhaust the project's 100 GiB quota. |
+
+### Password recovery mail
+
+Recovery by mail (§4.1.3, `docs/decisions/0033-account-recovery.md`) is on only when a mail transport is configured. Without one, `POST /api/auth/recover` answers `503`, discovery does not advertise `recovery_endpoint`, and admins can still issue one-time reset tokens from the console. A configuration that names a transport but is incomplete or invalid stops the server at startup.
+
+| Secret | Meaning |
+| --- | --- |
+| `MAIL_TRANSPORT` | `resend` or `smtp`. Unset: recovery mail is off (setting any other mail secret without it is an error). |
+| `MAIL_FROM` | The sender, e.g. `re-ofscp <no-reply@m.jkbase.app>`. With Resend, its domain must be verified in Resend, or every send is refused. |
+| `RESEND_API_KEY` | `resend` only: the API key. Sent only to `https://api.resend.com/emails`; never logged. |
+| `SMTP_HOST` | `smtp` only: the server's host name. |
+| `SMTP_PORT` | `smtp` only: `465` for implicit TLS; any other port uses STARTTLS, which is required. Default `587`. |
+| `SMTP_USERNAME`, `SMTP_PASSWORD` | `smtp` only: both or neither. The password is never logged. |
+
+The jkbase deployment uses `MAIL_TRANSPORT=resend` with `MAIL_FROM` above.
 
 ## License
 

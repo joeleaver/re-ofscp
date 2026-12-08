@@ -11,6 +11,7 @@ use re_ofscp_types::auth::RegistrationMode;
 
 use crate::admin::origin::AdminOrigin;
 use crate::calls::config::CallsConfig;
+use crate::mail::config::MailConfig;
 use crate::media::config::MediaConfig;
 use crate::origin::same_host;
 use crate::provider_key::ProviderKey;
@@ -100,6 +101,11 @@ pub struct Config {
     /// exposes part of the federation graph, so it is opt-in, and it is
     /// advertised in discovery as `capabilities.discovery.sharesKnownProviders`.
     pub share_known_providers: bool,
+    /// How recovery mail is sent (`MAIL_TRANSPORT` and its settings;
+    /// docs/decisions/0033). Unset: account recovery answers `503` and is
+    /// not advertised. A transport chosen with its settings missing or
+    /// invalid fails startup.
+    pub mail: Option<MailConfig>,
 }
 
 /// A secret configuration value: `Debug` never prints it.
@@ -275,6 +281,7 @@ impl Config {
             )),
         };
         let calls = CallsConfig::from_lookup(&get)?;
+        let mail = crate::mail::config::from_lookup(&get)?;
         let media = MediaConfig::from_lookup(&get, &domain)?;
         if let (Some(admin), Some(files)) = (&admin_origin.separate_host, &media.separate_host)
             && same_host(admin, files)
@@ -287,6 +294,7 @@ impl Config {
             });
         }
         Ok(Self {
+            mail,
             domain,
             vapid,
             calls,

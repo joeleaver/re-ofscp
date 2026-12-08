@@ -1,4 +1,5 @@
-//! OFSCP accounts: search by handle, view, create and disable.
+//! OFSCP accounts: search by handle, view, create, disable and issue
+//! password resets.
 
 use re_ofscp_types::admin::{AccountList, AccountView, GuestView};
 use rinch::prelude::*;
@@ -7,6 +8,7 @@ use rinch::reactive::Effect;
 use super::common::{
     ErrorAlert, Load, Loading, Pending, StatusBadge, SuccessAlert, confirm_dialog, failure,
 };
+use super::password_reset::{self, PasswordReset};
 use super::shell::current_role;
 use crate::logic::roles::{Action, can, unavailable_reason};
 use crate::logic::time::display;
@@ -64,6 +66,7 @@ pub fn AccountsScreen() -> NodeHandle {
     let pending = Signal::new(None::<Pending<String>>);
     let pending_busy = Signal::new(false);
     let pending_error = Signal::new(None::<String>);
+    let reset_pending = Signal::new(None::<Pending<String>>);
 
     // The search last asked for, and the account the detail panel is for.
     // Each write starts its request and aborts the previous one of its
@@ -159,6 +162,7 @@ pub fn AccountsScreen() -> NodeHandle {
                 }
             }
             SuccessAlert { message: notice }
+            PasswordReset { pending: reset_pending }
             if creating.get() {
                 CreateAccountForm {
                     on_close: move || creating.set(false),
@@ -259,6 +263,19 @@ pub fn AccountsScreen() -> NodeHandle {
                                                             move || ask_disable(h.clone())
                                                         },
                                                         "Disable"
+                                                    }
+                                                }
+                                                if a.status == "active" && a.guest.is_none() {
+                                                    Button {
+                                                        variant: "light",
+                                                        size: "xs",
+                                                        style: "margin-left: 4px",
+                                                        disabled: {move || !may(Action::ResetPassword)},
+                                                        onclick: {
+                                                            let h = a.handle.clone();
+                                                            move || reset_pending.set(Some(password_reset::ask(h.clone())))
+                                                        },
+                                                        "Reset password"
                                                     }
                                                 }
                                             }

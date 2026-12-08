@@ -22,8 +22,9 @@ use crate::signing::{Clock, KeyResolver, SystemClock, Verifier};
 use crate::ws::live::HubFanout;
 use crate::ws::{GroupTopics, Hub, Seams, WsConfig};
 use crate::{
-    AppState, Config, MAX_SKEW_SECS, blocks, calls, contacts, discover, discovery, follows, media,
-    my_groups, notifications, outbound, peers, push, read_markers, upgrade, ws,
+    AppState, Config, MAX_SKEW_SECS, accounts, blocks, calls, contacts, discover, discovery,
+    follows, mail, media, my_groups, notifications, outbound, peers, push, read_markers,
+    registrable, upgrade, ws,
 };
 
 /// Why [`AppStateBuilder::build`] failed.
@@ -33,6 +34,8 @@ pub enum BuildError {
     Outbound(#[from] outbound::BuildError),
     #[error("preparing the discovery document: {0}")]
     Discovery(#[from] discovery::PublishError),
+    #[error("setting up the mail transport: {0}")]
+    Mail(#[from] mail::BuildError),
     /// The state starts background work (the WebSocket hub's group
     /// follower), so it must be built inside a Tokio runtime.
     #[error("the state must be built inside a Tokio runtime")]
@@ -72,6 +75,7 @@ pub struct AppStateBuilder {
     push_allow_hosts: Vec<re_ofscp_types::Authority>,
     call_grace: Duration,
     cloudflare_client: Option<outbound::service::ServiceClient>,
+    mail_sender: Option<Arc<dyn mail::MailSender>>,
 }
 
 impl AppStateBuilder {
@@ -214,6 +218,14 @@ impl AppStateBuilder {
         self
     }
 
+    /// Send recovery mail with `sender` instead of the transport the
+    /// config names (tests).
+    #[must_use]
+    pub fn mail_sender(mut self, sender: Arc<dyn mail::MailSender>) -> Self {
+        self.mail_sender = Some(sender);
+        self
+    }
+
     /// Build the state. The replay store starts in its restart warm-up;
     /// [`AppState::restore_replay`] ends it once the ledger is reloaded.
     /// Fails if the outbound HTTP client cannot be set up, the discovery
@@ -236,7 +248,6 @@ impl AppStateBuilder {
         let upload_limit = media_store
             .as_ref()
             .map(|_| config.media.max_upload_bytes as u64);
-        let discovery = Arc::new(discovery::Published::new(&config, upload_limit)?);
         let outbound = match self.outbound {
             Some(client) => client,
             None => Arc::new(OutboundClient::new(&OutboundConfig::new(
@@ -268,7 +279,28 @@ impl AppStateBuilder {
             config.registration.clone(),
             db.clone(),
             remote_keys,
+            self.clock.clone(),
         ));
+        let mail_sender = match self.mail_sender {
+            Some(sender) => Some(sender),
+            None => match &config.mail {
+                Some(mail) => Some(mail::build(
+                    mail,
+                    registrable::host_of(config.domain.as_str()),
+                )?),
+                None => None,
+            },
+        };
+        let recovery = Arc::new(accounts::recovery::Recovery::new(
+            accounts.clone(),
+            mail_sender,
+            self.clock.clone(),
+        ));
+        let discovery = Arc::new(discovery::Published::new(
+            &config,
+            recovery.enabled(),
+            upload_limit,
+        )?);
         let admins = Arc::new(Admins::new(
             config.domain.clone(),
             config.admin_origin.console_origins(),
@@ -455,6 +487,7 @@ impl AppStateBuilder {
             config: Arc::new(config),
             db,
             accounts,
+            recovery,
             admins,
             groups,
             messages,
@@ -504,6 +537,7 @@ impl AppState {
             push_allow_hosts: Vec::new(),
             call_grace: calls::DEFAULT_GRACE,
             cloudflare_client: None,
+            mail_sender: None,
         }
     }
 }
