@@ -214,7 +214,9 @@ impl Scene {
 
     async fn members(&self, groups: &Groups, by: &Actor) -> Result<Vec<String>, GroupError> {
         let query = whole();
-        let page = groups.list_members(by, &self.g, &query).await?;
+        let page = groups
+            .list_members(by, &self.g, &query, self.env.state.profiles.as_ref())
+            .await?;
         let mut all: Vec<String> = page
             .items
             .iter()
@@ -431,7 +433,12 @@ async fn an_outsider_refused_the_members_reads_none() {
     let (groups, g) = (gated.groups.clone(), s.g.clone());
     let outsider = Actor::parse_canonical("olaf@remote.example").unwrap();
     let query = whole();
-    let reading = tokio::spawn(async move { groups.list_members(&outsider, &g, &query).await });
+    let profiles = s.env.state.profiles.clone();
+    let reading = tokio::spawn(async move {
+        groups
+            .list_members(&outsider, &g, &query, profiles.as_ref())
+            .await
+    });
     let refused = done(reading).await;
     assert!(
         matches!(

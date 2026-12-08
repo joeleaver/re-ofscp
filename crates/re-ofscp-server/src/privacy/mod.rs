@@ -12,12 +12,13 @@
 //! The `sharedGroups` and `contacts` tiers depend on state other modules
 //! own, reached through two seams, [`GroupMemberships`] and [`Contacts`].
 //! The app answers group memberships from its groups (`groups::Groups`,
-//! docs/decisions/0014). Until contacts (§6.7) exist on this provider, the
-//! contacts seam is [`NoContacts`]: it answers truthfully that no one is a
-//! contact, so that tier admits only the subject and the allow list
-//! (docs/decisions/0009). [`NoGroupsHosted`] stays the default of a bare
-//! [`Relationships`].
+//! docs/decisions/0014) and contacts from its contact book
+//! (`contacts::ContactBook`, docs/decisions/0030). A third seam,
+//! [`Blocks`], makes a viewer the subject has blocked count as if in the
+//! subject's deny list (decision 0030). [`NoGroupsHosted`], [`NoContacts`]
+//! and [`NoBlocks`] stay the defaults of a bare [`Relationships`].
 
+pub mod dm_prefs;
 pub mod seams;
 
 use re_ofscp_types::Actor;
@@ -25,9 +26,10 @@ use re_ofscp_types::profile::Visibility;
 
 use crate::signing::Verified;
 
+pub use dm_prefs::{DmAllow, DmOthers, DmPreferences};
 pub use seams::{
-    Contacts, GroupMemberships, Liveness, NoConnections, NoContacts, NoGroupsHosted, RelError,
-    Relationships,
+    Blocks, Contacts, DefaultDmPreferences, DmPreferencesSource, GroupMemberships, Liveness,
+    NoBlocks, NoConnections, NoContacts, NoGroupsHosted, RelError, Relationships,
 };
 
 /// Who is asking to see a subject's data.
@@ -76,8 +78,9 @@ impl Policy<'_> {
     /// Whether `viewer` may see `subject`'s data under this policy.
     ///
     /// In order: the subject always sees their own data (even under
-    /// `nobody`); then the deny list refuses and the allow list admits; then
-    /// the tier decides. Lists match users only, so they never apply to
+    /// `nobody`); then a viewer the subject has blocked is refused as if in
+    /// the deny list (docs/decisions/0030), the deny list refuses and the
+    /// allow list admits; then the tier decides. Lists match users only, so they never apply to
     /// anonymous viewers. A relationship lookup that fails is an
     /// error, never an admission (fail closed).
     pub async fn admits(
@@ -91,7 +94,7 @@ impl Policy<'_> {
             return Ok(true);
         }
         if let Some(user) = user {
-            if self.deny.contains(user) {
+            if self.deny.contains(user) || rel.blocks.blocked(subject, user).await? {
                 return Ok(false);
             }
             if self.allow.contains(user) {

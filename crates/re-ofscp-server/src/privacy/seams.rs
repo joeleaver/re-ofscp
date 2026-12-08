@@ -1,5 +1,6 @@
-//! What the visibility policy needs to know from other parts of the
-//! provider: group memberships (§5.7), contacts (§6.7) and connection
+//! What the visibility policy, and the DM gate built on it, need to know
+//! from other parts of the provider: group memberships (§5.7), contacts
+//! (§6.7), blocks and DM preferences (docs/decisions/0030) and connection
 //! liveness (§7.5). Each is a trait object in [`Relationships`], so the
 //! module that owns the state plugs in its implementation with one line in
 //! `AppStateBuilder::build`.
@@ -11,6 +12,7 @@ use std::sync::Arc;
 use re_ofscp_types::Actor;
 
 use super::Viewer;
+use super::dm_prefs::DmPreferences;
 
 /// A relationship lookup failed (the database, typically). Callers fail
 /// closed: the data stays hidden and the request gets `500`.
@@ -48,6 +50,28 @@ pub trait Contacts: Send + Sync {
     fn are_contacts<'a>(&'a self, a: &'a Actor, b: &'a Actor) -> RelFuture<'a, bool>;
 }
 
+/// The actors local users have blocked (docs/decisions/0030, *Blocking*).
+/// A block is the owner's alone: it is never federated, and only this
+/// provider, which holds the owner's data, enforces it.
+pub trait Blocks: Send + Sync {
+    /// Whether `owner` has blocked `actor`.
+    fn blocked<'a>(&'a self, owner: &'a Actor, actor: &'a Actor) -> RelFuture<'a, bool>;
+
+    /// Those of `owners` who have blocked `actor`, in one lookup.
+    fn owners_blocking<'a>(
+        &'a self,
+        actor: &'a Actor,
+        owners: &'a [Actor],
+    ) -> RelFuture<'a, Vec<Actor>>;
+}
+
+/// Local users' DM preferences (docs/decisions/0030, *DM consent*), for
+/// the DM gate.
+pub trait DmPreferencesSource: Send + Sync {
+    /// `owner`'s preferences: the defaults when they never set any.
+    fn preferences<'a>(&'a self, owner: &'a Actor) -> RelFuture<'a, DmPreferences>;
+}
+
 /// Live real-time connections (§7.1), from which presence derives
 /// online/offline (§7.5).
 pub trait Liveness: Send + Sync {
@@ -62,15 +86,23 @@ pub struct Relationships {
     pub groups: Arc<dyn GroupMemberships>,
     /// Contacts.
     pub contacts: Arc<dyn Contacts>,
+    /// Blocks: a blocked viewer is treated as if in the subject's deny
+    /// list (docs/decisions/0030).
+    pub blocks: Arc<dyn Blocks>,
+    /// DM preferences, for the DM gate (decision 0036).
+    pub dm_preferences: Arc<dyn DmPreferencesSource>,
 }
 
 impl Default for Relationships {
-    /// No groups hosted and no contacts stored. The app replaces the
-    /// groups seam with its own groups (`AppStateBuilder::build`).
+    /// No groups hosted, no contacts or blocks stored, and everyone on
+    /// the default DM preferences. The app replaces each seam with its own
+    /// state (`AppStateBuilder::build`).
     fn default() -> Self {
         Self {
             groups: Arc::new(NoGroupsHosted),
             contacts: Arc::new(NoContacts),
+            blocks: Arc::new(NoBlocks),
+            dm_preferences: Arc::new(DefaultDmPreferences),
         }
     }
 }
@@ -91,14 +123,41 @@ impl GroupMemberships for NoGroupsHosted {
     }
 }
 
-/// [`Contacts`] for a provider that stores no contacts: nobody is anyone's
-/// contact. Replaced when contacts (§6.7) land.
+/// [`Contacts`] for a state that stores no contacts: nobody is anyone's
+/// contact. The app answers from its own contacts (`contacts::ContactBook`);
+/// this is the default of a bare [`Relationships`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NoContacts;
 
 impl Contacts for NoContacts {
     fn are_contacts<'a>(&'a self, _: &'a Actor, _: &'a Actor) -> RelFuture<'a, bool> {
         Box::pin(async { Ok(false) })
+    }
+}
+
+/// [`Blocks`] for a state that stores no blocks: nobody has blocked
+/// anyone. The app answers from its own blocks (`blocks::BlockList`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoBlocks;
+
+impl Blocks for NoBlocks {
+    fn blocked<'a>(&'a self, _: &'a Actor, _: &'a Actor) -> RelFuture<'a, bool> {
+        Box::pin(async { Ok(false) })
+    }
+
+    fn owners_blocking<'a>(&'a self, _: &'a Actor, _: &'a [Actor]) -> RelFuture<'a, Vec<Actor>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
+/// [`DmPreferencesSource`] for a state that stores none: everyone has the
+/// defaults. The app answers from its own (`blocks::DmSettings`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DefaultDmPreferences;
+
+impl DmPreferencesSource for DefaultDmPreferences {
+    fn preferences<'a>(&'a self, _: &'a Actor) -> RelFuture<'a, DmPreferences> {
+        Box::pin(async { Ok(DmPreferences::default()) })
     }
 }
 
