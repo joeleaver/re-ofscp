@@ -67,6 +67,8 @@ pub struct EnvOptions {
     pub push_allow_hosts: Vec<Authority>,
     /// The WebSocket timings and limits, if not the defaults.
     pub ws_config: Option<WsConfig>,
+    /// `SHARE_KNOWN_PROVIDERS=true`.
+    pub share_known_providers: bool,
 }
 
 /// `ADMIN_SETUP_TOKEN` in tests.
@@ -80,9 +82,11 @@ fn config(
     registration: Option<&'static str>,
     admin: bool,
     vapid: Option<&'static str>,
+    share_known_providers: bool,
 ) -> Config {
     let addr = server.tcp_addr();
     Config::from_lookup(move |k| match k {
+        "SHARE_KNOWN_PROVIDERS" if share_known_providers => Some("true".into()),
         "DOMAIN" => Some("providera.com".into()),
         "PROVIDER_SIGNING_KEY" => Some(super::PROVIDER_SIGNING_KEY.into()),
         "RHYPEDB_ADDR" => Some(addr.clone()),
@@ -103,7 +107,13 @@ pub async fn env_with(opts: EnvOptions) -> Env {
         .schema
         .map_or_else(RhypeServer::start, RhypeServer::start_with);
     let clock = SettableClock::at(SIGNED_AT - time::Duration::seconds(400));
-    let config = config(&server, opts.registration, !opts.no_admin, opts.vapid);
+    let config = config(
+        &server,
+        opts.registration,
+        !opts.no_admin,
+        opts.vapid,
+        opts.share_known_providers,
+    );
     let mut b = AppState::builder(config).clock(clock.clone());
     if let Some(o) = opts.outbound {
         b = b.outbound(o);
@@ -156,7 +166,7 @@ pub async fn restarted_with(
     outbound: Option<Arc<OutboundClient>>,
     push_hosts: Vec<Authority>,
 ) -> AppState {
-    let mut b = AppState::builder(config(&env.server, None, true, vapid));
+    let mut b = AppState::builder(config(&env.server, None, true, vapid, false));
     if let Some(o) = outbound {
         b = b.outbound(o);
     }
