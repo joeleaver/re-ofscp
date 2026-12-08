@@ -1,0 +1,204 @@
+//! The provider's own web pages (docs/decisions/0035): the sign-up page at
+//! the account-invite link, `GET /register?invite={token}` (§4.1.1).
+//!
+//! Each page is a small server-rendered HTML document plus static CSS and
+//! JavaScript served from [`ASSETS`], with no third-party resources and no
+//! inline script or style. Every response from these routes carries
+//! [`secure`]'s headers: a strict CSP, `Referrer-Policy: no-referrer` (a
+//! page's URL can hold a token), `nosniff`, and `no-store` on the HTML.
+//!
+//! Tokens in a page's query string are read by the page's script, never by
+//! the server: the HTML does not echo them, and the request log keeps only
+//! the path (`crate::logpath`), so they reach no log.
+//!
+//! Adding a page: render it with [`Page`], put its script under `assets/`,
+//! list that in [`ASSETS`], and route the page in [`router`].
+
+mod register;
+
+use axum::Router;
+use axum::http::header::{
+    CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
+};
+use axum::http::{HeaderValue, StatusCode};
+use axum::middleware;
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+
+use crate::AppState;
+
+/// The pages' Content-Security-Policy: their own script, style and API
+/// only, no framing, no `<base>`, and forms that post nowhere else.
+pub const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
+     connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
+
+/// The sign-up page (§4.1.1).
+pub const REGISTER_PATH: &str = "/register";
+
+/// Where the pages' static files are served.
+pub const ASSET_PREFIX: &str = "/web/";
+
+/// A static file: its name under [`ASSET_PREFIX`], content type and bytes.
+struct Asset {
+    name: &'static str,
+    content_type: &'static str,
+    body: &'static str,
+}
+
+const CSS: &str = "text/css; charset=utf-8";
+const JS: &str = "text/javascript; charset=utf-8";
+const HTML: &str = "text/html; charset=utf-8";
+
+/// Every static file the pages use.
+static ASSETS: [Asset; 3] = [
+    Asset {
+        name: "pages.css",
+        content_type: CSS,
+        body: include_str!("assets/pages.css"),
+    },
+    Asset {
+        name: "common.js",
+        content_type: JS,
+        body: include_str!("assets/common.js"),
+    },
+    Asset {
+        name: "register.js",
+        content_type: JS,
+        body: include_str!("assets/register.js"),
+    },
+];
+
+/// The pages' routes, with [`secure`] around each.
+pub fn router() -> Router<AppState> {
+    let assets = ASSETS
+        .iter()
+        .fold(Router::new(), |r, asset: &'static Asset| {
+            r.route(
+                &format!("{ASSET_PREFIX}{}", asset.name),
+                get(move || async move {
+                    (
+                        [
+                            (CONTENT_TYPE, HeaderValue::from_static(asset.content_type)),
+                            // Revalidated on each use, so a deploy never pairs a
+                            // fresh page with a stale script.
+                            (CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+                        ],
+                        asset.body,
+                    )
+                }),
+            )
+        });
+    assets
+        .route(REGISTER_PATH, get(register::page))
+        .route_layer(middleware::map_response(secure))
+}
+
+/// The headers every page and asset response carries. A response that set
+/// no `Cache-Control` of its own is never stored.
+async fn secure(mut res: Response) -> Response {
+    let headers = res.headers_mut();
+    headers.insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static(CSP));
+    headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    if !headers.contains_key(CACHE_CONTROL) {
+        headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    res
+}
+
+/// A page's frame: the document, its stylesheet and scripts, and the
+/// provider authority in its header, shown before anything is typed
+/// (§4.1.1: a forged link is a ready-made phishing page).
+pub(crate) struct Page<'a> {
+    /// The document title, before the authority.
+    pub title: &'a str,
+    /// The provider's authority (§2.2).
+    pub authority: &'a str,
+    /// The page's own scripts under [`ASSET_PREFIX`], loaded after
+    /// `common.js`.
+    pub scripts: &'a [&'a str],
+    /// The `<main>` content, already escaped.
+    pub main: String,
+}
+
+impl Page<'_> {
+    /// The finished HTML response: `200`, never stored.
+    pub fn render(&self) -> Response {
+        let authority = escape(self.authority);
+        let title = escape(self.title);
+        let scripts: String = std::iter::once("common.js")
+            .chain(self.scripts.iter().copied())
+            .map(|s| {
+                format!(
+                    "<script src=\"{ASSET_PREFIX}{}\" defer></script>\n",
+                    escape(s)
+                )
+            })
+            .collect();
+        let html = format!(
+            "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
+             <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
+             <meta name=\"referrer\" content=\"no-referrer\">\n\
+             <title>{title} · {authority}</title>\n\
+             <link rel=\"stylesheet\" href=\"{ASSET_PREFIX}pages.css\">\n{scripts}</head>\n\
+             <body data-authority=\"{authority}\">\n\
+             <header class=\"provider\">\n<p class=\"provider-label\">OFSCP provider</p>\n\
+             <p class=\"provider-name\">{authority}</p>\n\
+             <p class=\"provider-hint\">Check that this is the provider you expect \
+             before you type a password.</p>\n</header>\n\
+             <main>\n{main}</main>\n</body>\n</html>\n",
+            main = self.main,
+        );
+        (
+            StatusCode::OK,
+            [
+                (CONTENT_TYPE, HeaderValue::from_static(HTML)),
+                (CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            ],
+            html,
+        )
+            .into_response()
+    }
+}
+
+/// `s` escaped for HTML text and double-quoted attributes.
+pub(crate) fn escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escape_covers_text_and_attributes() {
+        assert_eq!(
+            escape(r#"<a href="x">'&'</a>"#),
+            "&lt;a href=&quot;x&quot;&gt;&#39;&amp;&#39;&lt;/a&gt;"
+        );
+        assert_eq!(escape("social.example:8443"), "social.example:8443");
+    }
+
+    #[test]
+    fn every_asset_is_named_once() {
+        for (i, a) in ASSETS.iter().enumerate() {
+            assert!(
+                ASSETS[i + 1..].iter().all(|b| b.name != a.name),
+                "{}",
+                a.name
+            );
+            assert!(!a.body.is_empty(), "{}", a.name);
+        }
+    }
+}

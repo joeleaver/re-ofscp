@@ -334,6 +334,10 @@ impl Problem {
     pub fn contact_refused() -> Self {
         Self::new(&CONTACT_REFUSED)
     }
+    /// 400 `recovery_token_invalid` (§4.1.3).
+    pub fn recovery_token_invalid() -> Self {
+        Self::new(&RECOVERY_TOKEN_INVALID)
+    }
     /// 404 `not_found`.
     pub fn not_found() -> Self {
         Self::new(&NOT_FOUND)
@@ -383,6 +387,12 @@ impl Problem {
     /// 503 `service_unavailable` with `Retry-After`.
     pub fn service_unavailable(retry_after_secs: u64) -> Self {
         Self::new(&SERVICE_UNAVAILABLE).retry_after(retry_after_secs)
+    }
+
+    /// 503 `service_unavailable` with no `Retry-After`: waiting will not
+    /// help (for example, a feature this provider has not configured).
+    pub fn service_unavailable_indefinitely() -> Self {
+        Self::new(&SERVICE_UNAVAILABLE)
     }
 
     fn retry_after(mut self, secs: u64) -> Self {

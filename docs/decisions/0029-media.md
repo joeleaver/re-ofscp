@@ -133,16 +133,36 @@ refuses to start, naming what is missing.
   on its own, and it goes when the parent goes.
 - **Quota.** Each account's stored bytes (file plus thumbnail) are counted
   in a `MediaUsage` row, charged by compare-and-set before the bytes are
-  written and credited after they are deleted, so a crash can only make it
-  over-count (the safe side). Over quota is `413`
+  written. Nothing ever subtracts from it: whenever bytes are given back
+  (an upload undone or removed), the row is recounted, by compare-and-set,
+  as the sum of the account's `Upload` rows. Since a row is created before
+  its charge and deleted before its recount, a crash or race in uploading
+  or removing can only make the count too high (the safe side), and the
+  next recount corrects it. The one exception is a guest merge cut short
+  between moving the guest's uploads and settling both accounts' usage
+  (decision 0032): the target then holds the guest's bytes uncharged, so
+  it can upload up to its own remaining quota past the limit, until the
+  resumed step, the merge's second pass or any recount of the target
+  counts them.
+  Over quota is `413`
   (`payload_too_large`, whose registry meaning covers "the provider's size
   limit").
+- **Order of writes.** (1) Create the `Upload` row in state `storing`,
+  which names the objects, with `sweep_at` = now + 24 h; (2) charge the
+  quota; (3) write the objects; (4) create a `MediaObject` row per object,
+  from when it is served; (5) mark the upload `live`, from when it can be
+  used (a remote upload loses its `sweep_at` here). A failure undoes what
+  was done, in reverse, and recounts the quota. If undoing fails too, or
+  the process dies, the `storing` row stays, comes due after 24 hours, and
+  the sweeper finishes the removal, so no object is ever left without a
+  row naming it.
 - **Recount (`media/recount.rs`).** Usage that a crash or a half-done
-  write (a guest merge, decision 0032) left wrong would stay wrong, so a
-  background task sets each account's usage to the bytes of its `Upload`
-  rows, in every state. One look cannot tell drift from work in flight (an
-  upload charged before its row exists, a removal credited after its row
-  is gone), so an account is corrected only when two looks at least ten
+  write left too high would otherwise wait for that account's next
+  give-back, so a background task also sets each account's usage to the
+  bytes of its `Upload` rows, in every state. One look cannot tell drift
+  from work in flight (an upload whose row exists but is not yet charged,
+  a removal whose row is gone but not yet recounted, a guest merge between
+  moving the uploads and recounting, decision 0032), so an account is corrected only when two looks at least ten
   minutes apart find the same usage and the same row total, by a
   compare-and-set on that usage. Work in flight changes one of the two
   well inside that time; drift does not. A step that stalled for longer
@@ -162,13 +182,6 @@ refuses to start, naming what is missing.
   no such field, and a filter never matches an absent field, so the recount
   would never visit them. None exist anywhere that matters: media has not
   reached `main`, and `develop` is never deployed.
-- **Order of writes.** (1) Charge the quota; (2) create the `Upload` row in
-  state `storing`, which names the objects; (3) write the objects; (4)
-  create a `MediaObject` row per object, from when it is served; (5) mark
-  the upload `live`, from when it can be used. A failure undoes what was
-  done, in reverse. If undoing fails too, or the process dies, the
-  `storing` row stays and the sweeper finishes the removal, so no object is
-  ever left without a row naming it.
 
 ## Serving: capability URLs on our own server
 
@@ -277,16 +290,29 @@ request is never authenticated or read):
 
 ## Attachments in messages, avatars, reactions
 
-- **Messages.** `media::HostedUploads` replaces `NoUploads`. A hosted
-  attachment is one whose `id` names an `Upload` row (not a thumbnail's
-  id). The existing checks then apply unchanged (uploader is the author,
-  local target, `mime`/`size`/`hash` equal, our record stored).
+- **Messages.** With media configured, `media::HostedUploads` replaces
+  `NoUploads`. A hosted attachment is one whose `id` names a live `Upload`
+  row (not a thumbnail's id). The existing checks then apply unchanged
+  (uploader is the author, local target, `mime`/`size`/`hash` equal, our
+  record stored). An attachment of an upload being removed is `400`, as an
+  unknown upload.
 - **Avatars** (§6.3). `PATCH /api/me/profile` accepts an `avatar` that is
-  one of our attachment URLs, of an upload by the caller, local, with an
-  `image/*` `mime`. Everything else is `400`, including every URL we do not
-  host: we follow the SHOULD and never fetch a remote avatar.
-- **Reaction `image`.** Still any `https` URL (§7.1). When it is one of our
-  uploads by the reaction's author, the reaction references it.
+  one of our attachment URLs (the file's, not a thumbnail's), of a live
+  local upload by the caller, with an `image/*` `mime`. Everything else is
+  `400`, including every URL we do not host: we follow the SHOULD and never
+  fetch a remote avatar. Without media configured every avatar URL is
+  `400`; `null` (remove) is always accepted.
+- **Reaction `image`.** Still any `https` URL (§7.1). When it is the URL of
+  a live local upload by the reaction's author, the reaction references
+  it; anyone else's upload is only a string, and does not keep it. A
+  reaction whose claim fails (the upload is being removed) is still
+  stored, with the URL, holding nothing. Reactions now get their id
+  (`rct_…`) before they are stored, so the use row can name it.
+- **Tombstones.** Deleting a message ends its attachments' references (the
+  body is cleared, §7.1), but its reactions stay until the message is
+  reaped, and so do their images' references. Closing a channel ends all
+  of them when its rows are purged (`Messages::sweep` releases the log's
+  scope). A conversation pointer's `lastMessage` is not a reference.
 - **We never fetch a remote media URL.** §5.8 says a provider SHOULD NOT
   fetch attachments on a client's behalf, and §6.3 lets us refuse remote
   avatars. So no code path here fetches one, and the §8 outbound rules
@@ -294,36 +320,74 @@ request is never authenticated or read):
 
 ## Revocation: references and the sweeper
 
-- **A reference is a row.** `UploadUse { key: "{uploadId} {holder}" }`
-  where `holder` is `m {messageId}`, `a {handle}` or `r {reactionId}`. It
-  is created *before* the message, profile or reaction that holds it is
-  written, and deleted after that holder drops it (an edit that leaves the
-  attachment out, a delete or reap, a new avatar, a removed reaction).
-- **Claiming an upload is compare-and-set.** After creating its use row, a
-  writer bumps `Upload.claims` guarded on the upload still being live
-  (rhypedb guarded writes are compare-and-set per object, decision 0012).
-  The sweeper removes an upload only by a write guarded on the `claims`
-  value it read before counting uses. So either the writer's bump lands
-  first and the sweep's guard fails, or the sweep lands first and the
-  writer's bump fails and its write is refused as an unknown upload. A
-  message can never be stored naming an upload the sweeper removed.
-- **The sweeper** (a background task, like the replay janitor) visits
-  uploads whose `sweep_at` has passed: a new local upload gets `sweep_at` =
-  stored + 24 h (the pending period §5.8 asks us to keep), and every
-  dropped use sets it to now. For each it checks every use row against its
-  holder (does the message's current version still carry the attachment?
-  is it still the user's avatar? does the reaction still exist with that
-  image?) and deletes stale ones older than ten minutes, which also clears
-  rows left by a writer that crashed between its use row and its write.
-  With no use left, a local upload is removed: rows first (so its URLs
-  answer `404` at once), then the objects, then the quota is given back.
-  Removal happens within minutes of the last reference ending, well inside
-  §5.8's recommended 24 hours.
-- **Remote uploads** never get a `sweep_at`: their uses are on providers we
-  cannot see. They are kept as long as the account is (accounts are
-  disabled, never deleted, decision 0004).
+- **A reference is a row.** `UploadUse { key: "{uploadId} {holder}",
+  claimed_at }` where `holder` is `m {messageId}`, `a {handle}` or
+  `r {reactionId}`, and `scope` is the channel log of a message or
+  reaction (empty for an avatar). It is created (or its `claimed_at`
+  refreshed) *before* the message, profile or reaction that holds it is
+  written. It is deleted only by the sweeper, once its holder no longer
+  holds the upload.
+- **Claiming an upload is compare-and-set.** After upserting its use row, a
+  writer bumps `Upload.claims` guarded on the upload still being `live`
+  and `claims` unchanged (rhypedb guarded writes are compare-and-set per
+  object, decision 0012; it retries on a lost race). The sweeper removes
+  an upload only by moving it to `removing` with a write guarded on the
+  `claims` value it read *before* listing uses. So either the writer's
+  bump lands first and the sweep's guard fails, or the sweep lands first,
+  the writer's bump fails, its use row is dropped, and its write is
+  refused as an unknown upload (`400`). A message can never be stored
+  naming an upload the sweeper removed.
+- **Claims are short-lived.** A use row younger than ten minutes
+  (`STALE_SECS`) counts as held whatever its holder says, because its
+  writer may not have written yet. So a writer must finish soon after its
+  claim: just before the write it checks that the claim is under two
+  minutes old (`CLAIM_WRITE_SECS`), and answers `503` (`Retry-After: 1`)
+  otherwise. A writer that stalls past that never writes, and a stale row
+  is checked against its holder like any other.
+- **Releasing is a hint.** When a holder drops uploads (an edit that leaves
+  attachments out, a delete, a new or removed avatar, a removed reaction,
+  a reaped channel) it bumps their `claims` and lowers `sweep_at`, guarded
+  on `claims` too. It does so twice: before its write, to now + ten
+  minutes, so that a crash after the write still gets the uploads
+  rechecked, and after it, to now. Uploads the holder still carries are
+  not released. The sweeper never trusts the hint: it removes only what
+  no holder holds.
+- **The sweeper** (`Media::sweep_forever`, a background task started by
+  `main` like the replay janitor, every minute) visits uploads whose
+  `sweep_at` has passed: a new upload gets `sweep_at` = created + 24 h
+  (the pending period §5.8 asks us to keep), and every release lowers it.
+  For a live local upload it checks each use row against its holder (does
+  the message exist, undeleted, with the attachment in its current
+  version? is it still the user's avatar? does the reaction still exist,
+  by the uploader, with that image?). A held upload gets `sweep_at` = 0
+  (no visit until the next release). Fresh rows put the visit off until
+  they are stale. Stale rows whose holder no longer holds the upload are
+  deleted (guarded on `claimed_at`, so a refreshed claim survives), which
+  also clears rows left by a writer that crashed between its claim and its
+  write. With no use left, the upload is moved to `removing` (the guarded
+  write above), then its `MediaObject` rows are deleted (so its URLs
+  answer `404` at once), then its objects, its use rows and its `Upload`
+  row, and the quota is recounted. A failure leaves it `removing`, and the
+  next pass finishes it. An upload still `storing` when it comes due is
+  removed the same way. Removal happens within minutes of the last
+  reference ending, well inside §5.8's recommended 24 hours.
+- **Remote uploads** never keep a `sweep_at` once live, and are never
+  claimed or released: their uses are on providers we cannot see. They
+  are kept as long as the account is (accounts are disabled, never
+  deleted, decision 0004).
+- **Guest upgrades** (decision 0032) move a guest's avatar uses to the
+  account it becomes or merges into (`MediaRows::move_avatar_uses`),
+  afresh and released, so the target's avatar decides. While a claim's
+  reserved handle is still pending, its use holds what the guest's
+  avatar holds. A reaction's holder check compares only its `image`,
+  not its author, since an upgrade re-keys reactions and uploads in
+  separate steps. The uploads move first, and then both accounts are
+  recounted from the rows they own (`MediaRows::settle_moved_usage`), so
+  no recount in between can leave the target uncharged for them.
 - **No upload predates targets** here, so the one-time decision for
-  untargeted uploads never arises.
+  untargeted uploads never arises. Nor does any predate `claims`: the
+  first media PR was never promoted, so the schema adds `Upload.claims`
+  and the `UploadUse` type with no data to migrate.
 
 ## Discovery
 
@@ -332,11 +396,9 @@ is on.
 
 ## Later PRs in this series
 
-The first PR stores, serves and advertises uploads. Messages still refuse
-every attachment from a local author until the next one lands.
+The first PR stores, serves and advertises uploads; the second adds
+attachments, avatars, reaction images, references and the sweeper.
 
-- References and the sweeper: hosted attachments in messages, avatars and
-  reaction images, the use rows and removal.
 - Generated thumbnails and video/audio dimensions and durations (both MAY
   / SHOULD-when-able), in their own PR.
 - Pre-signed two-step uploads (`POST /api/media/uploads`, OPTIONAL).

@@ -2,6 +2,8 @@
 //! security requirement 9.
 //!
 //! - [`store`]: the `Block` rows.
+//! - [`count`]: each account's count of them, which keeps the limit
+//!   (docs/decisions/0038).
 //! - [`prefs`]: DM settings and their `DmPreferences` rows.
 //! - [`routes`]: `GET /api/me/blocks`, `PUT|DELETE
 //!   /api/me/blocks/{userRef}`, `GET|PUT /api/me/dm-settings`.
@@ -12,6 +14,7 @@
 //! contact requests, and DMs once they exist) is read through the
 //! [`crate::privacy::Blocks`] seam, which [`BlockList`] implements.
 
+pub mod count;
 pub mod prefs;
 pub mod routes;
 pub mod store;
@@ -24,8 +27,9 @@ use crate::db::DbError;
 use crate::privacy::RelError;
 use crate::privacy::seams::{Blocks, RelFuture};
 use crate::timefmt;
+use count::{BlockCounts, Reserve};
 pub use prefs::DmSettings;
-use store::{BlockStore, Created, StoredBlock};
+use store::{BlockStore, Created, StoredBlock, UNBLOCKING};
 
 /// Most actors one user may block: a new block past it is refused
 /// (`409`). A guest merge carries every block of the guest over, even past
@@ -33,8 +37,8 @@ use store::{BlockStore, Created, StoredBlock};
 /// chose, so only new ones are refused while the account is over, and
 /// listing reads them all.
 pub const MAX_BLOCKS: usize = 10_000;
-/// How often a block reads again when a concurrent unblock removed the
-/// block it met, before answering `409`.
+/// How often a block or unblock reads again when a concurrent one changed
+/// the block it met, before answering `409`.
 const ATTEMPTS: usize = 8;
 
 /// Why a block operation failed.
@@ -58,14 +62,20 @@ pub enum BlockError {
 #[derive(Debug, Clone)]
 pub struct BlockList {
     store: BlockStore,
+    counts: BlockCounts,
     pairs: PairStore,
 }
 
 impl BlockList {
-    /// Blocks kept in `store`; blocking deletes the pair's contact row in
-    /// `pairs`.
+    /// Blocks kept in `store`, counted beside them; blocking deletes the
+    /// pair's contact row in `pairs`.
     pub fn new(store: BlockStore, pairs: PairStore) -> Self {
-        Self { store, pairs }
+        let counts = BlockCounts::new(store.db().clone(), store.clone());
+        Self {
+            store,
+            counts,
+            pairs,
+        }
     }
 
     /// `GET /api/me/blocks`: `owner`'s blocks, newest first: every one,
@@ -82,7 +92,14 @@ impl BlockList {
     /// `PUT /api/me/blocks/{userRef}`: `owner` blocks `actor` at `now`.
     /// Returns the block and whether it is new (`201`) or existed (`200`).
     ///
-    /// The block is written first, then the pair's contact row is deleted:
+    /// A new block first reserves its place in the owner's count, which
+    /// refuses at [`MAX_BLOCKS`], and only then is written, so a block the
+    /// limit refuses never stands, not even for a moment
+    /// (docs/decisions/0038). A create that certainly wrote nothing (the
+    /// block exists already) gives its place back; one whose outcome is
+    /// unknown keeps it, an over-count the count's reconcile corrects.
+    ///
+    /// The block is written, then the pair's contact row is deleted:
     /// a contact request racing the block re-checks blocks after writing
     /// its row (`contacts::ContactBook`), so one of the two always sees the
     /// other and no row survives (docs/decisions/0030). An existing block
@@ -102,21 +119,17 @@ impl BlockList {
                 self.clear_pair(&existing, owner, actor).await?;
                 return Ok((to_wire(&existing)?, false));
             }
+            if self.counts.reserve(owner, MAX_BLOCKS, now).await? == Reserve::Full {
+                return Err(BlockError::Limit);
+            }
             match self.store.create(owner, actor, now).await? {
                 Created::Written(row) => {
-                    // Counted after the create, this block included: of
-                    // concurrent blocks over the limit each takes its own
-                    // back, so blocking never exceeds the limit, and an
-                    // owner a merge left past it is refused until under.
-                    if self.store.list(owner, MAX_BLOCKS + 1).await?.len() > MAX_BLOCKS {
-                        self.store.delete_exact(&row).await?;
-                        return Err(BlockError::Limit);
-                    }
                     self.clear_pair(&row, owner, actor).await?;
                     return Ok((to_wire(&row)?, true));
                 }
-                // Another request made the block first: read it.
-                Created::Taken => {}
+                // Another request made the block first: give the place
+                // back, and read it.
+                Created::Taken => self.counts.release(owner).await?,
             }
         }
         Err(BlockError::Contended)
@@ -155,8 +168,28 @@ impl BlockList {
 
     /// `DELETE /api/me/blocks/{userRef}`. Idempotent. Unblocking restores
     /// nothing: a contact the block removed stays removed.
+    ///
+    /// The owner's count is made first if it has none, then the block is
+    /// marked as being unblocked, deleted, and its place given back. Of
+    /// concurrent unblocks only the one whose mark won gives it back; one
+    /// that meets a block another has marked deletes it and gives nothing
+    /// back (if that other crashed, an over-count). A crash after the
+    /// delete over-counts too (docs/decisions/0038).
     pub async fn unblock(&self, owner: &Actor, actor: &Actor) -> Result<(), BlockError> {
-        Ok(self.store.delete(owner, actor).await?)
+        self.counts.ensure(owner).await?;
+        for _ in 0..ATTEMPTS {
+            let Some(block) = self.store.get(owner, actor).await? else {
+                return Ok(());
+            };
+            if block.rev.starts_with(UNBLOCKING) {
+                return Ok(self.store.delete_exact(&block).await?);
+            }
+            if let Some(marked) = self.store.mark_unblocking(&block).await? {
+                self.store.delete_exact(&marked).await?;
+                return Ok(self.counts.release(owner).await?);
+            }
+        }
+        Err(BlockError::Contended)
     }
 }
 

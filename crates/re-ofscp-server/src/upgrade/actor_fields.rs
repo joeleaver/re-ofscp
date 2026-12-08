@@ -74,6 +74,7 @@ const FIELDS: &[ActorField] = &[
     field("Block", "key", Words(&[0, 1])),
     field("Block", "owner", Whole),
     field("Block", "blocked", Whole),
+    field("BlockCount", "owner", Whole),
     field("ContactPair", "key", Words(&[0, 1])),
     field("ContactPair", "a", Whole),
     field("ContactPair", "b", Whole),
@@ -82,6 +83,10 @@ const FIELDS: &[ActorField] = &[
     // steps_media
     field("Upload", "uploader", Whole),
     field("MediaUsage", "owner", Whole),
+    // "{upload_id} {holder}", and `holder` is "a {handle}" for an
+    // avatar's use ("m {message_id}" and "r {reaction_id}" name ids).
+    field("UploadUse", "key", Words(&[2])),
+    field("UploadUse", "holder", Words(&[1])),
 ];
 
 /// Every actor field of the covered tables.
@@ -98,6 +103,7 @@ pub fn all() -> &'static [ActorField] {
 #[cfg(test)]
 const NOT_ACTORS: &[(&str, &[&str])] = &[
     ("Block", &["rev"]),
+    ("BlockCount", &["rev", "seen_rev"]),
     // "{channel_id}" (or a `dmId`), and a create's message ids.
     (
         "ChannelLog",
@@ -112,7 +118,14 @@ const NOT_ACTORS: &[(&str, &[&str])] = &[
     ("ContactPair", &["state", "rev"]),
     (
         "DeviceKey",
-        &["key_id", "public_key", "algorithm", "device_name"],
+        &[
+            "key_id",
+            "public_key",
+            "algorithm",
+            "device_name",
+            // A random value (docs/decisions/0033).
+            "credential_stamp",
+        ],
     ),
     // Enumerations ("sharedGroups", "requests", ...).
     ("DmPreferences", &["allow", "others"]),
@@ -204,6 +217,8 @@ const NOT_ACTORS: &[(&str, &[&str])] = &[
     ("ReadMarker", &["scope_id", "message_id"]),
     // `target`: an authority, not an actor.
     ("Upload", &["upload_id", "target", "doc", "state"]),
+    // `scope`: a channel id or `dmId`, "" for an avatar.
+    ("UploadUse", &["upload_id", "scope"]),
 ];
 
 #[cfg(test)]

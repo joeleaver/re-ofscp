@@ -48,6 +48,9 @@ jkbase secret set DOMAIN=<public host>
 jkbase secret set PROVIDER_SIGNING_KEY=$(openssl rand -base64 32)
 jkbase secret set VAPID_PRIVATE_KEY=$(openssl rand -base64 32)   # optional: Web Push
 jkbase secret set SHARE_KNOWN_PROVIDERS=true                      # optional: share known providers
+jkbase secret set MAIL_TRANSPORT=resend                           # optional: password recovery mail
+jkbase secret set MAIL_FROM='re-ofscp <no-reply@m.jkbase.app>'
+jkbase secret set RESEND_API_KEY=<key from Resend>
 jkbase deploy
 ```
 
@@ -55,6 +58,21 @@ jkbase deploy
 `PROVIDER_SIGNING_KEY` is the provider's Ed25519 seed; discovery publishes its public half (§8.1, `docs/decisions/0007-discovery-and-cors.md`). Generate it once and keep it: changing it rotates the provider key.
 `VAPID_PRIVATE_KEY` identifies the provider to browsers' push services (§10.3, `docs/decisions/0024-web-push.md`). Without it the server runs with Web Push off. Generate it once and keep it: changing it ends every browser's push subscription.
 `SHARE_KNOWN_PROVIDERS=true` publishes the known-providers list at `GET /api/providers` (§8.6). It is off by default, because the list exposes who your users federate with (`docs/decisions/0034-known-providers-and-discover-feed.md`).
+
+### Password recovery mail
+
+Recovery by mail (§4.1.3, `docs/decisions/0033-account-recovery.md`) is on only when a mail transport is configured. Without one, `POST /api/auth/recover` answers `503`, discovery does not advertise `recovery_endpoint`, and admins can still issue one-time reset tokens from the console. A configuration that names a transport but is incomplete or invalid stops the server at startup.
+
+| Secret | Meaning |
+| --- | --- |
+| `MAIL_TRANSPORT` | `resend` or `smtp`. Unset: recovery mail is off (setting any other mail secret without it is an error). |
+| `MAIL_FROM` | The sender, e.g. `re-ofscp <no-reply@m.jkbase.app>`. With Resend, its domain must be verified in Resend, or every send is refused. |
+| `RESEND_API_KEY` | `resend` only: the API key. Sent only to `https://api.resend.com/emails`; never logged. |
+| `SMTP_HOST` | `smtp` only: the server's host name. |
+| `SMTP_PORT` | `smtp` only: `465` for implicit TLS; any other port uses STARTTLS, which is required. Default `587`. |
+| `SMTP_USERNAME`, `SMTP_PASSWORD` | `smtp` only: both or neither. The password is never logged. |
+
+The jkbase deployment uses `MAIL_TRANSPORT=resend` with `MAIL_FROM` above.
 
 ## License
 

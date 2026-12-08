@@ -1,15 +1,17 @@
 //! Recounting media usage (docs/decisions/0029 *Quota*).
 //!
-//! An account's `MediaUsage` is charged before an upload's rows exist and
-//! credited after they are gone, so a crash between the two steps, or any
-//! other write that stops half-way (a guest merge, decision 0032), leaves it
-//! wrong for good unless something recomputes it. That is this task: it
-//! sets each account's usage to the bytes of its `Upload` rows.
+//! An account's `MediaUsage` is charged after an upload's row exists and
+//! recounted from its rows after one is gone, so a crash between the two
+//! steps, or any other write that stops half-way, leaves it too high until
+//! that account next gives bytes back, and a guest merge cut short leaves
+//! the target short until it is rerun (decision 0032). This task corrects
+//! both without waiting: it sets each account's usage to the bytes of its
+//! `Upload` rows.
 //!
 //! A single look cannot tell drift from work in flight: an upload that has
-//! been charged but has not yet created its row, or a removal that has
-//! deleted its row but not yet been credited, looks the same as a crash.
-//! Correcting either would under-count once that work finishes. So an
+//! created its row but not yet been charged, or a removal that has
+//! deleted its row but not yet been recounted, looks the same as a crash.
+//! Correcting the first would over-count once its charge lands. So an
 //! account is corrected only when two looks at least [`RECOUNT_GRACE_SECS`]
 //! apart find the very same usage and the very same row total, and the
 //! correction is a compare-and-set on that usage. Work in flight changes

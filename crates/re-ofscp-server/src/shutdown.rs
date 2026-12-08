@@ -23,8 +23,10 @@ pub const HTTP: Duration = Duration::from_secs(4);
 pub const JOINS: Duration = Duration::from_secs(7);
 /// When draining the notification queue ends.
 pub const NOTIFICATIONS: Duration = Duration::from_secs(8);
+/// When waiting for recovery mail already in hand ends.
+pub const MAIL: Duration = Duration::from_millis(8_500);
 /// When draining the push queue ends.
-pub const PUSHES: Duration = Duration::from_millis(8_500);
+pub const PUSHES: Duration = Duration::from_secs(9);
 /// When the guest-upgrade fence's last round, the last step, ends: after
 /// the queues above, whose jobs write rows naming guests
 /// (`upgrade::Upgrades::fence_at_shutdown`).
@@ -76,7 +78,7 @@ mod tests {
         assert!(ended.is_ok());
         assert_eq!(began, signalled);
         assert_eq!(began.elapsed(), HTTP);
-        for by in [JOINS, NOTIFICATIONS, PUSHES, FENCE] {
+        for by in [JOINS, NOTIFICATIONS, MAIL, PUSHES, FENCE] {
             assert!(!wait(began, by, pending()).await);
             assert_eq!(began.elapsed(), by);
         }

@@ -100,6 +100,11 @@ async fn main() -> anyhow::Result<()> {
     if state.push.is_none() {
         tracing::warn!("VAPID_PRIVATE_KEY is not set; Web Push is off");
     }
+    if !state.recovery.enabled() {
+        tracing::warn!(
+            "MAIL_TRANSPORT is not set; password recovery is off (503) and not advertised"
+        );
+    }
     let purge_sessions = tokio::spawn(
         state
             .admins
@@ -114,6 +119,8 @@ async fn main() -> anyhow::Result<()> {
             .sweep_guests_forever(std::sync::Arc::new(re_ofscp_server::signing::SystemClock)),
     );
     let sweep_messages = tokio::spawn(state.messages.clone().sweep_forever());
+    // Uploads nothing references any more (docs/decisions/0029).
+    let sweep_media = state.media.clone().map(|m| tokio::spawn(m.sweep_forever()));
     // Media usage corrected from the uploads (docs/decisions/0029 *Quota*).
     let recount_media = state
         .media
@@ -139,6 +146,7 @@ async fn main() -> anyhow::Result<()> {
     let groups = state.groups.clone();
     let notifications = state.notifications.clone();
     let push = state.push.clone();
+    let recovery = state.recovery.clone();
     let fence_state = state.clone();
     let app = router(state);
     let (began_tx, began_rx) = tokio::sync::oneshot::channel();
@@ -171,6 +179,14 @@ async fn main() -> anyhow::Result<()> {
             "shutting down with messages whose `message` notification entries were not made"
         );
     }
+    // Recovery mail for requests already answered `202` (docs/decisions/0033),
+    // given a bounded time; what is not sent is counted here.
+    if !shutdown::wait(began, shutdown::MAIL, recovery.idle()).await {
+        tracing::warn!(
+            requests = recovery.unfinished(),
+            "shutting down with recovery requests not finished"
+        );
+    }
     // The pushes those entries and earlier ones are still owed
     // (docs/decisions/0024), likewise.
     if let Some(push) = push
@@ -199,6 +215,9 @@ async fn main() -> anyhow::Result<()> {
     sweep_groups.abort();
     sweep_guests.abort();
     sweep_messages.abort();
+    if let Some(task) = sweep_media {
+        task.abort();
+    }
     if let Some(task) = recount_media {
         task.abort();
     }

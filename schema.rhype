@@ -57,6 +57,15 @@ type User {
     guest: Bool
     guest_group: String
     guest_expires_at: DateTime @indexed
+    // The account's credential stamp (§4.1.3; docs/decisions/0033): a
+    // random value replaced, in the same write as `password_hash`, by every
+    // password reset. A device key verifies only while its own
+    // `credential_stamp` equals this one, and a bootstrap token registers a
+    // key only if the stamp it was issued under is still current. So the
+    // reset's one write is what kills every older key and bootstrap token;
+    // revoking the keys afterwards only tidies up. Absent (read as empty)
+    // on accounts never reset, matching keys that have none.
+    credential_stamp: String
     // The guest whose claim (§4.8.1; docs/decisions/0032) holds this handle:
     // set only on a `pending: true` row the claim made, which has no
     // `pending_key`, so no registration can settle, join or discard it. The
@@ -79,6 +88,10 @@ type DeviceKey {
     created_at: DateTime
     revoked: Bool
     revoked_at: DateTime
+    // The account's `credential_stamp` when the key was registered (absent,
+    // read as empty, on keys registered before the field existed). The key
+    // verifies only while the account's stamp is still this one.
+    credential_stamp: String
 }
 
 // An account invite (§4.1.1, lost-conn/ofscp#18): single-use, time-limited,
@@ -122,6 +135,24 @@ type AccountSettlement {
     key: String @unique
     outcome: String
     settled_at: DateTime
+}
+
+// A password-recovery token (§4.1.3, lost-conn/ofscp#71;
+// docs/decisions/0033): at most one per account, so issuing a newer token
+// overwrites the older one. Only the token's SHA-256 is stored. Spent by
+// one guarded update (`used == false` and unexpired); a password reset or
+// a disable marks it used.
+type PasswordReset {
+    handle: String @unique
+    token_hash: String @unique
+    // "mail" (requested by the user) or "admin" (issued in the console).
+    origin: String
+    // The admin who issued it; empty for "mail".
+    issued_by: String
+    issued_at: DateTime
+    expires_at: DateTime
+    used: Bool
+    used_at: DateTime
 }
 
 // ---- Replay protection (spec §4.4, §4.5; docs/decisions/0001) ----
@@ -814,8 +845,16 @@ type UpgradedGuest {
 // JSON. `target` is the canonical authority the upload is for; `local` is
 // whether that is this provider. `state` is "storing" (bytes being
 // written), "live" or "removing". `bytes` is what it charges to its
-// uploader's `MediaUsage`. A local upload nothing has referenced may be
-// swept after `sweep_at` (unix seconds; 0 never).
+// uploader's `MediaUsage`. The sweeper visits it once `sweep_at` (unix
+// seconds; 0 never) has passed: a row still storing 24 hours after it was
+// made, a local upload pending for 24 hours, or one whose use just ended.
+// A live remote upload never has one.
+//
+// `claims` is bumped, compare-and-set, by every claim and every release
+// of a use (`UploadUse`), and the sweeper writes only guarded on the value
+// it read before counting uses, so it can never remove an upload a writer
+// has just claimed. Added with `UploadUse` (media PR 2), before any
+// `Upload` row existed in production, so every row has it.
 type Upload {
     upload_id: String @unique
     uploader: String @indexed
@@ -826,6 +865,24 @@ type Upload {
     bytes: i64
     sweep_at: i64 @indexed
     created_at: i64
+    claims: i64
+}
+
+// A use of an upload (§5.8 *Revocation*; docs/decisions/0029): `key` is
+// "{upload_id} {holder}", where `holder` is "m {messageId}" (a message's
+// attachments), "a {handle}" (a local user's avatar) or "r {reactionId}"
+// (a reaction's image its author uploaded). `scope` is the channel log
+// (channel id or dmId) a message or reaction is in, "" for an avatar, so
+// a deleted channel's purge can find its uses. Created before the holder
+// is written, and refreshed (`claimed_at`, unix seconds) by every claim;
+// only the sweeper deletes one, after finding that its holder no longer
+// holds the upload, guarded on the `claimed_at` it read.
+type UploadUse {
+    key: String @unique
+    upload_id: String @indexed
+    holder: String @indexed
+    scope: String @indexed
+    claimed_at: i64
 }
 
 // A servable object of an upload: its file ("file") or thumbnail ("thumb").
@@ -885,6 +942,23 @@ type Block {
     blocked: String @indexed
     rev: String
     created_at: DateTime
+}
+
+// How many `Block` rows `owner` holds, and blocks in flight
+// (docs/decisions/0038). A new block reserves its place here first, with a
+// compare-and-set on `rev` (new on every change of `count`) that refuses
+// at the limit; an unblock gives it back. Made from a count of the rows
+// when first needed. `seen_rev`, `seen_rows` and `seen_at` (unix seconds)
+// are the last look at the rows while the count was at the limit: a count
+// still at `seen_rev`, and rows still `seen_rows`, a grace later are
+// corrected to the rows. `seen_rev` is empty when nobody looked.
+type BlockCount {
+    owner: String @unique
+    count: i64
+    rev: String
+    seen_rev: String
+    seen_rows: i64
+    seen_at: i64
 }
 
 // A local user's DM preferences (docs/decisions/0030): `allow` is

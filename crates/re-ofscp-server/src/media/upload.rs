@@ -2,15 +2,18 @@
 //!
 //! The order makes every crash safe:
 //!
-//! 1. charge the uploader's quota (`MediaUsage`), so it never under-counts;
-//! 2. create the `Upload` row in state `storing`, which names the objects
-//!    to delete if nothing finishes the upload;
+//! 1. create the `Upload` row in state `storing`, which names the objects
+//!    to delete if nothing finishes the upload, and counts its bytes in
+//!    every recount of the uploader's usage from then on;
+//! 2. charge the uploader's quota (`MediaUsage`), so it never under-counts;
 //! 3. write the objects;
 //! 4. create a `MediaObject` row per object: from then on it is served;
 //! 5. mark the upload `live`: from then on it can be used.
 //!
-//! A failure undoes what was done, in reverse. If undoing fails too, the
-//! `storing` row stays behind for the sweeper.
+//! A failure undoes what was done, in reverse, and gives the bytes back by
+//! recounting the uploader's usage from their rows. If undoing fails too,
+//! the `storing` row stays behind for the sweeper (`sweep.rs`), which
+//! finishes it 24 hours on.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -123,11 +126,7 @@ impl Media {
         let objects: Vec<Prepared> = [Some(file), thumb].into_iter().flatten().collect();
         let total: u64 = objects.iter().map(|o| o.bytes.len() as u64).sum();
         let owner = uploader.to_string();
-        let quota = self.user_quota_bytes as u64;
-        if self.rows.charge(&owner, total, quota).await? == Charge::OverQuota {
-            return Err(UploadError::OverQuota);
-        }
-        let now = self.clock.now().unix_timestamp();
+        let now = self.now();
         let doc = doc::json(&attachment)?;
         let row = NewUpload {
             upload_id: &upload_id,
@@ -136,15 +135,27 @@ impl Media {
             local,
             doc: &doc,
             bytes: total,
-            sweep_at: if local { now + PENDING_SECS } else { 0 },
+            // An upload still storing a pending period on is the
+            // sweeper's to finish; once live, a remote one never is swept
+            // (`set_live`).
+            sweep_at: now + PENDING_SECS,
             created_at: now,
         };
-        if let Err(e) = self.rows.create_upload(&row).await {
-            self.refund(&owner, total).await;
-            return Err(e.into());
+        self.rows.create_upload(&row).await?;
+        let quota = self.user_quota_bytes as u64;
+        let charged = match self.rows.charge(&owner, total, quota).await {
+            Ok(c) => c,
+            Err(e) => {
+                self.abandon(&upload_id, &owner, &[]).await;
+                return Err(e.into());
+            }
+        };
+        if charged == Charge::OverQuota {
+            self.abandon(&upload_id, &owner, &[]).await;
+            return Err(UploadError::OverQuota);
         }
-        if let Err(e) = self.finish(&upload_id, &objects).await {
-            self.abandon(&upload_id, &owner, total, &objects).await;
+        if let Err(e) = self.finish(&upload_id, local, &objects).await {
+            self.abandon(&upload_id, &owner, &objects).await;
             return Err(e);
         }
         Ok(attachment)
@@ -152,18 +163,19 @@ impl Media {
 
     /// Steps 3–5: write the objects, make them servable, make the upload
     /// usable.
-    async fn finish(&self, upload_id: &str, objects: &[Prepared]) -> Result<(), UploadError> {
+    async fn finish(
+        &self,
+        upload_id: &str,
+        local: bool,
+        objects: &[Prepared],
+    ) -> Result<(), UploadError> {
         for o in objects {
             self.store.put(&o.key, o.bytes.clone(), &o.mime).await?;
         }
         for o in objects {
             self.rows.create_object(&o.row(upload_id)).await?;
         }
-        if !self
-            .rows
-            .set_state(upload_id, rows::STORING, rows::LIVE)
-            .await?
-        {
+        if !self.rows.set_live(upload_id, local).await? {
             return Err(
                 DbError::Vanished("the upload row went away while storing".to_owned()).into(),
             );
@@ -172,9 +184,9 @@ impl Media {
     }
 
     /// Undo a failed upload: stop serving its objects, delete them, delete
-    /// its row, refund its bytes. Stops at the first failure, leaving the
-    /// `storing` row (and the charge) for the sweeper.
-    async fn abandon(&self, upload_id: &str, owner: &str, total: u64, objects: &[Prepared]) {
+    /// its row, give its bytes back. Stops at the first failure, leaving the
+    /// `storing` row (and any charge) for the sweeper.
+    async fn abandon(&self, upload_id: &str, owner: &str, objects: &[Prepared]) {
         for o in objects {
             if let Err(e) = self.rows.delete_object(&o.token).await {
                 tracing::warn!(
@@ -195,15 +207,11 @@ impl Media {
             tracing::warn!(error = e.kind(), upload_id, "abandoning an upload: row");
             return;
         }
-        self.refund(owner, total).await;
-    }
-
-    async fn refund(&self, owner: &str, bytes: u64) {
-        if let Err(e) = self.rows.credit(owner, bytes).await {
-            // Over-counted until usage is next recomputed: the safe side.
+        if let Err(e) = self.rows.recount(owner).await {
+            // Over-counted until usage is next recounted: the safe side.
             tracing::warn!(
                 error = e.kind(),
-                "refunding an abandoned upload's bytes failed"
+                "giving back an abandoned upload's bytes failed"
             );
         }
     }
