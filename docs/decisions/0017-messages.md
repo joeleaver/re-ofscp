@@ -154,6 +154,16 @@ waits forever:
 - adding a reaction already held: `reaction.added`;
 - removing a reaction not held: `reaction.removed`.
 
+The two reaction answers are ordered as changes (§7.1 "Order",
+lost-conn/ofscp#63 Q104): the state they report is read under the
+channel's lock, and the answer is handed to the requester's connection
+before the lock is released, through the fan-out's `answer`, on the same
+path as the connection's other events of the channel (a copy for a held
+subscription waits with its other events). So a change to the same
+reaction made meanwhile reaches that connection wholly before the answer
+or wholly after it, never in between. A REST request has no connection to
+answer and sends nothing.
+
 When something does change, the requesting connection gets exactly one
 copy with the `correlationId`, whether it is subscribed or not. If it is
 subscribed, that copy is its subscribed copy, not a second one.
