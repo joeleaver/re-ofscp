@@ -205,6 +205,12 @@ impl MediaRows {
 
     /// The bytes of every `Upload` row of `owner`, whatever its state: what
     /// their usage should be once nothing is in flight.
+    ///
+    /// The pinned rhypedb has no `order_by`, so the pages are by offset over
+    /// an unordered result: a row created or deleted while it reads can
+    /// shift a page, skipping or repeating a row. That total is then off for
+    /// one look only, and the recount corrects nothing until two looks agree
+    /// (`media/recount.rs`).
     pub async fn uploaded_bytes(&self, owner: &str) -> Result<i64, DbError> {
         let mut total: i64 = 0;
         let mut offset: u64 = 0;

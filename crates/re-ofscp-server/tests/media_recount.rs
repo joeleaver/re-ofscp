@@ -163,3 +163,32 @@ async fn every_upload_row_counts_however_many_there_are() {
         .unwrap();
     assert_eq!(usage(&env, &carol.actor).await, 3 * rows);
 }
+
+#[tokio::test]
+async fn the_correction_holds_only_if_usage_is_unchanged() {
+    let (env, _) = media_env(&[]).await;
+    let alice = local(&env, "alice").await;
+    let size = uploaded(&env, &alice).await;
+    let rows = media(&env).rows();
+    let held = rows.recounted(&alice.actor, size + 1, 0, T).await.unwrap();
+    assert!(!held, "a stale `from` must not hold");
+    assert_eq!(usage(&env, &alice.actor).await, size);
+    assert!(rows.recounted(&alice.actor, size, size, T).await.unwrap());
+}
+
+#[tokio::test]
+async fn a_pass_marks_every_account_it_visits() {
+    let (env, _) = media_env(&[]).await;
+    let alice = local(&env, "alice").await;
+    let bob = local(&env, "bob").await;
+    uploaded(&env, &alice).await;
+    uploaded(&env, &bob).await;
+    drift_up(&env, &bob.actor, 3).await;
+    let rows = media(&env).rows();
+    assert_eq!(rows.usage_due(T, 500).await.unwrap().len(), 2);
+    let pass = media(&env).recount_usage(T).await.unwrap();
+    assert_eq!(pass.visited, 2);
+    assert!(rows.usage_due(T, 500).await.unwrap().is_empty());
+    // The next cycle begins at the next pass, and finds them due again.
+    assert_eq!(rows.usage_due(T + 1, 500).await.unwrap().len(), 2);
+}

@@ -39,10 +39,6 @@ pub const RECOUNT_GRACE_SECS: i64 = 600;
 /// Accounts visited per pass.
 const RECOUNT_BATCH: usize = 500;
 
-/// How long a remembered difference is kept without a second look (its
-/// account gone, say) before it is forgotten.
-const SEEN_TTL_SECS: i64 = 24 * 60 * 60;
-
 /// A difference seen between an account's usage and its rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Seen {
@@ -51,13 +47,22 @@ struct Seen {
     at: i64,
 }
 
+/// A difference remembered, with the cycle that last looked at it.
+#[derive(Debug, Clone, Copy)]
+struct Remembered {
+    seen: Seen,
+    cycle: i64,
+}
+
 /// What the recount remembers between passes.
 #[derive(Debug)]
 struct State {
     /// When the current cycle began: accounts recounted before it are due.
     cycle: Option<i64>,
-    /// Differences seen once, by account, awaiting a second look.
-    seen: HashMap<String, Seen>,
+    /// Differences seen once, by account, awaiting a second look. An entry
+    /// that a whole cycle passed without looking at (its account gone, say)
+    /// is forgotten when that cycle ends.
+    seen: HashMap<String, Remembered>,
 }
 
 /// The recount's memory, kept with [`Media`]. Lost on restart, which only
@@ -134,7 +139,7 @@ impl Media {
         let due = self.rows.usage_due(cycle, RECOUNT_BATCH).await?;
         let mut pass = RecountPass::default();
         for row in &due {
-            match self.recount_one(row, now).await {
+            match self.recount_one(row, cycle, now).await {
                 Ok(corrected) => {
                     pass.visited += 1;
                     pass.corrected += usize::from(corrected);
@@ -144,23 +149,30 @@ impl Media {
                         error = e.kind(),
                         "recounting an account's media usage failed"
                     );
+                    // Mark it anyway, so an account that keeps failing is
+                    // retried next cycle rather than holding the batch's
+                    // place from everyone behind it.
+                    if let Err(e) = self.rows.mark_recounted(&row.owner, now).await {
+                        tracing::warn!(
+                            error = e.kind(),
+                            "marking a failed media usage recount failed"
+                        );
+                    }
                 }
             }
         }
         if due.len() < RECOUNT_BATCH {
             let mut state = self.recount.lock();
             state.cycle = None;
-            state
-                .seen
-                .retain(|_, s| now.saturating_sub(s.at) < SEEN_TTL_SECS);
+            state.seen.retain(|_, r| r.cycle == cycle);
         }
         Ok(pass)
     }
 
     /// Look at one account. Whether its usage was corrected.
-    async fn recount_one(&self, row: &UsageRow, now: i64) -> Result<bool, DbError> {
+    async fn recount_one(&self, row: &UsageRow, cycle: i64, now: i64) -> Result<bool, DbError> {
         let rows = self.rows.uploaded_bytes(&row.owner).await?;
-        let earlier = self.recount.lock().seen.get(&row.owner).copied();
+        let earlier = self.recount.lock().seen.get(&row.owner).map(|r| r.seen);
         let (to, seen) = match judge(row.bytes, rows, earlier, now) {
             Verdict::Agrees => (row.bytes, None),
             Verdict::Correct => (rows, None),
@@ -172,7 +184,9 @@ impl Media {
             match (held, seen) {
                 // It changed since it was read: whatever was seen is stale.
                 (false, _) | (true, None) => state.seen.remove(&row.owner),
-                (true, Some(s)) => state.seen.insert(row.owner.clone(), s),
+                (true, Some(seen)) => state
+                    .seen
+                    .insert(row.owner.clone(), Remembered { seen, cycle }),
             };
         }
         if !held {

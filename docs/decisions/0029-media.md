@@ -150,6 +150,13 @@ refuses to start, naming what is missing.
   Each pass visits up to 500 accounts not visited since the current cycle
   began (`MediaUsage.recounted_at`, indexed), every ten minutes; the looks
   seen once are kept in memory, so a restart only delays a correction.
+  An account whose recount fails is marked visited all the same, so it is
+  retried next cycle rather than blocking the accounts behind it; a look
+  that a whole cycle passed by (its account gone) is forgotten. `MediaUsage`
+  rows written by `develop`'s media code before `recounted_at` existed have
+  no such field, and a filter never matches an absent field, so the recount
+  would never visit them. None exist anywhere that matters: media has not
+  reached `main`, and `develop` is never deployed.
 - **Order of writes.** (1) Charge the quota; (2) create the `Upload` row in
   state `storing`, which names the objects; (3) write the objects; (4)
   create a `MediaObject` row per object, from when it is served; (5) mark
