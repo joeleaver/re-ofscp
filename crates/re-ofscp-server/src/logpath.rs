@@ -1,8 +1,10 @@
 //! Request paths as they may be logged. A path can carry a bearer secret:
 //! `POST /api/invites/{token}/redeem` (§5.6) names a group invite's token,
 //! which must never reach the logs, and an attachment URL (`/media/{token}/
-//! {name}`, §5.8) is a capability. Query strings are never logged at all
-//! (they can carry account invite tokens, §4.1.1).
+//! {name}`, §5.8) is a capability. Query strings are never logged at all:
+//! they can carry account invite tokens (the sign-up page's
+//! `/register?invite=`, §4.1.1; tests/web_pages.rs) and, with a recovery
+//! page, recovery tokens (`/recover?token=`, §4.1.3).
 
 use std::borrow::Cow;
 

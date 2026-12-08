@@ -10,7 +10,8 @@ use crate::hosts::{self, Hosts};
 use crate::problem::{self, Problem, ProblemBase};
 use crate::{
     AppState, accounts, admin, blocks, contacts, cors, discover, discovery, follows, groups, media,
-    messages, my_groups, notifications, peers, profiles, push, read_markers, signing, upgrade, ws,
+    messages, my_groups, notifications, peers, profiles, push, read_markers, signing, upgrade, web,
+    ws,
 };
 
 /// Build the HTTP router.
@@ -177,6 +178,10 @@ pub fn router(state: AppState) -> Router {
         // `403`/`401` instead of a socket (§4.5, §8 *Authorization*;
         // docs/decisions/0021).
         .route(ws::PATH, get(ws::upgrade))
+        // The sign-up page and its files (§4.1.1; docs/decisions/0035).
+        // Unsigned GETs; each response carries the pages' CSP and
+        // `Referrer-Policy: no-referrer` (src/web/mod.rs).
+        .merge(web::router())
         .fallback(|| async { Problem::not_found() })
         .method_not_allowed_fallback(|| async { Problem::method_not_allowed() })
         .layer(middleware::from_fn_with_state(
@@ -209,9 +214,11 @@ pub fn router(state: AppState) -> Router {
         .layer(
             tower_http::trace::TraceLayer::new_for_http().make_span_with(
                 // The path only, with invite tokens redacted: query strings
-                // and some paths carry secrets (invite tokens in `?invite=`,
-                // §4.1.1 "SHOULD NOT log invite tokens"; group invite tokens
-                // in `/api/invites/{token}/…`, §5.6).
+                // and some paths carry secrets (account invite tokens in the
+                // sign-up page's `/register?invite=`, §4.1.1 "SHOULD NOT log
+                // invite tokens"; group invite tokens in
+                // `/api/invites/{token}/…`, §5.6). tests/web_pages.rs checks
+                // the page's.
                 |req: &axum::http::Request<axum::body::Body>| {
                     tracing::info_span!(
                         "request",

@@ -242,8 +242,8 @@ the §8 outbound rules (docs/decisions/0006).
 
 ## Not here yet
 
-- **Web sign-up page:** the invite link's `/register` page (served with
-  `Referrer-Policy: no-referrer`) is a client concern; it isn't served yet.
+- **Web sign-up page:** now served at the invite link's `/register`; see
+  0035.
 - **Password recovery (§4.1.3):** it needs an email channel. It's a SHOULD,
   and it's not planned until there's one.
 - **Discovery and CORS:** the discovery document (§3.1) and CORS (§3.4) are a
