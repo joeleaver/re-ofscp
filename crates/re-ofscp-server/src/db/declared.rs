@@ -10,6 +10,9 @@
 //! in what it filters on, must be declared ([`undeclared`]). A write that
 //! forgets fails every test that makes it.
 
+use re_ofscp_types::{Actor, is_valid_handle};
+use serde_json::Value;
+
 use crate::accounts::GUEST_PREFIX;
 
 /// The guests (canonical actors or local handles) that `text`, a query to
@@ -17,9 +20,15 @@ use crate::accounts::GUEST_PREFIX;
 /// Empty for a read, and for a table the upgrade does not re-key.
 ///
 /// What a write stores is every string literal outside its `filter(…)`
-/// clauses, a JSON document inside one included; a guest is a token that
-/// starts with [`GUEST_PREFIX`]. A guest is declared if `declared` names
-/// its handle, as an actor or a handle.
+/// clauses. A stored literal names a guest when its whole value is a
+/// guest's actor or handle ([`guest_name`]), or, for a literal holding a
+/// JSON document, when a string in it is, whole (an object's key
+/// included). Free text that merely mentions such a token, such as a
+/// message body or a nickname, names nobody: it is not an actor the fence
+/// re-keys. A key that embeds an actor (`"{actor} {rest}"`,
+/// [`crate::upgrade::rekey::Keyed`]) is always written with the actor's own
+/// column, which is checked. A guest is declared if `declared` names its
+/// handle, as an actor or a handle.
 pub fn undeclared(text: &str, declared: &[String], covered: &[&str]) -> Vec<String> {
     let table = text.split(['.', '(']).next().unwrap_or("");
     if !covered.contains(&table) || !(text.contains(".create(") || text.contains(".update(")) {
@@ -29,9 +38,9 @@ pub fn undeclared(text: &str, declared: &[String], covered: &[&str]) -> Vec<Stri
     let declared: Vec<String> = declared.iter().map(|d| handle(d)).collect();
     let mut out = Vec::new();
     for literal in stored_literals(text) {
-        for token in guest_tokens(&literal) {
-            if !declared.contains(&handle(&token)) && !out.contains(&token) {
-                out.push(token);
+        for name in guest_names(&unescape(&literal)) {
+            if !declared.contains(&handle(&name)) && !out.contains(&name) {
+                out.push(name);
             }
         }
     }
@@ -74,26 +83,57 @@ fn stored_literals(text: &str) -> Vec<String> {
     out
 }
 
-/// Whether `c` may be part of an actor or handle token.
-fn token_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-' | ':' | '@')
-}
-
-/// Every token in `literal` that starts with [`GUEST_PREFIX`], at the
-/// start of a token.
-fn guest_tokens(literal: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for (i, _) in literal.match_indices(GUEST_PREFIX) {
-        if literal[..i].chars().next_back().is_some_and(token_char) {
-            continue;
+/// `literal` (as written in a query) with its escapes undone: `Ql::str`
+/// escapes only `"` and `\`.
+fn unescape(literal: &str) -> String {
+    let mut out = String::with_capacity(literal.len());
+    let mut chars = literal.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => out.extend(chars.next()),
+            c => out.push(c),
         }
-        let token: String = literal[i..]
-            .chars()
-            .take_while(|c| token_char(*c))
-            .collect();
-        out.push(token.trim_end_matches(['.', ':']).to_owned());
     }
     out
+}
+
+/// The guests a stored value names: the value itself if it is one, or
+/// every string of the JSON document it holds that is one.
+fn guest_names(value: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    match serde_json::from_str::<Value>(value) {
+        Ok(doc @ (Value::Object(_) | Value::Array(_))) => json_guests(&doc, &mut out),
+        Ok(Value::String(s)) if guest_name(&s) => out.push(s),
+        _ if guest_name(value) => out.push(value.to_owned()),
+        _ => {}
+    }
+    out
+}
+
+/// Every string in `doc`, an object's keys included, that names a guest.
+fn json_guests(doc: &Value, out: &mut Vec<String>) {
+    match doc {
+        Value::String(s) if guest_name(s) => out.push(s.clone()),
+        Value::Array(items) => items.iter().for_each(|v| json_guests(v, out)),
+        Value::Object(map) => {
+            for (k, v) in map {
+                if guest_name(k) {
+                    out.push(k.clone());
+                }
+                json_guests(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether `value`, whole, is a guest's canonical actor or local handle.
+fn guest_name(value: &str) -> bool {
+    if value.contains('@') {
+        Actor::parse_canonical(value).is_ok_and(|a| a.handle().starts_with(GUEST_PREFIX))
+    } else {
+        value.starts_with(GUEST_PREFIX) && is_valid_handle(value)
+    }
 }
 
 #[cfg(test)]
@@ -137,8 +177,20 @@ mod tests {
     }
 
     #[test]
-    fn a_guest_token_starts_a_token() {
-        let q = r#"Message.create({ a: "xguest_ab", b: "id_guest_cd", c: "hi guest_ef." })"#;
+    fn only_a_whole_value_names_a_guest() {
+        let q = r#"Message.create({ a: "xguest_ab", b: "id_guest_cd", c: "guest_ef" })"#;
         assert_eq!(undeclared(q, &[], COVERED), ["guest_ef"]);
+    }
+
+    #[test]
+    fn free_text_mentioning_a_guest_names_nobody() {
+        let body =
+            r#"Message.create({ text: "ask guest_0123456789abcdef@p.example, or guest_ab" })"#;
+        assert!(undeclared(body, &[], COVERED).is_empty());
+        let doc = r#"Message.create({ doc: "{\"text\":\"hi guest_ab@p.example\"}" })"#;
+        assert!(undeclared(doc, &[], COVERED).is_empty());
+        // An object's key that is a guest's actor still counts.
+        let keyed = r#"Message.create({ doc: "{\"guest_ab@p.example\":1}" })"#;
+        assert_eq!(undeclared(keyed, &[], COVERED), ["guest_ab@p.example"]);
     }
 }
