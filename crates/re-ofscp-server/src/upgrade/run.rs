@@ -22,8 +22,10 @@
 //!    record is deleted ([`settle`]). Writes that land under the guest's
 //!    name later still are re-keyed by the fence (`fence.rs`), which runs
 //!    a pass at once ([`settle_pass`]) and leaves the record settling, so
-//!    the sweeper runs one more once it is idle again: a write whose
-//!    round trip failed may still be applied after the fence's pass.
+//!    the sweeper runs one more once it is idle again. And however late a
+//!    write lands (one whose round trip failed may be applied at any time
+//!    after), the guest's watch (`watch.rs`) re-keys it: a pass from the
+//!    tombstone ([`watch_pass`]) at growing intervals, for good.
 //!
 //! A refusal (only before re-keying) is first recorded as the record's
 //! stage, then undone: the reservation released, the guest thawed, and the
@@ -35,7 +37,7 @@ use re_ofscp_types::Actor;
 use super::UpgradeError;
 use super::record::{self, Created, Kind, Record, Refusal, Stage};
 use super::rekey::{Rekey, registry};
-use super::tombstone;
+use super::tombstone::{self, Tombstone};
 use crate::AppState;
 use crate::accounts::upgrades::Freeze;
 
@@ -190,11 +192,21 @@ async fn move_on(
 
 /// The re-keying context of `rec`.
 fn context<'a>(state: &'a AppState, rec: &Record) -> Result<Rekey<'a>, UpgradeError> {
+    context_of(state, rec.kind, &rec.guest, &rec.target)
+}
+
+/// The re-keying context of `guest`'s upgrade (`kind`) to `target`.
+fn context_of<'a>(
+    state: &'a AppState,
+    kind: Kind,
+    guest: &str,
+    target: &str,
+) -> Result<Rekey<'a>, UpgradeError> {
     Ok(Rekey {
         state,
-        kind: rec.kind,
-        guest: actor(state, &rec.guest)?,
-        target: actor(state, &rec.target)?,
+        kind,
+        guest: actor(state, guest)?,
+        target: actor(state, target)?,
     })
 }
 
@@ -271,6 +283,12 @@ pub(super) async fn settle(
 /// fence's pass after a write it saw (`fence.rs`).
 pub(super) async fn settle_pass(state: &AppState, rec: &Record) -> Result<(), UpgradeError> {
     run_registry(&context(state, rec)?, 1).await
+}
+
+/// One registry pass over a finished upgrade, from its tombstone: the
+/// watch's pass (`watch.rs`).
+pub(super) async fn watch_pass(state: &AppState, t: &Tombstone) -> Result<(), UpgradeError> {
+    run_registry(&context_of(state, t.kind, &t.guest, &t.target)?, 1).await
 }
 
 /// Undo an upgrade whose refusal is recorded, the record last: a crash
