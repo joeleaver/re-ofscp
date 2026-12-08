@@ -1,5 +1,6 @@
-//! A channel's timeline counter (`ChannelLog` in `schema.rhype`), and its
-//! closing when the channel or its group is deleted.
+//! A log's timeline counter (`ChannelLog` in `schema.rhype`): a channel's,
+//! or a direct conversation's (`scope.rs`, keyed by its `dmId`), and the
+//! closing of a channel's when the channel or its group is deleted.
 //!
 //! Positions are taken by a compare-and-set on `last_seq` that also
 //! requires the log to be open (rhypedb #59 makes a filtered update a real
@@ -7,7 +8,7 @@
 //! in it. A write that took its position just before the close may still
 //! land after the close's purge; the sweeper's second purge, a grace period
 //! later, removes it, and the writer itself re-checks the log after writing
-//! (`ops.rs`). See docs/decisions/0017.
+//! (`scoped.rs`). See docs/decisions/0017.
 //!
 //! The log also counts the channel's messages, for exact unread counts
 //! (§7.7, lost-conn/ofscp#41; docs/decisions/0022): a create takes its
@@ -20,6 +21,7 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 
+use super::scope::DM_GROUP;
 use crate::db::lookup::lookup;
 use crate::db::{Db, DbError, Ql};
 
@@ -55,6 +57,8 @@ struct LogRow {
     pending_id: Option<String>,
     #[serde(default)]
     pending_author: Option<String>,
+    #[serde(default)]
+    pending_parent: Option<String>,
 }
 
 impl LogRow {
@@ -76,6 +80,7 @@ impl LogRow {
             (Some(id), Some(author)) if !id.is_empty() => Some(Pending {
                 message_id: id.to_owned(),
                 author: author.to_owned(),
+                parent: self.pending_parent.clone().filter(|p| !p.is_empty()),
             }),
             _ => None,
         };
@@ -95,6 +100,10 @@ pub struct Pending {
     pub message_id: String,
     /// Its canonical author.
     pub author: String,
+    /// The id of the message it replies to, for a reply. `None` also for a
+    /// create recorded before the log kept it, whose reply position (if
+    /// any) is then never given back.
+    pub parent: Option<String>,
 }
 
 /// What an open log says about its channel's messages.
@@ -258,7 +267,7 @@ pub async fn open_range(
 fn new_counts(q: Ql) -> Ql {
     q.raw(", counted: ")
         .int(COUNTED)
-        .raw(", message_count: 0, pending_id: \"\", pending_author: \"\" })")
+        .raw(", message_count: 0, pending_id: \"\", pending_author: \"\", pending_parent: \"\" })")
 }
 
 /// Create the open log of `channel_id` if it has none. Returns the log as
@@ -309,17 +318,12 @@ pub async fn take(db: &Db, channel_id: &str) -> Result<Option<i64>, DbError> {
 }
 
 /// Take the next position and the next creation ordinal of the open,
-/// numbered log of `channel_id` for a create of message `message_id` by
-/// `author`, in one compare-and-set that leaves the create pending on the
-/// log. The caller then writes the message and settles the create: it
+/// numbered log of `channel_id` for the create `p` (its message id, author
+/// and parent), in one compare-and-set that leaves the create pending on
+/// the log. The caller then writes the message and settles the create: it
 /// clears the pending create ([`clear_pending`]) once the message is
 /// written, or gives the ordinal back ([`give_back`]) when it is not.
-pub async fn take_create(
-    db: &Db,
-    channel_id: &str,
-    message_id: &str,
-    author: &str,
-) -> Result<CreateTake, DbError> {
+pub async fn take_create(db: &Db, channel_id: &str, p: &Pending) -> Result<CreateTake, DbError> {
     for _ in 0..TAKE_ATTEMPTS {
         let Some(c) = read_counts(db, channel_id).await? else {
             return Ok(CreateTake::Closed);
@@ -342,9 +346,11 @@ pub async fn take_create(
             .raw(", message_count: ")
             .int(n)
             .raw(", pending_id: ")
-            .str(message_id)
+            .str(&p.message_id)
             .raw(", pending_author: ")
-            .str(author)
+            .str(&p.author)
+            .raw(", pending_parent: ")
+            .str(p.parent.as_deref().unwrap_or(""))
             .raw(" })");
         if !db.write_one_object(&q).await?.into_objects().is_empty() {
             return Ok(CreateTake::Taken { seq, n });
@@ -361,7 +367,7 @@ pub async fn clear_pending(db: &Db, channel_id: &str, message_id: &str) -> Resul
     let q = by_channel(channel_id)
         .raw(" && .pending_id == ")
         .str(message_id)
-        .raw(").update({ pending_id: \"\", pending_author: \"\" })");
+        .raw(").update({ pending_id: \"\", pending_author: \"\", pending_parent: \"\" })");
     Ok(!db.write_one_object(&q).await?.into_objects().is_empty())
 }
 
@@ -387,7 +393,7 @@ pub async fn give_back(db: &Db, channel_id: &str, message_id: &str) -> Result<bo
             .int(count)
             .raw(").update({ message_count: ")
             .int(count.saturating_sub(1).max(0))
-            .raw(", pending_id: \"\", pending_author: \"\" })");
+            .raw(", pending_id: \"\", pending_author: \"\", pending_parent: \"\" })");
         if !db.write_one_object(&q).await?.into_objects().is_empty() {
             return Ok(true);
         }
@@ -423,13 +429,18 @@ pub async fn mark_counted(
         .int(COUNTED)
         .raw(", message_count: ")
         .int(messages)
-        .raw(", pending_id: \"\", pending_author: \"\" })");
+        .raw(", pending_id: \"\", pending_author: \"\", pending_parent: \"\" })");
     Ok(!db.write_one_object(&q).await?.into_objects().is_empty())
 }
 
 /// Close the log of `channel_id`, creating it closed if the channel never
-/// had one, so that nothing can be written to it from now on.
+/// had one, so that nothing can be written to it from now on. Only a
+/// channel's log closes: a call naming [`DM_GROUP`] changes nothing, since
+/// a DM log is never closed (docs/decisions/0029).
 pub async fn close_channel(db: &Db, group_id: &str, channel_id: &str) -> Result<(), DbError> {
+    if group_id == DM_GROUP {
+        return Ok(());
+    }
     let close = by_channel(channel_id)
         .raw(").update({ state: ")
         .str(state::CLOSED)
@@ -455,8 +466,13 @@ pub async fn close_channel(db: &Db, group_id: &str, channel_id: &str) -> Result<
 
 /// Close every log of `group_id`'s channels. A channel of the group with no
 /// log yet gets none: a writer that opens one afterwards finds the channel
-/// gone when it re-checks, and closes the log itself (`ops.rs`).
+/// gone when it re-checks, and closes the log itself (`scoped.rs`). No
+/// group has the empty id, so [`DM_GROUP`] names none, and DM logs, which
+/// are never closed, are left alone.
 pub async fn close_group(db: &Db, group_id: &str) -> Result<(), DbError> {
+    if group_id == DM_GROUP {
+        return Ok(());
+    }
     let q = Ql::new("ChannelLog.filter(.group_id == ")
         .str(group_id)
         .raw(" && .state == ")

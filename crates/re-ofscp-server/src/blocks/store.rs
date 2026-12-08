@@ -1,0 +1,171 @@
+//! Blocks in rhypedb (`Block` in `schema.rhype`): one row per (owner,
+//! blocked actor), keyed `@unique` by `"{owner} {blocked}"`. A canonical
+//! actor holds no space, so the key is unambiguous. `rev` is new on every
+//! create, so taking back a block this request made never removes a later
+//! one.
+
+use std::sync::Arc;
+
+use re_ofscp_types::Actor;
+use serde::Deserialize;
+
+use crate::db::{Db, DbError, Ql, doc, lookup};
+
+/// A stored block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredBlock {
+    /// `"{owner} {blocked}"`.
+    pub key: String,
+    /// Who blocked (local).
+    pub owner: String,
+    /// Who is blocked (any actor).
+    pub blocked: String,
+    /// New on every create.
+    pub rev: String,
+    /// RFC 3339.
+    pub created_at: String,
+}
+
+#[derive(Deserialize)]
+struct BlockRow {
+    key: String,
+    owner: String,
+    blocked: String,
+    rev: String,
+    created_at: String,
+}
+
+impl BlockRow {
+    fn decode(self) -> StoredBlock {
+        StoredBlock {
+            key: self.key,
+            owner: self.owner,
+            blocked: self.blocked,
+            rev: self.rev,
+            created_at: self.created_at,
+        }
+    }
+}
+
+/// The key of `owner`'s block of `blocked`.
+pub fn key(owner: &Actor, blocked: &Actor) -> String {
+    format!("{owner} {blocked}")
+}
+
+/// What [`BlockStore::create`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Created {
+    /// Written.
+    Written(StoredBlock),
+    /// Not written: the block exists already.
+    Taken,
+}
+
+/// Storage for blocks.
+#[derive(Debug, Clone)]
+pub struct BlockStore {
+    db: Arc<Db>,
+}
+
+impl BlockStore {
+    /// Blocks stored in `db`.
+    pub fn new(db: Arc<Db>) -> Self {
+        Self { db }
+    }
+
+    async fn rows(&self, q: &Ql) -> Result<Vec<StoredBlock>, DbError> {
+        Ok(self
+            .db
+            .fetch::<BlockRow>(q)
+            .await?
+            .into_iter()
+            .map(|r| r.data.decode())
+            .collect())
+    }
+
+    /// `owner`'s block of `blocked`, if any.
+    pub async fn get(
+        &self,
+        owner: &Actor,
+        blocked: &Actor,
+    ) -> Result<Option<StoredBlock>, DbError> {
+        let q = Ql::new("Block.filter(.key == ")
+            .str(&key(owner, blocked))
+            .raw(")");
+        Ok(self.rows(&q).await?.into_iter().next())
+    }
+
+    /// `owner`'s blocks, at most `cap`, in no particular order.
+    pub async fn list(&self, owner: &Actor, cap: usize) -> Result<Vec<StoredBlock>, DbError> {
+        let q = Ql::new("Block.filter(.owner == ")
+            .str(&owner.to_string())
+            .raw(").limit(")
+            .uint(cap as u64)
+            .raw(")");
+        self.rows(&q).await
+    }
+
+    /// Those of `owners` who blocked `blocked`, in batched point lookups by
+    /// the `@unique` key.
+    pub async fn owners_blocking(
+        &self,
+        blocked: &Actor,
+        owners: &[Actor],
+    ) -> Result<Vec<String>, DbError> {
+        if owners.is_empty() {
+            return Ok(Vec::new());
+        }
+        let keys: Vec<String> = owners.iter().map(|o| key(o, blocked)).collect();
+        let rows: Vec<BlockRow> =
+            lookup::lookup(&self.db, "Block.filter(", ".key == ", &keys).await?;
+        Ok(rows.into_iter().map(|r| r.owner).collect())
+    }
+
+    /// Record that `owner` blocks `blocked`, at `now` (unix seconds).
+    pub async fn create(
+        &self,
+        owner: &Actor,
+        blocked: &Actor,
+        now: i64,
+    ) -> Result<Created, DbError> {
+        let rev = doc::new_id("rev_")?;
+        let q = Ql::new("Block.create({ key: ")
+            .str(&key(owner, blocked))
+            .raw(", owner: ")
+            .str(&owner.to_string())
+            .raw(", blocked: ")
+            .str(&blocked.to_string())
+            .raw(", rev: ")
+            .str(&rev)
+            .raw(", created_at: ")
+            .unix_seconds(now)
+            .raw(" })");
+        match self.db.write_one_object_as::<BlockRow>(&q).await {
+            Ok(rows) => match rows.into_iter().next() {
+                Some(row) => Ok(Created::Written(row.data.decode())),
+                None => Err(DbError::Decode("a create returned nothing".to_owned())),
+            },
+            // The block exists, or another create of it won at commit.
+            Err(DbError::Conflict(_) | DbError::Contended(_)) => Ok(Created::Taken),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Remove `owner`'s block of `blocked`, if any. Idempotent.
+    pub async fn delete(&self, owner: &Actor, blocked: &Actor) -> Result<(), DbError> {
+        let q = Ql::new("Block.filter(.key == ")
+            .str(&key(owner, blocked))
+            .raw(").delete()");
+        self.db.write_one_object(&q).await.map(|_| ())
+    }
+
+    /// Remove `block` if it is still that same row (its `rev`).
+    pub async fn delete_exact(&self, block: &StoredBlock) -> Result<(), DbError> {
+        let q = Ql::new("Block.filter(.key == ")
+            .str(&block.key)
+            .raw(" && .rev == ")
+            .str(&block.rev)
+            .raw(").delete()");
+        self.db.write_one_object(&q).await.map(|_| ())
+    }
+}

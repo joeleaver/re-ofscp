@@ -136,14 +136,15 @@ fn guest_lifetime_is_one_to_365_days() {
 }
 
 #[test]
-fn registration_mode_is_invite_or_closed() {
+fn registration_mode_is_invite_open_or_closed() {
     let mode = |v: &str| {
         Config::from_lookup(env(&[("DOMAIN", "a.example"), ("REGISTRATION", v)]))
             .map(|c| c.registration)
     };
     assert_eq!(mode("closed").unwrap(), RegistrationMode::Closed);
     assert_eq!(mode(" invite ").unwrap(), RegistrationMode::Invite);
-    for bad in ["open", "Invite", ""] {
+    assert_eq!(mode("open").unwrap(), RegistrationMode::Open);
+    for bad in ["Open", "Invite", "", "anyone"] {
         assert!(matches!(
             mode(bad),
             Err(ConfigError::Invalid {

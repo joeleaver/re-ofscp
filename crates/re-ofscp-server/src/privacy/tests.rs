@@ -11,10 +11,13 @@ fn actor(s: &str) -> Actor {
 }
 
 /// Relationships where exactly the listed pairs share a group or are
-/// contacts (either order), or every lookup fails.
+/// contacts (either order), and exactly the listed `(owner, blocked)`
+/// blocks exist, or every lookup fails.
+#[derive(Default)]
 struct Fake {
     groups: Vec<(Actor, Actor)>,
     contacts: Vec<(Actor, Actor)>,
+    blocks: Vec<(Actor, Actor)>,
     fail: bool,
 }
 
@@ -50,11 +53,41 @@ impl Contacts for Fake {
     }
 }
 
+impl Blocks for Fake {
+    fn blocked<'a>(&'a self, owner: &'a Actor, actor: &'a Actor) -> RelFuture<'a, bool> {
+        let r = if self.fail {
+            Err(RelError("down".into()))
+        } else {
+            Ok(self.blocks.iter().any(|(o, b)| o == owner && b == actor))
+        };
+        Box::pin(async move { r })
+    }
+
+    fn owners_blocking<'a>(
+        &'a self,
+        actor: &'a Actor,
+        owners: &'a [Actor],
+    ) -> RelFuture<'a, Vec<Actor>> {
+        let r = if self.fail {
+            Err(RelError("down".into()))
+        } else {
+            Ok(owners
+                .iter()
+                .filter(|o| self.blocks.iter().any(|(x, b)| x == *o && b == actor))
+                .cloned()
+                .collect())
+        };
+        Box::pin(async move { r })
+    }
+}
+
 fn rel(fake: Fake) -> Relationships {
     let fake = Arc::new(fake);
     Relationships {
         groups: fake.clone(),
-        contacts: fake,
+        contacts: fake.clone(),
+        blocks: fake,
+        dm_preferences: Arc::new(DefaultDmPreferences),
     }
 }
 
@@ -134,7 +167,7 @@ async fn shared_groups_and_contacts_use_the_relationships_by_full_actor() {
     let r = rel(Fake {
         groups: vec![(jane(), remote_bob())],
         contacts: vec![(local_bob(), jane())],
-        fail: false,
+        ..Fake::default()
     });
     let remote = Viewer::Actor(remote_bob());
     let local = Viewer::Actor(local_bob());
@@ -205,12 +238,13 @@ async fn lists_never_apply_to_anonymous_viewers() {
 #[tokio::test]
 async fn a_failed_lookup_is_an_error_not_an_admission() {
     let r = rel(Fake {
-        groups: vec![],
-        contacts: vec![],
         fail: true,
+        ..Fake::default()
     });
     let viewer = Viewer::Actor(remote_bob());
-    for v in [Visibility::SharedGroups, Visibility::Contacts] {
+    // Every user viewer but the subject needs the block lookup, so with it
+    // failing every tier is an error for them.
+    for v in ALL {
         let result = Policy {
             visibility: v,
             allow: &[],
@@ -220,7 +254,33 @@ async fn a_failed_lookup_is_an_error_not_an_admission() {
         .await;
         assert!(result.is_err(), "{v:?}");
     }
-    // Tiers and lists that need no lookup still answer.
-    assert!(admits(Visibility::Public, &[], &[], &viewer, &r).await);
-    assert!(admits(Visibility::Contacts, &[remote_bob()], &[], &viewer, &r).await);
+    // What needs no lookup still answers: the subject, the deny list
+    // (checked before the block), and anonymous viewers.
+    let me = Viewer::Actor(jane());
+    assert!(admits(Visibility::Nobody, &[], &[], &me, &r).await);
+    assert!(!admits(Visibility::Public, &[], &[remote_bob()], &viewer, &r).await);
+    assert!(admits(Visibility::Public, &[], &[], &Viewer::Anonymous, &r).await);
+}
+
+#[tokio::test]
+async fn a_blocked_viewer_is_treated_as_denied() {
+    // Jane blocked remote bob@b.com; local bob@a.com is not blocked, and a
+    // block by bob of jane does not hide bob's data from jane's view of
+    // jane.
+    let r = rel(Fake {
+        contacts: vec![(jane(), remote_bob())],
+        blocks: vec![(jane(), remote_bob()), (local_bob(), jane())],
+        ..Fake::default()
+    });
+    let remote = Viewer::Actor(remote_bob());
+    let local = Viewer::Actor(local_bob());
+    for v in ALL {
+        // Even `public`, the allow list and an accepted contact.
+        assert!(!admits(v, &[remote_bob()], &[], &remote, &r).await, "{v:?}");
+    }
+    assert!(admits(Visibility::Public, &[], &[], &local, &r).await);
+    assert!(admits(Visibility::Nobody, &[local_bob()], &[], &local, &r).await);
+    // The subject still sees their own data.
+    let me = Viewer::Actor(jane());
+    assert!(admits(Visibility::Nobody, &[], &[], &me, &r).await);
 }

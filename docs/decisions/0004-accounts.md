@@ -9,11 +9,23 @@
 
 ### Who can create accounts (Joe, 2026-11-23)
 
-**Admins and invitations only. There is no open self-registration.**
+**Admins and invitations by default.** Open self-registration is an
+operator's opt-in (`REGISTRATION=open`, added 2026-12-07 as one of the
+spec's optional modes); the default stays `invite`.
 
-- **Mode:** `REGISTRATION` is `invite` (the default) or `closed`. `open` is
-  refused at startup. Discovery will advertise it as
-  `authentication.registration` (§3.1) when the discovery document lands.
+- **Mode:** `REGISTRATION` is `invite` (the default), `open` or `closed`,
+  spelled exactly so; anything else is refused at startup. Discovery
+  advertises it as `authentication.registration` (§3.1), with the
+  registration endpoint in every mode but `closed`.
+- **Open mode:** `POST /api/auth/register` needs no invite and ignores an
+  `inviteToken` if one is sent, a handle-pinned one included: the token
+  is neither looked up nor redeemed, so an invite stays usable for when
+  the provider goes back to `invite`. The checks are the handle and
+  password rules (`400`), then a taken handle (`409`), then the account
+  is created active in one `@unique` write, so of two registrations for
+  one handle exactly one wins. Because an account is made on demand, open
+  registrations are also charged to the creation budgets of "Abuse
+  resistance".
 - **Admins** create accounts directly through `Accounts::create_account`,
   which the admin API calls, with admin authentication and an audit log
   (0005).
@@ -44,8 +56,16 @@
   5. `201` with a bootstrap token.
 - **Display name:** starts as the handle; the registration request carries
   none.
-- **`recoveryEmail`** is accepted and ignored: there's no email channel yet
-  (see "Not here yet").
+- **`recoveryEmail`** (optional, §4.1.1) is stored on the account
+  (`User.recovery_email`) in every mode, for the password recovery that
+  will use it (see "Not here yet"). It is never served by any OFSCP
+  route. Validation is deliberately plain, not RFC 5322: at most 254
+  octets, exactly one `@`, a dot-atom local part of at most 64 octets,
+  and an ASCII host name of at least two labels (each 1–63 letters,
+  digits or hyphens, not starting or ending with one; at most 253 in
+  all). Anything else is `400 invalid_request`. Quoted local parts,
+  address literals and Unicode host names are refused; it is stored
+  exactly as sent.
 
 ### Passwords (§4.1.4)
 
@@ -66,6 +86,53 @@
 
 - **Per source address:** a token bucket of 10 at once, then 20 per minute,
   on registration, login and device-key registration.
+- **Per IPv6 /48:** the same requests also take a token from the /48 their
+  /64 sits in: 20 at once, then 60 per minute. One subscriber usually holds
+  a /48, which is 65 536 /64s, each a fresh per-source budget; without it
+  one site could spend millions of Argon2id hashes a minute and fill the
+  per-source table (100 000 keys, fail closed) so that every new source
+  got `429`.
+- **Open-registration creation budgets** (`REGISTRATION=open` only, where
+  each request can make a permanent account): per source 3 at once, then
+  10 per hour; per IPv6 /48 5 at once, then 20 per hour; and provider-wide
+  50 at once, then 300 per hour, whatever the sources. The provider-wide
+  cap bounds handle squatting and the account table's growth from any
+  number of addresses; its price is that a flood can hold up genuine
+  sign-ups for a while (`429` with `Retry-After`), in which case the
+  operator can switch to `invite`. In invite mode each account needs an
+  admin-issued invite, so these budgets don't apply.
+  - **IPv4 has no network grouping.** An IPv4 address is its own client
+    with nothing above it, since no prefix length reliably marks one
+    subscriber. So an attacker holding many IPv4 addresses gets fresh
+    per-source budgets from each, and only the provider-wide cap holds
+    them back.
+  - **Only requests that can succeed are charged.** The creation budgets
+    are charged after the per-source request budgets and after every check
+    that needs no state (handle grammar, password length, recovery
+    address), so a malformed or invalid request never spends them. A
+    request that fails after the charge, for a taken handle, a `503` or a
+    server error, is refunded: a token goes back to every creation budget
+    it was charged to, under the same lock as the charge, and never lifts
+    a budget past its burst. Without this, a few dozen addresses sending
+    junk could keep the provider-wide budget empty and refuse open
+    registration to everyone without making a single account. The
+    per-source request budgets are never refunded: they meter attempts,
+    not accounts. A charge is kept once the account exists, even if
+    issuing its bootstrap token then fails.
+  - **Known gaps, accepted:** a request the client abandons mid-flight
+    (it disconnects during the password hash) is dropped before it can be
+    refunded, so its tokens stay spent though no account was made. A
+    refund guard on drop would wrongly refund a cancel that lands just
+    after the account is stored, and draining the budget this way costs an
+    attacker as many addresses as filling it with real accounts. In the
+    other direction, a server error reported after the store did commit
+    is refunded, letting through at most one uncounted account per such
+    error, which an attacker cannot trigger.
+- **All or nothing:** a request takes a token from every budget it needs or
+  from none (all are peeked, then taken, under one lock,
+  `accounts/limits.rs`). A refusal therefore spends nothing elsewhere and
+  adds no key to a table that refused it. Every access to these budgets
+  holds that lock, so a take cannot fail once its peek succeeded.
 - **Choosing the address:** it comes from the **last** entry of
   `CLIENT_IP_HEADER` (the one the trusted proxy appended) when that's
   configured, otherwise the TCP peer. IPv6 addresses are grouped by /64, so
@@ -125,7 +192,16 @@
   at once, the in-process key cache is cleared, and a `Revocation` is
   broadcast so the WebSocket layer can close sessions with `4003` (§4.7.1).
 - **Keys endpoint:** `GET /.well-known/ofscp/users/{handle}/keys` serves
-  `cache_until` = now + 5 min, plus a matching `Cache-Control` header.
+  `cache_until` about 5 min ahead, plus a matching `Cache-Control:
+  public, max-age` header, and a strong `ETag` over the exact body. A
+  request whose `If-None-Match` matches it (weak comparison, or `*`) gets
+  `304 Not Modified` with the same `ETag` and `Cache-Control`, as the
+  discovery document does (decision 0007; one helper, `etag.rs`).
+  `cache_until` is rounded down to a 60 s step before the 5 min are
+  added, so it lies 241–300 s ahead and the body, and with it the ETag,
+  changes once a minute rather than every second; a revalidation inside
+  the same minute is a `304`. `max-age` counts down to that same
+  `cache_until`. CORS already exposes `ETag` (decision 0007).
   A valid handle without an active account (unknown or disabled) gets `200`
   with no keys, the same as Forumall, so this public endpoint can't be used
   to enumerate accounts. An invalid handle gets `404`.

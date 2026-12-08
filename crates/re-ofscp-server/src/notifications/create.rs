@@ -16,9 +16,10 @@
 //!
 //! Each candidate gets at most one entry, of the highest-precedence type
 //! that applies (mention, then reply, then message), and only if, at that
-//! moment, they are not the author, they can read the channel (security
-//! requirement 7), their account exists and is active, and their effective
-//! mode for the channel is not `none` (and is `all` for a `message` entry).
+//! moment, they are not the author, they have not blocked the author
+//! (docs/decisions/0030), they can read the channel (security requirement
+//! 7), their account exists and is active, and their effective mode for
+//! the channel is not `none` (and is `all` for a `message` entry).
 //! The checks run in that order, each one batched over every candidate
 //! still standing, so a candidate who fails the first costs a share of one
 //! batched lookup and nothing more. Readability is checked again just
@@ -38,6 +39,7 @@ use crate::accounts::store::StoreError;
 use crate::db::DbError;
 use crate::messages::model::StoredMessage;
 use crate::messages::{Notify, NotifyFuture};
+use crate::privacy::RelError;
 
 /// Entries written at once for one message.
 const CONCURRENCY: usize = 16;
@@ -49,6 +51,8 @@ pub(super) enum MakeError {
     Db(#[from] DbError),
     #[error(transparent)]
     Accounts(#[from] StoreError),
+    #[error(transparent)]
+    Blocks(#[from] RelError),
 }
 
 /// Candidates by handle, with the type of entry each would get.
@@ -97,10 +101,11 @@ impl Notifications {
     /// Make the entries `want` names for `m`, for the candidates every
     /// rule allows, and announce them.
     async fn make(&self, m: &StoredMessage, want: Candidates) -> Result<(), MakeError> {
-        let channel_id = m.channel_id.as_str();
+        let channel_id = m.scope.log_key();
         let work = self
-            .permitted(channel_id, m.group_id.as_str(), &want)
+            .permitted(channel_id, m.scope.group_key(), &want)
             .await?;
+        let work = self.unblocked(&m.author, work).await?;
         let made = self.insert_all(m, work).await;
         self.announce(channel_id, made).await
     }
@@ -148,6 +153,23 @@ impl Notifications {
             .collect())
     }
 
+    /// Those of `work` whose owner has not blocked `author`, in one batched
+    /// lookup (docs/decisions/0030: no entry, of any kind, and so no push,
+    /// about a blocked actor's message).
+    pub(super) async fn unblocked(
+        &self,
+        author: &Actor,
+        mut work: Vec<(Actor, &'static str)>,
+    ) -> Result<Vec<(Actor, &'static str)>, MakeError> {
+        if work.is_empty() {
+            return Ok(work);
+        }
+        let owners: Vec<Actor> = work.iter().map(|(a, _)| a.clone()).collect();
+        let blocking = self.blocks.owners_blocking(author, &owners).await?;
+        work.retain(|(a, _)| !blocking.contains(a));
+        Ok(work)
+    }
+
     /// Write each of `work`'s entries for `m`, [`CONCURRENCY`] at a time:
     /// those made.
     pub(super) async fn insert_all(
@@ -181,8 +203,8 @@ impl Notifications {
             owner: &owner,
             kind,
             message_id: m.id.as_str(),
-            channel_id: m.channel_id.as_str(),
-            group_id: m.group_id.as_str(),
+            channel_id: m.scope.log_key(),
+            group_id: m.scope.group_key(),
             author: &author,
             now: m.created_at.as_second(),
         };

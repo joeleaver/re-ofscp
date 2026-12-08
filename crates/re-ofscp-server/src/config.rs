@@ -10,6 +10,7 @@ use re_ofscp_types::Authority;
 use re_ofscp_types::auth::RegistrationMode;
 
 use crate::calls::config::CallsConfig;
+use crate::media::config::MediaConfig;
 use crate::provider_key::ProviderKey;
 use crate::push::vapid::VapidKey;
 use crate::replay::ReplayLimits;
@@ -32,9 +33,9 @@ pub struct Config {
     /// peer address. Only set this when every request passes through that
     /// proxy, or clients can choose their own rate-limit key.
     pub client_ip_header: Option<String>,
-    /// Who may register (`REGISTRATION`, §4.1.1): `invite` (default) or
-    /// `closed`. `open` is refused: this provider's accounts are created by
-    /// admins and invitations only (docs/decisions/0004).
+    /// Who may register (`REGISTRATION`, §4.1.1): `invite` (the default),
+    /// `open` (anyone; rate limits still apply) or `closed` (admins create
+    /// every account). See docs/decisions/0004.
     pub registration: RegistrationMode,
     /// How long a guest account lasts (`GUEST_LIFETIME_DAYS`, 1 to 365,
     /// default 30): its `expiresAt` is this long after it is created, and
@@ -91,6 +92,9 @@ pub struct Config {
     /// Calls: the ICE provider and the SFU (`CALLS_*`, see
     /// [`CallsConfig`]; docs/decisions/0028).
     pub calls: CallsConfig,
+    /// Media uploads and attachment serving (`MEDIA_*`,
+    /// docs/decisions/0029).
+    pub media: MediaConfig,
     /// Whether `GET /api/providers` shares the known-providers list
     /// (`SHARE_KNOWN_PROVIDERS`: `true` or `false`, default `false`; §8.6,
     /// docs/decisions/0034). Off, the endpoint answers `403`. Sharing
@@ -170,13 +174,13 @@ impl Config {
         }
         let registration = match get("REGISTRATION").as_deref().map(str::trim) {
             None | Some("invite") => RegistrationMode::Invite,
+            Some("open") => RegistrationMode::Open,
             Some("closed") => RegistrationMode::Closed,
             Some(other) => {
                 return Err(ConfigError::Invalid {
                     name: "REGISTRATION",
                     reason: format!(
-                        "{other:?} is not supported: use \"invite\" or \"closed\" \
-                         (open self-registration is not offered)"
+                        "{other:?} is not supported: use \"invite\", \"open\" or \"closed\""
                     ),
                 });
             }
@@ -288,10 +292,12 @@ impl Config {
             )),
         };
         let calls = CallsConfig::from_lookup(&get)?;
+        let media = MediaConfig::from_lookup(&get, &domain)?;
         Ok(Self {
             domain,
             vapid,
             calls,
+            media,
             provider_key,
             contact,
             outbound_allow_hosts,
@@ -347,7 +353,7 @@ fn decode_key(v: &str) -> Option<[u8; 32]> {
 }
 
 /// A positive integer variable, or `default` when unset.
-fn positive(
+pub(crate) fn positive(
     get: &impl Fn(&str) -> Option<String>,
     name: &'static str,
     default: usize,

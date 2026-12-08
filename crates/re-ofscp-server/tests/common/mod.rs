@@ -4,6 +4,7 @@
 pub mod accounts;
 pub mod admin;
 pub mod calls;
+pub mod contacts;
 pub mod follows;
 pub mod gated;
 pub mod groups;
@@ -17,6 +18,7 @@ pub mod known;
 pub mod known_run;
 pub mod legacy;
 pub mod lost;
+pub mod media;
 pub mod members;
 pub mod messages;
 pub mod my_groups;

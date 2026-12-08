@@ -2,6 +2,10 @@
 //! (§7.1, §11.3; decision 0010 "The window between a commit and its
 //! hold").
 //!
+//! [`HubFanout`] takes a log's [`LogScope`]: a channel's events go through
+//! the checks below; a direct conversation's (docs/decisions/0029) go to
+//! the subscribers of its `dmId` topic.
+//!
 //! A subscription that a just-committed change revoked stays registered
 //! until the group follower holds and re-checks it. Publishing through
 //! [`super::Hub::publish`] would deliver to it in that window.
@@ -15,9 +19,11 @@
 //! Every channel-event publisher uses it: message events through
 //! [`HubFanout`] (decision 0017, which publishes under the channel's
 //! lock) and `member.updated` (`super::members`, decision 0020). The
-//! latter also goes only to those the member list is shown to (§5.7,
-//! lost-conn/ofscp#46): reading a channel is not enough to learn of the
-//! group's members ([`Scope`]).
+//! latter also goes only to those the member list would show that member
+//! to (§5.7, lost-conn/ofscp#46): reading a channel is not enough to learn
+//! of the group's members ([`Scope`]). A non-member reading a `public` or
+//! `discoverable` group's channel is told of the owner, and of a member
+//! whose membership visibility admits them (`groups/roster_view.rs`).
 //!
 //! # The order of the reads
 //!
@@ -60,7 +66,8 @@ use super::{ConnId, Hub, protocol};
 use crate::db::DbError;
 use crate::groups::access::{self, ChannelPolicy, GroupPolicy, Standing};
 use crate::groups::model::{StoredChannel, StoredGroup};
-use crate::groups::{Groups, MAX_CHANNELS_PER_GROUP};
+use crate::groups::{Groups, Listing, MAX_CHANNELS_PER_GROUP, MembershipPrivacy};
+use crate::messages::Scope as LogScope;
 use crate::messages::fanout::{Fanout, FanoutFuture, Live, Origin};
 
 /// [`Fanout`] into a [`Hub`], over the provider's groups.
@@ -92,13 +99,7 @@ impl HubFanout {
         }
     }
 
-    async fn deliver_now(
-        &self,
-        group_id: &str,
-        channel_id: &str,
-        live: Live,
-        origin: Option<&Origin>,
-    ) {
+    async fn deliver_now(&self, scope: &LogScope, live: Live, origin: Option<&Origin>) {
         let Some(hub) = self.hub.get().and_then(Weak::upgrade) else {
             return;
         };
@@ -108,15 +109,31 @@ impl HubFanout {
             let t: Arc<str> = protocol::event(kind, Some(&o.correlation_id), data, now).into();
             (o.conn, t)
         });
-        hub.publish_to_readers(
-            &self.groups,
-            group_id,
-            channel_id,
-            kind,
-            &text,
-            own.as_ref().map(|(id, t)| (*id, t)),
-        )
-        .await;
+        let own = own.as_ref().map(|(id, t)| (*id, t));
+        match scope {
+            LogScope::Channel {
+                group_id,
+                channel_id,
+            } => {
+                hub.publish_to_readers(
+                    &self.groups,
+                    group_id.as_str(),
+                    channel_id.as_str(),
+                    kind,
+                    &text,
+                    own,
+                )
+                .await;
+            }
+            // A DM log's events go to the subscribers of its `dmId` topic,
+            // whose subscribe was access-checked; delivering to the
+            // participants without one comes with the DM endpoints
+            // (docs/decisions/0029).
+            LogScope::Dm { dm_id } => {
+                hub.registry()
+                    .publish_to(dm_id.as_str(), kind, &text, |_| true, own);
+            }
+        }
     }
 }
 
@@ -161,19 +178,23 @@ impl Hub {
     /// [`Hub::publish_to_readers`] of an event of type `kind` with `data`
     /// on every active channel of group `group_id`, each with an id of its
     /// own (a connection may subscribe to several, and an event's id must be
-    /// unique within a connection, §7.1), for an event about its members
-    /// (`member.updated`): only to subscribers the group's members are
-    /// listed to ([`Groups::may_list_members`], §5.7). The group and the subscribers'
-    /// roles are read once for all its channels, not once per channel. If
-    /// a read fails, the event goes to no subscriber (fail closed, logged).
+    /// unique within a connection, §7.1), for an event about its member
+    /// `member` (`member.updated`): only to subscribers the member list
+    /// shows `member` to ([`Groups::member_listing`], with `privacy` for a
+    /// non-member's view, §5.7). The group and the subscribers' roles are
+    /// read once for all its channels, not once per channel. If a read
+    /// fails, the event goes to no subscriber (fail closed, logged).
     pub async fn publish_to_group_readers(
         &self,
         groups: &Groups,
+        privacy: &dyn MembershipPrivacy,
         group_id: &str,
+        member: &Actor,
         kind: &str,
         data: &serde_json::Value,
     ) {
-        let channels = match self.group_readers(groups, group_id).await {
+        let scope = Scope::Members { member, privacy };
+        let channels = match self.group_readers(groups, group_id, scope).await {
             Ok(c) => c,
             Err(e) => {
                 tracing::warn!(
@@ -224,11 +245,12 @@ impl Hub {
     }
 
     /// Each active channel of `group_id` that has subscribers, and which of
-    /// them receive an event about the group's members now.
+    /// them receive an event of `scope` (about one of its members) now.
     async fn group_readers(
         &self,
         groups: &Groups,
         group_id: &str,
+        scope: Scope<'_>,
     ) -> Result<Vec<(String, HashSet<ConnId>)>, DbError> {
         let store = &groups.store;
         for attempt in 1..=CHECK_ATTEMPTS {
@@ -250,7 +272,7 @@ impl Hub {
                 // Gone: nobody reads its channels.
                 return Ok(Vec::new());
             };
-            let audience = Audience::read(groups, group, Scope::Members, &views).await?;
+            let audience = Audience::read(groups, group, scope, &views).await?;
             let now = store.channels(group_id, MAX_CHANNELS_PER_GROUP).await?;
             if unchanged(groups, &audience.group, &views, &now).await? {
                 return Ok(views
@@ -317,33 +339,42 @@ fn warn_unsettled(group_id: &str) {
 }
 
 /// What an event tells about, which decides who may receive it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Scope {
+#[derive(Clone, Copy)]
+enum Scope<'a> {
     /// The channel's own content: anyone who reads the channel.
     Channel,
-    /// A member of the group: anyone who reads the channel and whom the
-    /// group's members are listed to.
-    Members,
+    /// One member of the group: anyone who reads the channel and whom the
+    /// member list shows `member` to, judged with `privacy` for a
+    /// non-member.
+    Members {
+        member: &'a Actor,
+        privacy: &'a dyn MembershipPrivacy,
+    },
 }
 
 /// What the publish-time check reads once per event: the group as it is
-/// now, and the roles of the subscribers it must look up. The one place
+/// now, the roles of the subscribers it must look up and, for an event
+/// about a member, which non-members may see that member. The one place
 /// that decides who of a channel's subscribers receives it.
-struct Audience {
+struct Audience<'a> {
     group: StoredGroup,
     policy: GroupPolicy,
-    scope: Scope,
+    scope: Scope<'a>,
     roles: HashMap<Actor, String>,
+    /// The non-member subscribers the member list shows the member to.
+    shown: HashSet<Actor>,
 }
 
-impl Audience {
+impl<'a> Audience<'a> {
     /// Read the roles in `group` of the subscribers of `subscribed`, in one
     /// lookup. Skipped for a channel whose events of this `scope` go to
     /// anyone, and for the owner, whose standing the group itself gives.
+    /// For an event about a member, then judge which of the non-members
+    /// among them may see that member.
     async fn read(
         groups: &Groups,
         group: StoredGroup,
-        scope: Scope,
+        scope: Scope<'a>,
         subscribed: &[Subscribed<'_>],
     ) -> Result<Self, DbError> {
         let mut audience = Self {
@@ -351,6 +382,7 @@ impl Audience {
             group,
             scope,
             roles: HashMap::new(),
+            shown: HashSet::new(),
         };
         let mut actors: Vec<Actor> = subscribed
             .iter()
@@ -364,23 +396,48 @@ impl Audience {
         if !actors.is_empty() {
             audience.roles = groups.store.roles_of(&audience.group.id, &actors).await?;
         }
+        if let Scope::Members { member, privacy } = audience.scope
+            && Groups::member_listing(&Standing::Outsider, &audience.group) == Listing::Shown
+            && *member != audience.group.owner
+        {
+            let outsiders: Vec<Actor> = actors
+                .into_iter()
+                .filter(|a| !audience.roles.contains_key(a))
+                .collect();
+            if !outsiders.is_empty() {
+                let verdicts = privacy.shown_to(member, &outsiders).await?;
+                audience.shown = outsiders
+                    .into_iter()
+                    .zip(verdicts)
+                    .filter_map(|(a, shown)| shown.then_some(a))
+                    .collect();
+            }
+        }
         Ok(audience)
     }
 
-    /// Whether someone of `standing` receives the event on a channel with
+    /// Whether `actor`, of `standing`, receives the event on a channel with
     /// this policy.
-    fn admits(&self, standing: &Standing, channel: &ChannelPolicy) -> bool {
+    fn admits(&self, actor: &Actor, standing: &Standing, channel: &ChannelPolicy) -> bool {
         let told = match self.scope {
             Scope::Channel => true,
-            Scope::Members => Groups::may_list_members(standing, &self.group),
+            Scope::Members { member, .. } => match Groups::member_listing(standing, &self.group) {
+                Listing::Everyone => true,
+                // The owner is always shown (`roster_view.rs`).
+                Listing::Shown => *member == self.group.owner || self.shown.contains(actor),
+                Listing::Refused => false,
+            },
         };
         told && access::can_read_channel(standing, &self.policy, channel)
     }
 
     /// Whether anyone at all, an outsider included, receives the event on
-    /// a channel with this policy.
+    /// a channel with this policy, without being looked up: only the
+    /// channel's own content can be, as whether a non-member is told of a
+    /// member depends on who they are.
     fn open_to_all(&self, channel: &ChannelPolicy) -> bool {
-        self.admits(&Standing::Outsider, channel)
+        matches!(self.scope, Scope::Channel)
+            && access::can_read_channel(&Standing::Outsider, &self.policy, channel)
     }
 
     /// Which of `subscribers` receive the event on `channel` now.
@@ -400,7 +457,7 @@ impl Audience {
                         .get(actor)
                         .map_or(Standing::Outsider, |r| Standing::Member(r.clone()))
                 };
-                self.admits(&standing, &policy)
+                self.admits(actor, &standing, &policy)
             })
             .map(|(id, _)| *id)
             .collect()
@@ -410,11 +467,29 @@ impl Audience {
 impl Fanout for HubFanout {
     fn deliver<'a>(
         &'a self,
-        group_id: &'a str,
-        channel_id: &'a str,
+        scope: &'a LogScope,
         live: Live,
         origin: Option<&'a Origin>,
     ) -> FanoutFuture<'a> {
-        Box::pin(self.deliver_now(group_id, channel_id, live, origin))
+        Box::pin(self.deliver_now(scope, live, origin))
+    }
+
+    fn answer(&self, scope: &LogScope, live: Live, origin: &Origin) {
+        let Some(hub) = self.hub.get().and_then(Weak::upgrade) else {
+            return;
+        };
+        let kind = live.kind();
+        let own: Arc<str> =
+            protocol::event(kind, Some(&origin.correlation_id), live.data(), hub.now()).into();
+        // No subscriber is admitted: only the origin's copy goes out, on
+        // the same path (and through the same holds) as its other events
+        // of the log, whose topic is its log key (a channel id or a dmId).
+        hub.registry().publish_to(
+            scope.log_key(),
+            kind,
+            &own,
+            |_| false,
+            Some((origin.conn, &own)),
+        );
     }
 }

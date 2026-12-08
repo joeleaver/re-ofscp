@@ -160,6 +160,10 @@ pub enum VerifyError {
     /// Step 7: bad signature.
     #[error("signature does not verify")]
     Signature,
+    /// A route for local accounts only, whose body is read after its
+    /// signer is verified, was signed by anyone else: `403` `forbidden`.
+    #[error("this endpoint is for local accounts only")]
+    LocalOnly,
 }
 
 impl From<VerifyError> for Problem {
@@ -174,6 +178,7 @@ impl From<VerifyError> for Problem {
             VerifyError::LedgerUnavailable => Problem::service_unavailable(LEDGER_RETRY_SECS),
             VerifyError::RateLimited { retry_after } => Problem::too_many_requests(retry_after),
             VerifyError::FederationDenied => Problem::federation_denied(),
+            VerifyError::LocalOnly => Problem::forbidden(),
             VerifyError::PolicyUnknown => Problem::service_unavailable(UNKNOWN_RETRY_SECS),
             _ => Problem::unauthorized(),
         };
@@ -340,6 +345,14 @@ impl Verifier {
         self.clock.now().unix_timestamp()
     }
 
+    /// Whether `req` was addressed to this provider's own authority (its
+    /// `Host`, canonicalized, is ours).
+    pub fn addressed_home(&self, req: RequestParts<'_>) -> bool {
+        request_host(req)
+            .and_then(|h| Authority::canonicalize(h).ok())
+            .is_some_and(|host| host == self.authority)
+    }
+
     /// Run §4.5 steps 1–7 and record the nonce. Remote key fetches are
     /// charged to `requester`.
     pub async fn verify(
@@ -433,10 +446,47 @@ impl Verifier {
         requester: &Requester,
     ) -> Result<Verified, VerifyError> {
         // Step 5: body digest.
-        if canonical::content_digest(body) != pre.digest {
-            return Err(VerifyError::Digest);
-        }
+        Self::check_digest(&pre, body)?;
+        self.authenticate(pre, req, requester).await
+    }
 
+    /// For a route whose body is too large to buffer before its signer is
+    /// known (§5.8 uploads): steps 6–7 and the nonce, *before* the body is
+    /// read, for a local actor only (`403` otherwise, without resolving any
+    /// key). Step 5 follows once the body has arrived:
+    /// [`check_digest`](Self::check_digest). The signature covers the
+    /// declared `X-OFSCP-Content-Digest`, so a body that does not match it
+    /// is still refused; only the order of the answers to a request that
+    /// fails both changes (docs/decisions/0029).
+    pub async fn authenticate_before_body(
+        &self,
+        pre: Precheck,
+        req: RequestParts<'_>,
+        requester: &Requester,
+    ) -> Result<Verified, VerifyError> {
+        match &pre.signer {
+            Signer::Actor(actor) if actor.is_local_to(&self.authority) => {}
+            _ => return Err(VerifyError::LocalOnly),
+        }
+        self.authenticate(pre, req, requester).await
+    }
+
+    /// §4.5 step 5: `body` is the one `pre`'s content digest names.
+    pub fn check_digest(pre: &Precheck, body: &[u8]) -> Result<(), VerifyError> {
+        if canonical::content_digest(body) == pre.digest {
+            Ok(())
+        } else {
+            Err(VerifyError::Digest)
+        }
+    }
+
+    /// Steps 6–7 and recording the nonce, the digest aside.
+    async fn authenticate(
+        &self,
+        pre: Precheck,
+        req: RequestParts<'_>,
+        requester: &Requester,
+    ) -> Result<Verified, VerifyError> {
         let actor = match pre.signer {
             Signer::Actor(actor) => {
                 self.check_policy(actor.domain())?;

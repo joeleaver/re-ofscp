@@ -113,6 +113,34 @@ who can read it.
 - Visibility comes first (§7.1): someone who cannot read the channel gets
   `404` for every one of these, even its author.
 
+### `replyCount` (§7.2 MAY)
+
+Every message we serve carries `replyCount`: REST history, the single
+`GET`, the replies list, and `message.created`/`message.updated` over the
+WebSocket. It reads the stored `Message.reply_seq`, so it costs nothing at
+read time.
+
+- **What it counts:** the parent's replies that were written, tombstones
+  included. A deleted reply stays a timeline item, keeps its place in the
+  replies list (§7.2) and still says that a conversation happened, so it
+  is counted; nothing reaps tombstones, so the count never falls.
+- **Exact, not approximate:** `reply_seq` is the counter that hands out
+  reply positions, taken by a conditional update before the reply is
+  written. A create that took a position and was never written (the
+  writer died) gives it back when the channel's pending create is settled
+  (`ChannelLog.pending_parent` names the parent; creates in a channel are
+  serialized by the log, so only the last position can be outstanding).
+  Rows written before this change may already hold such gaps; for them
+  the count can be higher than the replies listed. It is advisory, as
+  §7.2 lets it be.
+- **Access:** the same as the message's own. Replies live in the parent's
+  channel, so anyone who can read the parent can read every reply the
+  count counts; it discloses nothing.
+- **No event of its own.** A new reply does not send a
+  `message.updated` for its parent: that event means an edit (§7.1), and
+  a busy thread would flood every subscriber. Clients learn new counts
+  from the reply's own `message.created`, or by fetching the parent.
+
 ### No-op commands over the WebSocket (Q4, Q7, confirmed)
 
 A command that changes nothing fans out nothing. The requester alone gets
@@ -125,6 +153,16 @@ waits forever:
 - deleting a deleted message: `message.deleted`;
 - adding a reaction already held: `reaction.added`;
 - removing a reaction not held: `reaction.removed`.
+
+The two reaction answers are ordered as changes (§7.1 "Order",
+lost-conn/ofscp#63 Q104): the state they report is read under the
+channel's lock, and the answer is handed to the requester's connection
+before the lock is released, through the fan-out's `answer`, on the same
+path as the connection's other events of the channel (a copy for a held
+subscription waits with its other events). So a change to the same
+reaction made meanwhile reaches that connection wholly before the answer
+or wholly after it, never in between. A REST request has no connection to
+answer and sends nothing.
 
 When something does change, the requesting connection gets exactly one
 copy with the `correlationId`, whether it is subscribed or not. If it is
@@ -196,6 +234,23 @@ writing also removes its own row.
   the checks for attachments this provider does not host (https,
   `expiresAt`). The media module will replace `NoUploads` through
   `AppStateBuilder::uploads`.
+
+### Scopes
+
+The log is not channel-specific. `messages::Scope` names the log a
+message belongs to: `Channel { group_id, channel_id }` or `Dm { dm_id }`.
+A DM log lives in the same tables, with `channel_id = dmId` and
+`group_id = ""` (`messages::DM_GROUP`), so no channel or group query
+meets it, and it is never closed. `messages::ScopedLog` (`scoped*.rs`) is
+the shared core: positions, the pending create and ordinals, edits,
+deletes and tombstones, reactions, paging and replay, and fan-out under
+the log's lock, all for already-authorized callers. The channel
+operations (`ops.rs`, `reactions.rs`, `timeline.rs`) keep the §11.3 and
+permission checks and call it. `Fanout::deliver` and `Fanout::answer`
+take the scope, and the reaction answers above are read and sent under
+the log's lock in a DM log as in a channel. The
+design, and what DMs add on top, is docs/decisions/0029 ("A conversation
+is a log scope").
 
 ### Anonymous readers
 

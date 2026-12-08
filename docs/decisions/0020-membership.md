@@ -37,13 +37,39 @@ transactions and no `ORDER BY`.
    `createdAt`, the new owner keeps the one their membership had
    (`Group.owner_joined_at`), and the former owner's new row is written
    with the one they held as owner.
-2. **The list is for members.** A signed non-member gets `403`, even for a
-   `public` group, and an unsigned request gets `401`. We don't use
-   §5.7's MAY to leave hidden members (§6 `membershipVisibility`) out of a
-   group's own member list: every member sees every member. Exposing a
-   public group's list to non-members would be one function
-   (`roster::outsiders_may_list`). The route and `member.updated` (default
-   8) share one decision, `Groups::may_list_members`.
+2. **Who sees the list.** We use §5.7's MAY: a `public` or
+   `discoverable` group's list is open to signed non-members, local or
+   remote (remote signers pass the federation policy like any signed
+   route). Any other group's list is for members: a non-member gets
+   `403` (`members_only`). Unsigned is `401` whatever the tier: §5.7 says
+   the route is not an anonymous-reader route.
+   - **Members see every member.** We don't use the MAY to leave hidden
+     members out of a group's own member list.
+   - **A non-member sees the owner, and each member whose membership
+     visibility (§6.1, §6.6) admits them.** The owner is always listed:
+     the group's `owner` field names them anyway (§5.5). A local member is
+     judged by their own `membershipVisibility`, allow and deny lists, as
+     for `GET /api/users/{handle}/memberships` (decision 0009).
+   - **Remote members are omitted for every non-member viewer.** Their
+     `membershipVisibility` lives on their home provider and is not
+     federated, so we cannot determine it. §5.7 (as clarified by
+     lost-conn/ofscp#67, spec `7aeceec`) lets a provider omit members whose
+     setting it cannot determine, if it decides consistently per viewer:
+     all of them or none. We omit all of them, for every non-member, so
+     paging stays stable and `member.updated` matches the listing.
+   - **Best effort.** A member's authorship in channels a non-member can
+     read still shows that they take part; hiding a membership keeps them
+     out of the list and the member events, not out of the history.
+   - **Paging stays stable.** Hidden members are skipped, not counted: a
+     non-member's page holds up to `limit` shown members, `nextCursor` is
+     present only when another shown member follows, and `prevCursor`
+     only when one lies before (`groups/roster_view.rs`). Cursors are the
+     same positions members get, so a cursor stays valid when a member
+     hides or shows themselves between pages; the walk then simply
+     includes or skips them.
+   - The route and `member.updated` (default 8) share one decision,
+     `Groups::member_listing` (`Everyone`, `Shown` or `Refused`), and one
+     privacy judge, `MembershipPrivacy`.
 3. **Repeated joins.**
    - A join to a `request` group that already has a pending request from
      the caller answers `202` with that request.
@@ -82,8 +108,15 @@ transactions and no `ORDER BY`.
    changes, never for joins, leaves or no-op writes. Both parties of a
    transfer get one. On the group's channels it goes to subscribers who
    read the channel and to whom we would list the member (default 2,
-   lost-conn/ofscp#46): so only members, even where outsiders subscribe to
-   a `public` channel. The member's own connections always get it.
+   lost-conn/ofscp#46): every member, and a non-member reading a
+   `public` or `discoverable` group's channel only when the member is the
+   owner or a local member whose membership visibility admits that
+   non-member; never about a remote member (default 2,
+   lost-conn/ofscp#67). The
+   member's own connections always get it. Privacy is judged per event,
+   when it is sent: a member who hides their memberships later is not
+   retracted from what was already sent, as the list a viewer already
+   fetched is not.
 
 ### The surface
 
@@ -412,10 +445,12 @@ reads the group's active channels, the group and the subscribers' roles
 afresh, the group and the roles once per event rather than once per
 channel, and delivers on each channel only to those who can read it now.
 Both forms decide through the same `Audience` code, so the access rule is
-written once. `Hub::publish_to_group_readers` also requires that
-`Groups::may_list_members` lists the member to the subscriber, so it reads
-roles even for a channel anyone can read, where a message event needs
-none. The audience of message events is readability alone.
+written once. `Hub::publish_to_group_readers` also requires that the
+member list shows the member to the subscriber (`Groups::member_listing`,
+then for a non-member the member's privacy through `MembershipPrivacy`,
+read once per event for all the non-member subscribers). So it reads roles
+even for a channel anyone can read, where a message event needs none. The
+audience of message events is readability alone.
 An event published just after a revoking commit therefore never reaches
 the revoked subscriber, whether or not the group follower has applied the
 change yet. It publishes `{groupId, member}` this way and also sends it

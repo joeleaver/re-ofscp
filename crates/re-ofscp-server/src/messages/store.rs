@@ -9,6 +9,7 @@ use ofscp_core::{Actor, LocalId};
 use serde::Deserialize;
 
 use super::model::{MessageDoc, StoredMessage};
+use super::scope::Scope;
 use crate::db::doc::json;
 use crate::db::lookup::lookup;
 use crate::db::{Db, DbError, Ql};
@@ -88,8 +89,8 @@ impl MessageRow {
             parent_id,
             reply_n,
             client_message_id,
-            channel_id: LocalId::new(&self.channel_id).map_err(|_| bad("channel_id"))?,
-            group_id: LocalId::new(&self.group_id).map_err(|_| bad("group_id"))?,
+            scope: Scope::from_keys(&self.group_id, &self.channel_id)
+                .ok_or_else(|| bad("channel_id or group_id"))?,
             seq: self.seq,
             n: self.n,
             reply_seq: self.reply_seq,
@@ -134,7 +135,7 @@ pub struct StoredEvent {
 /// A message about to be written.
 #[derive(Debug, Clone)]
 pub struct NewMessage<'a> {
-    /// Its id, chosen before its ordinals were taken (`ops.rs`).
+    /// Its id, chosen before its ordinals were taken (`scoped_write.rs`).
     pub id: &'a str,
     /// Its channel.
     pub channel_id: &'a str,
@@ -247,7 +248,7 @@ impl MessageStore {
         let found = self
             .one_by(Ql::new("Message.filter(.message_id == ").str(id).raw(")"))
             .await?;
-        Ok(found.filter(|m| m.channel_id.as_str() == channel_id))
+        Ok(found.filter(|m| m.scope.log_key() == channel_id))
     }
 
     /// The message `author` created in `channel_id` with
@@ -356,6 +357,38 @@ impl MessageStore {
         Err(DbError::Contended(format!(
             "message {id}: counter kept moving"
         )))
+    }
+
+    /// Give back position `n` of one of `m`'s counters, if it is still the
+    /// last one taken: a compare-and-set from `n` to `n - 1`. Returns
+    /// whether it was.
+    pub(super) async fn give_back_counter(
+        &self,
+        id: &LocalId,
+        counter: Counter,
+        n: i64,
+    ) -> Result<bool, DbError> {
+        if n < 1 {
+            return Ok(false);
+        }
+        let (field, set): (&'static str, &'static str) = match counter {
+            Counter::Replies => (".reply_seq == ", ").update({ reply_seq: "),
+            Counter::Reactions => (".reaction_seq == ", ").update({ reaction_seq: "),
+        };
+        let q = Ql::new("Message.filter(.message_id == ")
+            .str(id.as_str())
+            .raw(" && ")
+            .raw(field)
+            .int(n)
+            .raw(set)
+            .int(n - 1)
+            .raw(" })");
+        Ok(!self
+            .db
+            .write_one_object(&q)
+            .await?
+            .into_objects()
+            .is_empty())
     }
 
     /// Replace the body of message `id` (not a tombstone) with `doc`,

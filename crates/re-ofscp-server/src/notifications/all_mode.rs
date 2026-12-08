@@ -14,7 +14,8 @@
 //!    since it was queued, or gone with its channel, gets no entries;
 //! 3. message by message, in creation order, the checked owners less its
 //!    author, less those who already have an entry for it (a mention or
-//!    reply made directly), get a `message` entry, and each is announced.
+//!    reply made directly), less those who blocked its author
+//!    (docs/decisions/0030), get a `message` entry, and each is announced.
 
 use ofscp_core::Actor;
 
@@ -40,8 +41,8 @@ impl Notifications {
         }
         self.background
             .enqueue(Job {
-                channel_id: m.channel_id.to_string(),
-                group_id: m.group_id.to_string(),
+                channel_id: m.scope.log_key().to_owned(),
+                group_id: m.scope.group_key().to_owned(),
                 message_id: m.id.to_string(),
             })
             .await;
@@ -50,11 +51,11 @@ impl Notifications {
     async fn any_all_mode(&self, m: &StoredMessage) -> Result<bool, MakeError> {
         Ok(self
             .settings
-            .has_all_mode(scope::CHANNEL, m.channel_id.as_str())
+            .has_all_mode(scope::CHANNEL, m.scope.log_key())
             .await?
             || self
                 .settings
-                .has_all_mode(scope::GROUP, m.group_id.as_str())
+                .has_all_mode(scope::GROUP, m.scope.group_key())
                 .await?)
     }
 
@@ -80,7 +81,7 @@ impl Notifications {
             return Ok(());
         }
         let mut messages = self.messages.by_ids(&batch.message_ids).await?;
-        messages.retain(|m| !m.is_deleted() && m.channel_id.as_str() == channel_id);
+        messages.retain(|m| !m.is_deleted() && m.scope.log_key() == channel_id);
         messages.sort_by_key(|m| m.seq);
         for m in &messages {
             if let Err(e) = self.message_entries(m, &eligible).await {
@@ -122,8 +123,9 @@ impl Notifications {
             .collect())
     }
 
-    /// Give each of `eligible` but `m`'s author, and those who already
-    /// have an entry for `m`, a `message` entry for it, and announce them.
+    /// Give each of `eligible` but `m`'s author, those who already have an
+    /// entry for `m` and those who blocked its author, a `message` entry
+    /// for it, and announce them.
     async fn message_entries(
         &self,
         m: &StoredMessage,
@@ -138,7 +140,8 @@ impl Notifications {
         let have = self.feed.owners_with_entry(m.id.as_str(), &owners).await?;
         want.retain(|a| !have.contains(&a.to_string()));
         let work = want.into_iter().map(|a| (a, kind::MESSAGE)).collect();
+        let work = self.unblocked(&m.author, work).await?;
         let made = self.insert_all(m, work).await;
-        self.announce(m.channel_id.as_str(), made).await
+        self.announce(m.scope.log_key(), made).await
     }
 }

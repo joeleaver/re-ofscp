@@ -83,6 +83,7 @@ impl World {
     /// access through `gated`.
     fn publish(&self, gated: &Gated, event: Event) -> tokio::task::JoinHandle<()> {
         let (hub, groups) = (self.env.state.ws.clone(), gated.groups.clone());
+        let profiles = self.env.state.profiles.clone();
         let (g, c, max) = (self.g.clone(), self.c.clone(), self.max.actor.clone());
         tokio::spawn(async move {
             match event {
@@ -91,7 +92,8 @@ impl World {
                         "user": max, "role": "member", "joinedAt": "2026-01-01T12:00:00Z",
                     }))
                     .unwrap();
-                    hub.member_updated(&groups, &g, &member).await;
+                    hub.member_updated(&groups, profiles.as_ref(), &g, &member)
+                        .await;
                 }
                 Event::Message => {
                     let text = json!({"type": "message.created", "data": {"n": 1}});

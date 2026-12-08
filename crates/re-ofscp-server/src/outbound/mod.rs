@@ -400,7 +400,7 @@ fn classify(e: reqwest::Error) -> OutboundError {
 }
 
 /// rustls with the bundled Mozilla roots plus `extra_roots`, HTTP/1.1.
-fn tls_config(extra_roots: &[Vec<u8>]) -> Result<rustls::ClientConfig, BuildError> {
+pub(crate) fn tls_config(extra_roots: &[Vec<u8>]) -> Result<rustls::ClientConfig, BuildError> {
     let mut roots = rustls::RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };

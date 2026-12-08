@@ -5,13 +5,16 @@
 
 pub mod accounts;
 pub mod admin;
+pub mod blocks;
 pub mod calls;
 pub mod client;
 pub mod config;
+pub mod contacts;
 pub mod cors;
 pub mod db;
 pub mod discover;
 pub mod discovery;
+pub mod etag;
 pub mod federation;
 pub mod follows;
 pub mod groups;
@@ -19,6 +22,7 @@ pub mod guest_provision;
 pub mod inflight;
 pub mod json_text;
 pub mod logpath;
+pub mod media;
 pub mod messages;
 pub mod my_groups;
 pub mod notifications;
@@ -117,6 +121,12 @@ pub struct AppState {
     pub my_groups: Arc<my_groups::MyGroups>,
     /// Followed channels (§7.6).
     pub follows: Arc<follows::Follows>,
+    /// Contacts (§6.7).
+    pub contacts: Arc<contacts::ContactBook>,
+    /// Blocks (docs/decisions/0030).
+    pub blocks: Arc<blocks::BlockList>,
+    /// DM preferences (docs/decisions/0030).
+    pub dm_settings: Arc<blocks::DmSettings>,
     /// Read markers and unread counts (§7.7).
     pub read_markers: Arc<read_markers::ReadMarkers>,
     /// The notification feed and its settings (§10.1, §10.2).
@@ -125,6 +135,8 @@ pub struct AppState {
     pub push: Option<Arc<push::Push>>,
     /// The WebSocket layer (§7.1): live connections, fan-out, force-close.
     pub ws: Arc<Hub>,
+    /// Uploads and attachments (§5.8), if an object store is configured.
+    pub media: Option<Arc<media::Media>>,
     /// The known-providers list (§8.6): learned from verified remote
     /// signers, curated by admins.
     pub peers: peers::KnownProviders,
@@ -147,6 +159,8 @@ pub enum BuildError {
     NoRuntime,
     #[error("setting up calls: {0}")]
     Calls(#[from] calls::host::SetupError),
+    #[error("setting up the media object store: {0}")]
+    Media(#[from] media::s3::S3BuildError),
 }
 
 /// Builds an [`AppState`]. Defaults: the wall clock, local keys from the
@@ -166,10 +180,12 @@ pub struct AppStateBuilder {
     clock: Arc<dyn Clock>,
     relationships: Relationships,
     group_memberships: Option<Arc<dyn GroupMemberships>>,
+    contacts: Option<Arc<dyn Contacts>>,
     liveness: Option<Arc<dyn Liveness>>,
     ws_config: WsConfig,
     ws_seams: Option<Seams>,
     uploads: Option<Arc<dyn Uploads>>,
+    media_store: Option<Arc<dyn media::store::ObjectStore>>,
     group_list_backlog: usize,
     push_pace: push::Pace,
     push_limits: push::queue::Limits,
@@ -218,11 +234,11 @@ impl AppStateBuilder {
         self
     }
 
-    /// Answer the `contacts` tier (§6.1) from `contacts` instead of
-    /// [`privacy::NoContacts`].
+    /// Answer the `contacts` tier (§6.1) from `contacts` instead of this
+    /// provider's own contacts (tests).
     #[must_use]
     pub fn contacts(mut self, contacts: Arc<dyn Contacts>) -> Self {
-        self.relationships.contacts = contacts;
+        self.contacts = Some(contacts);
         self
     }
 
@@ -262,6 +278,14 @@ impl AppStateBuilder {
     #[must_use]
     pub fn uploads(mut self, uploads: Arc<dyn Uploads>) -> Self {
         self.uploads = Some(uploads);
+        self
+    }
+
+    /// Keep upload bytes in `store` instead of the `MEDIA_S3_*` object
+    /// store, turning media on whatever the configuration says (tests).
+    #[must_use]
+    pub fn media_store(mut self, store: Arc<dyn media::store::ObjectStore>) -> Self {
+        self.media_store = Some(store);
         self
     }
 
@@ -313,7 +337,16 @@ impl AppStateBuilder {
     pub fn build(self) -> Result<AppState, BuildError> {
         let runtime = tokio::runtime::Handle::try_current().map_err(|_| BuildError::NoRuntime)?;
         let config = self.config;
-        let discovery = Arc::new(discovery::Published::new(&config)?);
+        let media_store: Option<Arc<dyn media::store::ObjectStore>> =
+            match (self.media_store, &config.media.s3) {
+                (Some(store), _) => Some(store),
+                (None, Some(s3)) => Some(Arc::new(media::s3::S3Store::new(s3)?)),
+                (None, None) => None,
+            };
+        let upload_limit = media_store
+            .as_ref()
+            .map(|_| config.media.max_upload_bytes as u64);
+        let discovery = Arc::new(discovery::Published::new(&config, upload_limit)?);
         let outbound = match self.outbound {
             Some(client) => client,
             None => Arc::new(OutboundClient::new(&OutboundConfig::new(
@@ -361,15 +394,42 @@ impl AppStateBuilder {
             db.clone(),
             self.clock.clone(),
         ));
+        let block_list = Arc::new(blocks::BlockList::new(
+            blocks::store::BlockStore::new(db.clone()),
+            contacts::store::PairStore::new(db.clone()),
+        ));
+        let dm_settings = Arc::new(blocks::DmSettings::new(db.clone()));
+        let contact_book = Arc::new(contacts::ContactBook::new(
+            contacts::store::PairStore::new(db.clone()),
+            config.domain.clone(),
+            accounts.store.clone(),
+            block_list.clone(),
+            federation.policy().clone(),
+        ));
         let mut relationships = self.relationships;
         relationships.groups = match self.group_memberships {
             Some(g) => g,
             None => groups.clone(),
         };
+        relationships.contacts = match self.contacts {
+            Some(c) => c,
+            None => contact_book.clone(),
+        };
+        relationships.blocks = block_list.clone();
+        relationships.dm_preferences = dm_settings.clone();
         let keys: Arc<dyn KeyResolver> = self.keys.unwrap_or_else(|| accounts.keys.clone());
         let clock = self.clock.clone();
         let push_clock = self.clock.clone();
         let calls_clock = self.clock.clone();
+        let media = media_store.map(|store| {
+            Arc::new(media::Media::new(
+                config.domain.clone(),
+                &config.media,
+                store,
+                db.clone(),
+                self.clock.clone(),
+            ))
+        });
         // Every remote signer that verifies teaches the list its provider.
         let known = peers::KnownProviders::new(
             db.clone(),
@@ -396,8 +456,12 @@ impl AppStateBuilder {
             .with_peers(Arc::new(known.clone())),
         );
         let fanout = Arc::new(HubFanout::new(groups.clone()));
-        let notifications =
-            notifications::Notifications::new(db.clone(), groups.clone(), accounts.store.clone());
+        let notifications = notifications::Notifications::new(
+            db.clone(),
+            groups.clone(),
+            accounts.store.clone(),
+            block_list.clone(),
+        );
         let messages = Arc::new(Messages::new(
             db.clone(),
             groups.clone(),
@@ -448,9 +512,6 @@ impl AppStateBuilder {
             clock: calls_clock,
             runtime: &runtime,
         })?;
-        // Role and nickname changes send `member.updated` from their own
-        // tasks, so a client that goes away cannot stop it.
-        groups.on_member_events(Arc::new(ws::HubMemberEvents(Arc::downgrade(&ws))));
         // Hosted membership changes reach the member's group list (§5.7).
         my_groups::events::follow(&runtime, &ws, &groups, self.group_list_backlog);
         let my_groups = Arc::new(my_groups::MyGroups::new(
@@ -483,6 +544,13 @@ impl AppStateBuilder {
             relationships,
             liveness,
         ));
+        // Role and nickname changes send `member.updated` from their own
+        // tasks, so a client that goes away cannot stop it. Who of the
+        // non-members is told depends on the member's privacy (§5.7).
+        groups.on_member_events(Arc::new(ws::HubMemberEvents {
+            hub: Arc::downgrade(&ws),
+            privacy: profiles.clone(),
+        }));
         Ok(AppState {
             config: Arc::new(config),
             db,
@@ -496,10 +564,14 @@ impl AppStateBuilder {
             profiles,
             my_groups,
             follows,
+            contacts: contact_book,
+            blocks: block_list,
+            dm_settings,
             read_markers,
             notifications,
             push,
             ws,
+            media,
             peers: known,
             discover,
             calls,
@@ -519,10 +591,12 @@ impl AppState {
             clock: Arc::new(SystemClock),
             relationships: Relationships::default(),
             group_memberships: None,
+            contacts: None,
             liveness: None,
             ws_config: WsConfig::default(),
             ws_seams: None,
             uploads: None,
+            media_store: None,
             group_list_backlog: my_groups::events::PENDING_MAX,
             push_pace: push::Pace::default(),
             push_limits: push::queue::Limits::default(),

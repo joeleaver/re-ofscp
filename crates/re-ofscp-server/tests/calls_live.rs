@@ -61,7 +61,7 @@ fn a_configured_sfu_is_not_advertised() {
         config.calls.capabilities().unwrap().sfu.is_some(),
         "the SFU is configured"
     );
-    let doc = serde_json::to_value(document(&config)).unwrap();
+    let doc = serde_json::to_value(document(&config, None)).unwrap();
     assert_valid(&schema("provider-discovery.json"), &doc);
     assert_eq!(
         doc["capabilities"]["calls"],

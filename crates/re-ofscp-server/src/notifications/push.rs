@@ -51,9 +51,14 @@ impl Notifications {
         let Some(m) = found.into_iter().next() else {
             return Ok(None);
         };
-        if m.is_deleted() || m.channel_id.as_str() != job.channel_id {
+        // Only a channel's message has a channel push.
+        let Some((group_id, channel_id)) = m.scope.as_channel() else {
+            return Ok(None);
+        };
+        if m.is_deleted() || channel_id.as_str() != job.channel_id {
             return Ok(None);
         }
+        let (group_id, channel_id) = (group_id.clone(), channel_id.clone());
         let want: Candidates = BTreeMap::from([(job.owner.handle().to_owned(), job.kind)]);
         let allowed = self
             .permitted(&job.channel_id, &job.group_id, &want)
@@ -68,15 +73,15 @@ impl Notifications {
         Ok(Some(PushPayload {
             title: preview::title(job.kind, &m.author, &self.home),
             body: preview::preview(m.doc.content.as_ref(), m.doc.title.as_deref()),
-            tag: format!("chan:{}", m.group_id),
+            tag: format!("chan:{group_id}"),
             data: PushData {
                 kind: match job.kind {
                     kind::MENTION => PushKind::Mention,
                     kind::REPLY => PushKind::Reply,
                     _ => PushKind::Message,
                 },
-                group_id: Some(m.group_id),
-                channel_id: Some(m.channel_id),
+                group_id: Some(group_id),
+                channel_id: Some(channel_id),
                 message_id: Some(m.id),
                 dm_id: None,
                 call_id: None,
