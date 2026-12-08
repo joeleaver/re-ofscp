@@ -1,6 +1,6 @@
-//! The re-ofscp admin console (rinch, browser-native DOM, served at
-//! `/admin`). It talks only to the server's admin API under `/api/admin`
-//! (docs/decisions/0005).
+//! The re-ofscp admin console (rinch, browser-native DOM, served at the
+//! root of its own host). It talks only to the server's admin API under
+//! `/api/admin` on that host (docs/decisions/0005, 0029 *Hosts*).
 //!
 //! * `logic`: everything that isn't UI, natively unit-tested.
 //! * `api`, `browser`: the browser I/O (fetch, clock, clipboard).

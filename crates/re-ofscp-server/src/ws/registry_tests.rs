@@ -7,6 +7,7 @@ fn limits() -> Limits {
         per_actor: 2,
         per_remote_group: 2,
         max_subscriptions: 2,
+        max_presence_subscriptions: 2,
         outbound_queue: 4,
         held_max: 2,
     }
@@ -371,4 +372,150 @@ fn force_close_by_key_actor_remote_policy_and_shutdown() {
     assert_eq!(s1.closing(), Some(revoked));
     assert_eq!(s2.closing().map(|c| c.code), Some(close::GOING_AWAY));
     assert_eq!(r.admit("e").unwrap_err(), Refused::ShuttingDown);
+}
+
+fn shown(viewer: &Actor, presence: &str) -> HashMap<Actor, ShownPresence> {
+    HashMap::from([(
+        viewer.clone(),
+        ShownPresence {
+            presence: text(presence),
+            event: text(&format!("update {presence}")),
+        },
+    )])
+}
+
+#[test]
+fn presence_subscriptions_ack_first_dedupe_cap_and_go_with_the_connection() {
+    let r = Registry::new(limits(), local());
+    let Admitted {
+        id,
+        shared: _shared,
+        events: mut rx,
+    } = r.admit("c").unwrap();
+    let bob = actor("bob@b.example");
+    r.authenticate(id, &bob, "k").unwrap();
+    assert!(r.confirm(id, text("authenticated")));
+    assert_eq!(drain(&mut rx), ["authenticated"]);
+    let (alice, carol, dave) = (
+        actor("alice@a.example"),
+        actor("carol@a.example"),
+        actor("dave@a.example"),
+    );
+    let subjects = [alice.clone(), carol.clone()];
+    assert_eq!(
+        r.subscribe_presence(id, &subjects, || text("ack")),
+        Some(Ok(()))
+    );
+    // The cap of two is reached: a third subject is refused, all or none,
+    // but an existing one counts once.
+    let more = [alice.clone(), dave.clone()];
+    assert_eq!(
+        r.subscribe_presence(id, &more, || text("no")),
+        Some(Err(OverCap))
+    );
+    assert_eq!(
+        r.subscribe_presence(id, std::slice::from_ref(&carol), || text("again")),
+        Some(Ok(()))
+    );
+    assert_eq!(r.presence_subscribers(&alice), [(id, bob.clone())]);
+    assert!(r.presence_subscribers(&dave).is_empty());
+    // Drained here because the test outbound queue holds only four events.
+    assert_eq!(drain(&mut rx), ["ack", "again"]);
+
+    // An update is sent once per change; a snapshot always.
+    r.deliver_presence(&alice, &shown(&bob, "on"), None);
+    r.deliver_presence(&alice, &shown(&bob, "on"), None);
+    r.deliver_presence(&alice, &shown(&bob, "on"), Some(id));
+    r.deliver_presence(&alice, &shown(&bob, "off"), None);
+    // A viewer the fan-out did not cover gets nothing.
+    r.deliver_presence(&carol, &shown(&actor("eve@a.example"), "x"), None);
+    assert_eq!(drain(&mut rx), ["update on", "update on", "update off"]);
+
+    let mut of_bob = r.presence_subjects_of(&bob);
+    of_bob.sort_by_key(ToString::to_string);
+    assert_eq!(of_bob, subjects);
+    r.unsubscribe_presence(id, std::slice::from_ref(&alice));
+    r.deliver_presence(&alice, &shown(&bob, "gone"), None);
+    assert!(drain(&mut rx).is_empty());
+    assert_eq!(r.presence_subjects(), std::slice::from_ref(&carol));
+
+    assert_eq!(r.remove(id), Some((bob, true)));
+    assert!(r.presence_subjects().is_empty());
+    assert!(r.presence_subscribers(&carol).is_empty());
+}
+
+#[test]
+fn only_confirmed_connections_make_an_actor_online() {
+    let r = Registry::new(limits(), local());
+    let alice = actor("alice@a.example");
+    let Admitted {
+        id: first,
+        shared: _s1,
+        events: mut rx,
+    } = r.admit("c").unwrap();
+    let Admitted {
+        id: second,
+        shared: _s2,
+        events: _r2,
+    } = r.admit("c").unwrap();
+    // Not yet confirmed: not online, though connected (revocations and
+    // caps reach it); a handshake failing here ends with no `lastSeen`.
+    assert!(!r.confirm(first, text("too early")), "not authenticated");
+    r.authenticate(first, &alice, "k1").unwrap();
+    assert!(r.is_connected(&alice));
+    assert!(!r.is_online(&alice));
+    assert_eq!(r.remove(first), Some((alice.clone(), false)));
+    assert!(!r.is_connected(&alice));
+
+    let Admitted {
+        id: third,
+        shared: _s3,
+        events: mut rx3,
+    } = r.admit("c").unwrap();
+    r.authenticate(second, &alice, "k1").unwrap();
+    r.authenticate(third, &alice, "k2").unwrap();
+    assert!(r.confirm(second, text("ok")));
+    assert!(r.is_online(&alice));
+    assert!(drain(&mut rx).is_empty());
+    // An unconfirmed connection closing changes nothing; the last
+    // confirmed one closing takes the actor offline.
+    assert_eq!(r.remove(third), Some((alice.clone(), false)));
+    assert!(drain(&mut rx3).is_empty());
+    assert!(r.is_online(&alice));
+    assert_eq!(r.remove(second), Some((alice.clone(), true)));
+    assert!(!r.is_online(&alice));
+    assert!(!r.confirm(second, text("gone")));
+}
+
+#[test]
+fn a_subject_that_is_gone_ends_its_presence_subscriptions() {
+    let r = Registry::new(limits(), local());
+    let alice = actor("alice@a.example");
+    let mut conns = Vec::new();
+    for (viewer, key) in [("bob@a.example", "k"), ("carol@a.example", "k")] {
+        let Admitted { id, shared, events } = r.admit("c").unwrap();
+        r.authenticate(id, &actor(viewer), key).unwrap();
+        r.subscribe_presence(id, std::slice::from_ref(&alice), || text("ack"))
+            .unwrap()
+            .unwrap();
+        conns.push((id, shared, events));
+    }
+    let (bob, carol) = (conns[0].0, conns[1].0);
+    // Only the named connections' (a snapshot names its own).
+    r.end_presence(&alice, &[bob]);
+    assert_eq!(
+        r.presence_subscribers(&alice),
+        [(carol, actor("carol@a.example"))]
+    );
+    assert!(r.presence_subjects_of(&actor("bob@a.example")).is_empty());
+    // Then the rest; naming one already ended, or gone, is harmless.
+    r.end_presence(&alice, &[bob, carol, ConnId(999)]);
+    assert!(r.presence_subscribers(&alice).is_empty());
+    assert!(r.presence_subjects().is_empty());
+    // Room again under the cap.
+    let two = [actor("dave@a.example"), actor("erin@a.example")];
+    assert_eq!(
+        r.subscribe_presence(carol, &two, || text("ack")),
+        Some(Ok(()))
+    );
 }

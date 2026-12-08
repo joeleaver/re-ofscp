@@ -72,6 +72,13 @@ Three facts shape the data layer:
   own `schema.rhype`, in a temporary directory on free ports
   (`tests/common/rhypedb.rs`). `scripts/install-rhypedb.sh` installs it, CI
   caches it, and a missing binary fails the tests; it never skips them.
+- **The schema is one file, exempt from the line limit.** The pinned
+  rhypedb server takes a single `--schema` file and its SDL has no include,
+  and jkbase's `[database] schema` is one path, so `schema.rhype` cannot be
+  split by responsibility. Joe exempted it from the ~700-line source-file
+  limit (2026-12-08), as generated and data files are. It stays navigable
+  through `// ---- Section ----` headings, one per area of the spec; a new
+  type goes under the heading for its area.
 
 ## Consequences
 

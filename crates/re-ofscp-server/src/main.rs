@@ -87,11 +87,11 @@ async fn main() -> anyhow::Result<()> {
     let ((), load_policy) = tokio::join!(wait_replay, load_policy);
     if state.admins.enabled() {
         tracing::info!("admin console enabled");
-        if state.config.admin_loopback_http {
+        if state.config.admin_origin.loopback_http {
             tracing::warn!(
                 "ADMIN_LOOPBACK_HTTP is on: the admin console also accepts http://{} \
                  (local development only)",
-                state.config.domain
+                state.config.admin_origin.authority()
             );
         }
     } else {

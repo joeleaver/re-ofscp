@@ -2,10 +2,9 @@
 //!
 //! * **Token:** `as_` + 256 random bits, base64url, sent only in the
 //!   session cookie. Only its SHA-256 is stored.
-//! * **Cookie:** `__Secure-re-ofscp-admin`, `HttpOnly; Secure;
-//!   SameSite=Strict; Path=/api/admin`. The admin UI under `/admin` is
-//!   static and needs no credential, and a cookie has one path, so it is
-//!   scoped to the API alone.
+//! * **Cookie:** `__Host-re-ofscp-admin`, `HttpOnly; Secure;
+//!   SameSite=Strict; Path=/`, no `Domain`: the console's own host
+//!   (`ADMIN_BASE_URL`) and nothing else.
 //! * **Lifetime:** at most [`ABSOLUTE_SECS`] from sign-in, and ended after
 //!   [`IDLE_SECS`] without a request.
 //! * **CSRF token:** derived from the session token (SHA-256 under a
@@ -24,12 +23,16 @@ use sha2::{Digest, Sha256};
 use crate::db::{Db, DbError, Ql};
 use crate::timefmt;
 
-/// The session cookie's name. The `__Secure-` prefix makes browsers refuse
-/// it unless it is set with `Secure` from a secure origin.
-pub const COOKIE_NAME: &str = "__Secure-re-ofscp-admin";
+/// The session cookie's name. The `__Host-` prefix makes browsers refuse
+/// it unless it is set with `Secure` from a secure origin, with `Path=/`
+/// and no `Domain`: it then belongs to the console's host alone, and no
+/// other host, a sibling under a shared parent domain included, can set
+/// or shadow it (docs/decisions/0005, 0029).
+pub const COOKIE_NAME: &str = "__Host-re-ofscp-admin";
 
-/// The cookie's path: the admin API.
-pub const COOKIE_PATH: &str = "/api/admin";
+/// The cookie's path, `/`, as the `__Host-` prefix requires. The console
+/// has its own host, which serves nothing but the console and its API.
+pub const COOKIE_PATH: &str = "/";
 
 /// Longest a session lasts: 12 hours.
 pub const ABSOLUTE_SECS: i64 = 12 * 3600;
@@ -290,8 +293,8 @@ mod tests {
     fn cookies_carry_every_hardening_attribute() {
         let c = set_cookie("as_abc");
         for attr in [
-            "__Secure-re-ofscp-admin=as_abc",
-            "Path=/api/admin",
+            "__Host-re-ofscp-admin=as_abc;",
+            "; Path=/;",
             "Max-Age=43200",
             "HttpOnly",
             "Secure",
@@ -299,7 +302,10 @@ mod tests {
         ] {
             assert!(c.contains(attr), "{c} lacks {attr}");
         }
-        assert!(clear_cookie().contains("Max-Age=0"));
+        assert!(!c.to_ascii_lowercase().contains("domain="), "{c}");
+        let cleared = clear_cookie();
+        assert!(cleared.contains("Max-Age=0"), "{cleared}");
+        assert!(cleared.contains("; Path=/;"), "{cleared}");
     }
 
     fn headers(values: &[&str]) -> HeaderMap {
@@ -314,19 +320,19 @@ mod tests {
     fn the_session_cookie_is_found_once_or_refused_as_ambiguous() {
         assert_eq!(cookie_token(&headers(&[])), CookieToken::Absent);
         assert_eq!(
-            cookie_token(&headers(&["a=1; __Secure-re-ofscp-admin=as_x; b=2"])),
+            cookie_token(&headers(&["a=1; __Host-re-ofscp-admin=as_x; b=2"])),
             CookieToken::One("as_x".to_owned())
         );
         assert_eq!(
             cookie_token(&headers(&[
-                "__Secure-re-ofscp-admin=as_x",
-                "__Secure-re-ofscp-admin=as_x"
+                "__Host-re-ofscp-admin=as_x",
+                "__Host-re-ofscp-admin=as_x"
             ])),
             CookieToken::One("as_x".to_owned())
         );
         assert_eq!(
             cookie_token(&headers(&[
-                "__Secure-re-ofscp-admin=as_x; __Secure-re-ofscp-admin=as_y"
+                "__Host-re-ofscp-admin=as_x; __Host-re-ofscp-admin=as_y"
             ])),
             CookieToken::Ambiguous
         );
