@@ -31,7 +31,7 @@ re-ofscp means to implement the whole spec, optional parts included, so no item 
 
 | Section | Items | Done | In progress | Partial | Missing | N/A |
 |---|---|---|---|---|---|---|
-| Provider MUST | 75 | 60 | 15 | 0 | 0 | 0 |
+| Provider MUST | 75 | 61 | 14 | 0 | 0 | 0 |
 | Provider SHOULD | 4 | 4 | 0 | 0 | 0 | 0 |
 | Provider MAY (optional) | 20 | 6 | 14 | 0 | 0 | 0 |
 | Client MUST | 21 | 0 | 0 | 0 | 0 | 21 |
@@ -91,7 +91,7 @@ re-ofscp means to implement the whole spec, optional parts included, so no item 
 | M46 | Serve channel history and replies holding messages only, tombstones included,… | Done | `src/messages/pager.rs`; `tests/messages_read.rs` | `ee063d9601ba` |
 | M47 | Serve a single message at `GET /api/groups/{groupId}/channels/{channelId}/messages/{messageId}` (an anonymous-reader route)… | In progress | Channel route done (`src/messages/routes.rs`; `tests/messages.rs`, `tests/messages_edit.rs`); the DM route comes with DMs (session `dms-contacts`) | `97228ca2f261` |
 | M48 | Accept `text/plain` and `text/markdown` bodies for every message type; store… | Done | `src/messages/validate.rs`, `src/messages/sanitize.rs`; decision 0017 | `d5560381c2d9` |
-| M49 | Support single-step media upload at `POST /api/media`, recording its `target`… | In progress | Session `media` | `b03c3e12ef35` |
+| M49 | Support single-step media upload at `POST /api/media`, recording its `target`… | Done | `src/media/upload.rs`, `src/media/form.rs`, `src/media/sniff.rs`, `src/media/probe.rs`, `src/media/thumbnail.rs`; `tests/media.rs`, `tests/media_probe.rs`; decision 0029. Pre-signed uploads are not offered yet, so no completion check applies | `b03c3e12ef35` |
 | M50 | Serve attachments as capability URLs: `https`, at least 128 bits… | In progress | Session `media` | `da5423fcbe0e` |
 | M51 | Check each attachment in a stored message: for one it… | In progress | Remote-hosted attachment checks and uploads from `POST /api/media` done (`src/messages/validate.rs`, `src/messages/validate_tests.rs`, `src/media/hosted.rs`; `tests/media_refs.rs::a_local_author_attaches_only_their_own_uploads_here`; decision 0029); completed `POST /api/media/uploads` uploads come with pre-signed uploads (session `media`) | `be8446d8cc5a` |
 | M52 | Serve attachments with `Content-Disposition: attachment` (or `Content-Security-Policy: sandbox` where the… | In progress | Session `media` | `02cb33c62c62` |

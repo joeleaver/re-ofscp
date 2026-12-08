@@ -1,0 +1,83 @@
+//! Thumbnails the provider makes from an uploaded image (§5.8 *Thumbnail*:
+//! "The provider MAY generate one from the stored bytes"; docs/decisions/0029
+//! *Dimensions, durations and thumbnails*).
+//!
+//! Only an image larger than [`EDGE`] on a side gets one: a smaller image
+//! is its own preview. The decoder is told the size the header declared
+//! ([`super::sniff::dimensions`]) and an allocation cap, so a file that
+//! claims one size and decodes to another, or that would inflate past
+//! [`MAX_ALLOC`] (a decompression bomb), is refused rather than decoded.
+
+use std::io::Cursor;
+
+use bytes::Bytes;
+use image::codecs::jpeg::JpegEncoder;
+use image::{ImageFormat, ImageReader, Limits};
+
+/// The longest side of a generated thumbnail, in pixels.
+pub const EDGE: u32 = 480;
+
+/// The most pixels an image may have to get a thumbnail.
+pub const MAX_PIXELS: u64 = 50_000_000;
+
+/// The most memory one decode may allocate.
+pub const MAX_ALLOC: u64 = 512 * 1024 * 1024;
+
+/// The JPEG quality of an opaque thumbnail.
+const JPEG_QUALITY: u8 = 82;
+
+/// A thumbnail made from an upload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Generated {
+    /// `image/jpeg`, or `image/png` for an image with transparency.
+    pub mime: &'static str,
+    pub bytes: Bytes,
+}
+
+/// A thumbnail of the image in `bytes`, recorded as `mime`, whose header
+/// declares it `width` × `height`; `None` when it needs none, its type is
+/// not one decoded here, or it does not decode within the limits.
+pub fn generate(mime: &str, bytes: &[u8], width: u32, height: u32) -> Option<Generated> {
+    if width <= EDGE && height <= EDGE {
+        return None;
+    }
+    if u64::from(width).saturating_mul(u64::from(height)) > MAX_PIXELS {
+        return None;
+    }
+    let format = match mime {
+        "image/png" => ImageFormat::Png,
+        "image/jpeg" => ImageFormat::Jpeg,
+        "image/gif" => ImageFormat::Gif,
+        "image/webp" => ImageFormat::WebP,
+        _ => return None,
+    };
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(width);
+    limits.max_image_height = Some(height);
+    limits.max_alloc = Some(MAX_ALLOC);
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+    reader.limits(limits);
+    // An animated GIF or WebP decodes to its first frame.
+    let image = reader.decode().ok()?;
+    let small = image.thumbnail(EDGE, EDGE);
+    let mut out = Vec::new();
+    let mime = if small.color().has_alpha() {
+        small
+            .write_to(&mut Cursor::new(&mut out), ImageFormat::Png)
+            .ok()?;
+        "image/png"
+    } else {
+        JpegEncoder::new_with_quality(&mut out, JPEG_QUALITY)
+            .encode_image(&small.to_rgb8())
+            .ok()?;
+        "image/jpeg"
+    };
+    // A preview no smaller than the file helps nobody.
+    if out.len() >= bytes.len() {
+        return None;
+    }
+    Some(Generated {
+        mime,
+        bytes: Bytes::from(out),
+    })
+}

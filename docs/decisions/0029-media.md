@@ -122,15 +122,17 @@ refuses to start, naming what is missing.
   is absent, malformed, or an inline type the bytes do not confirm.
 - **`size` and `hash`** come from the stored bytes; `hash` is
   `sha-256:<base64>` (standard alphabet, padded).
-- **Dimensions.** Images get `width`/`height` from their header
-  (`imagesize`). A supplied `width`, `height` or `durationMs` part is
-  copied only for a value we did not determine; one that is not a
-  non-negative decimal integer is `400`.
+- **Dimensions and durations.** Images get `width`/`height` from their
+  header (`imagesize`). Video and audio get them from their container
+  (*Dimensions, durations and thumbnails* below). A supplied `width`,
+  `height` or `durationMs` part is copied only for a value we did not
+  determine; one that is not a non-negative decimal integer is `400`.
 - **Thumbnails.** A `thumbnail` part must sniff as a raster image (PNG,
-  JPEG, GIF, WebP, AVIF): anything else is `400`. It is stored beside the
-  file and returned as `thumbnail`, with its own id, URL, size, hash and
-  dimensions. It is part of its parent: it cannot be posted as an attachment
-  on its own, and it goes when the parent goes.
+  JPEG, GIF, WebP, AVIF): anything else is `400`. Without one, we make one
+  for a large image (below). Either is stored beside the file and returned
+  as `thumbnail`, with its own id, URL, size, hash and dimensions. It is
+  part of its parent: it cannot be posted as an attachment on its own, and
+  it goes when the parent goes.
 - **Quota.** Each account's stored bytes (file plus thumbnail) are counted
   in a `MediaUsage` row, charged by compare-and-set before the bytes are
   written. Nothing ever subtracts from it: whenever bytes are given back
@@ -495,6 +497,34 @@ invariant (every row has `claims`) something the backfill establishes
 before any reader runs, and a row that broke it would fail loudly at
 the read. Only the backfill reads `claims` as optional.
 
+## Dimensions, durations and thumbnails
+
+§5.8 says a provider SHOULD set `width`, `height` and `durationMs` from the
+bytes where it can, and MAY make a thumbnail. `src/media/probe.rs` does both
+after the upload is read and before anything is stored.
+
+- **Video and audio** are read with `symphonia`, built for the containers
+  only (MP4/M4A, Matroska/WebM, Ogg, MP3, FLAC, WAV, ADTS AAC): it reads
+  headers and decodes no sample. A video gets its first video track's
+  `width`/`height`; audio never gets a size. `durationMs` is the
+  container's own duration where it states one (Matroska), else the
+  longest track's. A container it cannot read gives nothing, and the
+  supplied values stand.
+- **Thumbnails** are made with `image` (PNG, JPEG, GIF, WebP) only for an
+  image whose larger side is over 480 pixels and that the uploader sent no
+  `thumbnail` for. It is scaled to fit 480×480, keeping its shape, and
+  encoded as JPEG (quality 82), or PNG when it has transparency. It is
+  dropped when it would not be smaller than the original. It counts
+  against the uploader's quota like a sent thumbnail.
+- **Limits.** Decoding is bounded: the image's declared size must be at
+  most 50 megapixels, the decoder refuses to go past that declared size or
+  to allocate over 512 MiB, and at most two probes run at once,
+  each on a blocking thread. A probe that fails or panics gives nothing;
+  the upload still succeeds.
+- **No poster frames yet.** A video gets no generated thumbnail: that needs
+  a video decoder, which `symphonia` is not. The uploader's `thumbnail`
+  part covers it until then.
+
 ## Discovery
 
 `capabilities.limits.maxUploadBytes` is `MEDIA_MAX_UPLOAD_BYTES` when media
@@ -505,7 +535,7 @@ is on.
 The first PR stores, serves and advertises uploads; the second adds
 attachments, avatars, reaction images, references and the sweeper.
 
-- Generated thumbnails and video/audio dimensions and durations (both MAY
-  / SHOULD-when-able), in their own PR.
+- Poster frames for video: a decoder in a separate process, so a hostile
+  file cannot take the server down.
 - Pre-signed two-step uploads (`POST /api/media/uploads`, OPTIONAL).
 - Group avatars and a provider icon: the provider has neither field yet.

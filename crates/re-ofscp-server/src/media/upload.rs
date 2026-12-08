@@ -99,14 +99,29 @@ impl Media {
     ) -> Result<Attachment, UploadError> {
         let upload_id = doc::new_id("att_")?;
         let file = self.prepare(rows::ROLE_FILE, &upload_id, form.file, None)?;
-        let thumb = match form.thumbnail {
-            Some(part) => {
+        // What the bytes show wins over what the uploader supplied (§5.8
+        // *Dimensions and duration*); a thumbnail is made only when the
+        // uploader sent none.
+        let probed = self
+            .probe(&file.mime, &file.bytes, form.thumbnail.is_none())
+            .await;
+        let thumb = match (form.thumbnail, probed.thumbnail) {
+            (Some(part), _) => {
                 let mime = sniff::thumbnail_type(&part.bytes)
                     .ok_or(UploadError::ThumbnailNotImage)?
                     .to_owned();
                 Some(self.prepare(rows::ROLE_THUMB, &upload_id, part, Some(mime))?)
             }
-            None => None,
+            (None, Some(made)) => {
+                let part = FilePart {
+                    bytes: made.bytes,
+                    declared: None,
+                    filename: None,
+                };
+                let mime = Some(made.mime.to_owned());
+                Some(self.prepare(rows::ROLE_THUMB, &upload_id, part, mime)?)
+            }
+            (None, None) => None,
         };
         let target = form.target.unwrap_or_else(|| self.home.clone());
         let local = target == self.home;
@@ -117,9 +132,9 @@ impl Media {
             size: file.bytes.len() as u64,
             filename: file.filename.clone(),
             hash: Some(file.hash.clone()),
-            width: file.width.or(form.width),
-            height: file.height.or(form.height),
-            duration_ms: form.duration_ms,
+            width: file.width.or(probed.width).or(form.width),
+            height: file.height.or(probed.height).or(form.height),
+            duration_ms: probed.duration_ms.or(form.duration_ms),
             thumbnail: thumb.as_ref().map(|t| self.thumbnail(t)).transpose()?,
             expires_at: None,
         };
