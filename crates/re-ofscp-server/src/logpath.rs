@@ -16,8 +16,8 @@ const INVITE_TOKEN_ROUTES: &str = "/api/invites/";
 const INVITE_TOKEN_TAILS: [&str; 3] = ["", "/redeem", "/guest"];
 /// Logged for a path that is none of our routes but may hold a token.
 const MALFORMED: &str = "{malformed invite path}";
-/// Logged for every attachment path, and every other path outside `/api/`
-/// that mentions media: what follows may be a capability token.
+/// Logged for every attachment path (under `/media/`, however encoded):
+/// what follows is a capability token.
 const MEDIA_PATH: &str = "/media/{token}";
 /// The prefixes, up to their `_`, of the ids that paths name.
 const ID_PREFIXES: [&str; 5] = ["grp", "chn", "msg", "inv", "jrq"];
@@ -90,11 +90,16 @@ fn may_hold_token_encoded(path: &str) -> bool {
     true
 }
 
-/// Whether `path` mentions `media` through any layer of percent-encoding.
+/// Whether `path`, through any layer of percent-encoding and with its
+/// leading slashes and case ignored, is under `/media/` (or is `/media`).
 fn mentions_media(path: &str) -> bool {
+    let is_media = |p: &str| {
+        let p = p.trim_start_matches('/');
+        p == "media" || p.starts_with("media/")
+    };
     let mut decoded = path.to_ascii_lowercase();
     for _ in 0..DECODINGS {
-        if decoded.contains("media") {
+        if is_media(&decoded) {
             return true;
         }
         let next = percent_decode_str(&decoded)
@@ -107,7 +112,7 @@ fn mentions_media(path: &str) -> bool {
     }
     // Still encoded after every decoding: `may_hold_token_encoded` redacts
     // such a path whole, so it is not logged either way.
-    false
+    is_media(&decoded)
 }
 
 /// The route, of those whose parameters are named by people or hold random
@@ -175,6 +180,8 @@ mod tests {
         // Encoded past every decoding: redacted whole all the same.
         assert_eq!(loggable("/%2525252536dedia/x"), MALFORMED);
         assert_eq!(loggable("/api/media"), "/api/media");
+        assert_ne!(loggable("/.well-known/ofscp/users/media/keys"), MEDIA_PATH);
+        assert_ne!(loggable("/multimedia/x"), MEDIA_PATH);
     }
 
     #[test]

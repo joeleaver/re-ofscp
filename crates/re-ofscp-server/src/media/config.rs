@@ -1,4 +1,4 @@
-//! Media configuration (`MEDIA_*`, docs/decisions/0028).
+//! Media configuration (`MEDIA_*`, docs/decisions/0029).
 
 use re_ofscp_types::Authority;
 use url::Url;

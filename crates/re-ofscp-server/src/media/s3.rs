@@ -1,4 +1,4 @@
-//! The S3-compatible object store (jkbase's, docs/decisions/0028).
+//! The S3-compatible object store (jkbase's, docs/decisions/0029).
 //!
 //! Requests are signed with [`rusty_s3`] as short presigned URLs (SigV4
 //! query authentication; the payload travels over TLS unsigned) and sent

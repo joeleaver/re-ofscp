@@ -19,10 +19,9 @@
 //! answered `401`, without a discovery fetch, a signature check or a
 //! recorded nonce. Only actors are ever verified.
 
-use std::borrow::Cow;
 use std::sync::Arc;
 
-use axum::http::{HeaderMap, Method, Uri, header};
+use axum::http::{HeaderMap, Method, Uri};
 use ofscp_core::signing::target;
 use re_ofscp_types::{Actor, Authority};
 use time::OffsetDateTime;
@@ -35,6 +34,10 @@ use crate::problem::Problem;
 use crate::replay::{
     LedgerError, NonceLedger, NonceUse, ReplayError, ReplayStore, SignerKind, StoredNonce,
 };
+
+mod parse;
+
+use parse::{parse_headers, request_host, request_target};
 
 /// Header names (§4.4.1, §8.1), defined by the protocol core.
 pub use ofscp_core::signing::headers;
@@ -159,6 +162,10 @@ pub enum VerifyError {
     /// Step 7: bad signature.
     #[error("signature does not verify")]
     Signature,
+    /// A route for local accounts only, whose body is read after its
+    /// signer is verified, was signed by anyone else: `403` `forbidden`.
+    #[error("this endpoint is for local accounts only")]
+    LocalOnly,
 }
 
 impl From<VerifyError> for Problem {
@@ -173,6 +180,7 @@ impl From<VerifyError> for Problem {
             VerifyError::LedgerUnavailable => Problem::service_unavailable(LEDGER_RETRY_SECS),
             VerifyError::RateLimited { retry_after } => Problem::too_many_requests(retry_after),
             VerifyError::FederationDenied => Problem::federation_denied(),
+            VerifyError::LocalOnly => Problem::forbidden(),
             VerifyError::PolicyUnknown => Problem::service_unavailable(UNKNOWN_RETRY_SECS),
             _ => Problem::unauthorized(),
         };
@@ -419,10 +427,47 @@ impl Verifier {
         requester: &Requester,
     ) -> Result<Verified, VerifyError> {
         // Step 5: body digest.
-        if canonical::content_digest(body) != pre.digest {
-            return Err(VerifyError::Digest);
-        }
+        Self::check_digest(&pre, body)?;
+        self.authenticate(pre, req, requester).await
+    }
 
+    /// For a route whose body is too large to buffer before its signer is
+    /// known (§5.8 uploads): steps 6–7 and the nonce, *before* the body is
+    /// read, for a local actor only (`403` otherwise, without resolving any
+    /// key). Step 5 follows once the body has arrived:
+    /// [`check_digest`](Self::check_digest). The signature covers the
+    /// declared `X-OFSCP-Content-Digest`, so a body that does not match it
+    /// is still refused; only the order of the answers to a request that
+    /// fails both changes (docs/decisions/0029).
+    pub async fn authenticate_before_body(
+        &self,
+        pre: Precheck,
+        req: RequestParts<'_>,
+        requester: &Requester,
+    ) -> Result<Verified, VerifyError> {
+        match &pre.signer {
+            Signer::Actor(actor) if actor.is_local_to(&self.authority) => {}
+            _ => return Err(VerifyError::LocalOnly),
+        }
+        self.authenticate(pre, req, requester).await
+    }
+
+    /// §4.5 step 5: `body` is the one `pre`'s content digest names.
+    pub fn check_digest(pre: &Precheck, body: &[u8]) -> Result<(), VerifyError> {
+        if canonical::content_digest(body) == pre.digest {
+            Ok(())
+        } else {
+            Err(VerifyError::Digest)
+        }
+    }
+
+    /// Steps 6–7 and recording the nonce, the digest aside.
+    async fn authenticate(
+        &self,
+        pre: Precheck,
+        req: RequestParts<'_>,
+        requester: &Requester,
+    ) -> Result<Verified, VerifyError> {
         let actor = match pre.signer {
             Signer::Actor(actor) => {
                 self.check_policy(actor.domain())?;
@@ -579,16 +624,6 @@ impl KeyFailure {
     }
 }
 
-/// Borrowed signing headers, straight from the request.
-struct SigHeaders<'a> {
-    signer: Signer,
-    key_id: &'a str,
-    timestamp: &'a str,
-    nonce: &'a str,
-    digest: &'a str,
-    signature: &'a str,
-}
-
 pub(super) fn replay_error(e: ReplayError) -> VerifyError {
     match e {
         ReplayError::Replayed => VerifyError::Replayed,
@@ -599,93 +634,4 @@ pub(super) fn replay_error(e: ReplayError) -> VerifyError {
         ReplayError::WarmingUp { retry_after } => VerifyError::WarmingUp { retry_after },
         ReplayError::RateLimited { retry_after } => VerifyError::RateLimited { retry_after },
     }
-}
-
-/// The request-target from the path on (§4.4.2 *Targets*): the path and
-/// query as received, an empty path counting as `/` (as `uri.path()`, which
-/// the canonical string uses, already does). An absolute-form
-/// request-target contributes only these; an authority-form or
-/// asterisk-form one has none and is `""`, which is never conforming.
-fn request_target(uri: &Uri) -> Cow<'_, str> {
-    match uri.path_and_query().map(|pq| pq.as_str()) {
-        Some(t) if t.starts_with('?') => Cow::Owned(format!("/{t}")),
-        Some("") if uri.authority().is_some() => Cow::Borrowed("/"),
-        Some(t) => Cow::Borrowed(t),
-        None if uri.authority().is_some() && uri.scheme().is_some() => Cow::Borrowed("/"),
-        None => Cow::Borrowed(""),
-    }
-}
-
-/// The host the client addressed: the `Host` header, or the URI authority
-/// (HTTP/2 `:authority`). Forwarding headers are never trusted.
-fn request_host<'a>(req: RequestParts<'a>) -> Option<&'a str> {
-    let mut hosts = req.headers.get_all(header::HOST).iter();
-    match (hosts.next(), hosts.next()) {
-        (Some(h), None) => h.to_str().ok(),
-        (None, None) => req.uri.authority().map(|a| a.as_str()),
-        _ => None,
-    }
-}
-
-/// Exactly one value of `name`, as visible ASCII.
-fn single<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>, VerifyError> {
-    let mut values = headers.get_all(name).iter();
-    match (values.next(), values.next()) {
-        (None, _) => Ok(None),
-        (Some(v), None) => v
-            .to_str()
-            .map(Some)
-            .map_err(|_| VerifyError::Headers("signing header is not visible ASCII")),
-        (Some(_), Some(_)) => Err(VerifyError::Headers("signing header repeated")),
-    }
-}
-
-fn required<'a>(headers: &'a HeaderMap, name: &'static str) -> Result<&'a str, VerifyError> {
-    single(headers, name)?.ok_or(VerifyError::Headers("missing X-OFSCP-* signing header"))
-}
-
-fn parse_headers(headers: &HeaderMap) -> Result<SigHeaders<'_>, VerifyError> {
-    let actor = single(headers, headers::ACTOR)?;
-    let provider = single(headers, headers::PROVIDER)?;
-    let key_id = required(headers, headers::KEY_ID)?;
-    let timestamp = required(headers, headers::TIMESTAMP)?;
-    let nonce = required(headers, headers::NONCE)?;
-    let digest = required(headers, headers::CONTENT_DIGEST)?;
-    let signature = required(headers, headers::SIGNATURE)?;
-
-    let signer =
-        match (actor, provider) {
-            (Some(a), None) => Signer::Actor(
-                Actor::parse_canonical(a)
-                    .map_err(|_| VerifyError::Headers("X-OFSCP-Actor is not a canonical actor"))?,
-            ),
-            (None, Some(p)) => Signer::Provider(Authority::parse_canonical(p).map_err(|_| {
-                VerifyError::Headers("X-OFSCP-Provider is not a canonical authority")
-            })?),
-            (Some(_), Some(_)) => {
-                return Err(VerifyError::Headers(
-                    "send exactly one of X-OFSCP-Actor and X-OFSCP-Provider",
-                ));
-            }
-            (None, None) => {
-                return Err(VerifyError::Headers(
-                    "missing X-OFSCP-Actor or X-OFSCP-Provider",
-                ));
-            }
-        };
-    for v in [key_id, nonce] {
-        if v.is_empty() || v.len() > MAX_TOKEN_LEN {
-            return Err(VerifyError::Headers(
-                "key id or nonce has an invalid length",
-            ));
-        }
-    }
-    Ok(SigHeaders {
-        signer,
-        key_id,
-        timestamp,
-        nonce,
-        digest,
-        signature,
-    })
 }

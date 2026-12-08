@@ -341,7 +341,8 @@ async fn uploads_past_the_quota_are_413() {
 
 #[tokio::test]
 async fn the_upload_budget_refuses_with_503() {
-    // 4 KiB of budget holds a body of at most 2 KiB (it is charged twice).
+    // 4 KiB of budget holds a body of at most about 1.3 KiB (it is charged
+    // three times).
     let (env, store) = media_env(&[("MEDIA_BUFFER_BYTES", "4096")]).await;
     let alice = local(&env, "alice").await;
     let (status, _) = upload(

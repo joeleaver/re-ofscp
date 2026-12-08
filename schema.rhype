@@ -659,7 +659,7 @@ type PushSubscription {
     updated_at: i64
 }
 
-// An upload (§5.8, docs/decisions/0028). `doc` is the hosted `Attachment`
+// An upload (§5.8, docs/decisions/0029). `doc` is the hosted `Attachment`
 // JSON. `target` is the canonical authority the upload is for; `local` is
 // whether that is this provider. `state` is "storing" (bytes being
 // written), "live" or "removing". `bytes` is what it charges to its
@@ -692,7 +692,7 @@ type MediaObject {
     hash: String
 }
 
-// Bytes an account's uploads hold (docs/decisions/0028), updated
+// Bytes an account's uploads hold (docs/decisions/0029), updated
 // compare-and-set on `bytes`. Charged before an upload's bytes are written
 // and credited after they are deleted, so it never under-counts.
 type MediaUsage {

@@ -1,4 +1,4 @@
-//! Storing an upload (§5.8 *POST /api/media*; docs/decisions/0028).
+//! Storing an upload (§5.8 *POST /api/media*; docs/decisions/0029).
 //!
 //! The order makes every crash safe:
 //!

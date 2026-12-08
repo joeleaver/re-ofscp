@@ -1,5 +1,5 @@
 //! Where upload bytes live: an object store holding opaque objects by key
-//! (docs/decisions/0028). [`S3Store`](super::s3::S3Store) in production;
+//! (docs/decisions/0029). [`S3Store`](super::s3::S3Store) in production;
 //! [`MemoryStore`] for tests.
 
 use std::collections::HashMap;

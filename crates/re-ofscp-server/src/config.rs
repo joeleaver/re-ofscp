@@ -85,7 +85,7 @@ pub struct Config {
     /// subscriptions are bound to it, so changing it ends every one.
     pub vapid: Option<Arc<VapidKey>>,
     /// Media uploads and attachment serving (`MEDIA_*`,
-    /// docs/decisions/0028).
+    /// docs/decisions/0029).
     pub media: MediaConfig,
 }
 

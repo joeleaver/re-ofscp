@@ -151,7 +151,7 @@ pub fn router(state: AppState) -> Router {
         // to a media route is verified like any other (§5.8 *Serving
         // attachments*); the layer ignores the signing headers of an
         // attachment request to another host.
-        .merge(media::routes::router())
+        .merge(media::routes::router(state.media.is_some()))
         // The upgrade is normally unsigned, and the `authenticate` handshake
         // inside the socket authenticates (§7.1). It sits inside the
         // signature layer all the same: an upgrade that carries `X-OFSCP-*`
@@ -170,8 +170,15 @@ pub fn router(state: AppState) -> Router {
         // requests are authenticated by the admin session, never by OFSCP
         // signatures (docs/decisions/0005).
         .merge(admin::routes::router())
+        // Without storage, uploads are refused before the signature layer
+        // could read a body.
+        .merge(if state.media.is_some() {
+            Router::new()
+        } else {
+            media::routes::unavailable_router()
+        })
         // A separate attachment host serves attachments only, and the
-        // domain none (§5.8; docs/decisions/0028).
+        // domain none (§5.8; docs/decisions/0029).
         .layer(middleware::from_fn_with_state(
             media::host::HostSplit::new(state.config.media.separate_host.clone()),
             media::host::confine,

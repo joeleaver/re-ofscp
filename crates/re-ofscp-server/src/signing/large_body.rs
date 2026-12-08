@@ -9,17 +9,33 @@
 //! `Retry-After`, so concurrent uploads cannot exhaust memory; one over the
 //! route's limit gets `413` before it is read, when it says its length, or
 //! as soon as it passes the limit.
+//!
+//! The signature layer verifies the signer before reading such a body
+//! (`Verifier::authenticate_before_body`), so only a local account can
+//! hold the budget. A body must keep arriving: `408` after
+//! [`IDLE_TIMEOUT`] without a byte, or once it falls below
+//! [`MIN_BYTES_PER_SEC`] overall.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, Method, header::CONTENT_LENGTH};
 use http_body_util::BodyExt as _;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::{Instant, timeout_at};
 
-/// How many times a large body's size is charged: once for the buffered
-/// body and once for the parts the handler splits out of it.
-const COPIES: usize = 2;
+/// How many times a large body's size is charged: the buffered body, the
+/// multipart parser's copy of it, and the parts it hands out.
+const COPIES: usize = 3;
+
+/// Longest wait for the next piece of a body.
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Slowest average a body may arrive at (64 KiB/s, about 0.5 Mbit/s),
+/// beyond an allowance of [`IDLE_TIMEOUT`]: a 25 MiB file has about 7
+/// minutes.
+pub const MIN_BYTES_PER_SEC: u64 = 64 * 1024;
 
 /// Bytes charged per permit, so that the budget fits a semaphore whatever
 /// its size.
@@ -55,6 +71,8 @@ pub enum LargeBodyError {
     Busy,
     /// The body could not be read: `400`.
     Unreadable,
+    /// The body stopped arriving, or arrived too slowly: `408`.
+    TimedOut,
 }
 
 /// The budget a buffered body holds until it is dropped.
@@ -107,7 +125,15 @@ impl LargeBodyRoute {
             self.charge(&mut held, &mut charged_units, len)?;
         }
         let mut buf = Vec::with_capacity(declared.map_or(0, |n| n as usize).min(self.limit));
-        while let Some(frame) = body.frame().await {
+        let deadline = Instant::now() + allowance(declared.unwrap_or(self.limit as u64));
+        loop {
+            let next = (Instant::now() + IDLE_TIMEOUT).min(deadline);
+            let Some(frame) = timeout_at(next, body.frame())
+                .await
+                .map_err(|_| LargeBodyError::TimedOut)?
+            else {
+                break;
+            };
             let frame = frame.map_err(|_| LargeBodyError::Unreadable)?;
             let Ok(chunk) = frame.into_data() else {
                 continue;
@@ -145,6 +171,11 @@ impl LargeBodyRoute {
         *charged_units = needed;
         Ok(())
     }
+}
+
+/// How long a body of `len` bytes may take to arrive.
+fn allowance(len: u64) -> Duration {
+    IDLE_TIMEOUT + Duration::from_secs(len.div_ceil(MIN_BYTES_PER_SEC))
 }
 
 #[cfg(test)]
@@ -193,8 +224,8 @@ mod tests {
 
     #[tokio::test]
     async fn the_budget_is_held_until_the_body_is_dropped() {
-        // Room for one 4 KiB body (charged twice) at a time.
-        let r = route(1 << 20, 8 * 1024);
+        // Room for one 4 KiB body (charged three times) at a time.
+        let r = route(1 << 20, 12 * 1024);
         let first = r
             .read(&sized(4096), Body::from(vec![0u8; 4096]))
             .await
@@ -213,6 +244,54 @@ mod tests {
         r.read(&sized(4096), Body::from(vec![0u8; 4096]))
             .await
             .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_body_times_out() {
+        let r = route(1 << 20, 1 << 20);
+        let (tx, body) = body_channel();
+        tx.send(vec![0u8; 10]).await.unwrap();
+        // Never finished: the next piece never comes.
+        let e = r.read(&sized(100), body).await.unwrap_err();
+        assert_eq!(e, LargeBodyError::TimedOut);
+        drop(tx);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_body_trickling_in_too_slowly_times_out() {
+        let r = route(10 << 20, 64 << 20);
+        let len = 4 * MIN_BYTES_PER_SEC as usize;
+        let (tx, body) = body_channel();
+        let sender = tokio::spawn(async move {
+            // A byte every 20 s: never idle long, far too slow overall.
+            loop {
+                tokio::time::sleep(Duration::from_secs(20)).await;
+                if tx.send(vec![0u8; 1]).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let e = r.read(&sized(len), body).await.unwrap_err();
+        assert_eq!(e, LargeBodyError::TimedOut);
+        sender.abort();
+    }
+
+    #[test]
+    fn the_allowance_grows_with_the_length() {
+        assert_eq!(allowance(0), IDLE_TIMEOUT);
+        let mib25 = allowance(25 << 20);
+        assert_eq!(mib25, IDLE_TIMEOUT + Duration::from_secs(400));
+    }
+
+    /// A body whose pieces are sent through the returned sender; it ends
+    /// when the sender is dropped.
+    fn body_channel() -> (tokio::sync::mpsc::Sender<Vec<u8>>, Body) {
+        let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+        let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+            let piece = rx.recv().await?;
+            Some((Ok::<_, std::io::Error>(Bytes::from(piece)), rx))
+        });
+        (tx, Body::from_stream(stream))
     }
 
     #[test]

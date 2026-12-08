@@ -1,4 +1,4 @@
-# 0028: Media uploads and attachments
+# 0029: Media uploads and attachments
 
 - **Status:** accepted
 - **Date:** 2026-12-07
@@ -71,14 +71,39 @@ refuses to start, naming what is missing.
 
 - **Who.** A signed local-account request. Remote actors get `403`
   (§5.8 allows it): their home provider answers for their quota and abuse.
-- **The body is buffered and verified first.** The signature covers the
-  whole multipart body (§4.4), so the signature layer reads it before the
-  handler runs, as for every signed route. For this route alone the limit is
-  two files plus 64 KiB of form overhead instead of 1 MiB, and the bytes are
-  charged to a provider-wide memory budget (`MEDIA_BUFFER_BYTES`) as they
-  arrive. A request that would overdraw it is answered `503` with
-  `Retry-After` at once rather than waiting, so a crowd of slow uploads
-  cannot deadlock the budget. A body over the route limit is `413`.
+- **The signer is verified first, then the body is buffered.** The
+  signature covers the whole multipart body (§4.4), so the body must be
+  buffered before any handler runs. For this route alone the signature
+  layer checks the signer *before* reading it:
+  - It runs §4.5 steps 1–4.
+  - It refuses anyone but a local account with `403`, without resolving a
+    key.
+  - It verifies the signature (which covers the declared
+    `X-OFSCP-Content-Digest`) and records the nonce.
+  - Only then does it read the body and compare its digest (`400` on a
+    mismatch).
+
+  So nobody without a local account's key can make the provider buffer an
+  upload. The only change from §4.5's order is which answer a request
+  failing both the digest and the signature gets.
+- **Body size, memory and time.**
+  - The limit is two files plus 64 KiB of form overhead, instead of
+    1 MiB.
+  - The bytes are charged, as they arrive, to a provider-wide memory budget
+    (`MEDIA_BUFFER_BYTES`). Each byte is charged three times: the buffered
+    body, the multipart parser's copy, and the parts it hands out.
+  - A request that would overdraw the budget is answered `503` with
+    `Retry-After` at once rather than waiting, so a crowd of slow uploads
+    cannot deadlock it. The budget is held until the response is made.
+  - A body must keep arriving: `408` after 30 s without a byte, or once it
+    averages below 64 KiB/s (beyond a 30 s allowance), so a 25 MiB file
+    has about 7 minutes.
+  - A body over the route limit is `413`.
+  - Without storage configured, the route answers `503` before the
+    signature layer, so no body is read.
+- **An upload runs to completion** in its own task, even if the client
+  goes away, so a dropped connection cannot leave a charge or a `storing`
+  row behind.
 - **Parts.** `file` (required), `thumbnail`, `target`, `width`, `height`,
   `durationMs`. Any other part, or a repeated one, is `400`. A `file` or
   `thumbnail` over `MEDIA_MAX_UPLOAD_BYTES` is `413`.

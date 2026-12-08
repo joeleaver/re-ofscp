@@ -118,7 +118,8 @@ impl SignatureLayer {
 /// Middleware: verify signed requests, pass unsigned ones through.
 ///
 /// Steps 1–4 (headers, host, timestamp, replay) run before the body is read,
-/// so a request that fails them costs no buffering.
+/// so a request that fails them costs no buffering. On a large-body route
+/// steps 6–7 do too (see [`authenticate_large`]).
 pub async fn authenticate(
     State(layer): State<SignatureLayer>,
     req: Request,
@@ -148,31 +149,27 @@ pub async fn authenticate(
         Ok(pre) => pre,
         Err(e) => return reject(&e, parts.uri.path()),
     };
-    let large = layer
+    if let Some(route) = layer
         .large_body
         .as_ref()
-        .filter(|r| r.matches(&parts.method, parts.uri.path()));
-    let read = tokio::time::timeout(SIGNED_BODY_TIMEOUT, async {
-        match large {
-            Some(route) => route
-                .read(&parts.headers, body)
-                .await
-                .map(|(bytes, held)| (bytes, Some(held)))
-                .map_err(|e| large_body_problem(e, route.limit())),
-            None => read_small(body).await.map(|bytes| (bytes, None)),
-        }
-    })
-    .await;
+        .filter(|r| r.matches(&parts.method, parts.uri.path()))
+    {
+        return authenticate_large(verifier, route, pre, parts, body, &requester, next).await;
+    }
+    let read = tokio::time::timeout(SIGNED_BODY_TIMEOUT, read_small(body)).await;
     let Ok(read) = read else {
         return Problem::request_timeout()
             .with_detail("the signed request body did not arrive in time")
             .into_response();
     };
-    // `_held` keeps the body's share of the budget until the response is
-    // made.
-    let (bytes, _held) = match read {
-        Ok(read) => read,
+    let bytes = match read {
+        Ok(bytes) => bytes,
         Err(problem) => return problem.into_response(),
+    };
+    let request = RequestParts {
+        method: &parts.method,
+        uri: &parts.uri,
+        headers: &parts.headers,
     };
     match verifier.complete(pre, request, &bytes, &requester).await {
         Ok(verified) => {
@@ -182,6 +179,46 @@ pub async fn authenticate(
         }
         Err(e) => reject(&e, parts.uri.path()),
     }
+}
+
+/// A large-body route (`POST /api/media`): the signer is verified, and
+/// must be a local account, *before* the body is read, so nobody else can
+/// make the provider buffer anything; the body's digest is checked once it
+/// has arrived. The body's share of the budget is held until the response
+/// is made.
+async fn authenticate_large(
+    verifier: &Verifier,
+    route: &LargeBodyRoute,
+    pre: Precheck,
+    parts: Parts,
+    body: Body,
+    requester: &Requester,
+    next: Next,
+) -> Response {
+    let request = RequestParts {
+        method: &parts.method,
+        uri: &parts.uri,
+        headers: &parts.headers,
+    };
+    let verified = match verifier
+        .authenticate_before_body(pre.clone(), request, requester)
+        .await
+    {
+        Ok(verified) => verified,
+        Err(e) => return reject(&e, parts.uri.path()),
+    };
+    let (bytes, held) = match route.read(&parts.headers, body).await {
+        Ok(read) => read,
+        Err(e) => return large_body_problem(e, route.limit()).into_response(),
+    };
+    if let Err(e) = Verifier::check_digest(&pre, &bytes) {
+        return reject(&e, parts.uri.path());
+    }
+    let mut req = Request::from_parts(parts, Body::from(bytes));
+    req.extensions_mut().insert(verified);
+    let res = next.run(req).await;
+    drop(held);
+    res
 }
 
 /// Buffer a signed body of at most [`MAX_SIGNED_BODY`] bytes.
@@ -211,6 +248,8 @@ fn large_body_problem(e: LargeBodyError, limit: usize) -> Problem {
         LargeBodyError::Unreadable => {
             Problem::bad_request().with_detail("could not read request body")
         }
+        LargeBodyError::TimedOut => Problem::request_timeout()
+            .with_detail("the request body stopped arriving, or arrived too slowly"),
     }
 }
 

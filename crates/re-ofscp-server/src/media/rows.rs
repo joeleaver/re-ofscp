@@ -1,5 +1,5 @@
 //! Media rows in rhypedb (`Upload`, `MediaObject`, `MediaUsage` in
-//! `schema.rhype`; docs/decisions/0028).
+//! `schema.rhype`; docs/decisions/0029).
 
 use std::sync::Arc;
 

@@ -1,5 +1,5 @@
 //! Media (§5.8): uploads, the capability URLs that serve them, and their
-//! storage. See docs/decisions/0028.
+//! storage. See docs/decisions/0029.
 //!
 //! * [`config`]: the `MEDIA_*` settings.
 //! * [`store`] and [`s3`]: where the bytes live.
