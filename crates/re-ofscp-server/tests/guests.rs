@@ -33,8 +33,8 @@ async fn guest_token(env: &Env, by: &Party, g: &str, extra: Value) -> String {
     token(&create_invite(env, by, g, body).await)
 }
 
-/// How many guest accounts exist, revoked or not: every one, as the
-/// sweep would list them far in the future.
+/// How many active guest accounts exist: every one the sweep would list
+/// far in the future (a revoked guest is no longer listed).
 async fn guest_accounts(env: &Env) -> usize {
     let far = env.state.verifier.now() + 400 * 86_400;
     let store = &env.state.accounts.store;
