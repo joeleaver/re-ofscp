@@ -99,7 +99,8 @@ impl Notify for Quiet {
 }
 
 struct World {
-    env: Env,
+    /// Held, not read: dropping it stops the database under `messages`.
+    _env: Env,
     mia: Party,
     chan: Chan,
     message: String,
@@ -138,7 +139,7 @@ impl World {
             env.clock.clone(),
         ));
         Self {
-            env,
+            _env: env,
             mia,
             chan,
             message,
