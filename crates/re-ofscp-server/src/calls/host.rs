@@ -1,10 +1,11 @@
 //! Turning calls on for a provider (§9.1; 0028, *Delivery*).
 //!
-//! A provider hosts calls once an ICE provider is configured: then
+//! A provider hosts calls once the operator switches them on
+//! (`CALLS_ENABLED`) and an ICE provider is configured: then
 //! [`host`] builds the call machine and its async shell, and plugs them
 //! into the groups layer (call channels, `callLimit`, the live `call`
 //! summary), the WebSocket hub (the `call.*` commands, disconnects) and
-//! the access follower. Unconfigured, nothing is built and every call
+//! the access follower. Otherwise nothing is built and every call
 //! surface keeps answering as a provider without `capabilities.calls`.
 
 use std::sync::Arc;
@@ -52,13 +53,18 @@ pub struct Parts<'a> {
     pub runtime: &'a Handle,
 }
 
-/// Host calls if `parts.config` names an ICE provider; `None` otherwise.
+/// Host calls if `parts.config` lets the provider advertise them
+/// ([`CallsConfig::capabilities`]: the switch is on and an ICE provider is
+/// named); `None` otherwise, so discovery and behaviour always agree.
 ///
 /// Only `mesh` is offered, even when the SFU is configured: the forwarding
 /// unit is not built yet, and advertising a topology no join can use would
 /// break §9.1 (0028, *Delivery*: mesh ships first). No ringing either:
 /// `directCalls` is not advertised, so a direct call never rings.
 pub fn host(parts: Parts<'_>) -> Result<Option<Arc<CallHub>>, SetupError> {
+    if parts.config.capabilities().is_none() {
+        return Ok(None);
+    }
     let ice = match parts.cloudflare_client {
         Some(client) => IceProvider::with_cloudflare_client(parts.config, || Ok(client))?,
         None => IceProvider::from_config(parts.config)?,

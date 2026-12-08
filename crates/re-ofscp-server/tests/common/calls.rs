@@ -8,7 +8,7 @@ use re_ofscp_server::outbound::service::ServiceClient;
 use re_ofscp_server::ws::WsConfig;
 use serde_json::{Value, json};
 
-use super::accounts::{EnvOptions, env_with};
+use super::accounts::{COTURN_SECRET, COTURN_URLS, EnvOptions, env_with};
 use super::groups::{Env, Party, call, create_channel, create_group, group_body, id, join, local};
 use super::harness::SIGNED_AT;
 use super::ws::{Client, fast_config, serve};
@@ -61,10 +61,29 @@ impl World {
         .await
     }
 
+    /// A world whose provider has an ICE provider (coturn) but calls are
+    /// not switched on (`CALLS_ENABLED` unset), so it hosts none (0028,
+    /// *Capability gate*).
+    pub async fn ice_without_switch() -> Self {
+        let vars = vec![
+            ("CALLS_TURN_COTURN_SECRET", COTURN_SECRET.to_owned()),
+            ("CALLS_TURN_COTURN_URLS", COTURN_URLS.to_owned()),
+        ];
+        Self::build(
+            EnvOptions {
+                vars,
+                ..EnvOptions::default()
+            },
+            false,
+        )
+        .await
+    }
+
     /// A world whose provider hosts calls with Cloudflare as its ICE
     /// provider, reached through `client` (a local stand-in).
     pub async fn cloudflare(key_id: &str, api_token: &str, client: ServiceClient) -> Self {
         let vars = vec![
+            ("CALLS_ENABLED", "true".to_owned()),
             ("CALLS_TURN_CLOUDFLARE_KEY_ID", key_id.to_owned()),
             ("CALLS_TURN_CLOUDFLARE_API_TOKEN", api_token.to_owned()),
         ];

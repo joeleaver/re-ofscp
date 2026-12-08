@@ -4,7 +4,7 @@
 
 ## Decision in one paragraph
 
-re-ofscp hosts calls in both topologies. A call is **live state held in memory** by the `re-ofscp` process: no schema, no rows. A pure state machine (`calls::state`) decides every join, leave, update and moderation step and returns the events it causes. A thin async shell applies the machine's output to the WebSocket registry, runs its timers, and owns the media plane. The **SFU runs in the same process**: a [str0m](https://github.com/algesten/str0m) forwarding unit driven over one UDP socket. **TURN is not ours**: `iceServers` comes from a pluggable ICE provider, Cloudflare Realtime TURN by default or any coturn-compatible server with a shared secret, and no TURN server runs in our binary. Each topology is advertised in `capabilities.calls` only when its infrastructure is configured. With neither configured, the provider advertises no calls and gives the §9.1 refusals. That's the state production is in until the UDP ingress exists.
+re-ofscp hosts calls in both topologies. A call is **live state held in memory** by the `re-ofscp` process: no schema, no rows. A pure state machine (`calls::state`) decides every join, leave, update and moderation step and returns the events it causes. A thin async shell applies the machine's output to the WebSocket registry, runs its timers, and owns the media plane. The **SFU runs in the same process**: a [str0m](https://github.com/algesten/str0m) forwarding unit driven over one UDP socket. **TURN is not ours**: `iceServers` comes from a pluggable ICE provider, Cloudflare Realtime TURN by default or any coturn-compatible server with a shared secret, and no TURN server runs in our binary. Nothing is hosted unless the operator sets `CALLS_ENABLED=true` (see *Capability gate*); then each topology is advertised in `capabilities.calls` only when its infrastructure is configured. Otherwise the provider advertises no calls and gives the §9.1 refusals. Production stays in that state until direct calls are built.
 
 ## Why in memory, and why one process
 
@@ -27,7 +27,7 @@ calls/
   hub.rs        async shell: applies output to the ws Registry, timers, ICE credentials
   fanout.rs     the ordered worker delivering channel-call events to non-participant subscribers
   follow.rs     re-checks participants on access changes; channel deletion
-  host.rs       turns calls on when an ICE provider is configured
+  host.rs       turns calls on when switched on with an ICE provider
   limits.rs     the per-actor bucket and the call.signal limits
   commands.rs   the call.* WebSocket commands -> machine
   routes.rs     REST: snapshot reads, moderation
@@ -47,7 +47,7 @@ As built, a channel event reaches each participant's connection directly, under 
 
 **`callLimit` ordering** (§9.6). A join or move reads the channel, awaits (the ICE mint), and only then takes the call lock, so a `PATCH` that changes `callLimit` can land in between. Every limit carries the channel revision it was read at or written in (`calls::CallLimitAt`), and the live call keeps the newest one it has seen: a join that read an older revision neither writes its limit back nor is admitted by it, and a `PATCH` whose report arrives late cannot undo a newer one. A call that does not exist yet can't hold a revision, so a join or move registers with the `CallBook` before it reads the channel (`CallBook::read_limit`), and while anyone is registered for a channel, the `PATCH`'s report is kept for them (`call_limit.rs`). Under the lock, the join uses the newer of what it read and what was reported. The registration ends when its `LimitRead` drops, so the book keeps only as many entries as there are joins and moves in flight. A `PATCH` reports only after its write commits, so a reader that registered after the report reads the new revision from the database.
 
-**Capability gate.** `CallsConfig` decides what discovery advertises, and the same value gates the behaviour. Without `calls`:
+**Capability gate.** `CallsConfig::capabilities()` decides what discovery advertises, and `calls::host` builds the call machine only when it is `Some`, so behaviour and discovery always agree. It is `None` unless `CALLS_ENABLED` is `true` (default `false`; anything but `true` or `false` is a configuration error) **and** an ICE provider is configured. The switch exists because §9.1 says a provider that hosts calls hosts direct calls too, and those aren't built yet (*Delivery*, stage 5). Production already has the Cloudflare TURN secrets set, so the secrets alone must not turn calls on. The operator turns calls on in production only once direct calls land. Without `calls`:
 - `POST …/channels` with `type: "call"` answers `400`.
 - The five call commands are standard commands answered with `bad_request` (they join `STANDARD_COMMANDS`).
 - The call REST routes are not mounted, so they answer `404`.
@@ -113,7 +113,7 @@ As built, a channel event reaches each participant's connection directly, under 
 - **UDP:** `[l4.sfu] proto = "udp"`, `guest_port = 24000`, `idle_timeout = 60` in `jkbase.toml`, with the external port pinned to 24000 by the jkbase admin after the first deploy that carries it. The public address is 54.39.17.150, IPv4 only. TURN is Cloudflare's, so there is no TURN port and no relay range.
 - **Clients are SNATed.** A userspace relay delivers every client's datagrams from **10.254.254.1**, one distinct, stable source port per flow. ICE-lite still works: str0m keys peers by ICE credentials, and the host maps the alias back. But the SFU never sees a real client address, so **every limit keys on the authenticated actor or session, never on the source IP.** Peer-reflexive and XOR-MAPPED addresses show the alias.
 - **Wake:** inbound UDP wakes a hibernated VM, and live flows keep it warm. A new flow is evicted after 5 s of silence until it has exchanged 1 KiB or 3 packets, which ICE does at once.
-- **Config:** the SFU is advertised only when `CALLS_SFU_PUBLIC_IP` and `CALLS_SFU_PUBLIC_PORT` are set, and `mesh` only when an ICE provider is. Production advertises a topology only once it works, so every merge conforms.
+- **Config:** nothing is advertised without `CALLS_ENABLED=true`. Then the SFU is advertised only when `CALLS_SFU_PUBLIC_IP` and `CALLS_SFU_PUBLIC_PORT` are set, and `mesh` only when an ICE provider is. Production advertises a topology only once it works, so every merge conforms.
 
 ### Egress
 
@@ -135,10 +135,10 @@ The platform caps UDP egress per receiver IP (1 MiB/s, about 8 Mbps, counted on 
 
 ## Delivery
 
-As built so far: stages 1 to 3, mesh only. Discovery advertises `mesh` once an ICE provider is configured, and never `sfu`, even when the SFU is configured. Direct calls answer `not_found`, and `GET /api/dms/{dmId}/call` answers `404` to a signed caller.
+As built so far: stages 1 to 3, mesh only. Discovery advertises `mesh` once calls are switched on and an ICE provider is configured, and never `sfu`, even when the SFU is configured. Direct calls answer `not_found`, and `GET /api/dms/{dmId}/call` answers `404` to a signed caller.
 
 1. **Gate:** the refusals above, the `call` summary on call channels (always `inactive`), and the §9.6 `CallSummary` and `CallsCapabilities` in ofscp-core. Production conforms from here on.
-2. **Core:** the machine, hub, call commands, events, snapshot routes, a live `call` summary, suspend/resume, access loss, the mesh relay, and the ICE provider (Cloudflare and coturn). `mesh` is advertised once a provider is configured.
+2. **Core:** the machine, hub, call commands, events, snapshot routes, a live `call` summary, suspend/resume, access loss, the mesh relay, and the ICE provider (Cloudflare and coturn). `mesh` is advertised once calls are switched on and a provider is configured.
 3. **Moderation:** `call:*` actions, the participant routes (mute, deafen, remove, move), and `call/end`.
 4. **SFU:** str0m forwarding, enforcement and simulcast. Tests use real str0m peers over loopback UDP.
 5. **Direct calls** (§9.7): after the DM model lands (docs/decisions/0036-direct-messages.md; contacts, blocks and consent in 0030). Ringing, `call.ring` on authenticate, and ring, missed and ring-ended pushes.

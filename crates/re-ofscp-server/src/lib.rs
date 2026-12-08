@@ -131,7 +131,7 @@ pub struct AppState {
     pub peers: peers::KnownProviders,
     /// The discovery feed (§11.2).
     pub discover: Arc<discover::Discover>,
-    /// Calls (§9), when an ICE provider is configured.
+    /// Calls (§9), when switched on (`CALLS_ENABLED`) with an ICE provider.
     pub calls: Option<Arc<calls::CallHub>>,
 }
 

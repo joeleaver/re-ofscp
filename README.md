@@ -60,6 +60,7 @@ Calls (§9, `docs/decisions/0028-calls.md`) are configured by optional secrets. 
 
 | Secret | What |
 | --- | --- |
+| `CALLS_ENABLED` | `true` to host calls (§9), default `false`. Calls are hosted only with this on **and** an ICE provider below. Leave it off in production until direct calls are built (decision 0028). |
 | `CALLS_TURN_CLOUDFLARE_KEY_ID`, `CALLS_TURN_CLOUDFLARE_API_TOKEN` | Cloudflare Realtime TURN key. It is the ICE provider when set. |
 | `CALLS_TURN_COTURN_SECRET`, `CALLS_TURN_COTURN_URLS` | A coturn shared secret (at least 16 characters) and its comma-separated `turn:`/`turns:` URLs. It is used when Cloudflare isn't set. |
 | `CALLS_TURN_TTL` | TURN credential lifetime in seconds, from 600 to 86400. Default 14400. |

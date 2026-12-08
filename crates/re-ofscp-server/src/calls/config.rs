@@ -10,6 +10,12 @@
 //!   credential's life (§9.9).
 //! * **SFU**: `CALLS_SFU_PUBLIC_IP` and `CALLS_SFU_PUBLIC_PORT` (both or
 //!   neither), its caps, its egress rate and its monthly egress ceiling.
+//! * **The switch**: `CALLS_ENABLED` (`true` or `false`, default `false`).
+//!   Calls are hosted only when the operator turns them on *and* an ICE
+//!   provider is configured (0028, *Capability gate*). §9.1 makes a
+//!   provider that hosts calls host direct calls too, which are not built
+//!   yet, so having the TURN secrets set must not by itself make a deploy
+//!   advertise calls.
 //!
 //! What this configuration lets the provider advertise in
 //! `capabilities.calls` (§9.1) is [`CallsConfig::capabilities`].
@@ -51,6 +57,9 @@ pub const MESH_CAPS: TopologyCaps = TopologyCaps {
 /// The calls configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallsConfig {
+    /// The operator's switch (`CALLS_ENABLED`, default `false`): without
+    /// it no calls are hosted, whatever else is configured.
+    pub enabled: bool,
     /// Where `iceServers` come from; `None` when no provider is configured.
     pub ice: Option<IceConfig>,
     /// How long a minted TURN credential lives, in seconds
@@ -110,6 +119,7 @@ impl CallsConfig {
     /// Read the calls configuration through `get`.
     pub fn from_lookup(get: &impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
         Ok(Self {
+            enabled: switch(get, "CALLS_ENABLED")?,
             ice: ice_config(get)?,
             turn_ttl_secs: bounded(get, "CALLS_TURN_TTL", DEFAULT_TURN_TTL_SECS, TURN_TTL_SECS)?,
             sfu: SfuConfig {
@@ -135,11 +145,15 @@ impl CallsConfig {
     }
 
     /// What `capabilities.calls` may advertise (§9.1) under this
-    /// configuration: `mesh` once an ICE provider is configured, and `sfu`
-    /// once the SFU's public address is too. `None` when neither, so the
+    /// configuration: nothing unless the operator switched calls on
+    /// (`CALLS_ENABLED`); then `mesh` once an ICE provider is configured,
+    /// and `sfu` once the SFU's public address is too. `None` means the
     /// provider hosts no calls. `directCalls`, `ringSeconds` and the SFU's
     /// `simulcast` are not configuration and are left unset.
     pub fn capabilities(&self) -> Option<CallsCapabilities> {
+        if !self.enabled {
+            return None;
+        }
         self.ice.as_ref()?;
         Some(CallsCapabilities {
             mesh: Some(MESH_CAPS),
@@ -261,6 +275,15 @@ fn sfu_addr(get: &impl Fn(&str) -> Option<String>) -> Result<Option<SocketAddr>,
         .filter(|p| *p != 0)
         .ok_or_else(|| invalid("CALLS_SFU_PUBLIC_PORT", "must be a port from 1 to 65535"))?;
     Ok(Some(SocketAddr::new(ip, port)))
+}
+
+/// A `true`/`false` switch, `false` when unset; anything else is an error.
+fn switch(get: &impl Fn(&str) -> Option<String>, name: &'static str) -> Result<bool, ConfigError> {
+    match value(get, name)?.as_deref() {
+        None | Some("false") => Ok(false),
+        Some("true") => Ok(true),
+        Some(_) => Err(invalid(name, "must be `true` or `false`")),
+    }
 }
 
 /// A whole number in `range`, or `default` when unset.

@@ -76,7 +76,8 @@ pub struct EnvOptions {
     pub vars: Vec<(&'static str, String)>,
     /// `SHARE_KNOWN_PROVIDERS=true`.
     pub share_known_providers: bool,
-    /// Configure a coturn ICE provider, so the provider hosts calls (§9.1).
+    /// Switch calls on and configure a coturn ICE provider, so the provider
+    /// hosts calls (§9.1).
     pub calls: bool,
     /// `AppStateBuilder::cloudflare_client`: where a Cloudflare ICE provider
     /// (named in [`EnvOptions::vars`]) mints.
@@ -112,6 +113,7 @@ fn config(
             return Some(x.clone());
         }
         match k {
+            "CALLS_ENABLED" if calls => Some("true".into()),
             "CALLS_TURN_COTURN_SECRET" if calls => Some(COTURN_SECRET.into()),
             "CALLS_TURN_COTURN_URLS" if calls => Some(COTURN_URLS.into()),
             "SHARE_KNOWN_PROVIDERS" if share_known_providers => Some("true".into()),

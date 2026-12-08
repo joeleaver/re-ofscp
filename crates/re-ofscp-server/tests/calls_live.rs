@@ -24,7 +24,7 @@ async fn discovery(w: &World) -> Value {
 }
 
 #[tokio::test]
-async fn discovery_advertises_mesh_once_an_ice_provider_is_configured() {
+async fn discovery_advertises_mesh_once_switched_on_with_an_ice_provider() {
     let w = World::new().await;
     let doc = discovery(&w).await;
     let calls = &doc["capabilities"]["calls"];
@@ -42,6 +42,16 @@ async fn discovery_advertises_no_calls_without_an_ice_provider() {
     assert!(doc["capabilities"].get("calls").is_none(), "{doc}");
 }
 
+/// An ICE provider alone advertises nothing: production has the TURN
+/// secrets set, and §9.1 makes a call host host direct calls too, which
+/// are not built yet (0028, *Capability gate*).
+#[tokio::test]
+async fn discovery_advertises_no_calls_until_switched_on() {
+    let w = World::ice_without_switch().await;
+    let doc = discovery(&w).await;
+    assert!(doc["capabilities"].get("calls").is_none(), "{doc}");
+}
+
 /// A configured SFU is still not advertised: the forwarding unit is not
 /// built, and §9.1 forbids offering a topology no join can use (0028,
 /// *Delivery*).
@@ -50,6 +60,7 @@ fn a_configured_sfu_is_not_advertised() {
     let config = Config::from_lookup(|k| match k {
         "DOMAIN" => Some("providera.com".into()),
         "PROVIDER_SIGNING_KEY" => Some(common::PROVIDER_SIGNING_KEY.into()),
+        "CALLS_ENABLED" => Some("true".into()),
         "CALLS_TURN_COTURN_SECRET" => Some(COTURN_SECRET.into()),
         "CALLS_TURN_COTURN_URLS" => Some(COTURN_URLS.into()),
         "CALLS_SFU_PUBLIC_IP" => Some("203.0.113.7".into()),

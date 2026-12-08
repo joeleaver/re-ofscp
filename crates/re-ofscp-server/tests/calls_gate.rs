@@ -8,6 +8,7 @@
 mod common;
 
 use axum::http::StatusCode;
+use common::calls::World;
 use common::groups::{Env, call, create_group, env_with_remotes, group_body, id, local};
 use common::ws::{Provider, fast_config};
 use common::{assert_valid, schema};
@@ -213,4 +214,40 @@ async fn every_call_command_is_an_unsupported_standard_command() {
     // The connection is still usable.
     let ping = c.command("ping", json!({})).await;
     assert_eq!(c.event().await["correlationId"], ping);
+}
+
+/// An ICE provider without `CALLS_ENABLED` hosts nothing: the TURN secrets
+/// being set must not by itself turn calls on, since §9.1 makes a call host
+/// host direct calls too, which are not built yet (0028, *Capability
+/// gate*). Every surface keeps the refusals above.
+#[tokio::test]
+async fn an_ice_provider_without_the_switch_hosts_no_calls() {
+    let w = World::ice_without_switch().await;
+    let channels = format!("/api/groups/{}/channels", w.g);
+    let (s, body) = call(
+        &w.env,
+        Some(&w.alice),
+        "POST",
+        &channels,
+        Some(json!({"type": "call", "name": "voice"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+
+    let cid = stored_call_channel(&w.env, &w.g).await;
+    let snapshot = format!("{channels}/{cid}/call");
+    let (s, body) = call(&w.env, Some(&w.alice), "GET", &snapshot, None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{body}");
+
+    let mut c = w.connect(&w.alice, "10.0.0.1").await;
+    let id = c
+        .command(
+            "call.join",
+            json!({"groupId": w.g, "channelId": cid, "muted": false}),
+        )
+        .await;
+    let e = c.event().await;
+    assert_valid(&schema("ws/error.json"), &e);
+    assert_eq!(e["correlationId"], id);
+    assert_eq!(e["data"]["code"], "bad_request", "{e}");
 }

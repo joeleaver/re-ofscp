@@ -34,9 +34,17 @@ const COTURN: [(&str, &str); 2] = [
     ),
 ];
 
+/// `pairs` with calls switched on.
+fn on<'a>(pairs: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
+    let mut v = pairs.to_vec();
+    v.push(("CALLS_ENABLED", "true"));
+    v
+}
+
 #[test]
 fn nothing_set_means_no_provider_and_the_defaults() {
     let c = load(&[]).unwrap();
+    assert!(!c.enabled);
     assert_eq!(c.ice, None);
     assert_eq!(c.turn_ttl_secs, 14_400);
     assert_eq!(c.sfu.public_addr, None);
@@ -226,6 +234,42 @@ fn sfu_caps_and_budgets_are_read_and_bounded() {
 }
 
 #[test]
+fn the_switch_is_a_boolean_that_defaults_off() {
+    assert!(load(&[("CALLS_ENABLED", "true")]).unwrap().enabled);
+    assert!(!load(&[("CALLS_ENABLED", "false")]).unwrap().enabled);
+    for bad in ["yes", "1", "TRUE", "on", " "] {
+        assert_eq!(
+            invalid_name(load(&[("CALLS_ENABLED", bad)])),
+            "CALLS_ENABLED",
+            "{bad:?}"
+        );
+    }
+}
+
+/// An ICE provider alone hosts nothing until the operator switches calls
+/// on (0028, *Capability gate*): §9.1 makes a call host host direct calls
+/// too, which are not built yet. Production has the Cloudflare secrets
+/// set, so this is what keeps a deploy from advertising calls early.
+#[test]
+fn capabilities_need_the_switch() {
+    assert_eq!(load(&CF).unwrap().capabilities(), None);
+    assert_eq!(load(&COTURN).unwrap().capabilities(), None);
+    let off: Vec<_> = CF
+        .iter()
+        .copied()
+        .chain([("CALLS_ENABLED", "false")])
+        .collect();
+    assert_eq!(load(&off).unwrap().capabilities(), None);
+    assert_eq!(
+        load(&[("CALLS_ENABLED", "true")]).unwrap().capabilities(),
+        None,
+        "the switch without an ICE provider hosts nothing either"
+    );
+    assert!(load(&on(&CF)).unwrap().capabilities().is_some());
+    assert!(load(&on(&COTURN)).unwrap().capabilities().is_some());
+}
+
+#[test]
 fn debug_never_prints_a_secret() {
     for pairs in [&CF[..], &COTURN[..]] {
         let printed = format!("{:?}", load(pairs).unwrap());
@@ -238,10 +282,11 @@ fn debug_never_prints_a_secret() {
 #[test]
 fn capabilities_follow_the_configured_infrastructure() {
     let sfu = [
+        ("CALLS_ENABLED", "true"),
         ("CALLS_SFU_PUBLIC_IP", "54.39.17.150"),
         ("CALLS_SFU_PUBLIC_PORT", "24000"),
     ];
-    let mesh_only = load(&CF).unwrap().capabilities();
+    let mesh_only = load(&on(&CF)).unwrap().capabilities();
     assert_eq!(
         mesh_only,
         Some(CallsCapabilities {
@@ -252,6 +297,7 @@ fn capabilities_follow_the_configured_infrastructure() {
         })
     );
     let both: Vec<_> = COTURN.iter().chain(sfu.iter()).copied().collect();
+    assert!(load(&both).unwrap().enabled, "`sfu` carries the switch");
     let caps = load(&both).unwrap().capabilities().unwrap();
     assert_eq!(caps.mesh, Some(MESH_CAPS));
     assert_eq!(
