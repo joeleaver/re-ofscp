@@ -12,6 +12,7 @@
 pub mod config;
 pub mod form;
 pub mod host;
+pub mod recount;
 pub mod routes;
 pub mod rows;
 pub mod s3;
@@ -27,6 +28,7 @@ use re_ofscp_types::Authority;
 use url::Url;
 
 use self::config::MediaConfig;
+use self::recount::Recount;
 use self::rows::MediaRows;
 use self::store::ObjectStore;
 use crate::db::Db;
@@ -49,6 +51,7 @@ pub struct Media {
     store: Arc<dyn ObjectStore>,
     rows: MediaRows,
     clock: Arc<dyn Clock>,
+    recount: Recount,
 }
 
 impl std::fmt::Debug for Media {
@@ -79,6 +82,7 @@ impl Media {
             store,
             rows: MediaRows::new(db),
             clock,
+            recount: Recount::default(),
         }
     }
 

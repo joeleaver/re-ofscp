@@ -65,6 +65,18 @@ struct Usage {
     bytes: i64,
 }
 
+/// An account's `MediaUsage` row, as [`MediaRows::usage_due`] lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct UsageRow {
+    /// The account (its canonical actor).
+    pub owner: String,
+    /// The bytes it is charged for.
+    pub bytes: i64,
+}
+
+/// Upload rows summed per query by [`MediaRows::uploaded_bytes`].
+const SUM_PAGE: usize = 1000;
+
 /// The outcome of [`MediaRows::charge`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Charge {
@@ -153,7 +165,7 @@ impl MediaRows {
                 .str(owner)
                 .raw(", bytes: ")
                 .int(next)
-                .raw(" })");
+                .raw(", recounted_at: 0 })");
             return match self.db.write_one_object(&q).await {
                 Ok(_) => Ok(true),
                 Err(DbError::Conflict(_)) => Ok(false),
@@ -172,6 +184,82 @@ impl MediaRows {
             .await?
             .into_objects()
             .is_empty())
+    }
+
+    /// Up to `limit` usage rows not recounted since `before` (unix
+    /// seconds), in no particular order.
+    pub async fn usage_due(&self, before: i64, limit: usize) -> Result<Vec<UsageRow>, DbError> {
+        let q = Ql::new("MediaUsage.filter(.recounted_at < ")
+            .int(before)
+            .raw(").limit(")
+            .uint(limit as u64)
+            .raw(")");
+        Ok(self
+            .db
+            .fetch::<UsageRow>(&q)
+            .await?
+            .into_iter()
+            .map(|r| r.data)
+            .collect())
+    }
+
+    /// The bytes of every `Upload` row of `owner`, whatever its state: what
+    /// their usage should be once nothing is in flight.
+    pub async fn uploaded_bytes(&self, owner: &str) -> Result<i64, DbError> {
+        let mut total: i64 = 0;
+        let mut offset: u64 = 0;
+        loop {
+            let q = Ql::new("Upload.filter(.uploader == ")
+                .str(owner)
+                .raw(").offset(")
+                .uint(offset)
+                .raw(").limit(")
+                .uint(SUM_PAGE as u64)
+                .raw(")");
+            let page = self.db.fetch::<Usage>(&q).await?;
+            let n = page.len();
+            total = page
+                .iter()
+                .fold(total, |t, r| t.saturating_add(r.data.bytes));
+            if n < SUM_PAGE {
+                return Ok(total);
+            }
+            offset += n as u64;
+        }
+    }
+
+    /// Mark `owner`'s usage recounted at `now`, setting it to `to` if it is
+    /// still `from`. Whether it was still `from` (if not, nothing changed).
+    pub async fn recounted(
+        &self,
+        owner: &str,
+        from: i64,
+        to: i64,
+        now: i64,
+    ) -> Result<bool, DbError> {
+        let q = usage_of(owner)
+            .raw(" && .bytes == ")
+            .int(from)
+            .raw(").update({ bytes: ")
+            .int(to)
+            .raw(", recounted_at: ")
+            .int(now)
+            .raw(" })");
+        Ok(!self
+            .db
+            .write_one_object(&q)
+            .await?
+            .into_objects()
+            .is_empty())
+    }
+
+    /// Mark `owner`'s usage recounted at `now`, whatever it holds.
+    pub async fn mark_recounted(&self, owner: &str, now: i64) -> Result<(), DbError> {
+        let q = usage_of(owner)
+            .raw(").update({ recounted_at: ")
+            .int(now)
+            .raw(" })");
+        self.db.write_one_object(&q).await.map(|_| ())
     }
 
     /// Create an `Upload` row in state [`STORING`].

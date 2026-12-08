@@ -134,10 +134,22 @@ refuses to start, naming what is missing.
 - **Quota.** Each account's stored bytes (file plus thumbnail) are counted
   in a `MediaUsage` row, charged by compare-and-set before the bytes are
   written and credited after they are deleted, so a crash can only make it
-  over-count (the safe side); the sweeper recomputes it from the `Upload`
-  rows. Over quota is `413`
+  over-count (the safe side). Over quota is `413`
   (`payload_too_large`, whose registry meaning covers "the provider's size
   limit").
+- **Recount (`media/recount.rs`).** Usage that a crash or a half-done
+  write (a guest merge, decision 0032) left wrong would stay wrong, so a
+  background task sets each account's usage to the bytes of its `Upload`
+  rows, in every state. One look cannot tell drift from work in flight (an
+  upload charged before its row exists, a removal credited after its row
+  is gone), so an account is corrected only when two looks at least ten
+  minutes apart find the same usage and the same row total, by a
+  compare-and-set on that usage. Work in flight changes one of the two
+  well inside that time; drift does not. A step that stalled for longer
+  leaves a new difference, corrected in turn, so it converges both ways.
+  Each pass visits up to 500 accounts not visited since the current cycle
+  began (`MediaUsage.recounted_at`, indexed), every ten minutes; the looks
+  seen once are kept in memory, so a restart only delays a correction.
 - **Order of writes.** (1) Charge the quota; (2) create the `Upload` row in
   state `storing`, which names the objects; (3) write the objects; (4)
   create a `MediaObject` row per object, from when it is served; (5) mark
@@ -266,7 +278,7 @@ The first PR stores, serves and advertises uploads. Messages still refuse
 every attachment from a local author until the next one lands.
 
 - References and the sweeper: hosted attachments in messages, avatars and
-  reaction images, the use rows, removal, and the quota recount.
+  reaction images, the use rows and removal.
 - Generated thumbnails and video/audio dimensions and durations (both MAY
   / SHOULD-when-able), in their own PR.
 - Pre-signed two-step uploads (`POST /api/media/uploads`, OPTIONAL).

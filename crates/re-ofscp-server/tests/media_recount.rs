@@ -1,0 +1,165 @@
+//! The media usage recount (docs/decisions/0029 *Quota*): lasting drift
+//! between an account's `MediaUsage` and its `Upload` rows is corrected,
+//! work that is still moving is not.
+
+mod common;
+
+use axum::http::StatusCode;
+use common::accounts::Env;
+use common::groups::local;
+use common::media::{PNG_2X3, file, media_env, upload};
+use re_ofscp_server::db::Ql;
+use re_ofscp_server::media::Media;
+use re_ofscp_server::media::recount::RECOUNT_GRACE_SECS;
+
+/// A time well after the test's uploads (unix seconds).
+const T: i64 = 2_000_000_000;
+
+fn media(env: &Env) -> &Media {
+    env.state.media.as_deref().unwrap()
+}
+
+async fn usage(env: &Env, owner: &str) -> i64 {
+    media(env).rows().usage(owner).await.unwrap().unwrap()
+}
+
+/// Upload one PNG as `party`; its size is what the account should hold.
+async fn uploaded(env: &Env, party: &common::groups::Party) -> i64 {
+    let (status, body) = upload(
+        env,
+        Some(party),
+        &[file("file", "a.png", "image/png", PNG_2X3)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    PNG_2X3.len() as i64
+}
+
+/// Charge `owner` `bytes` that no upload row stands for, as a crash between
+/// a charge and its row (or a half-done guest merge) would.
+async fn drift_up(env: &Env, owner: &str, bytes: u64) {
+    media(env)
+        .rows()
+        .charge(owner, bytes, u64::MAX)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_over_count_is_corrected_once_it_has_lasted_the_grace() {
+    let (env, _) = media_env(&[]).await;
+    let alice = local(&env, "alice").await;
+    let size = uploaded(&env, &alice).await;
+    drift_up(&env, &alice.actor, 500).await;
+
+    let first = media(&env).recount_usage(T).await.unwrap();
+    assert_eq!((first.visited, first.corrected), (1, 0));
+    assert_eq!(usage(&env, &alice.actor).await, size + 500);
+
+    // Not before the grace is up.
+    let early = media(&env)
+        .recount_usage(T + RECOUNT_GRACE_SECS - 1)
+        .await
+        .unwrap();
+    assert_eq!(early.corrected, 0);
+    assert_eq!(usage(&env, &alice.actor).await, size + 500);
+
+    let later = media(&env)
+        .recount_usage(T + RECOUNT_GRACE_SECS)
+        .await
+        .unwrap();
+    assert_eq!(later.corrected, 1);
+    assert_eq!(usage(&env, &alice.actor).await, size);
+
+    // And then it is left alone.
+    let after = media(&env)
+        .recount_usage(T + 2 * RECOUNT_GRACE_SECS)
+        .await
+        .unwrap();
+    assert_eq!(after.corrected, 0);
+    assert_eq!(usage(&env, &alice.actor).await, size);
+}
+
+#[tokio::test]
+async fn an_under_count_is_corrected_too() {
+    let (env, _) = media_env(&[]).await;
+    let alice = local(&env, "alice").await;
+    let size = uploaded(&env, &alice).await;
+    media(&env).rows().credit(&alice.actor, 7).await.unwrap();
+    media(&env).recount_usage(T).await.unwrap();
+    media(&env)
+        .recount_usage(T + RECOUNT_GRACE_SECS)
+        .await
+        .unwrap();
+    assert_eq!(usage(&env, &alice.actor).await, size);
+}
+
+#[tokio::test]
+async fn a_difference_that_moves_between_looks_is_left_alone() {
+    let (env, _) = media_env(&[]).await;
+    let alice = local(&env, "alice").await;
+    let size = uploaded(&env, &alice).await;
+    drift_up(&env, &alice.actor, 500).await;
+    media(&env).recount_usage(T).await.unwrap();
+    // A new upload has been charged and has not yet written its row.
+    drift_up(&env, &alice.actor, 100).await;
+    let second = media(&env)
+        .recount_usage(T + RECOUNT_GRACE_SECS)
+        .await
+        .unwrap();
+    assert_eq!(second.corrected, 0);
+    assert_eq!(usage(&env, &alice.actor).await, size + 600);
+    // Had it never written its row, the new difference is corrected in turn.
+    media(&env)
+        .recount_usage(T + 2 * RECOUNT_GRACE_SECS)
+        .await
+        .unwrap();
+    assert_eq!(usage(&env, &alice.actor).await, size);
+}
+
+#[tokio::test]
+async fn usage_with_no_uploads_left_goes_to_zero() {
+    let (env, _) = media_env(&[]).await;
+    let bob = local(&env, "bob").await;
+    drift_up(&env, &bob.actor, 4096).await;
+    media(&env).recount_usage(T).await.unwrap();
+    media(&env)
+        .recount_usage(T + RECOUNT_GRACE_SECS)
+        .await
+        .unwrap();
+    assert_eq!(usage(&env, &bob.actor).await, 0);
+}
+
+#[tokio::test]
+async fn every_upload_row_counts_however_many_there_are() {
+    let (env, _) = media_env(&[]).await;
+    let carol = local(&env, "carol").await;
+    // More rows than one page of the sum, in every state.
+    let rows: i64 = 1001;
+    for i in 0..rows {
+        let state = ["live", "storing", "removing"][(i % 3) as usize];
+        let q = Ql::new("Upload.create({ upload_id: ")
+            .str(&format!("att_{i:05}"))
+            .raw(", uploader: ")
+            .str(&carol.actor)
+            .raw(", target: \"providera.com\", local: true, doc: \"{}\", state: ")
+            .str(state)
+            .raw(", bytes: 3, sweep_at: 0, created_at: 0 })");
+        env.state.db.write_one_object(&q).await.unwrap();
+    }
+    assert_eq!(
+        media(&env)
+            .rows()
+            .uploaded_bytes(&carol.actor)
+            .await
+            .unwrap(),
+        3 * rows
+    );
+    drift_up(&env, &carol.actor, 1).await;
+    media(&env).recount_usage(T).await.unwrap();
+    media(&env)
+        .recount_usage(T + RECOUNT_GRACE_SECS)
+        .await
+        .unwrap();
+    assert_eq!(usage(&env, &carol.actor).await, 3 * rows);
+}
