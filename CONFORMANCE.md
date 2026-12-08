@@ -31,7 +31,7 @@ re-ofscp means to implement the whole spec, optional parts included, so no item 
 
 | Section | Items | Done | In progress | Partial | Missing | N/A |
 |---|---|---|---|---|---|---|
-| Provider MUST | 75 | 55 | 20 | 0 | 0 | 0 |
+| Provider MUST | 75 | 56 | 19 | 0 | 0 | 0 |
 | Provider SHOULD | 4 | 2 | 2 | 0 | 0 | 0 |
 | Provider MAY (optional) | 20 | 6 | 14 | 0 | 0 | 0 |
 | Client MUST | 21 | 0 | 0 | 0 | 0 | 21 |
@@ -102,7 +102,7 @@ re-ofscp means to implement the whole spec, optional parts included, so no item 
 | M57 | Serve `GET /api/users/{userRef}/profile`, `…/presence` and `…/groups` to signed and anonymous… | Done | `src/router.rs`, `src/privacy/`; `tests/privacy_http.rs`, `tests/profiles.rs` | `ad055f3dea3a` |
 | M58 | Treat `PUT /api/me/presence` as a full replace that rejects `offline`… | Done | `src/profiles/routes.rs`; `tests/profiles.rs`; decision 0009 | `31ddee91b7b6` |
 | M59 | Support direct messages: deterministic `dmId` derivation, inbox-only storage (no sender… | In progress | Session `dms-contacts`. Wire types exist in `crates/ofscp-core/src/wire/dm.rs` and `crates/ofscp-core/src/dm.rs` | `6c3b6f72e360` |
-| M60 | Support the explicit contacts model (request/accept/remove, local and federated) backing… | In progress | Session `dms-contacts`. Today the `contacts` tier admits nobody (`src/privacy/seams.rs`) | `130220658438` |
+| M60 | Support the explicit contacts model (request/accept/remove, local and federated) backing… | Done | `src/contacts/`, `src/privacy/seams.rs`; `tests/contacts.rs`, `tests/contacts_federation.rs`, `tests/contacts_caps.rs`, `tests/contacts_take_back.rs`; decision 0030 | `130220658438` |
 | M61 | Publish provider signing key(s) in discovery and sign provider-to-provider requests… | Done | `src/provider_key.rs`, `src/discovery.rs`; `tests/provider_signers.rs`; decision 0021 | `994ecead172f` |
 | M62 | Accept direct-WS connections from remote actors — resolve remote keys… | Done | `src/ws/handshake.rs`, `src/discovery.rs`; `tests/ws_remote.rs` | `cd705052e9ae` |
 | M63 | Support the follow list (`GET`/`POST`/`DELETE /api/me/follows`) as pointers only —… | Done | `src/follows/`; `tests/follows.rs`; decision 0022 | `f2257d8e4044` |
@@ -115,7 +115,7 @@ re-ofscp means to implement the whole spec, optional parts included, so no item 
 | M70 | Support the `private` tier, refusing with `403` (after the `400`… | Done | `src/groups/access.rs`; `tests/groups_admission.rs` | `08c0312b6796` |
 | M71 | Expose `GET /api/tiers` endpoint | Done | `src/router.rs`; `tests/groups.rs` | `2c9823bc1dca` |
 | M72 | When not offering Web Push, answer `404` to every request… | Done | `tests/push.rs`; decision 0024 | `8869a83c8479` |
-| M73 | Apply the guest rules only to accounts the provider itself… | In progress | Session `optional-items` (guest accounts); no guest accounts exist yet (decision 0019) | `b68f49eb1991` |
+| M73 | Apply the guest rules only to accounts the provider itself… | In progress | Guest rules apply only to this provider's own accounts: `src/groups/guests.rs`; `tests/guests.rs::a_remote_actor_is_never_a_local_guest`; decision 0031. Claimed and merged actors come with claim and merge (PR #81, session `optional-items`) | `b68f49eb1991` |
 | M74 | On create, store `metadata` as given, rejecting (`400`) an invalid… | Done | `src/messages/validate.rs`, `src/groups/validate.rs`; `src/profiles/validate/tests.rs::metadata_is_checked`, `tests/groups.rs` | `1606932edc0a` |
 | M75 | When not advertising `capabilities.calls`: refuse to create a `call` channel… | Done | `src/discovery.rs`; `tests/calls_gate.rs::a_call_channel_cannot_be_created`, `tests/calls_gate.rs::every_call_command_is_an_unsupported_standard_command`, `tests/calls_gate.rs::every_call_route_is_not_found`; decision 0028 | `504972d3170f` |
 
@@ -150,8 +150,8 @@ re-ofscp means to implement the whole spec, optional parts included, so no item 
 | Y16 | For call state: keep the §9.5 participant flags, refuse a… | In progress | Session `calls` | `6f03a29f797e` |
 | Y17 | For channel calls: carry the `call` summary on every `call`… | In progress | Session `calls` | `479519958238` |
 | Y18 | For direct calls (advertising `directCalls` and `ringSeconds`): host a call… | In progress | Session `calls` (needs DMs from session `dms-contacts`) | `fbbcf2462631` |
-| Y19 | Support blocking (§6.8): advertise `capabilities.blocking`; keep blocks at `GET /api/me/blocks`… | In progress | Session `dms-contacts` (contacts and blocks are PR #74) | `0ecb13c93690` |
-| Y20 | Support DM consent (§6.9): advertise `capabilities.dmConsent`; keep `GET`/`PUT /api/me/dm-settings` (full… | In progress | Session `dms-contacts` (DMs and consent come after PR #74) | `b6a2b20ccb69` |
+| Y19 | Support blocking (§6.8): advertise `capabilities.blocking`; keep blocks at `GET /api/me/blocks`… | In progress | Blocks, and their effects on contacts, privacy and notifications, done: `src/blocks/`; `tests/blocks.rs`; decision 0030. The DM refusals and `capabilities.blocking` come with DMs (session `dms-contacts`) | `0ecb13c93690` |
+| Y20 | Support DM consent (§6.9): advertise `capabilities.dmConsent`; keep `GET`/`PUT /api/me/dm-settings` (full… | In progress | DM settings stored and served (`GET`/`PUT /api/me/dm-settings`): `tests/blocks.rs::dm_settings_default_and_change`; decision 0030. The consent decision, accept and decline come with DMs (session `dms-contacts`, decision 0036) | `b6a2b20ccb69` |
 
 ### Client MUST
 
