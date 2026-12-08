@@ -169,9 +169,6 @@ async fn a_block_ends_the_contact_and_refuses_new_requests() {
     );
 }
 
-/// An accept skips the *Blocks* step (§6.7 step 6, §6.8 item 1): the block
-/// deleted the pair's entries, so an accept from either side finds none
-/// and is `404`, exactly as without a block.
 /// Two users who block each other: a new request from either side is
 /// `409` (the caller blocks the other, so must unblock first) before the
 /// `403` `contact_refused` the other's block would give (§6.7 step 6),
@@ -198,6 +195,9 @@ async fn mutual_blocks_answer_the_callers_own_block_first() {
     assert!(list(&env, &alice).await.is_empty());
 }
 
+/// An accept skips the *Blocks* step (§6.7 step 6, §6.8 item 1): the block
+/// deleted the pair's entries, so an accept from either side finds none
+/// and is `404`, exactly as without a block.
 #[tokio::test]
 async fn an_accept_across_a_block_finds_nothing_to_accept() {
     let bob = remote("bob", "b.example");
@@ -393,7 +393,10 @@ async fn dm_settings_store_keeps_each_users_preferences() {
     let env = env_with_remotes(&[]).await;
     let (alice, bob) = (actor("alice@providera.com"), actor("bob@providera.com"));
     let settings = &env.state.dm_settings;
-    assert_eq!(settings.get(&alice).await.unwrap(), DmPreferences::default());
+    assert_eq!(
+        settings.get(&alice).await.unwrap(),
+        DmPreferences::default()
+    );
     let now = SIGNED_AT.unix_timestamp();
     for (allow, others) in [
         (SetDmAllow::Contacts, SetDmOthers::Refuse),

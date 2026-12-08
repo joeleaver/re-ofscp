@@ -7,6 +7,7 @@
 mod common;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::http::StatusCode;
 use common::contacts::{actor, ask, entry, remove, seed, states};
@@ -113,4 +114,76 @@ async fn over_a_cap_and_declined_meanwhile() {
         "{refused:?}"
     );
     assert!(states(&env, &bob).await.is_empty());
+}
+
+/// The limits are counted after the create, starting with the asker's
+/// rows (`PairStore::of`): the first query a request sends that names a
+/// party on its `a` side.
+const COUNT: &str = "ContactPair.filter(.a == ";
+
+/// Cut every query `gated` holds until `asking` is done: a read is retried
+/// once over a fresh connection, so the count fails only when both are.
+async fn cut_until_done(
+    gated: &mut Gated,
+    asking: JoinHandle<Result<(StoredPair, bool), ContactError>>,
+) -> Result<(StoredPair, bool), ContactError> {
+    while let Some(held) = gated.try_held(Duration::from_secs(2)).await {
+        held.cut();
+    }
+    done(asking).await
+}
+
+/// The count after the create fails (the database is unreachable): the
+/// request is taken back and fails with the database's error, leaving no
+/// row (docs/decisions/0030 *Enforcing the caps*).
+#[tokio::test]
+async fn a_failed_count_takes_the_request_back() {
+    let env = env_with_remotes(&[]).await;
+    let (alice, bob) = (local(&env, "alice").await, local(&env, "bob").await);
+    let mut gated = Gated::new(&env, COUNT).await;
+    let asking = request(book(&env, &gated), &alice, &bob);
+    let failed = cut_until_done(&mut gated, asking).await;
+    assert!(matches!(failed, Err(ContactError::Db(_))), "{failed:?}");
+    assert!(states(&env, &alice).await.is_empty());
+    assert!(states(&env, &bob).await.is_empty());
+}
+
+/// The count fails after bob's crossed request accepted the row: the
+/// take-back finds it accepted and leaves it, and the answer is still the
+/// database's error, since the request's own outcome is unknown to it.
+#[tokio::test]
+async fn a_failed_count_leaves_a_row_accepted_meanwhile() {
+    let env = env_with_remotes(&[]).await;
+    let (alice, bob) = (local(&env, "alice").await, local(&env, "bob").await);
+    let mut gated = Gated::new(&env, COUNT).await;
+    let asking = request(book(&env, &gated), &alice, &bob);
+    let count = gated.held().await;
+    let (s, b) = ask(&env, &bob, "alice@providera.com").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["state"], "accepted", "{b}");
+    count.cut();
+    let failed = cut_until_done(&mut gated, asking).await;
+    assert!(matches!(failed, Err(ContactError::Db(_))), "{failed:?}");
+    let accepted = [entry("bob@providera.com", "accepted", "-")];
+    assert_eq!(states(&env, &alice).await, accepted);
+}
+
+/// Over a cap, the take-back's own delete fails: the request fails with
+/// the database's error, not the cap's, since whether its row still stands
+/// is unknown (here it does, still pending).
+#[tokio::test]
+async fn a_failed_take_back_answers_the_database_error() {
+    let env = env_with_remotes(&[]).await;
+    let (alice, bob) = (local(&env, "alice").await, local(&env, "bob").await);
+    let me = actor("alice@providera.com");
+    seed(&env, MAX_OUTGOING_PENDING, |i| {
+        (me.clone(), actor(&format!("user{i}@b.example")))
+    })
+    .await;
+    let mut gated = Gated::new(&env, TAKE_BACK).await;
+    let asking = request(book(&env, &gated), &alice, &bob);
+    let failed = cut_until_done(&mut gated, asking).await;
+    assert!(matches!(failed, Err(ContactError::Db(_))), "{failed:?}");
+    let pending = entry("alice@providera.com", "pending", "incoming");
+    assert_eq!(states(&env, &bob).await, [pending]);
 }
