@@ -68,6 +68,8 @@ pub struct EnvOptions {
     pub push_bounds: Option<(Pace, Limits)>,
     /// `AppStateBuilder::push_allow_hosts`.
     pub push_allow_hosts: Vec<Authority>,
+    /// The WebSocket timings and limits, if not the defaults.
+    pub ws_config: Option<WsConfig>,
     /// `AppStateBuilder::media_store` (media is off without one).
     pub media_store: Option<Arc<dyn ObjectStore>>,
     /// More configuration variables.
@@ -81,8 +83,6 @@ pub struct EnvOptions {
     pub cloudflare_client: Option<ServiceClient>,
     /// The call suspend grace (`AppStateBuilder::call_grace`).
     pub call_grace: Option<Duration>,
-    /// The WebSocket configuration (`AppStateBuilder::ws_config`).
-    pub ws_config: Option<WsConfig>,
 }
 
 /// `CALLS_TURN_COTURN_SECRET` when [`EnvOptions::calls`] is set.

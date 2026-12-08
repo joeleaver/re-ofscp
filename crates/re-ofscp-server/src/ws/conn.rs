@@ -31,6 +31,7 @@ use super::commands::{self, Session};
 use super::handshake::Handshake;
 use super::lease::{Lease, Outcome, Step};
 use super::message_commands::MESSAGE_COMMANDS;
+use super::presence_commands::PRESENCE_COMMANDS;
 use super::protocol::{self, Close, Command, ErrorEvent as _, STANDARD_COMMANDS, WsError, close};
 use super::registry::{ConnId, ConnShared};
 use crate::calls::CALL_COMMANDS;
@@ -99,7 +100,12 @@ pub async fn run(conn: Accepted) {
     if let Some(calls) = hub.calls() {
         calls.disconnect(id);
     }
-    hub.registry.remove(id);
+    // A local actor's last connection ending takes them offline (§7.5).
+    if let Some((actor, true)) = hub.registry.remove(id)
+        && actor.is_local_to(&hub.local)
+    {
+        hub.last_connection_ended(actor);
+    }
 }
 
 /// Whether `text` is a `call.signal` command. Only the envelope's `type`
@@ -431,7 +437,8 @@ impl Reader<'_> {
             kind if kind == "subscribe"
                 || kind == "unsubscribe"
                 || (MESSAGE_COMMANDS.contains(&kind) && self.hub.messages().is_some())
-                || (CALL_COMMANDS.contains(&kind) && self.hub.calls().is_some()) =>
+                || (CALL_COMMANDS.contains(&kind) && self.hub.calls().is_some())
+                || (PRESENCE_COMMANDS.contains(&kind) && self.hub.presence_supported()) =>
             {
                 if let Err(mpsc::error::TrySendError::Full(cmd)) = commands.try_send(cmd) {
                     let e = WsError::too_many_requests("too many commands in progress", 1);

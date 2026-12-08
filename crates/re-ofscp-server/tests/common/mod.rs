@@ -23,6 +23,7 @@ pub mod members;
 pub mod messages;
 pub mod my_groups;
 pub mod notifications;
+pub mod presence;
 pub mod profiles;
 pub mod protocol;
 pub mod protocol_judge;
