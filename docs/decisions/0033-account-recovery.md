@@ -37,7 +37,9 @@ Every variable is a jkbase secret (the runtime clears the environment):
 SMTP only ever connects to the configured host (it is the operator's
 choice, not a host named by a user, so the outbound SSRF rules of
 security requirement 3 do not apply). Each SMTP command times out after
-20 s and a whole send after 60 s. Errors are logged by kind only: never
+10 s and a whole send after 30 s: the relay is the operator's own
+submission server, which answers far sooner, and a send that hangs holds
+a delivery worker (below). Errors are logged by kind only: never
 the address, the body or the server's reply text.
 
 ### Without a sender
@@ -61,14 +63,25 @@ In #71's order:
 4. Otherwise `202 {}`.
 
 The request does no account lookup. It puts the handle on a bounded
-queue (256) drained by one worker (`recovery/delivery.rs`), which looks
-the account up, applies the per-account limit, issues a token and sends
+queue (256) drained by a small fixed pool of workers
+(`recovery/delivery.rs`; `RECOVERY_MAIL_WORKERS`, default 4, at most 32),
+each of which looks the account up, applies the per-account limit, issues a token and sends
 the mail. So status, headers, body and response time are the same for an
 unknown handle, a guest, an account without a `recoveryEmail`, a
 disabled account and a real one (#71 SHOULD: "sending mail after
 responding"). A full queue is the provider's delivery being saturated as
 a whole, never a fact about one account: every valid request is queued
 alike, and a full queue is `503` with `Retry-After: 60`.
+
+The pool is the answer to a slow or hung relay: one worker waiting on a
+send (at most 30 s) holds up only itself, not every request behind it,
+as a single worker did. Queue and pool stay bounded, so a flood of
+requests costs at most 256 queued handles and one SMTP connection per
+worker, and past that is `503`. Unknown handles cost a lookup and no
+send, and the per-account limit caps what one real account can cause, so
+keeping the workers busy needs many real accounts with recovery
+addresses. With more than one worker, two mails for one account may
+leave in either order; the later-issued token is the one that works.
 
 The per-account limit (3 at once, then 6 an hour) is applied in the
 worker, and only to accounts that can recover, so made-up handles never
@@ -88,6 +101,14 @@ request.
 - Single use: `used` flips false → true by a guarded update (decision
   0012), so of two concurrent confirms exactly one wins.
 - A new token supersedes the account's earlier unused ones (#71 SHOULD).
+- **One writer per account.** rhypedb has no multi-object transactions, so
+  `RecoveryTokens` keeps one async lock per handle (`ChannelLocks`, the
+  same keyed lock the message and notification code use). Issuing
+  (invalidate the account's tokens, then create one) takes it, so a
+  mailed and an admin token issued at once leave exactly one live token,
+  not two. Confirm holds it from the spend to the reset (below). The lock
+  is per process, like the key-registration lock; the provider runs as
+  one process.
 - Mailed tokens live 15 minutes, admin tokens 1 hour (#71: SHOULD expire
   within one hour). Expired rows are purged whenever a token is issued.
 - The mail carries the token twice, as `https://{authority}/recover?token=`
@@ -108,11 +129,24 @@ Charged to `Charge::Auth`, then in #71's order:
 
 The new password is hashed before the token is spent, so a saturated
 hasher (`503`) leaves the token usable. Success is `204` with no
-bootstrap token. Under the key-registration lock, `Accounts::reset_password`
-revokes every device key (with the §4.7.1 effects: WebSocket connections
-close, push subscriptions go), stores the new hash by compare-and-set on
-the old one, invalidates the account's bootstrap tokens and clears its
-login backoff; then the account's other recovery tokens are invalidated.
+bootstrap token.
+
+Then, under the account's recovery-token lock, in this order:
+
+1. The token is spent (compare-and-set on `used`).
+2. Every other recovery token of the account is invalidated.
+3. Under the key-registration lock, `Accounts::reset_password` revokes
+   every device key (with the §4.7.1 effects: WebSocket connections close,
+   push subscriptions go), stores the new hash by compare-and-set on the
+   old one, invalidates the account's bootstrap tokens and clears its
+   login backoff.
+
+Holding the lock throughout means no token of the account is issued or
+redeemed between these steps. The order means each step only takes
+credentials away before the password changes: a failure part-way is a
+`500` that leaves the old password with fewer ways in (the user asks
+again), never a changed password with another recovery token still live,
+as invalidating the others last could.
 
 **No bootstrap token issued before the reset survives it**, including one
 from a login that verified the old password just before: each bootstrap
@@ -130,6 +164,11 @@ The admin hands the token to the account's owner, who redeems it at
 `/recover/confirm`. Admin tokens meet every requirement #71 places on
 mailed ones: same length, storage, single use, superseding, and a TTL
 within the hour.
+
+Every admin API response carries `Cache-Control: no-store` (a layer on
+the admin router): this one shows a token once, others show invite
+tokens, TOTP secrets and account data, and no browser or proxy cache
+should keep any of them.
 
 **Pending:** #71 as merged speaks only of mailed tokens and does not say
 whether a provider may issue them another way; the oracle raised this on

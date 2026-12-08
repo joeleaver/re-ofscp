@@ -12,6 +12,12 @@
 //!   concurrent redemptions exactly one succeeds.
 //! - **Superseded:** issuing a token for an account first marks its earlier
 //!   unused tokens used, so only the latest works (#71 SHOULD).
+//! - **One writer per account:** rhypedb has no multi-object transactions,
+//!   so issuing (invalidate, then create) and redeeming (consume,
+//!   invalidate, reset) take the account's lock ([`RecoveryTokens::lock`]),
+//!   one per handle in this process. Two concurrent issues (a mailed one
+//!   and an admin's) then leave exactly one live token, and no token is
+//!   issued or redeemed in the middle of a reset.
 //! - **Short-lived:** [`EMAIL_TTL_SECS`] for a mailed token,
 //!   [`ADMIN_TTL_SECS`] for one an admin hands over (#71: SHOULD expire
 //!   within one hour).
@@ -24,8 +30,10 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
+use tokio::sync::OwnedMutexGuard;
 
 use crate::db::{Db, DbError, Ql};
+use crate::messages::locks::ChannelLocks;
 
 /// Prefix of every recovery token (illustrative only, for clients: #71).
 pub const TOKEN_PREFIX: &str = "rt_";
@@ -128,17 +136,31 @@ fn new_token() -> Result<String, DbError> {
 #[derive(Debug, Clone)]
 pub struct RecoveryTokens {
     db: Arc<Db>,
+    /// One lock per handle (see the module docs). Clones share them.
+    locks: Arc<ChannelLocks>,
 }
 
 impl RecoveryTokens {
     /// A store over `db`.
     pub fn new(db: Arc<Db>) -> Self {
-        Self { db }
+        Self {
+            db,
+            locks: Arc::new(ChannelLocks::default()),
+        }
+    }
+
+    /// Wait for, and take, `handle`'s lock: the account's token writes and
+    /// its reset happen one at a time. [`Self::issue`] takes it itself;
+    /// a caller holding it must not call `issue`.
+    pub async fn lock(&self, handle: &str) -> OwnedMutexGuard<()> {
+        self.locks.lock(handle).await
     }
 
     /// Issue a token of `kind` for `handle` at `now`, superseding the
     /// account's earlier unused tokens. `created_by` is the issuing admin
-    /// (empty for a mailed token).
+    /// (empty for a mailed token). Runs under `handle`'s lock, so of two
+    /// concurrent issues the later one's invalidation sees the earlier
+    /// one's token, and only one token is left live.
     pub async fn issue(
         &self,
         handle: &str,
@@ -146,6 +168,7 @@ impl RecoveryTokens {
         created_by: &str,
         now: i64,
     ) -> Result<Issued, DbError> {
+        let _serial = self.lock(handle).await;
         self.purge(now).await?;
         self.invalidate_all(handle).await?;
         let expires_at = now + kind.ttl_secs();

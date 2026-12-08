@@ -3,16 +3,23 @@
 //!
 //! `POST /api/auth/recover` does no account lookup and no mail exchange of
 //! its own: it puts the handle on a bounded queue and answers `202` at
-//! once. The worker here then looks the account up and, if it can recover
+//! once. A small fixed pool of workers here drains it: each looks the
+//! account up and, if it can recover
 //! (an active full account with a `recoveryEmail`), issues a token and
 //! mails it. So the response's status, body and timing are the same
 //! whether or not the handle names an account, and whether or not mail is
 //! sent (#71: "SHOULD keep the response time the same ... for example by
 //! sending mail after responding").
 //!
-//! The per-account limit is applied in the worker as well, once the
+//! The per-account limit is applied in the workers as well, once the
 //! account is known to be able to recover: a request past it changes
 //! nothing and is answered like any other.
+//!
+//! The pool is what keeps one slow or hung mail server from stalling every
+//! request behind it: a send is bounded by the sender's own timeout
+//! (`mail::smtp::SEND_TIMEOUT`), and while some workers wait on one, the
+//! others go on. The queue and the pool both stay bounded, so a flood costs
+//! memory and connections in proportion to them, not to the flood.
 //!
 //! A full queue is the provider's mail delivery being saturated as a whole,
 //! not anything about one account, and is answered `503` (#71 step 3).
@@ -26,7 +33,7 @@
 
 use std::sync::Arc;
 
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex, mpsc};
 
 use super::tokens::{Kind, RecoveryTokens};
 use crate::accounts::AccountStore;
@@ -35,19 +42,25 @@ use crate::ratelimit::RateLimiter;
 use crate::signing::Clock;
 use re_ofscp_types::Authority;
 
-/// Requests waiting for the worker, at most.
+/// Requests waiting for a worker, at most (besides one in hand per worker).
 pub const QUEUE_CAPACITY: usize = 256;
 
-/// `Retry-After` for a full queue: about how long the worker takes to work
+/// Workers sending recovery mail, by default (`RECOVERY_MAIL_WORKERS`).
+pub const DEFAULT_WORKERS: usize = 4;
+
+/// Workers allowed at most: each may hold an SMTP connection.
+pub const MAX_WORKERS: usize = 32;
+
+/// `Retry-After` for a full queue: about how long the workers take to work
 /// through a good part of it.
 pub const QUEUE_FULL_RETRY_SECS: u64 = 60;
 
 /// What [`Delivery::enqueue`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Enqueued {
-    /// The worker will handle it.
+    /// A worker will handle it.
     Queued,
-    /// The queue is full (or the worker gone): answer `503`.
+    /// The queue is full (or the workers gone): answer `503`.
     Full,
 }
 
@@ -87,7 +100,7 @@ pub fn per_account_limit() -> RateLimiter {
     )
 }
 
-/// What the worker needs.
+/// What a worker needs.
 #[derive(Clone)]
 pub struct Worker {
     /// This provider's authority (the link's host, and the mail's wording).
@@ -113,15 +126,24 @@ impl std::fmt::Debug for Worker {
     }
 }
 
-/// A queue and the worker draining it, on `runtime`. The worker ends when
-/// every [`Delivery`] is dropped.
-pub fn start(runtime: &tokio::runtime::Handle, worker: Worker) -> Delivery {
-    let (tx, mut rx) = mpsc::channel::<String>(QUEUE_CAPACITY);
-    runtime.spawn(async move {
-        while let Some(handle) = rx.recv().await {
-            worker.handle(&handle).await;
-        }
-    });
+/// A queue and `workers` workers draining it (at least one), on `runtime`.
+/// The workers end when every [`Delivery`] is dropped.
+pub fn start(runtime: &tokio::runtime::Handle, worker: Worker, workers: usize) -> Delivery {
+    let (tx, rx) = mpsc::channel::<String>(QUEUE_CAPACITY);
+    // One receiver, shared: a worker holds the lock only while it waits
+    // for the next request, never while it handles one.
+    let rx = Arc::new(Mutex::new(rx));
+    for _ in 0..workers.max(1) {
+        let rx = rx.clone();
+        let worker = worker.clone();
+        runtime.spawn(async move {
+            loop {
+                let next = rx.lock().await.recv().await;
+                let Some(handle) = next else { break };
+                worker.handle(&handle).await;
+            }
+        });
+    }
     Delivery { tx }
 }
 
@@ -187,9 +209,8 @@ impl Worker {
             Ok(()) => tracing::info!(handle = %user.handle, "recovery mail sent"),
             Err(e) => {
                 tracing::warn!(handle = %user.handle, error = %e, "recovery mail not sent");
-                // Only this token: one an admin issued meanwhile (during
-                // a slow send has superseded it
-                // and stays usable.
+                // Only this token: one an admin issued during a slow
+                // send has superseded it and stays usable.
                 if let Err(e) = self.tokens.invalidate(&issued.token_hash).await {
                     tracing::error!(error = %e, "recovery: could not invalidate an unsent token");
                 }

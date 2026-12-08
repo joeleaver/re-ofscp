@@ -101,6 +101,12 @@ pub struct Config {
     /// `SMTP_*` variables: `mail::config`). Unset: no mail, so account
     /// recovery by email is not offered (docs/decisions/0033).
     pub mail: Option<MailConfig>,
+    /// Workers sending recovery mail (`RECOVERY_MAIL_WORKERS`, 1 to
+    /// `recovery::delivery::MAX_WORKERS`, default
+    /// `recovery::delivery::DEFAULT_WORKERS`; docs/decisions/0033). Each
+    /// may hold one SMTP connection; more of them keep one slow send from
+    /// holding up the rest.
+    pub recovery_mail_workers: usize,
 }
 
 /// A secret configuration value: `Debug` never prints it.
@@ -276,6 +282,17 @@ impl Config {
             )),
         };
         let mail = MailConfig::from_lookup(&get)?;
+        let recovery_mail_workers = positive(
+            &get,
+            "RECOVERY_MAIL_WORKERS",
+            crate::recovery::delivery::DEFAULT_WORKERS,
+        )?;
+        if recovery_mail_workers > crate::recovery::delivery::MAX_WORKERS {
+            return Err(ConfigError::Invalid {
+                name: "RECOVERY_MAIL_WORKERS",
+                reason: format!("must be at most {}", crate::recovery::delivery::MAX_WORKERS),
+            });
+        }
         let media = MediaConfig::from_lookup(&get, &domain)?;
         if let (Some(admin), Some(files)) = (&admin_origin.separate_host, &media.separate_host)
             && same_host(admin, files)
@@ -289,6 +306,7 @@ impl Config {
         }
         Ok(Self {
             mail,
+            recovery_mail_workers,
             domain,
             vapid,
             media,

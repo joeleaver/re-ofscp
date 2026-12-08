@@ -67,10 +67,14 @@ impl MailSender for FakeMail {
     }
 }
 
-/// A provider with `mail` as its sender.
+/// A provider with `mail` as its sender and one recovery-mail worker, so
+/// requests are handled strictly in turn: a mail sent means every request
+/// queued before it was wholly dealt with. (tests/recovery_admin.rs runs a
+/// pool.)
 pub async fn env_with_mail(mail: &Arc<FakeMail>) -> Env {
     env_with(EnvOptions {
         mail: Some(mail.clone()),
+        vars: vec![("RECOVERY_MAIL_WORKERS", "1".to_owned())],
         ..EnvOptions::default()
     })
     .await

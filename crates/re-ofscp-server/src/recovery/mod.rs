@@ -83,7 +83,7 @@ impl Recovery {
     }
 
     /// Recovery for the provider `domain`, its tokens in `db`; with a
-    /// `mail` sender, the delivery worker is started on `runtime`.
+    /// `mail` sender, `workers` delivery workers are started on `runtime`.
     pub fn start(
         runtime: &tokio::runtime::Handle,
         domain: Authority,
@@ -91,6 +91,7 @@ impl Recovery {
         accounts: AccountStore,
         mail: Option<Arc<dyn MailSender>>,
         clock: Arc<dyn Clock>,
+        workers: usize,
     ) -> Self {
         let tokens = RecoveryTokens::new(db);
         let delivery = mail.map(|mail| {
@@ -104,6 +105,7 @@ impl Recovery {
                     clock,
                     per_account: Arc::new(delivery::per_account_limit()),
                 },
+                workers,
             )
         });
         Self::new(tokens, delivery)
@@ -209,6 +211,14 @@ impl Recovery {
             .hash(new_password)
             .await
             .map_err(password_error)?;
+        // The account's lock (tokens.rs) is held from the spend to the
+        // reset, so no token of the account is issued or redeemed in
+        // between. Under it: spend this token, end the account's other
+        // tokens, then change the password. Each step only takes
+        // credentials away, so a failure part-way (`500`) leaves the old
+        // password with fewer ways in, never a new password with another
+        // recovery token still live; the user asks again.
+        let _serial = self.tokens.lock(&user.handle).await;
         if !self
             .tokens
             .consume(&live.token_hash, &user.handle, now)
@@ -217,6 +227,10 @@ impl Recovery {
         {
             return Err(invalid());
         }
+        self.tokens
+            .invalidate_all(&user.handle)
+            .await
+            .map_err(server_error)?;
         if !accounts
             .reset_password(&user, &new_hash, now)
             .await
@@ -225,10 +239,6 @@ impl Recovery {
             // Disabled, or its password changed, since it was read.
             return Err(invalid());
         }
-        self.tokens
-            .invalidate_all(&user.handle)
-            .await
-            .map_err(server_error)?;
         tracing::info!(handle = %user.handle, "password reset by account recovery");
         Ok(())
     }

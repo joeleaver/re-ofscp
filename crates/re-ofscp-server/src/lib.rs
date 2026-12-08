@@ -315,6 +315,7 @@ impl AppStateBuilder {
             accounts.store.clone(),
             mailer,
             recovery_clock,
+            config.recovery_mail_workers,
         ));
         let fanout = Arc::new(HubFanout::new(groups.clone()));
         let notifications = notifications::Notifications::new(

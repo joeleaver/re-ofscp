@@ -186,24 +186,112 @@ async fn a_disabled_account_cannot_redeem_its_token() {
 #[tokio::test]
 async fn a_failed_send_leaves_no_usable_token() {
     let mail = Arc::new(FakeMail::default());
+    // One worker: bob's mail is sent only once alice's failed send has been
+    // wholly dealt with.
     let env = env_with_mail(&mail).await;
     account(&env, "alice", OLD, Some("alice@mail.example")).await;
+    account(&env, "bob", OLD, Some("bob@mail.example")).await;
     mail.failing.store(true, Ordering::SeqCst);
     let (s, j, _) = recover(&env, "alice", "198.51.100.1").await;
     // The transport's failure for one address is still `202` (#71).
     assert_eq!((s, j), (StatusCode::ACCEPTED, json!({})));
     let unsent = token_of(&mail.wait_for_attempts(1).await[0]);
     mail.failing.store(false, Ordering::SeqCst);
-    recover(&env, "alice", "198.51.100.2").await;
-    let sent = mail.wait_for(1).await;
-    assert_eq!(sent.len(), 1);
+    recover(&env, "bob", "198.51.100.2").await;
+    assert_eq!(mail.wait_for(1).await[0].to, "bob@mail.example");
+
+    // No later token of alice's has superseded it: the failure itself
+    // ended the unsent token.
     let (s, j, _) = confirm(&env, &unsent, NEW, "198.51.100.3").await;
     assert_eq!(
         (s, j["errorCode"].as_str()),
         (StatusCode::BAD_REQUEST, Some("recovery_token_invalid"))
     );
-    let (s, _, _) = confirm(&env, &token_of(&sent[0]), NEW, "198.51.100.3").await;
+    let (s, _, _) = login(&env, "alice", OLD, "198.51.100.4").await;
+    assert_eq!(s, StatusCode::OK);
+
+    // Asking again works.
+    recover(&env, "alice", "198.51.100.5").await;
+    let sent = mail.wait_for(2).await;
+    let (s, _, _) = confirm(&env, &token_of(&sent[1]), NEW, "198.51.100.3").await;
     assert_eq!(s, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn of_two_concurrent_confirms_with_one_token_exactly_one_succeeds() {
+    let mail = Arc::new(FakeMail::default());
+    let env = env_with_mail(&mail).await;
+    account(&env, "alice", OLD, Some("alice@mail.example")).await;
+    recover(&env, "alice", "198.51.100.1").await;
+    let token = token_of(&mail.wait_for(1).await[0]);
+
+    let (a, b) = tokio::join!(
+        confirm(&env, &token, "first password 1", "198.51.100.2"),
+        confirm(&env, &token, "second password 2", "198.51.100.3"),
+    );
+    let won: Vec<_> = [(&a, "first password 1"), (&b, "second password 2")]
+        .into_iter()
+        .filter(|((s, _, _), _)| *s == StatusCode::NO_CONTENT)
+        .map(|(_, p)| p)
+        .collect();
+    assert_eq!(won.len(), 1, "{a:?} {b:?}");
+    let lost = if a.0 == StatusCode::NO_CONTENT {
+        &b
+    } else {
+        &a
+    };
+    assert_eq!(
+        (lost.0, lost.1["errorCode"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("recovery_token_invalid"))
+    );
+    let (s, _, _) = login(&env, "alice", won[0], "198.51.100.4").await;
+    assert_eq!(s, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_bootstrap_token_minted_on_the_old_password_after_the_reset_is_refused() {
+    let mail = Arc::new(FakeMail::default());
+    let env = env_with_mail(&mail).await;
+    account(&env, "alice", OLD, Some("alice@mail.example")).await;
+    // A login reads the account and verifies the old password...
+    let read = env
+        .state
+        .accounts
+        .store
+        .find_user("alice")
+        .await
+        .unwrap()
+        .unwrap();
+    let (s, _, _) = login(&env, "alice", OLD, "198.51.100.1").await;
+    assert_eq!(s, StatusCode::OK);
+
+    // ...the reset runs...
+    recover(&env, "alice", "198.51.100.2").await;
+    let token = token_of(&mail.wait_for(1).await[0]);
+    let (s, _, _) = confirm(&env, &token, NEW, "198.51.100.3").await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+
+    // ...and only then does that login mint its bootstrap token, on the
+    // hash it read. The reset could not revoke a token that did not exist
+    // yet: the binding to the old password is what refuses it.
+    let late = env
+        .state
+        .accounts
+        .tokens
+        .issue("alice", &read.password_hash, env.state.verifier.now())
+        .unwrap();
+    let (s, _) = register_key(&env, &late, &new_key(), "198.51.100.1").await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, j, _) = login(&env, "alice", NEW, "198.51.100.4").await;
+    assert_eq!(s, StatusCode::OK, "{j}");
+    let (s, j) = register_key(
+        &env,
+        j["bootstrap_token"].as_str().unwrap(),
+        &new_key(),
+        "198.51.100.4",
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{j}");
 }
 
 #[tokio::test]

@@ -321,3 +321,27 @@ fn bad_bind_is_rejected() {
     let r = Config::from_lookup(env(&[("DOMAIN", "a.example"), ("BIND", "nope")]));
     assert!(matches!(r, Err(ConfigError::Invalid { name: "BIND", .. })));
 }
+
+#[test]
+fn recovery_mail_workers_default_to_four_and_are_bounded() {
+    let workers = |v: Option<&str>| {
+        let mut pairs = vec![("DOMAIN", "a.example")];
+        pairs.extend(v.map(|v| ("RECOVERY_MAIL_WORKERS", v)));
+        Config::from_lookup(env(&pairs)).map(|c| c.recovery_mail_workers)
+    };
+    assert_eq!(workers(None).unwrap(), 4);
+    assert_eq!(workers(Some(" 1 ")).unwrap(), 1);
+    assert_eq!(workers(Some("32")).unwrap(), 32);
+    for bad in ["0", "33", "-1", "four", ""] {
+        assert!(
+            matches!(
+                workers(Some(bad)),
+                Err(ConfigError::Invalid {
+                    name: "RECOVERY_MAIL_WORKERS",
+                    ..
+                })
+            ),
+            "{bad}"
+        );
+    }
+}

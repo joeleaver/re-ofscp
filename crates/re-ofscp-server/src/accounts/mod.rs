@@ -210,7 +210,7 @@ impl Accounts {
     /// effects of §4.7.1: WebSocket connections close, push subscriptions
     /// go), and no bootstrap token issued on the old password can register
     /// a key. Any login backoff on the handle is cleared. The caller
-    /// invalidates the account's other recovery tokens.
+    /// invalidates the account's recovery tokens first, under their lock.
     ///
     /// Runs under the key-registration lock, so a registration either
     /// finished before (its key is revoked here) or runs after (its token

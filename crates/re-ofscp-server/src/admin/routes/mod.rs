@@ -33,6 +33,10 @@
 //! "Any session" includes sessions still finishing setup; every other
 //! route needs a full one. Refusals (role, CSRF, restricted session) are
 //! audited as `denied`.
+//!
+//! Every response here carries `Cache-Control: no-store`: they hold
+//! secrets shown once (recovery tokens, invite tokens, TOTP secrets) and
+//! account data, none of which a browser or proxy may keep.
 
 mod accounts;
 mod admins;
@@ -42,6 +46,9 @@ mod recovery;
 mod session;
 
 use axum::Router;
+use axum::http::HeaderValue;
+use axum::http::header::CACHE_CONTROL;
+use axum::response::Response;
 use axum::routing::{delete, get, patch, post, put};
 
 use crate::AppState;
@@ -105,6 +112,14 @@ pub fn router() -> Router<AppState> {
         )
         .route("/api/admin/known-providers/{domain}", delete(peers::remove))
         .layer(axum::extract::DefaultBodyLimit::max(ADMIN_BODY_LIMIT))
+        .layer(axum::middleware::map_response(no_store))
+}
+
+/// Mark `res` as never to be stored by a cache (see the module docs).
+async fn no_store(mut res: Response) -> Response {
+    res.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res
 }
 
 fn internal(e: impl std::fmt::Display) -> Problem {

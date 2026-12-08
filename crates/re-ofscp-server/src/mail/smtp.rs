@@ -23,10 +23,13 @@ use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use super::{BuildError, Mail, MailSender, SendError, SendFuture, SmtpConfig, SmtpTls};
 
 /// Longest wait for the connect and for each SMTP command.
-pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
+pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Longest a whole send may take.
-pub const SEND_TIMEOUT: Duration = Duration::from_secs(60);
+/// Longest a whole send may take. The server is the operator's own relay
+/// (a submission server, not a remote MX), which answers in well under
+/// this; a send that takes longer holds a recovery worker, so it is cut
+/// short (docs/decisions/0033).
+pub const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Sends mail through one configured SMTP server.
 pub struct SmtpSender {
