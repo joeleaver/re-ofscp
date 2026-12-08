@@ -459,8 +459,9 @@ async fn the_audit_log_names_the_admin_and_filters() {
     assert_eq!(res.status, StatusCode::BAD_REQUEST);
 }
 
-/// Every admin response is `no-store`, a refusal and a plain read
-/// included, not only those carrying a secret.
+/// Every admin response is `no-store`, a refusal, a plain read, an
+/// unknown path and a wrong method included, not only those carrying a
+/// secret.
 #[tokio::test]
 async fn every_admin_response_is_no_store() {
     let env = env().await;
@@ -477,7 +478,11 @@ async fn every_admin_response_is_no_store() {
     assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.json);
     let read = call(&env, Method::GET, "/api/admin/accounts", None, &viewer).await;
     assert_eq!(read.status, StatusCode::OK, "{}", read.json);
-    for res in [refused, read] {
+    let unknown = call(&env, Method::GET, "/api/admin/no-such-thing", None, &viewer).await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND, "{}", unknown.json);
+    let wrong_method = call(&env, Method::DELETE, "/api/admin/accounts", None, &viewer).await;
+    assert_eq!(wrong_method.status, StatusCode::METHOD_NOT_ALLOWED);
+    for res in [refused, read, unknown, wrong_method] {
         assert_eq!(res.headers["cache-control"], "no-store");
     }
 }

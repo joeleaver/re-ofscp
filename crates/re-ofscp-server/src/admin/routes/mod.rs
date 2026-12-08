@@ -49,7 +49,7 @@ use axum::Router;
 use axum::http::{HeaderValue, header};
 use axum::middleware;
 use axum::response::Response;
-use axum::routing::{delete, get, patch, post, put};
+use axum::routing::{any, delete, get, patch, post, put};
 
 use crate::AppState;
 use crate::accounts::PasswordError;
@@ -111,6 +111,9 @@ pub fn router() -> Router<AppState> {
             get(peers::list).post(peers::add),
         )
         .route("/api/admin/known-providers/{domain}", delete(peers::remove))
+        // An unknown admin path answers 404 here, inside the `no_store`
+        // layer, rather than from the outer router's fallback.
+        .route("/api/admin/{*rest}", any(|| async { Problem::not_found() }))
         .layer(axum::extract::DefaultBodyLimit::max(ADMIN_BODY_LIMIT))
         .layer(middleware::map_response(no_store))
 }
