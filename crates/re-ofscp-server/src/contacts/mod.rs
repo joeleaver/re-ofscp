@@ -35,7 +35,7 @@ use crate::privacy::RelError;
 use crate::privacy::seams::{Blocks, Contacts, RelFuture};
 use crate::ratelimit::{Limited, RateLimiter};
 use crate::timefmt;
-use decide::{Action, Step, View, decide};
+use decide::{Action, Counterparty, Step, View, decide};
 use store::{Created, PairStore, StoredPair};
 
 /// Most rows (pending or accepted, both directions) one actor may have on
@@ -224,6 +224,15 @@ impl ContactBook {
             .is_some_and(|u| u.is_active() && !(remote_other && u.is_guest())))
     }
 
+    /// Whether `actor` is a local guest and `other` remote: to `other`,
+    /// `actor` is no user of this provider at all (§4.8).
+    async fn hidden_guest(&self, actor: &Actor, other: &Actor) -> Result<bool, ContactError> {
+        if other.is_local_to(&self.home) {
+            return Ok(false);
+        }
+        Ok(self.accounts.is_local_guest(actor, &self.home).await?)
+    }
+
     /// Whether this provider may take up a relationship with `other`
     /// (§8 *Authorization*): local users always; a remote one only while
     /// federation with their provider is permitted.
@@ -289,13 +298,17 @@ impl ContactBook {
             ));
         }
         // `to` must be an active local user; a local guest is not one to a
-        // remote `from` (§4.8: guests are never federated). A `remove`
-        // naming a local handle is applied first, whatever the account's
-        // state (step 5): a user can always end a relationship, and a
-        // disabled account's entry would otherwise come back when it is
-        // re-enabled. The answer is the same `404` either way, so it does
-        // not tell which case applies.
-        if event.action == Action::Remove && event.to.is_local_to(&self.home) {
+        // remote `from` (§4.8: guests are never federated), so every
+        // action naming one is refused as for a user hosted elsewhere,
+        // changing nothing. A `remove` naming any other local handle is
+        // applied first, whatever the account's state (step 5): a user can
+        // always end a relationship, and a disabled account's entry would
+        // otherwise come back when it is re-enabled. The answer is the
+        // same `404` in every case, so it does not tell which applies.
+        if event.action == Action::Remove
+            && event.to.is_local_to(&self.home)
+            && !self.hidden_guest(&event.to, &event.from).await?
+        {
             self.store.delete(&event.from, &event.to).await?;
         }
         if !self.reachable(&event.to, &event.from).await? {
@@ -351,16 +364,21 @@ impl ContactBook {
         // deletes it (`settle_new`). An accept or a repeated request
         // creates no row.
         let me = actor.to_string();
+        let counterparty = if other.is_local_to(&self.home) {
+            Counterparty::Hosted
+        } else {
+            Counterparty::Remote
+        };
         for _ in 0..ATTEMPTS {
             let row = self.store.get(actor, other).await?;
             let view = row.as_ref().and_then(|p| p.view(&me));
-            match (decide(action, view), row) {
+            match (decide(action, view, counterparty), row) {
                 (Step::Create, _) => {
                     self.check_blocks(actor, other).await?;
                     match self.store.create(actor, other, now).await? {
                         Created::Written(row) => {
                             return Ok(match self.settle_new(&row, actor, other).await? {
-                                None => (row, true),
+                                None => (*row, true),
                                 // Taken back too late: the other party had
                                 // already accepted it (a crossed request).
                                 Some(accepted) => (accepted, false),
@@ -378,7 +396,7 @@ impl ContactBook {
                     // The row changed meanwhile: decide again.
                 }
                 (Step::NotFound, _) => {
-                    return Err(ContactError::NotFound("no incoming request to accept"));
+                    return Err(ContactError::NotFound("no request to accept"));
                 }
                 // `Keep` and `Accept` are decided only about a row, and
                 // `Delete` only for a removal, which is no `Change`.
@@ -431,9 +449,11 @@ impl ContactBook {
         match self.check_blocks(asker, asked).await {
             // No row may stand while a block does, whatever it holds by
             // now (accepted meanwhile, too): delete it as the blocker
-            // does.
+            // does. Only this request's own row: a later row of the pair,
+            // made after the blocker deleted this one and then unblocked,
+            // is not this request's to remove.
             Err(e @ (ContactError::Refused | ContactError::Blocking)) => {
-                self.store.delete(asker, asked).await?;
+                self.store.delete_instance(row).await?;
                 return Err(e);
             }
             Err(e) => return self.take_back(row, e).await.map(Some),

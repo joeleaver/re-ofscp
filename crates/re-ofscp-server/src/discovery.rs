@@ -31,6 +31,15 @@ pub const CACHE_CONTROL_VALUE: &str = "public, max-age=300, must-revalidate";
 /// Implementation name in `provider.software`.
 pub const SOFTWARE_NAME: &str = "re-ofscp";
 
+/// Whether §6.9 DM consent is served: advertised as `capabilities.dmConsent`
+/// and, with it, `GET|PUT /api/me/dm-settings` mounted
+/// (`blocks::routes::router`). §6.9 has a provider that does not advertise
+/// it answer those routes `404`, which the router's fallback does while
+/// they are not mounted. Off until DM consent gates DMs and message
+/// requests come with it (docs/decisions/0030, *DM consent*); turning it
+/// on is this one change.
+pub const DM_CONSENT: bool = false;
+
 /// The document for `config`.
 pub fn document(config: &Config) -> DiscoveryDocument {
     let base = format!("https://{}", config.domain);
@@ -90,11 +99,10 @@ pub fn document(config: &Config) -> DiscoveryDocument {
             calls: None,
             // §6.8 blocking is served (docs/decisions/0030): the block
             // routes, the contact refusals at each §6.7 *Blocks* step, the
-            // privacy and notification effects. §6.9 DM consent is not
-            // advertised: it gates DMs, and message requests (`consent`,
-            // accept/decline) come with them in a later change.
+            // privacy and notification effects. §6.9 DM consent follows
+            // `DM_CONSENT`, with its routes.
             blocking: Some(true),
-            dm_consent: None,
+            dm_consent: DM_CONSENT.then_some(true),
         },
         endpoints: None,
     }
@@ -229,6 +237,6 @@ mod tests {
     fn blocking_is_advertised_and_dm_consent_is_not() {
         let caps = document(&config(&[])).capabilities;
         assert_eq!(caps.blocking, Some(true));
-        assert_eq!(caps.dm_consent, None);
+        assert_eq!(caps.dm_consent, DM_CONSENT.then_some(true));
     }
 }

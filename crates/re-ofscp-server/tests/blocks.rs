@@ -15,7 +15,10 @@ use common::harness::SIGNED_AT;
 use common::messages::{post, reply, text};
 use common::notifications::{Cast, all_entries, set};
 use common::{assert_valid, schema};
+use ofscp_core::wire::{SetDmAllow, SetDmOthers};
 use re_ofscp_server::blocks::MAX_BLOCKS;
+use re_ofscp_server::discovery::DM_CONSENT;
+use re_ofscp_server::privacy::dm_prefs::DmPreferences;
 use serde_json::{Value, json};
 
 const SETTINGS: &str = "/api/me/dm-settings";
@@ -169,6 +172,32 @@ async fn a_block_ends_the_contact_and_refuses_new_requests() {
 /// An accept skips the *Blocks* step (§6.7 step 6, §6.8 item 1): the block
 /// deleted the pair's entries, so an accept from either side finds none
 /// and is `404`, exactly as without a block.
+/// Two users who block each other: a new request from either side is
+/// `409` (the caller blocks the other, so must unblock first) before the
+/// `403` `contact_refused` the other's block would give (§6.7 step 6),
+/// and no row is made.
+#[tokio::test]
+async fn mutual_blocks_answer_the_callers_own_block_first() {
+    let env = env_with_remotes(&[]).await;
+    let alice = local(&env, "alice").await;
+    let bob = local(&env, "bob").await;
+    assert_eq!(block(&env, &alice, "bob").await.0, StatusCode::CREATED);
+    assert_eq!(block(&env, &bob, "alice").await.0, StatusCode::CREATED);
+    for (by, user) in [(&alice, "bob@providera.com"), (&bob, "alice@providera.com")] {
+        let (s, b) = ask(&env, by, user).await;
+        assert_problem(s, &b, StatusCode::CONFLICT, "conflict");
+    }
+    assert!(list(&env, &alice).await.is_empty());
+    assert!(list(&env, &bob).await.is_empty());
+    // With only the other's block left, it is the `403`.
+    assert_eq!(unblock(&env, &alice, "bob").await, StatusCode::NO_CONTENT);
+    let (s, b) = ask(&env, &alice, "bob@providera.com").await;
+    assert_problem(s, &b, StatusCode::FORBIDDEN, "contact_refused");
+    let (s, b) = ask(&env, &bob, "alice@providera.com").await;
+    assert_problem(s, &b, StatusCode::CONFLICT, "conflict");
+    assert!(list(&env, &alice).await.is_empty());
+}
+
 #[tokio::test]
 async fn an_accept_across_a_block_finds_nothing_to_accept() {
     let bob = remote("bob", "b.example");
@@ -298,10 +327,24 @@ fn id_of(message: Value) -> String {
 }
 
 #[tokio::test]
-async fn dm_settings_default_and_change() {
+async fn dm_settings_routes_follow_the_dm_consent_switch() {
     let carol = remote("carol", "b.example");
     let env = env_with_remotes(&[&carol]).await;
     let alice = local(&env, "alice").await;
+    if !DM_CONSENT {
+        // §6.9: a provider that does not advertise `dmConsent` answers
+        // these routes `404`, exactly as a route it does not have.
+        let unknown = call(&env, Some(&alice), "GET", "/api/me/no-such-route", None).await;
+        assert_eq!(unknown.0, StatusCode::NOT_FOUND, "{}", unknown.1);
+        let body = json!({"allow": "nobody", "others": "refuse"});
+        for (method, body) in [("GET", None), ("PUT", Some(body))] {
+            for caller in [Some(&alice), Some(&carol), None] {
+                let got = call(&env, caller, method, SETTINGS, body.clone()).await;
+                assert_eq!(got, unknown, "{method}");
+            }
+        }
+        return;
+    }
 
     let settings = schema("dm-settings.json");
     let update = schema("dm-settings-update-request.json");
@@ -341,4 +384,24 @@ async fn dm_settings_default_and_change() {
     // Remote signers have no settings here.
     let (s, b) = call(&env, Some(&carol), "GET", SETTINGS, None).await;
     assert_problem(s, &b, StatusCode::FORBIDDEN, "forbidden");
+}
+
+/// The DM settings store, which the routes serve once DM consent is on: the
+/// defaults for a user who never set any, then what was put, per user.
+#[tokio::test]
+async fn dm_settings_store_keeps_each_users_preferences() {
+    let env = env_with_remotes(&[]).await;
+    let (alice, bob) = (actor("alice@providera.com"), actor("bob@providera.com"));
+    let settings = &env.state.dm_settings;
+    assert_eq!(settings.get(&alice).await.unwrap(), DmPreferences::default());
+    let now = SIGNED_AT.unix_timestamp();
+    for (allow, others) in [
+        (SetDmAllow::Contacts, SetDmOthers::Refuse),
+        (SetDmAllow::Nobody, SetDmOthers::Requests),
+    ] {
+        let prefs = DmPreferences { allow, others };
+        settings.put(&alice, prefs, now).await.unwrap();
+        assert_eq!(settings.get(&alice).await.unwrap(), prefs);
+    }
+    assert_eq!(settings.get(&bob).await.unwrap(), DmPreferences::default());
 }

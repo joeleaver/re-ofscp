@@ -101,7 +101,7 @@ impl BlockList {
         }
         for _ in 0..ATTEMPTS {
             if let Some(existing) = self.store.get(owner, actor).await? {
-                self.pairs.delete(owner, actor).await?;
+                self.clear_pair(owner, actor).await?;
                 return Ok((to_wire(&existing)?, false));
             }
             match self.store.create(owner, actor, now).await? {
@@ -113,7 +113,7 @@ impl BlockList {
                         self.store.delete_exact(&row).await?;
                         return Err(BlockError::Limit);
                     }
-                    self.pairs.delete(owner, actor).await?;
+                    self.clear_pair(owner, actor).await?;
                     return Ok((to_wire(&row)?, true));
                 }
                 // Another request made the block first: read it.
@@ -121,6 +121,21 @@ impl BlockList {
             }
         }
         Err(BlockError::Contended)
+    }
+
+    /// Delete the contact row of `owner` and `actor` that stands beside
+    /// the block just written or met (§6.8 item 1), read after it: that
+    /// row exactly, accepted since or not (`PairStore::delete_instance`).
+    /// A delete that lands late, after an unblock and a new request made a
+    /// later row of the pair, leaves that row alone. One pass is enough: a
+    /// row made after the block was written is made by a request whose
+    /// own check then sees the block and deletes it (decision 0030,
+    /// *Blocking*).
+    async fn clear_pair(&self, owner: &Actor, actor: &Actor) -> Result<(), BlockError> {
+        if let Some(row) = self.pairs.get(owner, actor).await? {
+            self.pairs.delete_instance(&row).await?;
+        }
+        Ok(())
     }
 
     /// `DELETE /api/me/blocks/{userRef}`. Idempotent. Unblocking restores

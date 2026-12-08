@@ -258,3 +258,70 @@ async fn guests_are_never_federated() {
     assert_eq!(s, StatusCode::CREATED, "{b}");
     assert!(list(&env, &guest).await.is_empty());
 }
+
+/// §6.7 lifecycle step 2 (spec #64): a local user's `…/accept` naming a
+/// remote user promotes their own `outgoing` request, recording an
+/// acceptance the remote provider reported (*Delivery* item 3). Towards a
+/// user hosted here it stays `404` (requirement 4): this provider holds
+/// both sides, so only the other user's own call accepts.
+#[tokio::test]
+async fn a_local_accept_records_a_remote_acceptance() {
+    let bob = remote("bob", "b.example");
+    let env = env_with_remotes(&[&bob]).await;
+    let alice = local(&env, "alice").await;
+    let carol = local(&env, "carol").await;
+
+    assert_eq!(ask(&env, &alice, BOB).await.0, StatusCode::CREATED);
+    let (s, c) = accept(&env, &alice, BOB).await;
+    assert_eq!(s, StatusCode::OK, "{c}");
+    assert_eq!(c["user"], BOB);
+    assert_eq!(c["state"], "accepted");
+    assert!(c.get("direction").is_none(), "{c}");
+    assert_eq!(states(&env, &alice).await, [entry(BOB, "accepted", "-")]);
+    // Nothing is left to accept: 404, unchanged.
+    let (s, b) = accept(&env, &alice, BOB).await;
+    assert_problem(s, &b, StatusCode::NOT_FOUND, "not_found");
+    assert_eq!(states(&env, &alice).await, [entry(BOB, "accepted", "-")]);
+    // No entry at all for a remote user is still 404, and creates none.
+    let (s, b) = accept(&env, &alice, "dave@b.example").await;
+    assert_problem(s, &b, StatusCode::NOT_FOUND, "not_found");
+
+    // Towards a local user, an outgoing request is not the caller's to
+    // accept.
+    let carol_ref = "carol@providera.com";
+    assert_eq!(ask(&env, &alice, carol_ref).await.0, StatusCode::CREATED);
+    let (s, b) = accept(&env, &alice, carol_ref).await;
+    assert_problem(s, &b, StatusCode::NOT_FOUND, "not_found");
+    assert_eq!(
+        states(&env, &carol).await,
+        [entry(ALICE, "pending", "incoming")]
+    );
+}
+
+/// A federated `accept` or `remove` whose `to` is a local guest is refused
+/// as for a user hosted elsewhere (§4.8, decision 0030 *Guests*): `404`,
+/// the same answer as an unknown user, and nothing changes, even for a row
+/// that would otherwise be accepted or removed.
+#[tokio::test]
+async fn a_federated_accept_or_remove_never_reaches_a_guest() {
+    let bob = remote("bob", "b.example");
+    let env = env_with_remotes(&[&bob]).await;
+    let guest = local_guest(&env).await;
+    let guest_actor = guest.actor.clone();
+    let guest_ref = guest_actor.as_str();
+    // A row of the guest asking bob, as no endpoint would make (a guest
+    // cannot ask a remote user): the one `accept` would apply to.
+    let pairs = PairStore::new(env.state.db.clone());
+    let b = Actor::parse_canonical(BOB).unwrap();
+    pairs.create(&guest.id(), &b, 0).await.unwrap();
+    let pending = [entry(BOB, "pending", "outgoing")];
+    assert_eq!(states(&env, &guest).await, pending);
+
+    let (_, unknown) = event(&env, &bob, "accept", BOB, "dave@providera.com").await;
+    for action in ["accept", "remove"] {
+        let (s, b) = event(&env, &bob, action, BOB, guest_ref).await;
+        assert_problem(s, &b, StatusCode::NOT_FOUND, "not_found");
+        assert_eq!(b["detail"], unknown["detail"], "{action}");
+        assert_eq!(states(&env, &guest).await, pending, "{action}");
+    }
+}
