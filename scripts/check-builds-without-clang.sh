@@ -10,12 +10,14 @@
 #
 # 1. No crate of the server's build graph may depend on `bindgen` or
 #    `clang-sys` (which load libclang, whatever PATH says).
-# 2. The workspace must pass `cargo check --release` (what jkbase builds,
-#    with the features it gets, and every build script of its graph run)
+# 2. The workspace must pass `cargo check --release` (jkbase's graph, with
+#    the features it gets and every build script run; `check` does not link
+#    the final binary, so link arguments meant only for it go untested)
 #    with `clang`, `clang++` and `bindgen` on PATH replaced by commands that
 #    fail and no libclang to find. It runs in fresh target and build dirs,
-#    and fails unless aws-lc-sys's build script is seen choosing its `cc`
-#    builder, so a cached build script cannot make it pass unchecked.
+#    and fails unless every aws-lc-sys build script that ran is seen
+#    choosing its `cc` builder, so a cached build script cannot make it pass
+#    unchecked, and neither can a second aws-lc-sys that picks CMake.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -43,13 +45,18 @@ PATH="$work/bin:$PATH" LIBCLANG_PATH="$work/no-libclang" \
     CARGO_TARGET_DIR="$work/target" CARGO_BUILD_BUILD_DIR="$work/build" \
     cargo check --locked --release --workspace -vv >"$work/build.log" 2>&1 || status=$?
 if [ "$status" -ne 0 ]; then
-    grep -E "^error|failed to run|not available in the jkbase" "$work/build.log" | head -40 >&2
+    grep -E "^error|failed to run|not available in the jkbase" "$work/build.log" | head -40 >&2 || true
     tail -20 "$work/build.log" >&2
     exit "$status"
 fi
-if ! grep -q 'aws-lc-sys .*Building with: CC' "$work/build.log"; then
-    echo "error: aws-lc-sys's build script did not run with its cc builder:" >&2
-    grep -E 'aws-lc-sys' "$work/build.log" | grep -iE 'building with|fresh|cmake' | head >&2
+# One `[aws-lc-sys <version>] ...` prefix per build script that ran.
+ran=$(grep -oE '\[aws-lc-sys [0-9][^]]*\]' "$work/build.log" | sort -u || true)
+with_cc=$(grep -oE '\[aws-lc-sys [0-9][^]]*\] cargo:warning=Building with: CC' "$work/build.log" |
+    grep -oE '\[aws-lc-sys [0-9][^]]*\]' | sort -u || true)
+if [ -z "$ran" ] || [ "$ran" != "$with_cc" ]; then
+    echo "error: not every aws-lc-sys build script ran with its cc builder:" >&2
+    echo "ran: ${ran:-none}; with cc: ${with_cc:-none}" >&2
+    grep -E 'aws-lc-sys' "$work/build.log" | grep -iE 'building with|fresh|cmake' | head >&2 || true
     exit 1
 fi
 echo "ok: aws-lc-sys built with its cc builder; nothing needed clang or bindgen"
