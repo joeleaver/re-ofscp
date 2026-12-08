@@ -1,0 +1,269 @@
+//! Storing an upload (§5.8 *POST /api/media*; docs/decisions/0028).
+//!
+//! The order makes every crash safe:
+//!
+//! 1. charge the uploader's quota (`MediaUsage`), so it never under-counts;
+//! 2. create the `Upload` row in state `storing`, which names the objects
+//!    to delete if nothing finishes the upload;
+//! 3. write the objects;
+//! 4. create a `MediaObject` row per object: from then on it is served;
+//! 5. mark the upload `live`: from then on it can be used.
+//!
+//! A failure undoes what was done, in reverse. If undoing fails too, the
+//! `storing` row stays behind for the sweeper.
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
+use bytes::Bytes;
+use ofscp_core::wire::{Attachment, Thumbnail};
+use ofscp_core::{Actor, LocalId};
+use sha2::{Digest as _, Sha256};
+
+use super::Media;
+use super::form::{FilePart, UploadForm};
+use super::rows::{self, Charge, MediaObject, NewUpload};
+use super::{PENDING_SECS, sniff, token};
+use crate::db::{DbError, doc};
+use crate::media::store::StoreError;
+
+/// Why an upload was not stored.
+#[derive(Debug, thiserror::Error)]
+pub enum UploadError {
+    /// The `thumbnail` part is not a raster image: `400`.
+    #[error("the thumbnail is not an image")]
+    ThumbnailNotImage,
+    /// The upload would take the uploader past their quota: `413`.
+    #[error("the upload would exceed the account's storage quota")]
+    OverQuota,
+    /// The database failed.
+    #[error("database: {0}")]
+    Db(#[from] DbError),
+    /// The object store failed.
+    #[error("object store: {0}")]
+    Store(#[from] StoreError),
+    /// The random source failed.
+    #[error("{0}")]
+    Random(#[from] token::RandomError),
+}
+
+/// One object of an upload, ready to store.
+struct Prepared {
+    role: &'static str,
+    id: String,
+    token: String,
+    name: String,
+    key: String,
+    mime: String,
+    hash: String,
+    width: Option<u32>,
+    height: Option<u32>,
+    filename: Option<String>,
+    bytes: Bytes,
+}
+
+impl Prepared {
+    fn row(&self, upload_id: &str) -> MediaObject {
+        MediaObject {
+            token: self.token.clone(),
+            upload_id: upload_id.to_owned(),
+            role: self.role.to_owned(),
+            object_key: self.key.clone(),
+            mime: self.mime.clone(),
+            size: i64::try_from(self.bytes.len()).unwrap_or(i64::MAX),
+            filename: self.filename.clone().unwrap_or_default(),
+            name: self.name.clone(),
+            hash: self.hash.clone(),
+        }
+    }
+}
+
+/// `hash` of `bytes` (§5.8): `sha-256:` and the digest in padded base64.
+pub fn hash(bytes: &[u8]) -> String {
+    format!("sha-256:{}", B64.encode(Sha256::digest(bytes)))
+}
+
+fn local_id(id: &str) -> Result<LocalId, DbError> {
+    LocalId::new(id).map_err(|_| DbError::Query("a minted id is not a local id".to_owned()))
+}
+
+impl Media {
+    /// Store `form`, uploaded by the local user `uploader`, and return its
+    /// hosted `Attachment`.
+    pub async fn upload(
+        &self,
+        uploader: &Actor,
+        form: UploadForm,
+    ) -> Result<Attachment, UploadError> {
+        let upload_id = doc::new_id("att_")?;
+        let file = self.prepare(rows::ROLE_FILE, &upload_id, form.file, None)?;
+        let thumb = match form.thumbnail {
+            Some(part) => {
+                let mime = sniff::thumbnail_type(&part.bytes)
+                    .ok_or(UploadError::ThumbnailNotImage)?
+                    .to_owned();
+                Some(self.prepare(rows::ROLE_THUMB, &upload_id, part, Some(mime))?)
+            }
+            None => None,
+        };
+        let target = form.target.unwrap_or_else(|| self.home.clone());
+        let local = target == self.home;
+        let attachment = Attachment {
+            id: local_id(&file.id)?,
+            mime: file.mime.clone(),
+            url: self.url(&file.token, &file.name),
+            size: file.bytes.len() as u64,
+            filename: file.filename.clone(),
+            hash: Some(file.hash.clone()),
+            width: file.width.or(form.width),
+            height: file.height.or(form.height),
+            duration_ms: form.duration_ms,
+            thumbnail: thumb.as_ref().map(|t| self.thumbnail(t)).transpose()?,
+            expires_at: None,
+        };
+        let objects: Vec<Prepared> = [Some(file), thumb].into_iter().flatten().collect();
+        let total: u64 = objects.iter().map(|o| o.bytes.len() as u64).sum();
+        let owner = uploader.to_string();
+        let quota = self.user_quota_bytes as u64;
+        if self.rows.charge(&owner, total, quota).await? == Charge::OverQuota {
+            return Err(UploadError::OverQuota);
+        }
+        let now = self.clock.now().unix_timestamp();
+        let doc = doc::json(&attachment)?;
+        let row = NewUpload {
+            upload_id: &upload_id,
+            uploader: &owner,
+            target: target.as_str(),
+            local,
+            doc: &doc,
+            bytes: total,
+            sweep_at: if local { now + PENDING_SECS } else { 0 },
+            created_at: now,
+        };
+        if let Err(e) = self.rows.create_upload(&row).await {
+            self.refund(&owner, total).await;
+            return Err(e.into());
+        }
+        if let Err(e) = self.finish(&upload_id, &objects).await {
+            self.abandon(&upload_id, &owner, total, &objects).await;
+            return Err(e);
+        }
+        Ok(attachment)
+    }
+
+    /// Steps 3–5: write the objects, make them servable, make the upload
+    /// usable.
+    async fn finish(&self, upload_id: &str, objects: &[Prepared]) -> Result<(), UploadError> {
+        for o in objects {
+            self.store.put(&o.key, o.bytes.clone(), &o.mime).await?;
+        }
+        for o in objects {
+            self.rows.create_object(&o.row(upload_id)).await?;
+        }
+        if !self
+            .rows
+            .set_state(upload_id, rows::STORING, rows::LIVE)
+            .await?
+        {
+            return Err(
+                DbError::Vanished("the upload row went away while storing".to_owned()).into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Undo a failed upload: stop serving its objects, delete them, delete
+    /// its row, refund its bytes. Stops at the first failure, leaving the
+    /// `storing` row (and the charge) for the sweeper.
+    async fn abandon(&self, upload_id: &str, owner: &str, total: u64, objects: &[Prepared]) {
+        for o in objects {
+            if let Err(e) = self.rows.delete_object(&o.token).await {
+                tracing::warn!(
+                    error = e.kind(),
+                    upload_id,
+                    "abandoning an upload: object row"
+                );
+                return;
+            }
+        }
+        for o in objects {
+            if let Err(e) = self.store.delete(&o.key).await {
+                tracing::warn!(error = %e, upload_id, "abandoning an upload: object");
+                return;
+            }
+        }
+        if let Err(e) = self.rows.delete_upload(upload_id).await {
+            tracing::warn!(error = e.kind(), upload_id, "abandoning an upload: row");
+            return;
+        }
+        self.refund(owner, total).await;
+    }
+
+    async fn refund(&self, owner: &str, bytes: u64) {
+        if let Err(e) = self.rows.credit(owner, bytes).await {
+            // Over-counted until usage is next recomputed: the safe side.
+            tracing::warn!(
+                error = e.kind(),
+                "refunding an abandoned upload's bytes failed"
+            );
+        }
+    }
+
+    /// An object of upload `upload_id`, typed `mime` (a thumbnail's, from
+    /// its signature) or as [`sniff::determine`] decides.
+    fn prepare(
+        &self,
+        role: &'static str,
+        upload_id: &str,
+        part: FilePart,
+        mime: Option<String>,
+    ) -> Result<Prepared, UploadError> {
+        let mime = mime.unwrap_or_else(|| sniff::determine(part.declared.as_deref(), &part.bytes));
+        let (width, height) = sniff::dimensions(&mime, &part.bytes).unzip();
+        let id = if role == rows::ROLE_FILE {
+            upload_id.to_owned()
+        } else {
+            doc::new_id("att_")?
+        };
+        Ok(Prepared {
+            role,
+            token: token::new_token()?,
+            name: token::url_name(part.filename.as_deref()),
+            key: format!("media/{upload_id}/{role}"),
+            hash: hash(&part.bytes),
+            id,
+            mime,
+            width,
+            height,
+            filename: part.filename,
+            bytes: part.bytes,
+        })
+    }
+
+    fn thumbnail(&self, t: &Prepared) -> Result<Thumbnail, DbError> {
+        Ok(Thumbnail {
+            id: local_id(&t.id)?,
+            mime: t.mime.clone(),
+            url: self.url(&t.token, &t.name),
+            size: t.bytes.len() as u64,
+            filename: t.filename.clone(),
+            hash: Some(t.hash.clone()),
+            width: t.width,
+            height: t.height,
+            duration_ms: None,
+            expires_at: None,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hashes_are_sha256_in_padded_base64() {
+        assert_eq!(
+            hash(b""),
+            "sha-256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
+        );
+    }
+}

@@ -1,6 +1,7 @@
 //! Request paths as they may be logged. A path can carry a bearer secret:
 //! `POST /api/invites/{token}/redeem` (§5.6) names a group invite's token,
-//! which must never reach the logs. Query strings are never logged at all
+//! which must never reach the logs, and an attachment URL (`/media/{token}/
+//! {name}`, §5.8) is a capability. Query strings are never logged at all
 //! (they can carry account invite tokens, §4.1.1).
 
 use std::borrow::Cow;
@@ -15,6 +16,9 @@ const INVITE_TOKEN_ROUTES: &str = "/api/invites/";
 const INVITE_TOKEN_TAILS: [&str; 3] = ["", "/redeem", "/guest"];
 /// Logged for a path that is none of our routes but may hold a token.
 const MALFORMED: &str = "{malformed invite path}";
+/// Logged for every attachment path, and every other path outside `/api/`
+/// that mentions media: what follows may be a capability token.
+const MEDIA_PATH: &str = "/media/{token}";
 /// The prefixes, up to their `_`, of the ids that paths name.
 const ID_PREFIXES: [&str; 5] = ["grp", "chn", "msg", "inv", "jrq"];
 /// How long such an id is: its prefix and 22 characters of base64url
@@ -59,6 +63,9 @@ pub fn loggable(path: &str) -> Cow<'_, str> {
         }
         return Cow::Borrowed(MALFORMED);
     }
+    if !path.starts_with("/api/") && mentions_media(path) {
+        return Cow::Borrowed(MEDIA_PATH);
+    }
     if may_hold_token_encoded(path) {
         return Cow::Borrowed(template(path).unwrap_or(MALFORMED));
     }
@@ -81,6 +88,26 @@ fn may_hold_token_encoded(path: &str) -> bool {
         decoded = next;
     }
     true
+}
+
+/// Whether `path` mentions `media` through any layer of percent-encoding.
+fn mentions_media(path: &str) -> bool {
+    let mut decoded = path.to_ascii_lowercase();
+    for _ in 0..DECODINGS {
+        if decoded.contains("media") {
+            return true;
+        }
+        let next = percent_decode_str(&decoded)
+            .decode_utf8_lossy()
+            .to_ascii_lowercase();
+        if next == decoded {
+            return false;
+        }
+        decoded = next;
+    }
+    // Still encoded after every decoding: `may_hold_token_encoded` redacts
+    // such a path whole, so it is not logged either way.
+    false
 }
 
 /// The route, of those whose parameters are named by people or hold random
@@ -132,6 +159,23 @@ fn names_token(segment: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attachment_paths_are_redacted() {
+        for path in [
+            "/media/AbCdEfGhIjKlMnOpQrStUvWxYz012345/a.png",
+            "/media/",
+            "/MEDIA/x",
+            "//media/x",
+            "/%6dedia/x",
+            "/%256dedia/x",
+        ] {
+            assert_eq!(loggable(path), MEDIA_PATH, "{path}");
+        }
+        // Encoded past every decoding: redacted whole all the same.
+        assert_eq!(loggable("/%2525252536dedia/x"), MALFORMED);
+        assert_eq!(loggable("/api/media"), "/api/media");
+    }
 
     #[test]
     fn invite_tokens_are_redacted_and_other_paths_kept() {

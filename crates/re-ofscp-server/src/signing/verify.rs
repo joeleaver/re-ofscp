@@ -318,6 +318,14 @@ impl Verifier {
         self.clock.now().unix_timestamp()
     }
 
+    /// Whether `req` was addressed to this provider's own authority (its
+    /// `Host`, canonicalized, is ours).
+    pub fn addressed_home(&self, req: RequestParts<'_>) -> bool {
+        request_host(req)
+            .and_then(|h| Authority::canonicalize(h).ok())
+            .is_some_and(|host| host == self.authority)
+    }
+
     /// Run §4.5 steps 1–7 and record the nonce. Remote key fetches are
     /// charged to `requester`.
     pub async fn verify(

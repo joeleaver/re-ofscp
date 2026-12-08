@@ -1,0 +1,114 @@
+//! Media (§5.8): uploads, the capability URLs that serve them, and their
+//! storage. See docs/decisions/0028.
+//!
+//! * [`config`]: the `MEDIA_*` settings.
+//! * [`store`] and [`s3`]: where the bytes live.
+//! * [`rows`]: the uploads' records in rhypedb.
+//! * [`sniff`] and [`form`]: what an upload is.
+//! * [`upload`]: storing one ([`Media::upload`]).
+//! * [`routes`] and [`serve`]: `POST /api/media` and the attachment `GET`.
+//! * [`token`]: capability URLs.
+
+pub mod config;
+pub mod form;
+pub mod host;
+pub mod routes;
+pub mod rows;
+pub mod s3;
+pub mod serve;
+pub mod sniff;
+pub mod store;
+pub mod token;
+pub mod upload;
+
+use std::sync::Arc;
+
+use re_ofscp_types::Authority;
+use url::Url;
+
+use self::config::MediaConfig;
+use self::rows::MediaRows;
+use self::store::ObjectStore;
+use crate::db::Db;
+use crate::signing::Clock;
+
+/// How long a local upload nothing references stays usable (§5.8
+/// *Revocation*: at least 24 hours).
+pub const PENDING_SECS: i64 = 24 * 60 * 60;
+
+/// Bytes of form overhead (boundaries, part headers, small parts) allowed
+/// in an upload body beyond its file and thumbnail.
+pub const FORM_OVERHEAD: usize = 64 * 1024;
+
+/// The provider's media: uploads into an object store, records in rhypedb.
+pub struct Media {
+    home: Authority,
+    base_url: Url,
+    max_upload_bytes: usize,
+    user_quota_bytes: usize,
+    store: Arc<dyn ObjectStore>,
+    rows: MediaRows,
+    clock: Arc<dyn Clock>,
+}
+
+impl std::fmt::Debug for Media {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Media")
+            .field("home", &self.home)
+            .field("base_url", &self.base_url.as_str())
+            .field("max_upload_bytes", &self.max_upload_bytes)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Media {
+    /// Media for the provider `home`, as `config` sets it up, with bytes in
+    /// `store` and rows in `db`.
+    pub fn new(
+        home: Authority,
+        config: &MediaConfig,
+        store: Arc<dyn ObjectStore>,
+        db: Arc<Db>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self {
+            home,
+            base_url: config.base_url.clone(),
+            max_upload_bytes: config.max_upload_bytes,
+            user_quota_bytes: config.user_quota_bytes,
+            store,
+            rows: MediaRows::new(db),
+            clock,
+        }
+    }
+
+    /// The largest file (and thumbnail) accepted: discovery's
+    /// `maxUploadBytes` (§3.1).
+    pub fn max_upload_bytes(&self) -> usize {
+        self.max_upload_bytes
+    }
+
+    /// The largest `POST /api/media` body: a file and a thumbnail at the
+    /// limit, plus the form around them.
+    pub fn max_body_bytes(&self) -> usize {
+        self.max_upload_bytes
+            .saturating_mul(2)
+            .saturating_add(FORM_OVERHEAD)
+    }
+
+    /// The URL serving the object with capability `token` and URL name
+    /// `name`.
+    pub fn url(&self, token: &str, name: &str) -> String {
+        format!("{}{token}/{name}", self.base_url)
+    }
+
+    /// The records.
+    pub fn rows(&self) -> &MediaRows {
+        &self.rows
+    }
+
+    /// The object store.
+    pub fn store(&self) -> &Arc<dyn ObjectStore> {
+        &self.store
+    }
+}
