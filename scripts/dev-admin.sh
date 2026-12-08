@@ -11,8 +11,8 @@
 # DOMAIN (docs/decisions/0005). Data lives in target/dev-admin and is
 # kept between runs; delete that directory to start over.
 #
-# Needs rhypedb-server (RHYPEDB_SERVER_BIN, or scripts/install-rhypedb.sh)
-# and trunk.
+# Needs rhypedb-server (RHYPEDB_SERVER_BIN, or scripts/install-rhypedb.sh),
+# trunk and openssl.
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -36,6 +36,16 @@ fi
 rhypedb_bin="${RHYPEDB_SERVER_BIN:-$("$repo_root/scripts/install-rhypedb.sh")}"
 data="$repo_root/target/dev-admin"
 mkdir -p "$data"
+
+# The provider's Ed25519 signing seed (PROVIDER_SIGNING_KEY, required):
+# generated once per data directory and kept with it, so the provider keeps
+# one identity between runs. A throwaway local value, like the rest here.
+key_file="$data/provider-signing-key"
+if [[ ! -s "$key_file" ]]; then
+  (umask 077 && openssl rand -base64 32 >"$key_file")
+fi
+PROVIDER_SIGNING_KEY="$(<"$key_file")"
+export PROVIDER_SIGNING_KEY
 
 pids=()
 cleanup() {
