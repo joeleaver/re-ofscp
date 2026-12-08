@@ -33,7 +33,7 @@ async fn register(
     now: i64,
 ) -> Result<User, RegisterError> {
     let held = match accounts
-        .create_pending(handle, handle, password, hash, now)
+        .create_pending(handle, handle, password, hash, None, now)
         .await?
     {
         Held::Created(p) => p,
@@ -108,7 +108,7 @@ fn invite_hash(n: usize) -> String {
 /// A registration that crashed right after holding `handle`.
 async fn stranded(accounts: &AccountStore, hash: &str, handle: &str, now: i64) -> PendingAccount {
     match accounts
-        .create_pending(handle, handle, "pw", hash, now)
+        .create_pending(handle, handle, "pw", hash, None, now)
         .await
         .unwrap()
     {
@@ -198,7 +198,7 @@ async fn a_stalled_redeemer_cannot_let_a_second_account_through() {
     assert!(!invites.redeem(&hash, "bob", later).await.unwrap());
     // B, for the same handle, resumes; both create the account at once.
     assert!(invites.redeem(&hash, "alice", later).await.unwrap());
-    let create = |at| accounts.create_user("alice", "alice", "$argon2id$placeholder", at);
+    let create = |at| accounts.create_user("alice", "alice", "$argon2id$placeholder", None, at);
     let (a, b) = tokio::join!(create(NOW), create(later));
     assert_eq!(
         usize::from(a.is_ok()) + usize::from(b.is_ok()),
@@ -300,7 +300,10 @@ async fn an_admin_create_races_registrations_for_one_handle() {
             let (invites, accounts, handle) = (invites.clone(), accounts.clone(), handle.clone());
             async move {
                 if i == 0 {
-                    match accounts.create_user(&handle, &handle, "pw", NOW + 1).await {
+                    match accounts
+                        .create_user(&handle, &handle, "pw", None, NOW + 1)
+                        .await
+                    {
                         Ok(_) => true,
                         Err(StoreError::HandleTaken) => false,
                         Err(e) => panic!("{e}"),
@@ -352,7 +355,7 @@ async fn a_stranded_pending_registration_is_invisible_and_reclaimed_when_stale()
     let live = NOW + PENDING_LEASE_SECS - 1;
     assert!(!made(&invites, &accounts, &rival, "gina", "pw", live).await);
     assert!(matches!(
-        accounts.create_user("gina", "gina", "pw", live).await,
+        accounts.create_user("gina", "gina", "pw", None, live).await,
         Err(StoreError::HandleTaken)
     ));
     assert!(invites.find_usable(&rival, live).await.unwrap().is_some());
