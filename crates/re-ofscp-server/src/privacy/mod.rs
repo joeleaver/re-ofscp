@@ -26,7 +26,7 @@ use re_ofscp_types::profile::Visibility;
 
 use crate::signing::Verified;
 
-pub use dm_prefs::{DmAllow, DmOthers, DmPreferences};
+pub use dm_prefs::DmPreferences;
 pub use seams::{
     Blocks, Contacts, DefaultDmPreferences, DmPreferencesSource, GroupMemberships, Liveness,
     NoBlocks, NoConnections, NoContacts, NoGroupsHosted, RelError, Relationships,

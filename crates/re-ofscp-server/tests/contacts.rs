@@ -11,6 +11,7 @@ use common::contacts::{CONTACTS, accept, ask, entry, list, presence, remove, sta
 use common::groups::{call, env_with_remotes, local, remote};
 use common::my_groups::segment;
 use common::ws::denying;
+use re_ofscp_server::discovery::DM_CONSENT;
 use re_ofscp_types::Authority;
 use serde_json::{Value, json};
 
@@ -44,7 +45,11 @@ async fn remote_and_unsigned_callers_are_refused_on_every_local_route() {
             "/api/me/dm-settings",
             Some(json!({"allow": "nobody", "others": "refuse"})),
         ),
-    ] {
+    ]
+    .into_iter()
+    // The DM-settings routes are mounted only while DM consent is served.
+    .filter(|(_, path, _)| DM_CONSENT || !path.starts_with("/api/me/dm-settings"))
+    {
         let (s, b) = call(&env, Some(&carol), method, path, body.clone()).await;
         assert_problem(s, &b, StatusCode::FORBIDDEN, "forbidden");
         let (s, b) = call(&env, None, method, path, body).await;

@@ -253,6 +253,7 @@ mod tests {
             requester: String::new(),
             state: st.to_owned(),
             rev: String::new(),
+            id: 0,
             created_at: String::new(),
             updated_at: String::new(),
         }

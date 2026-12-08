@@ -10,7 +10,15 @@
 //! `rev` is new on every write (a create, and the update to `accepted`),
 //! so a guarded write decided about one state of a row never applies to
 //! another: not to a later row of the same pair, and not to the same row
-//! once it has changed.
+//! once it has changed. A row's object id names that row for its life,
+//! accepted since or not, so a delete by id (guarded on the pair's key)
+//! does not reach a later row of the pair. rhypedb hands out ids from a
+//! counter that only moves forward while the database runs; on reopen it
+//! is re-seeded past the highest id still present, so the id of a row
+//! deleted while it was the highest can be handed out again after a
+//! restart. A late delete by id could then reach a new row of the same
+//! pair only if that row was created, after a restart, while the delete
+//! was still in flight (decision 0030, *One row per pair*).
 
 use std::sync::Arc;
 
@@ -43,6 +51,10 @@ pub struct StoredPair {
     pub state: String,
     /// New on every write.
     pub rev: String,
+    /// The row's object id: it names this row, as against a later row of
+    /// the same pair, for its life (see the module docs for the one case,
+    /// across a database restart, where rhypedb may hand it out again).
+    pub id: u64,
     /// RFC 3339.
     pub created_at: String,
     /// RFC 3339.
@@ -87,8 +99,9 @@ struct PairRow {
 }
 
 impl PairRow {
-    fn decode(self) -> StoredPair {
+    fn decode(self, id: u64) -> StoredPair {
         StoredPair {
+            id,
             key: self.key,
             a: self.a,
             b: self.b,
@@ -112,8 +125,8 @@ pub fn pair_key(x: &Actor, y: &Actor) -> (String, String, String) {
 /// What [`PairStore::create`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Created {
-    /// Written.
-    Written(StoredPair),
+    /// Written (boxed: a row is far larger than [`Created::Taken`]).
+    Written(Box<StoredPair>),
     /// Not written: the pair already has a row.
     Taken,
 }
@@ -136,7 +149,7 @@ impl PairStore {
             .fetch::<PairRow>(q)
             .await?
             .into_iter()
-            .map(|r| r.data.decode())
+            .map(|r| r.data.decode(r.id))
             .collect())
     }
 
@@ -242,7 +255,7 @@ impl PairStore {
             .raw(" })");
         match self.db.write_one_object_as::<PairRow>(&q).await {
             Ok(rows) => match rows.into_iter().next() {
-                Some(row) => Ok(Created::Written(row.data.decode())),
+                Some(row) => Ok(Created::Written(Box::new(row.data.decode(row.id)))),
                 None => Err(DbError::Decode("a create returned nothing".to_owned())),
             },
             // The pair has a row, or another create of it won at commit.
@@ -277,7 +290,7 @@ impl PairStore {
             .await?
             .into_iter()
             .next()
-            .map(|r| r.data.decode()))
+            .map(|r| r.data.decode(r.id)))
     }
 
     /// Re-key `pair`, while it is still that same row (its `rev`), from
@@ -325,7 +338,7 @@ impl PairStore {
             Ok(rows) => Ok(rows
                 .into_iter()
                 .next()
-                .map_or(Rekeyed::Changed, |r| Rekeyed::Moved(r.data.decode()))),
+                .map_or(Rekeyed::Changed, |r| Rekeyed::Moved(r.data.decode(r.id)))),
             Err(DbError::Conflict(_)) => Ok(Rekeyed::Taken),
             Err(e) => Err(e),
         }
@@ -349,6 +362,27 @@ impl PairStore {
             .str(&key)
             .raw(").delete()");
         self.db.write_one_object(&q).await.map(|_| ())
+    }
+
+    /// Delete `pair`, the row as read, if it is still there: by its object
+    /// id, guarded on its key, so it applies whether or not the row was
+    /// accepted since, and not to a later row of the pair (one made after
+    /// an unblock, or after a removal; but see the module docs on ids
+    /// across a restart), nor to
+    /// the row if it was ever re-keyed to another pair. Idempotent. What a
+    /// block deletes (§6.8 item 1).
+    pub async fn delete_instance(&self, pair: &StoredPair) -> Result<(), DbError> {
+        let q = Ql::new("ContactPair.get(")
+            .uint(pair.id)
+            .raw(").filter(.key == ")
+            .str(&pair.key)
+            .raw(").delete()");
+        // A conflict with a concurrent write (an accept) is retried; an
+        // object gone already was deleted by someone else, the outcome.
+        match self.db.write_one_object(&q).await {
+            Ok(_) | Err(DbError::Vanished(_)) => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     /// Delete `pair` if it is still that same pending request: the same
@@ -385,6 +419,7 @@ mod tests {
             requester: requester.to_owned(),
             state: state.to_owned(),
             rev: "rev_1".to_owned(),
+            id: 1,
             created_at: String::new(),
             updated_at: String::new(),
         }
