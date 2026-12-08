@@ -429,7 +429,11 @@ impl AppStateBuilder {
             db.clone(),
             relationships,
             liveness,
+            Arc::new(ws::HubPresence(Arc::downgrade(&ws))),
         ));
+        // Presence commands and the `presence.update` fan-out (§7.5) read
+        // and filter presence through the profiles.
+        ws.attach_profiles(&profiles);
         Ok(AppState {
             config: Arc::new(config),
             db,

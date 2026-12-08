@@ -135,6 +135,9 @@ impl Handshake<'_> {
                     .into(),
                 );
                 tracing::info!(conn = %self.id, actor = %verified.actor, key = %verified.key_id, "WebSocket authenticated");
+                // A local actor is online from now on (§7.5: an explicit
+                // away or dnd is kept); a remote one has no presence here.
+                hub.presence_changed(&verified.actor);
                 Some(verified)
             }
             Err(Failure::Error(e, then)) => {

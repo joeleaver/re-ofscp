@@ -145,10 +145,10 @@ So a viewer cannot tell refusal from absence.
   schema, which had allowed it).
 - The reported availability is the stored one **only while the subject
   has a live connection**, and `offline` otherwise. Liveness is the
-  `Liveness` seam; until WebSockets exist its implementation is
-  `NoConnections`, so today every user reads `offline` (with their status,
-  to permitted viewers). `lastSeen` is stored but nothing sets it until
-  connections exist.
+  `Liveness` seam, which the WebSocket hub implements (decision 0010).
+  `lastSeen` is stored when a user's last connection ends, and the
+  WebSocket pushes `presence.update` through the same code path
+  (decision 0028).
 
 ### Seams, not stubs
 

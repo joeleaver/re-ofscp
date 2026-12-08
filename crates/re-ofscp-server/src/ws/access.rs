@@ -57,6 +57,9 @@ impl Hub {
     /// tier or `view`, a membership or role, a group-wide setting):
     /// re-check the subscriptions it concerns, in the background.
     pub fn access_changed(self: &Arc<Self>, change: AccessChange) {
+        // A membership change may also change who may see whose presence
+        // (the `sharedGroups` tier, §6.1).
+        self.presence_access_changed(&change);
         let held = self.registry.hold_matching(&change);
         if held.is_empty() {
             return;
@@ -65,12 +68,15 @@ impl Hub {
         tokio::spawn(async move { hub.recheck(held).await });
     }
 
-    /// Re-check every subscription every `recheck_interval`, forever.
+    /// Re-check every subscription every `recheck_interval`, forever, and
+    /// re-evaluate every presence subscription (a backstop for visibility
+    /// changes nobody reported, such as contacts, §6.1).
     pub async fn recheck_forever(self: Arc<Self>) {
         let period = self.config.recheck_interval;
         let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         loop {
             tick.tick().await;
+            self.presence_access_changed(&AccessChange::All);
             let held = self.registry.hold_matching(&AccessChange::All);
             self.recheck(held).await;
         }

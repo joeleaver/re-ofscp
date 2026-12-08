@@ -120,6 +120,11 @@ pub struct Limits {
     /// even on an empty connection. A list within the cap but beyond the
     /// room left is let through, since only its readable channels count.
     pub max_subscriptions: usize,
+    /// Presence subscriptions (§7.5) on one connection. Only users the
+    /// provider accepts count, all or none, as for channels; a
+    /// `presence.subscribe` naming more distinct users than the whole cap
+    /// is refused before any is looked up (docs/decisions/0028).
+    pub max_presence_subscriptions: usize,
     /// Events queued for one connection.
     pub outbound_queue: usize,
     /// Events kept for one held subscription.
@@ -210,6 +215,9 @@ struct Conn {
     key_id: Option<String>,
     group: Option<String>,
     subs: HashMap<String, Sub>,
+    /// Presence subscriptions (§7.5), by subject, with the presence last
+    /// sent for each (serialized), so an unchanged one is not sent again.
+    presence: HashMap<Actor, Option<Arc<str>>>,
 }
 
 #[derive(Debug)]
@@ -222,6 +230,8 @@ struct State {
     by_client: HashMap<String, usize>,
     by_group: HashMap<String, usize>,
     by_topic: HashMap<String, HashSet<ConnId>>,
+    /// Presence subscribers, by subject.
+    by_subject: HashMap<Actor, HashSet<ConnId>>,
 }
 
 /// The live connections of one provider.
@@ -256,6 +266,7 @@ impl Registry {
                 by_client: HashMap::new(),
                 by_group: HashMap::new(),
                 by_topic: HashMap::new(),
+                by_subject: HashMap::new(),
             }),
         }
     }
@@ -300,6 +311,7 @@ impl Registry {
                 key_id: None,
                 group: None,
                 subs: HashMap::new(),
+                presence: HashMap::new(),
             },
         );
         Ok(Admitted {
@@ -337,27 +349,33 @@ impl Registry {
         Ok(())
     }
 
-    /// Forget connection `id` and everything indexed under it.
-    pub fn remove(&self, id: ConnId) {
+    /// Forget connection `id` and everything indexed under it. Returns
+    /// its actor, if it had authenticated, and whether that was the
+    /// actor's last connection.
+    pub fn remove(&self, id: ConnId) -> Option<(Actor, bool)> {
         let mut s = self.lock();
-        let Some(conn) = s.conns.remove(&id) else {
-            return;
-        };
+        let conn = s.conns.remove(&id)?;
         decrement(&mut s.by_client, &conn.client);
         if let Some(g) = &conn.group {
             decrement(&mut s.by_group, g);
         }
+        let mut last = false;
         if let Some(actor) = &conn.actor
             && let Some(ids) = s.by_actor.get_mut(actor)
         {
             ids.remove(&id);
             if ids.is_empty() {
                 s.by_actor.remove(actor);
+                last = true;
             }
         }
         for topic in conn.subs.keys() {
             unindex(&mut s.by_topic, topic, id);
         }
+        for subject in conn.presence.keys() {
+            unindex(&mut s.by_subject, subject, id);
+        }
+        conn.actor.map(|actor| (actor, last))
     }
 
     /// Whether `actor` has at least one authenticated connection.
@@ -420,15 +438,23 @@ impl Registry {
     }
 }
 
-fn unindex(by_topic: &mut HashMap<String, HashSet<ConnId>>, topic: &str, id: ConnId) {
-    if let Some(ids) = by_topic.get_mut(topic) {
+/// Drop `id` from the index entry `key`, and the entry once empty.
+fn unindex<K, Q>(index: &mut HashMap<K, HashSet<ConnId>>, key: &Q, id: ConnId)
+where
+    K: std::borrow::Borrow<Q> + std::hash::Hash + Eq,
+    Q: std::hash::Hash + Eq + ?Sized,
+{
+    if let Some(ids) = index.get_mut(key) {
         ids.remove(&id);
         if ids.is_empty() {
-            by_topic.remove(topic);
+            index.remove(key);
         }
     }
 }
 
+#[path = "registry_presence.rs"]
+mod presence;
+pub use presence::ShownPresence;
 #[path = "registry_subs.rs"]
 mod subs;
 
