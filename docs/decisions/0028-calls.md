@@ -42,6 +42,12 @@ calls/
 - The five call commands are standard commands answered with `bad_request` (they join `STANDARD_COMMANDS`).
 - The call REST routes are not mounted, so they answer `404`.
 
+**Command decoding.** `ofscp-core` checks each call command's shape while decoding (§9.3 step 1), so a malformed one is `bad_request` before any lookup:
+- A present optional member must hold a value; a `null` is refused, never read as absent.
+- `sdp` and a track's `mid` must not be empty.
+- `to` beside a channel target is allowed, as `ws/call-join.json` leaves it unconstrained, and ignored (§9.7 gives it a meaning only for a direct call).
+- Ids (`call`, `groupId`, `channelId`) are typed `LocalId`, the crate's strict identifier rule (decision 0011). An id that cannot be one (`a.b`) is `bad_request` rather than `not_found`. Either way the client learns nothing about what exists.
+
 `call` channels created before this gate existed stay readable and editable, and carry `call: { "state": "inactive" }` as `channel.json` requires. They have no call because nothing can join one.
 
 ## Topologies

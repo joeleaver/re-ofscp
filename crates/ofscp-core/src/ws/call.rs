@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::wire::{
     Call, CallParticipant, CallScopeIds, RawSignal, SessionId, Signal, SignalPeer, Timestamp,
-    open_enum,
+    open_enum, some,
 };
 use crate::{Actor, DmId, LocalId};
 
@@ -50,30 +50,73 @@ pub struct CallJoin {
     pub resume: Option<SessionId>,
 }
 
+/// The wire form of `call.join`. A present member must hold a value: the
+/// schema gives `null` no meaning, so it is refused rather than read as
+/// absent (a `null` `dmId` beside a channel would otherwise pass as a
+/// channel join).
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawCallJoin {
-    #[serde(flatten)]
-    ids: CallScopeIds,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
+    group_id: Option<LocalId>,
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
+    channel_id: Option<LocalId>,
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
+    dm_id: Option<DmId>,
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
     to: Option<Actor>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
     muted: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
     deafened: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
     camera: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
     video: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
     resume: Option<SessionId>,
 }
 
 /// Why a received call command was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum InvalidCallCommand {
-    /// Not exactly one of `{groupId, channelId}` and `{dmId}`, or `to`
-    /// with a channel.
+    /// Not exactly one of `{groupId, channelId}` and `{dmId}`.
     #[error("a join names a channel (groupId and channelId) or a dmId, never both")]
     Target,
     /// `deafened: true` without `muted: true` (§9.5).
@@ -94,17 +137,14 @@ impl TryFrom<RawCallJoin> for CallJoin {
     type Error = InvalidCallCommand;
 
     fn try_from(raw: RawCallJoin) -> Result<Self, Self::Error> {
-        let CallScopeIds {
-            group_id,
-            channel_id,
-            dm_id,
-        } = raw.ids;
-        let target = match (group_id, channel_id, dm_id, raw.to) {
-            (Some(group_id), Some(channel_id), None, None) => CallTarget::Channel {
+        // `to` only means something for a direct call (§9.7); the schema
+        // leaves it unconstrained beside a channel, so it is ignored there.
+        let target = match (raw.group_id, raw.channel_id, raw.dm_id) {
+            (Some(group_id), Some(channel_id), None) => CallTarget::Channel {
                 group_id,
                 channel_id,
             },
-            (None, None, Some(dm_id), to) => CallTarget::Direct { dm_id, to },
+            (None, None, Some(dm_id)) => CallTarget::Direct { dm_id, to: raw.to },
             _ => return Err(InvalidCallCommand::Target),
         };
         check_deafened(raw.muted, raw.deafened)?;
@@ -121,28 +161,17 @@ impl TryFrom<RawCallJoin> for CallJoin {
 
 impl From<CallJoin> for RawCallJoin {
     fn from(join: CallJoin) -> Self {
-        let (ids, to) = match join.target {
+        let (group_id, channel_id, dm_id, to) = match join.target {
             CallTarget::Channel {
                 group_id,
                 channel_id,
-            } => (
-                CallScopeIds {
-                    group_id: Some(group_id),
-                    channel_id: Some(channel_id),
-                    dm_id: None,
-                },
-                None,
-            ),
-            CallTarget::Direct { dm_id, to } => (
-                CallScopeIds {
-                    dm_id: Some(dm_id),
-                    ..CallScopeIds::default()
-                },
-                to,
-            ),
+            } => (Some(group_id), Some(channel_id), None, None),
+            CallTarget::Direct { dm_id, to } => (None, None, Some(dm_id), to),
         };
         Self {
-            ids,
+            group_id,
+            channel_id,
+            dm_id,
             to,
             muted: join.muted,
             deafened: join.deafened,
@@ -178,16 +207,33 @@ pub struct CallUpdate {
     pub screen: Option<bool>,
 }
 
+/// The wire form of `call.update`; `null` is refused as for `call.join`.
 #[derive(Clone, Serialize, Deserialize)]
 struct RawCallUpdate {
     call: LocalId,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
     muted: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
     deafened: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
     camera: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
     screen: Option<bool>,
 }
 

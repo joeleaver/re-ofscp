@@ -108,7 +108,8 @@ async fn a_call_limit_is_refused() {
     let (s, body) = call(&env, Some(&alice), "POST", &base, Some(text)).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["errorCode"], "bad_request");
-    let (_, list) = call(&env, Some(&alice), "GET", &base, None).await;
+    let (s, list) = call(&env, Some(&alice), "GET", &base, None).await;
+    assert_eq!(s, StatusCode::OK, "{list}");
     assert_eq!(list["items"], json!([]), "nothing was created");
 
     let (s, text) = call(
@@ -128,12 +129,14 @@ async fn a_call_limit_is_refused() {
         (voice, Value::Null),
     ] {
         let path = format!("{base}/{cid}");
-        let (_, before) = call(&env, None, "GET", &path, None).await;
+        let (s, before) = call(&env, Some(&alice), "GET", &path, None).await;
+        assert_eq!(s, StatusCode::OK, "{cid}: {before}");
         let patch = json!({"topic": "changed", "callLimit": limit});
         let (s, body) = call(&env, Some(&alice), "PATCH", &path, Some(patch)).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{cid} {limit}: {body}");
         assert_eq!(body["errorCode"], "bad_request");
-        let (_, after) = call(&env, None, "GET", &path, None).await;
+        let (s, after) = call(&env, Some(&alice), "GET", &path, None).await;
+        assert_eq!(s, StatusCode::OK, "{cid}: {after}");
         assert_eq!(after, before, "{cid} {limit}: unchanged");
         assert!(after.get("callLimit").is_none());
     }

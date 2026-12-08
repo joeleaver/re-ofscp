@@ -223,3 +223,65 @@ fn a_reaction_add_refuses_null_fields() {
         assert!(read(Some((name, json!(null)))).is_err(), "{name}");
     }
 }
+
+/// `ws/call-join.json`: a present member holds a value, so a `null` is
+/// refused rather than read as absent, and `to` beside a channel is
+/// allowed (the schema leaves it unconstrained) and ignored.
+#[test]
+fn a_call_join_refuses_null_members_and_ignores_to_beside_a_channel() {
+    let channel = json!({"groupId": "g", "channelId": "c"});
+    let read = |data: serde_json::Value| serde_json::from_value::<CallJoin>(data);
+    for (name, value) in [
+        ("dmId", json!(null)),
+        ("to", json!(null)),
+        ("muted", json!(null)),
+        ("deafened", json!(null)),
+        ("camera", json!(null)),
+        ("video", json!(null)),
+        ("resume", json!(null)),
+    ] {
+        let mut data = channel.clone();
+        data[name] = value;
+        assert!(read(data).is_err(), "{name}: null");
+    }
+    assert!(read(json!({"groupId": null, "channelId": "c", "dmId": "x"})).is_err());
+
+    let mut with_to = channel.clone();
+    with_to["to"] = json!("bob@b.com");
+    let join = read(with_to).unwrap();
+    assert!(matches!(join.target, CallTarget::Channel { .. }));
+    let back = serde_json::to_value(&join).unwrap();
+    assert_eq!(back, channel, "to is not sent back for a channel");
+}
+
+/// `ws/call-update.json`: a present member holds a value.
+#[test]
+fn a_call_update_refuses_null_members() {
+    for name in ["muted", "deafened", "camera", "screen"] {
+        let mut data = json!({"call": "k"});
+        data[name] = json!(null);
+        assert!(
+            serde_json::from_value::<CallUpdate>(data).is_err(),
+            "{name}"
+        );
+    }
+}
+
+/// `ws/call-signal.json`: `sdp` and a track's `mid` are never empty, and
+/// the signal's members are never `null`.
+#[test]
+fn a_call_signal_refuses_empty_sdp_mid_and_null_members() {
+    let offer = |sdp: &str, mid: &str| {
+        json!({"call": "k", "to": "s1", "kind": "offer",
+            "description": {"type": "offer", "sdp": sdp},
+            "tracks": [{"mid": mid, "source": "camera"}]})
+    };
+    let read = |data: serde_json::Value| serde_json::from_value::<CallSignal>(data);
+    assert!(read(offer("v=0", "0")).is_ok());
+    assert!(read(offer("", "0")).is_err(), "empty sdp");
+    assert!(read(offer("v=0", "")).is_err(), "empty mid");
+    let mut ice = json!({"call": "k", "to": "sfu", "kind": "ice", "candidate": {"candidate": ""}});
+    assert!(read(ice.clone()).is_ok());
+    ice["description"] = json!(null);
+    assert!(read(ice).is_err(), "null description");
+}

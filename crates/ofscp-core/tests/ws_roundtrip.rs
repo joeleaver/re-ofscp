@@ -190,10 +190,12 @@ const EVENTS: &[&str] = &[
 
 /// The frames the spec's schemas refuse.
 const INVALID: &[&str] = &[
-    // §9: each command below is also refused while decoding
+    // §9: each call command below is also refused while decoding
     // (`call_commands_that_break_their_schema_are_refused`).
     "ws-call-join.both-targets.invalid.json",
     "ws-call-join.deafened-unmuted.invalid.json",
+    // §9.8: a `left` change names its reason. An event, so read
+    // leniently; the schema refuses it.
     "ws-call-participant.left-no-reason.invalid.json",
     "ws-call-signal.kind-mismatch.invalid.json",
     "ws-call-signal.offer-no-tracks.invalid.json",

@@ -3,9 +3,23 @@
 
 use core::fmt;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
-use super::{SFU_ADDRESS, SessionId};
+use super::{SFU_ADDRESS, SessionId, some};
+
+/// A string the schema requires at least one character of (`sdp`, `mid`):
+/// an empty one is malformed, answered `bad_request` (§9.4).
+fn non_empty<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let s = String::deserialize(d)?;
+    if s.is_empty() {
+        Err(serde::de::Error::invalid_length(
+            0,
+            &"at least one character",
+        ))
+    } else {
+        Ok(s)
+    }
+}
 
 /// Whether a description is an offer or an answer. Sent by clients, with
 /// values the spec fixes, so closed (docs/decisions/0013).
@@ -24,7 +38,8 @@ pub struct SessionDescription {
     /// `offer` or `answer`.
     #[serde(rename = "type")]
     pub kind: SdpType,
-    /// The SDP text.
+    /// The SDP text, never empty.
+    #[serde(deserialize_with = "non_empty")]
     pub sdp: String,
 }
 
@@ -78,7 +93,8 @@ impl TrackSource {
 /// What one media section of a description carries (§9.4).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrackLabel {
-    /// The section's `mid`.
+    /// The section's `mid`, never empty.
+    #[serde(deserialize_with = "non_empty")]
     pub mid: String,
     /// What it carries.
     pub source: TrackSource,
@@ -173,15 +189,28 @@ pub(crate) enum SignalKind {
     Ice,
 }
 
-/// The members a [`Signal`] occupies in a `call.signal` frame.
+/// The members a [`Signal`] occupies in a `call.signal` frame. A present
+/// member must hold a value: the schema gives `null` no meaning.
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct RawSignal {
     pub(crate) kind: SignalKind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub(crate) description: Option<SessionDescription>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub(crate) candidate: Option<IceCandidate>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub(crate) tracks: Option<Vec<TrackLabel>>,
 }
 
