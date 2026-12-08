@@ -9,7 +9,7 @@
 //!   `numbering.rs`: numbering channels from before them.
 //! * `validate.rs`, `sanitize.rs`: checking bodies before storing them.
 //! * `scope.rs`: which log a message belongs to, a channel's or a direct
-//!   conversation's (docs/decisions/0029).
+//!   conversation's (docs/decisions/0036).
 //! * `scoped.rs`, `scoped_write.rs`, `scoped_reactions.rs`,
 //!   `scoped_read.rs`: the log of one scope, with no access checks:
 //!   writes, reactions, reads and replay, shared by every scope.
@@ -67,7 +67,7 @@ pub use reactions::Added;
 pub use scope::{DM_GROUP, Scope};
 pub use scoped::{Draft, Parent, ScopedLog};
 pub use scoped_read::{ReplayKind, Replayed};
-pub use scoped_write::{Created, Deleted};
+pub use scoped_write::{AfterWrite, Created, Deleted};
 use store::MessageStore;
 pub use timeline::{MAX_REPLAY, MessageTimeline};
 use uploads::Uploads;
@@ -149,6 +149,11 @@ impl Messages {
     /// The storage.
     pub fn store(&self) -> &MessageStore {
         &self.store
+    }
+
+    /// The uploads attachments are checked against (§5.8).
+    pub fn uploads(&self) -> &dyn Uploads {
+        self.uploads.as_ref()
     }
 
     /// Now, in unix seconds.

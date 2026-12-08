@@ -1,5 +1,5 @@
 //! Which log a message belongs to: a channel's timeline, or a direct
-//! conversation's (docs/decisions/0029, "A conversation is a log scope").
+//! conversation's (docs/decisions/0036, "A conversation is a log scope").
 //!
 //! Both are logs in the same tables (`ChannelLog`, `Message`,
 //! `TimelineEvent`, `Reaction`, `MessageTally`), keyed by the column

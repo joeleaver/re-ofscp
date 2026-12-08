@@ -105,6 +105,7 @@ pub fn registry() -> &'static [&'static dyn RekeyStep] {
         &steps_blocks::Blocks,
         &steps_relations::Contacts,
         &steps_relations::DmPrefs,
+        &crate::dms::rekey::DmRows,
         &steps_content::Notifications,
         &steps_personal::PushSubscriptions,
         &steps_media::Media,

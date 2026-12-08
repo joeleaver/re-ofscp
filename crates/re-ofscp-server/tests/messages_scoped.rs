@@ -237,7 +237,7 @@ async fn a_dm_log_pages_history_replies_and_reactions() {
     let parent = dm.message(m[0].as_str()).await.unwrap();
     let reply = json!({"content": {"mime": "text/plain", "text": "re"}});
     let Created::New(r) = cast
-        .write(&bob, reply, Some(Parent::InLog(parent.clone())))
+        .write(&bob, reply, Some(Parent::InLog(Box::new(parent.clone()))))
         .await
         .unwrap()
     else {
@@ -317,8 +317,12 @@ async fn a_dm_log_replays_after_a_position() {
     // where it was created.
     assert!(replayed[0].message.is_deleted());
     assert_eq!(replayed[1].message.doc.content.as_ref().unwrap().text, "a2");
-    // A DM log has no channel events yet (decision 0029 adds its own).
-    assert!(replayed.iter().all(|r| r.live().is_none()));
+    // A DM log's events are each a `dm.message` (§7.4).
+    assert!(
+        replayed
+            .iter()
+            .all(|r| matches!(r.live(), Live::DmMessage(d) if d.message.id == r.message.id))
+    );
     // Nothing after the end; past the end is truncated.
     assert_eq!(dm.replay_after(4).await.unwrap(), Some(Vec::new()));
     assert_eq!(dm.replay_after(5).await.unwrap(), None);
@@ -506,7 +510,7 @@ async fn a_dm_reply_left_part_way_gives_its_position_back() {
     let parent = cast.new_message(&alice, "parent").await;
     let reply = |t: &str| json!({"content": {"mime": "text/plain", "text": t}});
     let p = dm.message(&parent).await.unwrap();
-    cast.write(&bob, reply("one"), Some(Parent::InLog(p)))
+    cast.write(&bob, reply("one"), Some(Parent::InLog(Box::new(p))))
         .await
         .unwrap();
     stall_dm_reply(&cast, &bob, &parent).await;
@@ -516,7 +520,7 @@ async fn a_dm_reply_left_part_way_gives_its_position_back() {
     // given back, so `replyCount` counts exactly the replies written.
     let p = dm.message(&parent).await.unwrap();
     let Created::New(two) = cast
-        .write(&bob, reply("two"), Some(Parent::InLog(p)))
+        .write(&bob, reply("two"), Some(Parent::InLog(Box::new(p))))
         .await
         .unwrap()
     else {

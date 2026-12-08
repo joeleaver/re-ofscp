@@ -22,7 +22,7 @@ use crate::signing::{Clock, KeyResolver, SystemClock, Verifier};
 use crate::ws::live::HubFanout;
 use crate::ws::{GroupTopics, Hub, Seams, WsConfig};
 use crate::{
-    AppState, Config, MAX_SKEW_SECS, accounts, blocks, calls, contacts, discover, discovery,
+    AppState, Config, MAX_SKEW_SECS, accounts, blocks, calls, contacts, discover, discovery, dms,
     follows, mail, media, my_groups, notifications, outbound, peers, push, read_markers,
     registrable, upgrade, ws,
 };
@@ -356,6 +356,7 @@ impl AppStateBuilder {
         let clock = self.clock.clone();
         let push_clock = self.clock.clone();
         let calls_clock = self.clock.clone();
+        let dms_clock = self.clock.clone();
         let media = media_store.map(|store| {
             Arc::new(media::Media::new(
                 config.domain.clone(),
@@ -421,6 +422,23 @@ impl AppStateBuilder {
         ));
         fanout.attach(&ws);
         notifications.attach(&ws);
+        let dms = Arc::new(dms::Dms::new(dms::Parts {
+            home: config.domain.clone(),
+            db: db.clone(),
+            accounts: accounts.store.clone(),
+            messages: messages.clone(),
+            rel: relationships.clone(),
+            policy: federation.policy().clone(),
+            hub: ws.clone(),
+            clock: dms_clock,
+        }));
+        // Implicit delivery (§7.4 *Real-time*): `dm.message` reaches the
+        // recipient's connections without a subscription.
+        let pairs: Arc<dyn ws::live::DmPairs> = dms.clone();
+        fanout.attach_dms(&pairs);
+        // Becoming contacts is consent (§6.9).
+        let consent: Arc<dyn contacts::BecameContacts> = dms.clone();
+        contact_book.attach(&consent);
         let push = config.vapid.clone().map(|vapid| {
             push::Push::new(push::Parts {
                 vapid,
@@ -515,6 +533,7 @@ impl AppStateBuilder {
             my_groups,
             follows,
             contacts: contact_book,
+            dms,
             blocks: block_list,
             dm_settings,
             read_markers,

@@ -9,9 +9,9 @@ use re_ofscp_types::{Health, OFSCP_VERSION};
 use crate::hosts::{self, Hosts};
 use crate::problem::{self, Problem, ProblemBase};
 use crate::{
-    AppState, accounts, admin, blocks, calls, contacts, cors, discover, discovery, follows, groups,
-    media, messages, my_groups, notifications, peers, profiles, push, read_markers, signing,
-    upgrade, web, ws,
+    AppState, accounts, admin, blocks, calls, contacts, cors, discover, discovery, dms, follows,
+    groups, media, messages, my_groups, notifications, peers, profiles, push, read_markers,
+    signing, upgrade, web, ws,
 };
 
 /// Build the HTTP router.
@@ -115,6 +115,7 @@ pub fn router(state: AppState) -> Router {
         )
         .merge(contacts::routes::router())
         .merge(blocks::routes::router())
+        .merge(dms::routes::router())
         .route(
             "/api/me/read-markers",
             get(read_markers::routes::list)
