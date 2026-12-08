@@ -21,6 +21,7 @@ pub mod guest_provision;
 pub mod inflight;
 pub mod json_text;
 pub mod logpath;
+pub mod mail;
 pub mod messages;
 pub mod my_groups;
 pub mod notifications;
@@ -37,6 +38,7 @@ pub mod push;
 pub mod query;
 pub mod ratelimit;
 pub mod read_markers;
+pub mod recovery;
 pub mod registrable;
 pub mod remote_keys;
 pub mod replay;
@@ -138,6 +140,8 @@ pub struct AppState {
     pub peers: peers::KnownProviders,
     /// The discovery feed (§11.2).
     pub discover: Arc<discover::Discover>,
+    /// Account recovery (§4.1.3, lost-conn/ofscp#71).
+    pub recovery: Arc<recovery::Recovery>,
 }
 
 /// Why [`AppStateBuilder::build`] failed.
@@ -147,6 +151,8 @@ pub enum BuildError {
     Outbound(#[from] outbound::BuildError),
     #[error("preparing the discovery document: {0}")]
     Discovery(#[from] discovery::PublishError),
+    #[error("setting up mail: {0}")]
+    Mail(#[from] mail::BuildError),
     /// The state starts background work (the WebSocket hub's group
     /// follower), so it must be built inside a Tokio runtime.
     #[error("the state must be built inside a Tokio runtime")]
@@ -179,6 +185,7 @@ pub struct AppStateBuilder {
     push_pace: push::Pace,
     push_limits: push::queue::Limits,
     push_allow_hosts: Vec<re_ofscp_types::Authority>,
+    mail: Option<Arc<dyn mail::MailSender>>,
 }
 
 impl AppStateBuilder {
@@ -296,6 +303,14 @@ impl AppStateBuilder {
         self
     }
 
+    /// Send mail (recovery tokens) through `sender` instead of the one
+    /// `MAIL_TRANSPORT` configures (tests).
+    #[must_use]
+    pub fn mail(mut self, sender: Arc<dyn mail::MailSender>) -> Self {
+        self.mail = Some(sender);
+        self
+    }
+
     /// Build the state. The replay store starts in its restart warm-up;
     /// [`AppState::restore_replay`] ends it once the ledger is reloaded.
     /// Fails if the outbound HTTP client cannot be set up, the discovery
@@ -309,7 +324,11 @@ impl AppStateBuilder {
     pub fn build(self) -> Result<AppState, BuildError> {
         let runtime = tokio::runtime::Handle::try_current().map_err(|_| BuildError::NoRuntime)?;
         let config = self.config;
-        let discovery = Arc::new(discovery::Published::new(&config)?);
+        let mailer = match self.mail {
+            Some(sender) => Some(sender),
+            None => mail::from_config(config.mail.as_ref())?,
+        };
+        let discovery = Arc::new(discovery::Published::new(&config, mailer.is_some())?);
         let outbound = match self.outbound {
             Some(client) => client,
             None => Arc::new(OutboundClient::new(&OutboundConfig::new(
@@ -383,6 +402,7 @@ impl AppStateBuilder {
         let keys: Arc<dyn KeyResolver> = self.keys.unwrap_or_else(|| accounts.keys.clone());
         let clock = self.clock.clone();
         let push_clock = self.clock.clone();
+        let recovery_clock = self.clock.clone();
         // Every remote signer that verifies teaches the list its provider.
         let known = peers::KnownProviders::new(
             db.clone(),
@@ -408,6 +428,14 @@ impl AppStateBuilder {
             )
             .with_peers(Arc::new(known.clone())),
         );
+        let recovery = Arc::new(recovery::Recovery::start(
+            &runtime,
+            config.domain.clone(),
+            db.clone(),
+            accounts.store.clone(),
+            mailer,
+            recovery_clock,
+        ));
         let fanout = Arc::new(HubFanout::new(groups.clone()));
         let notifications = notifications::Notifications::new(
             db.clone(),
@@ -518,6 +546,7 @@ impl AppStateBuilder {
             ws,
             peers: known,
             discover,
+            recovery,
         })
     }
 }
@@ -543,6 +572,7 @@ impl AppState {
             push_pace: push::Pace::default(),
             push_limits: push::queue::Limits::default(),
             push_allow_hosts: Vec::new(),
+            mail: None,
         }
     }
 

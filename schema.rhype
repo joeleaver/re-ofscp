@@ -138,6 +138,23 @@ type ReplayClock {
     high_water: DateTime
 }
 
+// A password-recovery token (§4.1.3, lost-conn/ofscp#71; decisions/0033):
+// mailed by `POST /api/auth/recover` ("email") or issued by an admin
+// ("admin"), redeemed by `POST /api/auth/recover/confirm`. Only the token's
+// SHA-256 is stored. Single use: `used` goes from false to true once, by a
+// guarded update, when the token is redeemed or when a reset of the
+// account invalidates it. `created_by` is the issuing admin, or empty for a
+// mailed token. Expired rows are purged.
+type RecoveryToken {
+    token_hash: String @unique
+    handle: String @indexed
+    kind: String
+    created_by: String
+    created_at: DateTime
+    expires_at: DateTime @indexed
+    used: Bool
+}
+
 // An admin of this provider (docs/decisions/0005). Admins are a separate
 // identity system from `User`: they are not OFSCP actors, are never
 // federated and never sign OFSCP requests.

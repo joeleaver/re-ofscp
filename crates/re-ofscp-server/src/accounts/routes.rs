@@ -8,6 +8,9 @@
 //! | `GET /api/auth/device-keys` | signed, local actor | §4.7 |
 //! | `DELETE /api/auth/device-keys/{keyId}` | signed, local actor | §4.7 |
 //! | `GET /.well-known/ofscp/users/{handle}/keys` | none | §4.6 |
+//!
+//! Account recovery (`/api/auth/recover`, `/api/auth/recover/confirm`) is
+//! in `crate::recovery::routes`.
 
 use axum::Json;
 use axum::extract::{Path, State};
@@ -63,12 +66,12 @@ pub(crate) fn limited(l: Limited) -> Problem {
 
 /// The budgets of the request's client (its address, and its /48 for
 /// IPv6).
-fn client_of(state: &AppState, headers: &HeaderMap, peer: &Peer) -> ClientKeys {
+pub(crate) fn client_of(state: &AppState, headers: &HeaderMap, peer: &Peer) -> ClientKeys {
     client_keys_by(state.config.client_ip_header.as_deref(), headers, peer)
 }
 
 /// Charge `client` for `charge`: `429` when any budget it needs is spent.
-fn charge_client(
+pub(crate) fn charge_client(
     state: &AppState,
     client: &ClientKeys,
     charge: Charge,
@@ -128,7 +131,7 @@ pub async fn register(
         }
         register_problem(e)
     })?;
-    let token = issue_bootstrap(accounts, &user.handle, now)?;
+    let token = issue_bootstrap(accounts, &user, now)?;
     Ok((StatusCode::CREATED, Json(token)).into_response())
 }
 
@@ -173,10 +176,13 @@ pub(crate) fn check_device_key<'a>(
 
 fn issue_bootstrap(
     accounts: &super::Accounts,
-    handle: &str,
+    user: &super::User,
     now: i64,
 ) -> Result<BootstrapResponse, Problem> {
-    let token = accounts.tokens.issue(handle, now).map_err(|e| match e {
+    let token = accounts
+        .tokens
+        .issue(&user.handle, &user.password_hash, now)
+        .map_err(|e| match e {
         IssueError::Full => Problem::service_unavailable(BOOTSTRAP_TTL_SECS.unsigned_abs()),
         IssueError::Random(e) => internal(e),
     })?;
@@ -247,7 +253,7 @@ pub async fn login(
         return Err(Problem::unauthorized().with_detail("invalid handle or password"));
     };
     accounts.login_backoff.succeed(&user.handle);
-    Ok(Json(issue_bootstrap(accounts, &user.handle, now)?))
+    Ok(Json(issue_bootstrap(accounts, &user, now)?))
 }
 
 /// The bootstrap token from `Authorization: Bearer …`.
@@ -293,6 +299,12 @@ pub async fn register_device_key(
         .map_err(internal)?
         .filter(|u| u.is_active())
         .ok_or_else(unauthorized)?;
+    // Issued on the password the account has now? A reset since (which
+    // holds this lock while it changes the password) leaves it unusable
+    // (§4.1.3, lost-conn/ofscp#71).
+    if !accounts.tokens.issued_on(token, &user.password_hash, now) {
+        return Err(unauthorized());
+    }
     if accounts
         .store
         .active_keys(&handle)

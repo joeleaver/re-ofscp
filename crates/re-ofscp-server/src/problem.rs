@@ -302,6 +302,10 @@ impl Problem {
     pub fn contact_refused() -> Self {
         Self::new(&CONTACT_REFUSED)
     }
+    /// 400 `recovery_token_invalid` (§4.1.3, lost-conn/ofscp#71).
+    pub fn recovery_token_invalid() -> Self {
+        Self::new(&RECOVERY_TOKEN_INVALID)
+    }
     /// 404 `not_found`.
     pub fn not_found() -> Self {
         Self::new(&NOT_FOUND)
@@ -346,6 +350,12 @@ impl Problem {
     /// 503 `service_unavailable` with `Retry-After`.
     pub fn service_unavailable(retry_after_secs: u64) -> Self {
         Self::new(&SERVICE_UNAVAILABLE).retry_after(retry_after_secs)
+    }
+
+    /// 503 `service_unavailable` without `Retry-After`, for an outage no
+    /// wait is known to end (§4.1.3: a provider with no mail transport).
+    pub fn service_unavailable_indefinitely() -> Self {
+        Self::new(&SERVICE_UNAVAILABLE)
     }
 
     fn retry_after(mut self, secs: u64) -> Self {
@@ -557,6 +567,8 @@ mod tests {
             Problem::dm_refused(),
             Problem::dm_request_pending(),
             Problem::contact_refused(),
+            Problem::recovery_token_invalid(),
+            Problem::service_unavailable_indefinitely(),
         ] {
             let c = lookup(p.code()).unwrap();
             assert_eq!(p.status().as_u16(), c.status);

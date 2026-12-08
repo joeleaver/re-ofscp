@@ -1,7 +1,7 @@
 //! The optional `recoveryEmail` of a registration (spec §4.1.1, §4.1.3).
 //!
-//! Stored with the account for account recovery, which a later change
-//! implements; nothing here sends mail. The check is for a *plausible*
+//! Stored with the account for account recovery (`crate::recovery`, which
+//! mails tokens to it); nothing here sends mail. The check is for a *plausible*
 //! address, the schema's `"format": "email"` (RFC 5321's mailbox, ASCII
 //! only: internationalized addresses are the separate `idn-email` format),
 //! with RFC 5321's length limits. Whether the address works is learned only

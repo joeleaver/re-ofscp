@@ -5,6 +5,14 @@
 //! `POST /api/auth/device-keys`, and consumed by the first *successful*
 //! registration (a request rejected for a bad key leaves it usable).
 //!
+//! Each token is also bound to the password it was issued on (the SHA-256
+//! of the account's stored hash at the time): device-key registration
+//! checks the binding against the stored hash in the same serialized step
+//! as the key insert, so no token issued before a password reset can
+//! register a key after it, even one from a login that verified the old
+//! password before the reset and was answered after it (§4.1.3,
+//! lost-conn/ofscp#71).
+//!
 //! Tokens live in memory, keyed by their SHA-256, never stored in the clear.
 //! A restart forgets them; the user simply logs in again, so persistence
 //! would add risk without value. The store is bounded; when full it refuses
@@ -26,6 +34,8 @@ const PREFIX: &str = "bt_";
 #[derive(Debug)]
 struct Entry {
     handle: String,
+    /// SHA-256 of the password hash the token was issued on.
+    password: [u8; 32],
     expires: i64,
 }
 
@@ -64,8 +74,9 @@ impl BootstrapTokens {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Issue a token for `handle`, valid until `now + BOOTSTRAP_TTL_SECS`.
-    pub fn issue(&self, handle: &str, now: i64) -> Result<String, IssueError> {
+    /// Issue a token for `handle`, which proved the password whose stored
+    /// hash is `password_hash`, valid until `now + BOOTSTRAP_TTL_SECS`.
+    pub fn issue(&self, handle: &str, password_hash: &str, now: i64) -> Result<String, IssueError> {
         let mut bytes = [0u8; 32];
         getrandom::fill(&mut bytes).map_err(|e| IssueError::Random(e.to_string()))?;
         let token = format!("{PREFIX}{}", B64URL.encode(bytes));
@@ -80,6 +91,7 @@ impl BootstrapTokens {
             digest(&token),
             Entry {
                 handle: handle.to_owned(),
+                password: digest(password_hash),
                 expires: now + BOOTSTRAP_TTL_SECS,
             },
         );
@@ -96,6 +108,15 @@ impl BootstrapTokens {
         map.get(&digest(token))
             .filter(|e| e.expires > now)
             .map(|e| e.handle.clone())
+    }
+
+    /// Whether `token` is outstanding, unexpired, and was issued on the
+    /// password whose stored hash is `password_hash` (the account's
+    /// current one, read under the key-registration lock).
+    pub fn issued_on(&self, token: &str, password_hash: &str, now: i64) -> bool {
+        let map = self.lock();
+        map.get(&digest(token))
+            .is_some_and(|e| e.expires > now && e.password == digest(password_hash))
     }
 
     /// Consume `token` if it is still outstanding, unexpired and bound to
@@ -128,8 +149,8 @@ mod tests {
     #[test]
     fn tokens_are_long_random_and_prefixed() {
         let s = BootstrapTokens::new(10);
-        let a = s.issue("alice", T).unwrap();
-        let b = s.issue("alice", T).unwrap();
+        let a = s.issue("alice", "h", T).unwrap();
+        let b = s.issue("alice", "h", T).unwrap();
         assert!(a.starts_with("bt_"));
         assert_eq!(a.len(), 3 + 43, "256 bits, base64url");
         assert_ne!(a, b);
@@ -138,14 +159,14 @@ mod tests {
     #[test]
     fn single_use_bound_to_handle_and_expiring() {
         let s = BootstrapTokens::new(10);
-        let t = s.issue("alice", T).unwrap();
+        let t = s.issue("alice", "h", T).unwrap();
         assert_eq!(s.peek(&t, T).as_deref(), Some("alice"));
         assert!(!s.consume(&t, "bob", T), "bound to alice");
         assert!(s.consume(&t, "alice", T));
         assert!(!s.consume(&t, "alice", T), "single use");
         assert_eq!(s.peek(&t, T), None);
 
-        let t = s.issue("alice", T).unwrap();
+        let t = s.issue("alice", "h", T).unwrap();
         assert_eq!(
             s.peek(&t, T + BOOTSTRAP_TTL_SECS - 1).as_deref(),
             Some("alice")
@@ -165,19 +186,29 @@ mod tests {
     #[test]
     fn bounded_without_evicting_live_tokens() {
         let s = BootstrapTokens::new(2);
-        let a = s.issue("a", T).unwrap();
-        s.issue("b", T).unwrap();
-        assert_eq!(s.issue("c", T), Err(IssueError::Full));
+        let a = s.issue("a", "h", T).unwrap();
+        s.issue("b", "h", T).unwrap();
+        assert_eq!(s.issue("c", "h", T), Err(IssueError::Full));
         assert_eq!(s.peek(&a, T).as_deref(), Some("a"));
         // Expired tokens make room.
-        assert!(s.issue("c", T + BOOTSTRAP_TTL_SECS).is_ok());
+        assert!(s.issue("c", "h", T + BOOTSTRAP_TTL_SECS).is_ok());
+    }
+
+    #[test]
+    fn tokens_are_bound_to_the_password_they_were_issued_on() {
+        let s = BootstrapTokens::new(10);
+        let t = s.issue("alice", "argon2id-old", T).unwrap();
+        assert!(s.issued_on(&t, "argon2id-old", T));
+        assert!(!s.issued_on(&t, "argon2id-new", T), "password reset since");
+        assert!(!s.issued_on(&t, "argon2id-old", T + BOOTSTRAP_TTL_SECS));
+        assert!(!s.issued_on("bt_unknown", "argon2id-old", T));
     }
 
     #[test]
     fn revoking_a_handle_drops_its_tokens() {
         let s = BootstrapTokens::new(10);
-        let a = s.issue("alice", T).unwrap();
-        let b = s.issue("bob", T).unwrap();
+        let a = s.issue("alice", "h", T).unwrap();
+        let b = s.issue("bob", "h", T).unwrap();
         s.revoke_handle("alice");
         assert_eq!(s.peek(&a, T), None);
         assert_eq!(s.peek(&b, T).as_deref(), Some("bob"));

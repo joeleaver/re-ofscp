@@ -29,6 +29,7 @@ pub mod proxy;
 pub mod push;
 pub mod races;
 pub mod read_markers;
+pub mod recovery;
 pub mod remote_peer;
 pub mod rhypedb;
 pub mod stall;

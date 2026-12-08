@@ -13,6 +13,7 @@
 //! | `POST /api/admin/accounts` | operator | `account.create` |
 //! | `GET /api/admin/accounts/{handle}` | read_only | — |
 //! | `POST /api/admin/accounts/{handle}/disable` | operator | `account.disable` |
+//! | `POST /api/admin/accounts/{handle}/recovery-token` | operator | `account.recovery_token` |
 //! | `GET /api/admin/invites` | read_only | — |
 //! | `POST /api/admin/invites` | operator | `invite.create` |
 //! | `DELETE /api/admin/invites/{id}` | operator | `invite.revoke` |
@@ -37,6 +38,7 @@ mod accounts;
 mod admins;
 mod federation;
 mod peers;
+mod recovery;
 mod session;
 
 use axum::Router;
@@ -70,6 +72,10 @@ pub fn router() -> Router<AppState> {
         .route(
             "/api/admin/accounts/{handle}/disable",
             post(accounts::disable_account),
+        )
+        .route(
+            "/api/admin/accounts/{handle}/recovery-token",
+            post(recovery::issue_token),
         )
         .route(
             "/api/admin/invites",

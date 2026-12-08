@@ -373,6 +373,25 @@ impl AccountStore {
         Ok(self.db.execute(&q).await?)
     }
 
+    /// Replace `user`'s password hash (a recovery reset, §4.1.3), as a
+    /// compare-and-set (decision 0012): only while the account is still
+    /// active and still has the hash `user` was read with. `false` when
+    /// either changed meanwhile (disabled, or reset by someone else). The
+    /// caller refuses guests and pending rows before (`find_user` never
+    /// returns the latter).
+    pub async fn set_password_hash(&self, user: &User, hash: &str) -> Result<bool, StoreError> {
+        let q = Ql::new("User.filter(.handle == ")
+            .str(&user.handle)
+            .raw(" && .status == ")
+            .str(status::ACTIVE)
+            .raw(" && .password_hash == ")
+            .str(&user.password_hash)
+            .raw(").update({ password_hash: ")
+            .str(hash)
+            .raw(" })");
+        Ok(!self.db.write_rows(&q).await?.into_objects().is_empty())
+    }
+
     /// Register a key for `user`. Returns the new key.
     pub async fn add_device_key(
         &self,

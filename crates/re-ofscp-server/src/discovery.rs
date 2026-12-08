@@ -31,14 +31,17 @@ pub const CACHE_CONTROL_VALUE: &str = "public, max-age=300, must-revalidate";
 /// Implementation name in `provider.software`.
 pub const SOFTWARE_NAME: &str = "re-ofscp";
 
-/// The document for `config`.
-pub fn document(config: &Config) -> DiscoveryDocument {
+/// The document for `config`. `recovery` says whether this provider can
+/// deliver recovery tokens (a mail sender is configured): only then is
+/// `recovery_endpoint` advertised (§4.1.3, lost-conn/ofscp#71).
+pub fn document(config: &Config, recovery: bool) -> DiscoveryDocument {
     let base = format!("https://{}", config.domain);
     // A closed provider SHOULD omit the endpoint (§4.1.1). The
     // configuration only ever holds a known mode.
     let registration_endpoint = (config.registration == RegistrationMode::Open
         || config.registration == RegistrationMode::Invite)
         .then(|| format!("{base}/api/auth/register"));
+    let recovery_endpoint = recovery.then(|| format!("{base}/api/auth/recover"));
     DiscoveryDocument {
         provider: ProviderInfo {
             domain: config.domain.clone(),
@@ -52,6 +55,7 @@ pub fn document(config: &Config) -> DiscoveryDocument {
                 login_endpoint: format!("{base}/api/auth/login"),
                 registration_endpoint,
                 registration: Some(config.registration.clone()),
+                recovery_endpoint,
             },
             public_keys: config.provider_key.public_entries(),
         },
@@ -116,9 +120,9 @@ pub struct Published {
 }
 
 impl Published {
-    /// Serialize `config`'s document.
-    pub fn new(config: &Config) -> Result<Self, PublishError> {
-        let body = serde_json::to_vec(&document(config))?;
+    /// Serialize `config`'s document (`recovery` as for [`document`]).
+    pub fn new(config: &Config, recovery: bool) -> Result<Self, PublishError> {
+        let body = serde_json::to_vec(&document(config, recovery))?;
         let etag = etag::strong(&body)?;
         Ok(Self {
             body: body.into(),
@@ -171,7 +175,7 @@ mod tests {
     #[test]
     fn invite_provider_advertises_endpoint_mode_and_key() {
         let c = config(&[]);
-        let doc = document(&c);
+        let doc = document(&c, false);
         assert_eq!(doc.provider.domain.as_str(), "social.example:8443");
         let auth = &doc.provider.authentication;
         assert_eq!(
@@ -188,7 +192,7 @@ mod tests {
 
     #[test]
     fn open_provider_advertises_the_endpoint_and_mode() {
-        let doc = document(&config(&[("REGISTRATION", "open")]));
+        let doc = document(&config(&[("REGISTRATION", "open")]), false);
         let auth = &doc.provider.authentication;
         assert_eq!(
             auth.registration_endpoint.as_deref(),
@@ -201,7 +205,7 @@ mod tests {
 
     #[test]
     fn closed_provider_omits_the_registration_endpoint() {
-        let doc = document(&config(&[("REGISTRATION", "closed")]));
+        let doc = document(&config(&[("REGISTRATION", "closed")]), false);
         let auth = &doc.provider.authentication;
         assert_eq!(auth.registration_endpoint, None);
         assert_eq!(auth.registration, Some(RegistrationMode::Closed));
@@ -215,8 +219,24 @@ mod tests {
     }
 
     #[test]
+    fn recovery_endpoint_is_advertised_only_with_mail() {
+        let c = config(&[]);
+        let with = document(&c, true);
+        assert_eq!(
+            with.provider.authentication.recovery_endpoint.as_deref(),
+            Some("https://social.example:8443/api/auth/recover")
+        );
+        let without = serde_json::to_value(document(&c, false)).unwrap();
+        assert!(
+            without["provider"]["authentication"]
+                .get("recovery_endpoint")
+                .is_none()
+        );
+    }
+
+    #[test]
     fn discovery_capabilities_follow_the_configuration() {
-        let caps = |pairs| document(&config(pairs)).capabilities.discovery.unwrap();
+        let caps = |pairs| document(&config(pairs), false).capabilities.discovery.unwrap();
         let off = caps(&[]);
         assert_eq!(off.shares_known_providers, Some(false));
         assert_eq!(off.discover_feed, Some(true));

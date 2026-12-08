@@ -63,6 +63,9 @@ webpki-roots = "1"
 url = "2.5.9"
 # Allow-list HTML sanitizer for text/html message bodies (spec §5.3).
 ammonia = "4.2"
+# Outbound mail (docs/decisions/0033): SMTP over rustls (ring, the bundled
+# Mozilla roots) on tokio. No native TLS, no connection pool.
+lettre = { version = "0.11.25", default-features = false, features = ["smtp-transport", "builder", "hostname", "tokio1-rustls", "ring", "webpki-roots"] }
 
 # rhypedb (the database) — pinned to an exact upstream commit. Bump deliberately.
 rhypedb-client = { git = "https://github.com/joeleaver/rhypedb", rev = "b33eed5be9709b44402e87c4275872e9efe08811", features = ["async"] }

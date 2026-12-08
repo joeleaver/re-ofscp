@@ -14,6 +14,13 @@
 //! that then fails (a taken handle, a `503`, a server error) is refunded,
 //! so only requests that make an account spend those budgets.
 //!
+//! A request to `POST /api/auth/recover` is charged for [`Charge::Auth`]
+//! and then for [`Charge::Recovery`], stricter budgets per client and per
+//! /48: each accepted request may send a mail. Both depend on the client
+//! only, never on the handle asked for (§4.1.3, lost-conn/ofscp#71); the
+//! per-account limit on recovery mail is the recovery module's, and
+//! refuses silently.
+//!
 //! A request is charged to every budget of a charge or to none: all are
 //! peeked, then all are taken, under one lock, so a refusal by one budget
 //! spends nothing from the others, and never adds a key to a table it was
@@ -40,6 +47,9 @@ pub enum Charge {
     /// [`Charge::Auth`]: the creation budgets per client, per /48 and
     /// provider-wide.
     Creation,
+    /// A recovery request (`POST /api/auth/recover`), on top of
+    /// [`Charge::Auth`]: the recovery budgets per client and per /48.
+    Recovery,
 }
 
 /// The budgets of the unauthenticated account endpoints.
@@ -55,6 +65,10 @@ pub struct AuthLimits {
     create_network: RateLimiter,
     /// Open registrations provider-wide: 50 at once, then 300 per hour.
     create_provider: RateLimiter,
+    /// Recovery requests per client: 5 at once, then 20 per hour.
+    recover_source: RateLimiter,
+    /// Recovery requests per IPv6 /48: 10 at once, then 60 per hour.
+    recover_network: RateLimiter,
     /// Held around every access to the limiters above (from the peeks to
     /// the takes, and for a refund), so a charge is all or nothing.
     charging: Mutex<()>,
@@ -68,6 +82,8 @@ impl Default for AuthLimits {
             create_source: RateLimiter::per_hour(3, 10, CAPACITY),
             create_network: RateLimiter::per_hour(5, 20, CAPACITY),
             create_provider: RateLimiter::per_hour(50, 300, 1),
+            recover_source: RateLimiter::per_hour(5, 20, CAPACITY),
+            recover_network: RateLimiter::per_hour(10, 60, CAPACITY),
             charging: Mutex::new(()),
         }
     }
@@ -92,6 +108,11 @@ impl AuthLimits {
                 Some((&self.create_source, source)),
                 network.map(|n| (&self.create_network, n)),
                 Some((&self.create_provider, PROVIDER)),
+            ],
+            Charge::Recovery => [
+                Some((&self.recover_source, source)),
+                network.map(|n| (&self.recover_network, n)),
+                None,
             ],
         };
         budgets.into_iter().flatten()
@@ -273,5 +294,23 @@ mod tests {
         assert_eq!(l.charge(&v6(2), Charge::Creation, T), Ok(()));
         assert_eq!(l.charge(&v6(3), Charge::Creation, T), Ok(()));
         assert!(l.charge(&v6(4), Charge::Creation, T).is_err(), "/48: five");
+    }
+
+    #[test]
+    fn recovery_requests_have_their_own_stricter_budgets() {
+        let l = AuthLimits::default();
+        for _ in 0..5 {
+            assert_eq!(l.charge(&v4(1), Charge::Recovery, T), Ok(()));
+        }
+        let refused = l.charge(&v4(1), Charge::Recovery, T).unwrap_err();
+        assert_eq!(refused.retry_after, 180, "20 per hour");
+        // Neither the request nor the creation budgets were touched.
+        assert!(l.source.peek(&v4(1).key, T).is_ok());
+        assert!(l.create_source.peek(&v4(1).key, T).is_ok());
+        // Per /48: ten, whichever /64s they come from.
+        for n in 0..10 {
+            assert_eq!(l.charge(&v6(n), Charge::Recovery, T), Ok(()), "{n}");
+        }
+        assert!(l.charge(&v6(10), Charge::Recovery, T).is_err());
     }
 }

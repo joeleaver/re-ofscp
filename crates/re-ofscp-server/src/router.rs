@@ -9,7 +9,7 @@ use re_ofscp_types::{Health, OFSCP_VERSION};
 use crate::problem::{self, Problem, ProblemBase};
 use crate::{
     AppState, accounts, admin, blocks, contacts, cors, discover, discovery, follows, groups,
-    messages, my_groups, notifications, peers, profiles, push, read_markers, signing, ws,
+    messages, my_groups, notifications, peers, profiles, push, read_markers, recovery, signing, ws,
 };
 
 /// Build the HTTP router.
@@ -30,6 +30,16 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/auth/login",
             post(accounts::routes::login).layer(auth_body_limit()),
+        )
+        // Confirm is always routed; whether it is served without mail is
+        // `recovery::CONFIRM_SERVED_WITHOUT_MAIL` (pending lost-conn/ofscp#71).
+        .route(
+            "/api/auth/recover",
+            post(recovery::routes::recover).layer(auth_body_limit()),
+        )
+        .route(
+            "/api/auth/recover/confirm",
+            post(recovery::routes::confirm).layer(auth_body_limit()),
         )
         .route(
             "/api/auth/device-keys",

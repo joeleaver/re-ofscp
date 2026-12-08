@@ -204,6 +204,42 @@ impl Accounts {
         Ok(())
     }
 
+    /// Give `user` the password whose Argon2id hash is `hash`, after an
+    /// account recovery (§4.1.3, lost-conn/ofscp#71), ending every
+    /// credential issued before: all device keys are revoked (with the
+    /// effects of §4.7.1: WebSocket connections close, push subscriptions
+    /// go), and no bootstrap token issued on the old password can register
+    /// a key. Any login backoff on the handle is cleared. The caller
+    /// invalidates the account's other recovery tokens.
+    ///
+    /// Runs under the key-registration lock, so a registration either
+    /// finished before (its key is revoked here) or runs after (its token
+    /// is bound to the old password and refused). The keys are revoked
+    /// before the password changes: a failure in between leaves the account
+    /// with no keys and its old password, never with old keys and a new
+    /// one. `false` (with the keys revoked) if the account was disabled or
+    /// its password changed meanwhile.
+    pub async fn reset_password(
+        &self,
+        user: &User,
+        hash: &str,
+        now: i64,
+    ) -> Result<bool, StoreError> {
+        let _serial = self.key_registration.lock().await;
+        self.store.revoke_all_keys(&user.handle, now).await?;
+        self.keys.invalidate(&user.handle);
+        self.announce(Revocation {
+            handle: user.handle.clone(),
+            key_id: None,
+        });
+        if !self.store.set_password_hash(user, hash).await? {
+            return Ok(false);
+        }
+        self.tokens.revoke_handle(&user.handle);
+        self.login_backoff.succeed(&user.handle);
+        Ok(true)
+    }
+
     /// Tell `listener` of every revocation from now on (§4.7.1).
     pub fn on_revocation(&self, listener: Arc<dyn RevocationListener>) {
         self.listeners

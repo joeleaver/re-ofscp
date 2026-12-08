@@ -225,6 +225,22 @@ pub struct InviteCreated {
     pub expires_at: String,
 }
 
+/// A recovery token issued by an admin, to hand to the account's owner out
+/// of band (§4.1.3, lost-conn/ofscp#71; docs/decisions/0033). The token
+/// and link appear only here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveryTokenCreated {
+    /// The account it resets.
+    pub handle: String,
+    /// The token (`rt_…`), redeemed at `POST /api/auth/recover/confirm`.
+    pub token: String,
+    /// `https://{domain}/recover?token={token}`.
+    pub link: String,
+    /// RFC 3339 expiry.
+    pub expires_at: String,
+}
+
 /// An outstanding invite (never its token).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
