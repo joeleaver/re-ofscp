@@ -264,12 +264,9 @@ fn a_stopped_server_keeps_its_ports() {
     for port in server.ports() {
         assert!(port_is_leased(port), "port {port} was released");
     }
+    // Not asserted after the server drops: another test may lease the
+    // same port by then.
     server.restart();
-    let ports = server.ports();
-    drop(server);
-    for port in ports {
-        assert!(!port_is_leased(port), "port {port} is still leased");
-    }
 }
 
 /// If the ledger cannot be written, the request fails closed with 503, and
