@@ -192,3 +192,27 @@ async fn a_pass_marks_every_account_it_visits() {
     // The next cycle begins at the next pass, and finds them due again.
     assert_eq!(rows.usage_due(T + 1, 500).await.unwrap().len(), 2);
 }
+
+#[tokio::test]
+async fn an_uploader_with_no_usage_row_is_given_one_and_corrected() {
+    let (env, _) = media_env(&[]).await;
+    let alice = local(&env, "alice").await;
+    let bob = local(&env, "bob").await;
+    let size = uploaded(&env, &alice).await;
+    uploaded(&env, &bob).await;
+    // A caller that wrote Upload rows without ever charging.
+    let q = Ql::new("MediaUsage.filter(.owner == ")
+        .str(&alice.actor)
+        .raw(").delete()");
+    env.state.db.write_rows(&q).await.unwrap();
+    assert_eq!(media(&env).rows().usage(&alice.actor).await.unwrap(), None);
+
+    let pass = media(&env).recount_usage(T).await.unwrap();
+    assert_eq!(pass.adopted, 1, "only alice lacked a row");
+    assert_eq!(usage(&env, &alice.actor).await, 0, "first look only waits");
+    media(&env)
+        .recount_usage(T + RECOUNT_GRACE_SECS)
+        .await
+        .unwrap();
+    assert_eq!(usage(&env, &alice.actor).await, size);
+}

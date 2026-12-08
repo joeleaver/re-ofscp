@@ -21,8 +21,18 @@
 //! cycle began, marking each as it goes (`MediaUsage.recounted_at`), the
 //! way the other sweepers page by state rather than by offset. A cycle ends
 //! when a pass finds fewer than a batch left; the next begins then.
+//!
+//! An account with `Upload` rows but no `MediaUsage` row at all (a caller
+//! that wrote rows without charging) would never be listed that way, so
+//! each pass also reads the next page of `Upload` rows and gives any
+//! uploader without a usage row one of zero, which the recount then
+//! corrects like any other. The pages wrap around, so every row is read
+//! once per sweep of the whole table. They are by offset over an
+//! unordered result (the pinned rhypedb has no `order_by`), so a row
+//! created or deleted meanwhile can make a page skip one; a later sweep
+//! reads it.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -35,6 +45,9 @@ pub const RECOUNT_INTERVAL: Duration = Duration::from_secs(600);
 
 /// How long a difference must last, unchanged, before it is corrected.
 pub const RECOUNT_GRACE_SECS: i64 = 600;
+
+/// `Upload` rows read per pass, looking for uploaders with no usage row.
+const UPLOAD_SCAN: usize = 2000;
 
 /// Accounts visited per pass.
 const RECOUNT_BATCH: usize = 500;
@@ -59,6 +72,8 @@ struct Remembered {
 struct State {
     /// When the current cycle began: accounts recounted before it are due.
     cycle: Option<i64>,
+    /// Where the next page of `Upload` rows starts.
+    upload_offset: u64,
     /// Differences seen once, by account, awaiting a second look. An entry
     /// that a whole cycle passed without looking at (its account gone, say)
     /// is forgotten when that cycle ends.
@@ -77,6 +92,7 @@ impl Default for Recount {
         Self {
             state: Mutex::new(State {
                 cycle: None,
+                upload_offset: 0,
                 seen: HashMap::new(),
             }),
         }
@@ -97,6 +113,8 @@ pub struct RecountPass {
     pub visited: usize,
     /// Accounts whose usage was corrected.
     pub corrected: usize,
+    /// Uploaders given a usage row they lacked.
+    pub adopted: usize,
 }
 
 /// What to do about one account, given its usage, its rows' total, what an
@@ -135,9 +153,17 @@ fn judge(usage: i64, rows: i64, earlier: Option<Seen>, now: i64) -> Verdict {
 impl Media {
     /// One recount pass at `now` (unix seconds).
     pub async fn recount_usage(&self, now: i64) -> Result<RecountPass, DbError> {
+        let mut pass = RecountPass::default();
+        // Before listing, so an account adopted now is recounted this pass.
+        match self.adopt_uploaders().await {
+            Ok(n) => pass.adopted = n,
+            Err(e) => tracing::warn!(
+                error = e.kind(),
+                "looking for uploaders without media usage failed"
+            ),
+        }
         let cycle = *self.recount.lock().cycle.get_or_insert(now);
         let due = self.rows.usage_due(cycle, RECOUNT_BATCH).await?;
-        let mut pass = RecountPass::default();
         for row in &due {
             match self.recount_one(row, cycle, now).await {
                 Ok(corrected) => {
@@ -167,6 +193,27 @@ impl Media {
             state.seen.retain(|_, r| r.cycle == cycle);
         }
         Ok(pass)
+    }
+
+    /// Read the next page of `Upload` rows and give each uploader without a
+    /// usage row one of zero. How many were given one.
+    async fn adopt_uploaders(&self) -> Result<usize, DbError> {
+        let offset = self.recount.lock().upload_offset;
+        let page = self.rows.uploaders(offset, UPLOAD_SCAN).await?;
+        let mut adopted = 0;
+        for owner in page.iter().collect::<BTreeSet<_>>() {
+            if self.rows.adopt_usage(owner).await? {
+                tracing::info!("gave an uploader without media usage a usage row");
+                adopted += 1;
+            }
+        }
+        // Only once the page is done, so a failure reads it again.
+        self.recount.lock().upload_offset = if page.len() < UPLOAD_SCAN {
+            0
+        } else {
+            offset.saturating_add(page.len() as u64)
+        };
+        Ok(adopted)
     }
 
     /// Look at one account. Whether its usage was corrected.
@@ -213,10 +260,15 @@ impl Media {
             tick.tick().await;
             let now = self.clock.now().unix_timestamp();
             match self.recount_usage(now).await {
-                Ok(RecountPass { corrected: 0, .. }) => {}
+                Ok(RecountPass {
+                    corrected: 0,
+                    adopted: 0,
+                    ..
+                }) => {}
                 Ok(p) => tracing::info!(
                     visited = p.visited,
                     corrected = p.corrected,
+                    adopted = p.adopted,
                     "recounted media usage"
                 ),
                 Err(e) => tracing::warn!(error = e.kind(), "recounting media usage failed"),

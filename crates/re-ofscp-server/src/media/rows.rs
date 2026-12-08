@@ -65,6 +65,11 @@ struct Usage {
     bytes: i64,
 }
 
+#[derive(Debug, Deserialize)]
+struct Uploader {
+    uploader: String,
+}
+
 /// An account's `MediaUsage` row, as [`MediaRows::usage_due`] lists it.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct UsageRow {
@@ -184,6 +189,34 @@ impl MediaRows {
             .await?
             .into_objects()
             .is_empty())
+    }
+
+    /// Give `owner` a usage row of zero if they have none, for the recount
+    /// to correct from their uploads. Whether one was created (false if a
+    /// row exists, or a charge created one meanwhile).
+    pub async fn adopt_usage(&self, owner: &str) -> Result<bool, DbError> {
+        if self.usage(owner).await?.is_some() {
+            return Ok(false);
+        }
+        self.swap_usage(owner, None, 0).await
+    }
+
+    /// The uploaders of up to `limit` `Upload` rows from `offset`, one per
+    /// row, in no particular order (see [`Self::uploaded_bytes`] on paging
+    /// by offset).
+    pub async fn uploaders(&self, offset: u64, limit: usize) -> Result<Vec<String>, DbError> {
+        let q = Ql::new("Upload.offset(")
+            .uint(offset)
+            .raw(").limit(")
+            .uint(limit as u64)
+            .raw(")");
+        Ok(self
+            .db
+            .fetch::<Uploader>(&q)
+            .await?
+            .into_iter()
+            .map(|r| r.data.uploader)
+            .collect())
     }
 
     /// Up to `limit` usage rows not recounted since `before` (unix

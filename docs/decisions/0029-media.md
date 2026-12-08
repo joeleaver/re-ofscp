@@ -150,6 +150,11 @@ refuses to start, naming what is missing.
   Each pass visits up to 500 accounts not visited since the current cycle
   began (`MediaUsage.recounted_at`, indexed), every ten minutes; the looks
   seen once are kept in memory, so a restart only delays a correction.
+  So the invariant holds whatever a caller does, each pass also reads the
+  next 2,000 `Upload` rows (wrapping round the table) and gives any
+  uploader with no `MediaUsage` row one of zero, which is then corrected
+  like any other; a caller that writes `Upload` rows need not charge first
+  for the usage to come right, though it should, to be charged at once.
   An account whose recount fails is marked visited all the same, so it is
   retried next cycle rather than blocking the accounts behind it; a look
   that a whole cycle passed by (its account gone) is forgotten. `MediaUsage`
