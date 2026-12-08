@@ -25,6 +25,10 @@
 //! A write known to have missed starts its round over. [`MISSES`] of them
 //! in one run end it with [`DbError::Contended`], and the upgrade resumes
 //! later from a fresh read; so does a target's join still being recorded.
+//! A round that wrote what it set out to and must read again (a stamp, a
+//! dead row of the target's deleted) starts over too, but is no miss: each
+//! such write is one-way (a stamped row is never unstamped, a deleted row
+//! not brought back by the step), so it cannot repeat without end.
 //! A write whose outcome is unknown ends the run with its error: every step
 //! reads afresh when resumed, so a row is never dropped by mistake nor
 //! moved twice.
@@ -47,8 +51,8 @@ use crate::db::{DbError, had_no_effect};
 /// Rows read per batch of the guest's.
 const BATCH: u64 = 100;
 
-/// Rounds started over that one run takes before it gives up, to be
-/// resumed later from a fresh read.
+/// Rounds whose write missed that one run takes: the last of them gives
+/// up, to be resumed later from a fresh read.
 const MISSES: usize = 32;
 
 /// What one round did.
@@ -56,9 +60,23 @@ const MISSES: usize = 32;
 enum Round {
     /// Its work is done: nothing of the guest's is left there.
     Done,
-    /// Something changed under it, or it changed something to read again:
-    /// once more from a fresh read.
+    /// A write of its missed (something changed under it): once more from
+    /// a fresh read, counted against [`MISSES`].
     Again,
+    /// It wrote what it set out to (a stamp, a dead row deleted) and must
+    /// read again: once more from a fresh read, not counted.
+    Progressed,
+}
+
+impl Round {
+    /// The round after a preparatory write answered `wrote`: progress if
+    /// it hit, a miss if it missed.
+    fn after(wrote: &Wrote) -> Self {
+        match wrote {
+            Wrote::Row(_) => Self::Progressed,
+            Wrote::Missed => Self::Again,
+        }
+    }
 }
 
 /// What becomes of the guest's membership row when the target already has
@@ -114,14 +132,15 @@ fn step_error(e: GroupError) -> DbError {
     }
 }
 
-/// Counts a run's rounds started over ([`MISSES`]).
+/// Counts a run's missed rounds ([`MISSES`]); a round that progressed or
+/// finished is not counted.
 struct Misses(usize);
 
 impl Misses {
     fn count(&mut self, round: Round, what: &str) -> Result<(), DbError> {
         if round == Round::Again {
             self.0 += 1;
-            if self.0 > MISSES {
+            if self.0 >= MISSES {
                 return Err(DbError::Contended(format!(
                     "{what} kept changing during a guest upgrade"
                 )));
@@ -179,14 +198,15 @@ impl Groups {
         if group.owner != *guest {
             return Ok(Round::Done);
         }
+        // Settled or missed, which the answer does not tell apart: counted
+        // as a miss, so a group that keeps changing cannot hold the run.
         if self.settle(&group).await? {
             return Ok(Round::Again);
         }
         let row = match self.store.member(group_id, target).await? {
             None => None,
             Some(row) if form(row.version.as_deref()) == Form::Unversioned => {
-                self.store.stamp(&row).await?;
-                return Ok(Round::Again);
+                return Ok(Round::after(&self.store.stamp(&row).await?));
             }
             Some(row) => match self.store.mark(&row).await? {
                 Wrote::Row(marked) if marked.active => Some(*marked),
@@ -253,10 +273,7 @@ impl Groups {
         merging: bool,
     ) -> Result<Round, GroupError> {
         let marked = match form(row.version.as_deref()) {
-            Form::Unversioned => {
-                self.store.stamp(row).await?;
-                return Ok(Round::Again);
-            }
+            Form::Unversioned => return Ok(Round::after(&self.store.stamp(row).await?)),
             f => f == Form::Marked,
         };
         let gid = &row.group_id;
@@ -286,9 +303,10 @@ impl Groups {
             }
             Some(theirs) => match clash(&row.status, &theirs.status) {
                 Clash::TargetWins => self.drop_row(row, target).await,
-                // Dead, so nothing to announce; not proven if lost.
+                // Dead, so nothing to announce; not proven if lost. Either
+                // way no `leaving` row of the target's is left: progress.
                 Clash::ReplaceDead => match self.store.delete_leaving(gid, target).await {
-                    Ok(()) => Ok(Round::Again),
+                    Ok(()) => Ok(Round::Progressed),
                     Err(e) if had_no_effect(&e) => Ok(Round::Again),
                     Err(e) => Err(e.into()),
                 },
@@ -329,7 +347,33 @@ impl Groups {
 
 #[cfg(test)]
 mod tests {
-    use super::{Clash, clash, status as st};
+    use super::{Clash, MISSES, Misses, Round, clash, status as st};
+    use crate::db::DbError;
+
+    #[test]
+    fn the_run_gives_up_on_its_last_allowed_miss() {
+        let mut misses = Misses(0);
+        for _ in 1..MISSES {
+            misses.count(Round::Again, "a row").unwrap();
+        }
+        let gave_up = misses.count(Round::Again, "a row");
+        assert!(matches!(gave_up, Err(DbError::Contended(_))), "{gave_up:?}");
+    }
+
+    #[test]
+    fn rounds_that_progressed_or_finished_are_no_misses() {
+        let mut misses = Misses(0);
+        for _ in 0..10 * MISSES {
+            misses.count(Round::Progressed, "a row").unwrap();
+            misses.count(Round::Done, "a row").unwrap();
+        }
+        assert_eq!(misses.0, 0);
+        for _ in 1..MISSES {
+            misses.count(Round::Again, "a row").unwrap();
+            misses.count(Round::Progressed, "a row").unwrap();
+        }
+        assert!(misses.count(Round::Again, "a row").is_err());
+    }
 
     #[test]
     fn the_targets_row_wins_a_clash_only_when_it_is_a_membership() {

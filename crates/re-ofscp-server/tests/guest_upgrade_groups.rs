@@ -2,20 +2,26 @@
 //! own versioned writes (docs/decisions/0020 "One writer each"; 0032) on
 //! a real rhypedb-server: a guest owner's group handed to the target as
 //! the next revision, the target's row kept dormant and `member.updated`
-//! sent for it; a marked guest row fencing its group before it moves; an
-//! unversioned one stamped first.
+//! sent for it; an old release's unfinished transfer from the guest
+//! settled first; a marked guest row fencing its group before it moves; an
+//! unversioned one stamped first; and a write that keeps missing ending
+//! the run after `MISSES` (32) misses, to be resumed later.
 
 mod common;
 
 use std::sync::{Arc, Mutex};
 
 use axum::http::StatusCode;
-use common::groups::{Env, join};
+use common::groups::{Env, join, request};
+use common::harness::{SIGNED_AT, send};
+use common::legacy;
 use common::members::{nickname, roster};
+use common::proxy::{Proxy, provider_through};
 use common::upgrade::{PASSWORD, account, account_invite, claim, merge, setup};
 use futures_util::future::BoxFuture;
 use re_ofscp_server::db::Ql;
 use re_ofscp_server::groups::{Groups, MemberEvents};
+use re_ofscp_server::upgrade::{RESUME_AFTER_SECS, Upgrades};
 use re_ofscp_types::wire::Member;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -49,6 +55,8 @@ struct GroupRow {
     revision: i64,
     #[serde(default)]
     owner_display_name: Option<String>,
+    #[serde(default)]
+    transfer_from: Option<String>,
 }
 
 async fn group_row(env: &Env, g: &str) -> GroupRow {
@@ -87,14 +95,9 @@ async fn a_merge_hands_a_guest_owners_group_to_the_target_as_its_next_revision()
     let body = json!({"displayNameOverride": "Bobby"});
     let (s, b) = nickname(&env, &bob, &chan.g, "bob", body).await;
     assert_eq!(s, StatusCode::OK, "{b}");
-    // Data that says the guest owns the group (none can here, decision
-    // 0031): the fold must still hand it on.
-    let q = Ql::new("Group.filter(.group_id == ")
-        .str(&chan.g)
-        .raw(").update({ owner: ")
-        .str(&guest.actor)
-        .raw(" })");
-    env.state.db.execute(&q).await.unwrap();
+    // Data that says the guest owns the group: the fold must still hand
+    // it on.
+    make_guest_owner(&env, &chan.g, &guest.actor).await;
     let before = group_row(&env, &chan.g).await.revision;
     let events = Arc::new(Recorded::default());
     env.state.groups.on_member_events(events.clone());
@@ -108,11 +111,14 @@ async fn a_merge_hands_a_guest_owners_group_to_the_target_as_its_next_revision()
     // Marked, handed over: the revision moved (the guest's row, which a
     // merge into the owner drops, was unmarked and fenced nothing).
     assert_eq!(group.revision, before + 1);
-    // bob's row stays, dormant; the guest's is gone.
+    // bob's row stays, dormant, under the version the handover marked it
+    // with; the guest's is gone.
+    let bobs = member_row(&env, &chan.g, "bob@providera.com")
+        .await
+        .unwrap();
     assert!(
-        member_row(&env, &chan.g, "bob@providera.com")
-            .await
-            .is_some()
+        bobs["transfer_id"].as_str().unwrap().starts_with("m:"),
+        "{bobs}"
     );
     assert!(member_row(&env, &chan.g, &guest.actor).await.is_none());
     assert_eq!(
@@ -126,6 +132,81 @@ async fn a_merge_hands_a_guest_owners_group_to_the_target_as_its_next_revision()
             "bob@providera.com".to_owned(),
             "owner".to_owned()
         )]
+    );
+}
+
+/// Make the guest the owner of `g`, as data might say (none can be here,
+/// decision 0031).
+async fn make_guest_owner(env: &Env, g: &str, guest: &str) {
+    let q = Ql::new("Group.filter(.group_id == ")
+        .str(g)
+        .raw(").update({ owner: ")
+        .actor(guest)
+        .raw(" })");
+    env.state.db.execute(&q).await.unwrap();
+}
+
+#[tokio::test]
+async fn an_unfinished_transfer_from_the_guest_is_settled_not_re_keyed() {
+    let (env, _alice, chan, guest) = setup().await;
+    let bob = account(&env, "bob").await;
+    join(&env, &chan.g, &bob, "member").await;
+    // The guest owned the group, and the old release committed its
+    // transfer to bob but never finished it.
+    make_guest_owner(&env, &chan.g, &guest.actor).await;
+    let store = &env.state.groups.store;
+    let group = store.group(&chan.g).await.unwrap().unwrap();
+    let joined = legacy::mark(&env, &chan.g, &bob.id(), "xfr_old").await;
+    legacy::set_nickname(&env, &chan.g, &bob.id(), Some("Bobby")).await;
+    let now = SIGNED_AT.unix_timestamp();
+    let committed = legacy::commit(&env, &group, &bob.id(), joined, "xfr_old", now)
+        .await
+        .unwrap();
+    assert_eq!(committed.owner, bob.id());
+
+    let invite = account_invite(&env).await;
+    let body = json!({"handle": "ada", "password": PASSWORD, "inviteToken": invite});
+    let (s, r) = claim(&env, &guest, body).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+
+    // Settled: `transfer_from` cleared rather than re-keyed to ada, the
+    // nickname bob set on the row it marked carried to the owner, and the
+    // revision moved once (the guest's unmarked row fenced nothing).
+    let after = group_row(&env, &chan.g).await;
+    assert_eq!(after.owner, "bob@providera.com");
+    assert_eq!(after.transfer_from, None);
+    assert_eq!(after.owner_display_name.as_deref(), Some("Bobby"));
+    assert_eq!(after.revision, committed.revision + 1);
+}
+
+#[tokio::test]
+async fn a_row_move_that_keeps_missing_ends_the_run_after_32_misses() {
+    let (env, alice, chan, guest) = setup().await;
+    let _bob = account(&env, "bob").await;
+    let proxy = Proxy::new(&env.state.config.rhypedb_addr).await;
+    let (_state, app) = provider_through(&env, &proxy).await;
+    // Every re-key of the guest's row loses its race (its write sets the
+    // row's key; nothing else the merge sends does).
+    proxy.contend_always(", key: ");
+
+    let body = json!({"handle": "bob", "password": PASSWORD});
+    let req = request(Some(&guest), "POST", "/api/me/merge", Some(&body));
+    let (s, r, _, _) = send(&app, req).await;
+    assert!(s.is_server_error(), "{s} {r}");
+    // One re-key per round, each a fresh statement: the 32nd miss ended
+    // the run, and the row is still the guest's.
+    assert_eq!(proxy.statements_refused(), 32);
+    assert!(member_row(&env, &chan.g, &guest.actor).await.is_some());
+
+    // Resumed by the sweeper once the races stop: the row moves.
+    proxy.stop_contending();
+    let later = env.state.verifier.now() + RESUME_AFTER_SECS + 1;
+    Upgrades::resume_stale(&env.state, later).await.unwrap();
+    assert!(member_row(&env, &chan.g, &guest.actor).await.is_none());
+    let members = roster(&env, &alice, &chan.g).await;
+    assert!(
+        members.contains(&("bob@providera.com".to_owned(), "guest".to_owned())),
+        "{members:?}"
     );
 }
 
