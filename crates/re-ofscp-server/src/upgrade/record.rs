@@ -189,7 +189,10 @@ pub enum Created {
     Existing(Record),
 }
 
-/// Write `r`, unless the guest already has an upgrade in flight.
+/// Write `r`, unless the guest already has an upgrade in flight. The
+/// record gets a fresh revision, so a final pass that read an earlier
+/// record of the guest's (deleted since, and this one made by a fence)
+/// cannot delete this one ([`delete_settled`]).
 pub async fn create(db: &Db, r: &Record, now: i64) -> Result<Created, DbError> {
     let q = Ql::new("GuestUpgrade.create({ guest: ")
         .str(&r.guest)
@@ -205,7 +208,9 @@ pub async fn create(db: &Db, r: &Record, now: i64) -> Result<Created, DbError> {
         .str(r.display_name.as_deref().unwrap_or(""))
         .raw(", invite_hash: ")
         .str(r.invite_hash.as_deref().unwrap_or(""))
-        .raw(", rev: \"\", started_at: ")
+        .raw(", rev: ")
+        .str(&doc::new_id("rev_")?)
+        .raw(", started_at: ")
         .unix_seconds(now)
         .raw(", updated_at: ")
         .unix_seconds(now)
@@ -275,8 +280,9 @@ pub async fn delete(db: &Db, guest: &str) -> Result<(), DbError> {
 /// sweeper's final pass reads before it begins (`run::settle`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Freshness {
-    /// Replaced whenever the fence owes the record another pass
-    /// ([`owe_pass`]); empty until then.
+    /// Fresh for every record written ([`create`]), and replaced whenever
+    /// the fence owes the record another pass ([`owe_pass`]). Empty only
+    /// on a record an earlier release wrote.
     pub rev: String,
     /// Unix seconds.
     pub updated_at: i64,
