@@ -12,7 +12,7 @@ use std::time::Instant;
 
 use ofscp_core::wire::{SessionId, Signal, TrackLabel, TrackSource};
 use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
-use str0m::media::{Direction, Frequency, MediaKind, MediaTime, Mid};
+use str0m::media::{Direction, Frequency, KeyframeRequestKind, MediaKind, MediaTime, Mid};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, Input, Output, Rtc};
 
@@ -140,6 +140,14 @@ impl ClientPeer {
         writer
             .write(pt, Instant::now(), time, payload.to_vec())
             .is_ok()
+    }
+
+    /// Ask the host for a keyframe on the forwarded section `mid` (a PLI);
+    /// `false` if it cannot yet.
+    pub fn request_keyframe(&mut self, mid: Mid) -> bool {
+        self.rtc
+            .writer(mid)
+            .is_some_and(|mut w| w.request_keyframe(None, KeyframeRequestKind::Pli).is_ok())
     }
 
     /// The section it sends `source` on.

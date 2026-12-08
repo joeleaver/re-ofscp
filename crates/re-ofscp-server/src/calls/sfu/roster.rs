@@ -79,17 +79,26 @@ pub struct Roster {
 }
 
 impl Roster {
-    /// Add `session` of `call` with `flags`, or refresh its flags.
-    pub fn admit(&self, session: &SessionId, call: &LocalId, flags: MediaFlags) {
+    /// Add `session` of `call` with `flags`, or refresh its flags. `true`
+    /// if it was not a member before.
+    pub fn admit(&self, session: &SessionId, call: &LocalId, flags: MediaFlags) -> bool {
         let member = Member {
             call: call.clone(),
             flags,
         };
         let mut members = self.lock();
-        if members.get(session) != Some(&member) {
+        let before = members.get(session);
+        let new = before.is_none();
+        if before != Some(&member) {
             members.insert(session.clone(), member);
             self.bump();
         }
+        new
+    }
+
+    /// Whether `session` is a member.
+    pub fn contains(&self, session: &SessionId) -> bool {
+        self.lock().contains_key(session)
     }
 
     /// Set `session`'s flags, if it is a member.

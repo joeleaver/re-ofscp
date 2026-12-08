@@ -20,6 +20,7 @@ use serde::de::DeserializeOwned;
 use tokio::time::Instant;
 
 use super::hub::{CallHub, ICE_RETRY_AFTER_SECS, ws_error};
+use super::sfu::SfuRefused;
 use super::{Admission, CallError, ChannelAccess, FreshIds, JoinKind, JoinRequest, SignalRoute};
 use crate::db::doc::new_id;
 use crate::ws::ConnId;
@@ -282,16 +283,20 @@ impl CallHub {
             // `sfu` only when there is a forwarding unit, so `None` is a
             // call no unit serves: answered as for no such peer.
             SignalRoute::Sfu { from } => match self.sfu() {
-                Some(sfu) => sfu
-                    .signal(&signal.call, &from, signal.signal)
-                    .map_err(|_| {
-                        ws_error(
-                            CallError::ServiceUnavailable {
-                                retry_after_secs: UNAVAILABLE_RETRY_SECS,
-                            },
-                            "the forwarding unit is busy; send it again",
-                        )
-                    })?,
+                Some(sfu) => {
+                    sfu.signal(&signal.call, &from, signal.signal)
+                        .map_err(|e| match e {
+                            SfuRefused::Busy => ws_error(
+                                CallError::ServiceUnavailable {
+                                    retry_after_secs: UNAVAILABLE_RETRY_SECS,
+                                },
+                                "the forwarding unit is busy; send it again",
+                            ),
+                            // §9.4: `bad_request` for a malformed message;
+                            // 0028, *Limits and abuse*.
+                            SfuRefused::Offer(e) => WsError::bad_request(e.to_string()),
+                        })?
+                }
                 None => return Err(WsError::not_found("this call has no forwarding unit")),
             },
             // The addressee is suspended: dropped (§9.4).

@@ -131,6 +131,23 @@ impl Rig {
             .collect()
     }
 
+    /// `session` reloads: a new client peer connection, whose initial
+    /// offer sends `sources` (§9.3), replaces its old one, which goes
+    /// quiet.
+    pub fn reload(&mut self, session: &SessionId, sources: &[TrackSource]) {
+        let mut client = ClientPeer::new();
+        let offer = client.offer(sources);
+        self.clients.insert(session.clone(), client);
+        self.inbox.retain(|(s, _)| s != session);
+        self.signal(session, offer);
+        self.streaming.insert(session.clone(), sources.to_vec());
+    }
+
+    /// Stream `sources` from `session` (in place of what it streamed).
+    pub fn stream(&mut self, session: &SessionId, sources: &[TrackSource]) {
+        self.streaming.insert(session.clone(), sources.to_vec());
+    }
+
     /// Stop `session` streaming.
     pub fn mute_client(&mut self, session: &SessionId) {
         self.streaming.remove(session);
@@ -212,10 +229,13 @@ impl Rig {
                     let _ = self.socket.send_to(&contents, destination);
                 }
                 SfuOutput::Signal {
-                    session, signal, ..
+                    session,
+                    signal,
+                    ticket,
+                    ..
                 } => {
                     if self.unreachable.contains(&session) {
-                        self.core.undelivered(&session);
+                        self.core.undelivered(&session, ticket);
                         continue;
                     }
                     self.sent.push((session.clone(), signal.clone()));

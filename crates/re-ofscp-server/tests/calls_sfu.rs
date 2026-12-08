@@ -7,142 +7,21 @@
 //! against the spec's schema; discovery still does not advertise `sfu`.
 
 mod common;
+#[path = "common/sfu_member.rs"]
+#[allow(dead_code)]
+mod sfu_member;
 #[path = "common/sfu_peer.rs"]
 #[allow(dead_code)]
 mod sfu_peer;
 
-use std::time::{Duration, Instant};
-
 use axum::http::StatusCode;
 use common::calls::{World, error_for};
 use common::groups::call;
-use common::ws::Client;
 use common::{assert_valid, schema};
-use ofscp_core::LocalId;
-use ofscp_core::wire::{SessionId, Signal, SignalPeer, TrackSource};
-use ofscp_core::ws::{CallSignal, CallSignalEvent};
+use ofscp_core::wire::Signal;
 use re_ofscp_server::discovery::PATH;
-use serde_json::{Value, json};
-use sfu_peer::{ClientPeer, opus_frame, vp8_frame};
-
-const SETTLE: Duration = Duration::from_secs(15);
-const MIC: TrackSource = TrackSource::Microphone;
-const CAM: TrackSource = TrackSource::Camera;
-
-/// One participant: its connection, its media peer and its session.
-struct Member {
-    ws: Client,
-    peer: ClientPeer,
-    session: SessionId,
-    /// Every signal the host sent it, in order.
-    from_host: Vec<Signal>,
-}
-
-impl Member {
-    /// Join `w`'s call with the camera on, then offer a microphone and a
-    /// camera to the forwarding unit.
-    async fn join(w: &World, who: &common::groups::Party, ip: &str) -> (Self, String) {
-        let mut ws = w.connect(who, ip).await;
-        let ack = w.join_call(&mut ws, json!({"camera": true})).await;
-        assert_eq!(ack["data"]["call"]["topology"], "sfu", "{ack}");
-        let call = ack["data"]["call"]["id"].as_str().unwrap().to_owned();
-        let session = SessionId::new(ack["data"]["session"].as_str().unwrap()).unwrap();
-        let mut m = Self {
-            ws,
-            peer: ClientPeer::new(),
-            session,
-            from_host: Vec::new(),
-        };
-        let offer = m.peer.offer(&[MIC, CAM]);
-        m.signal(&call, offer).await;
-        (m, call)
-    }
-
-    /// Send `signal` to the forwarding unit.
-    async fn signal(&mut self, call: &str, signal: Signal) -> String {
-        let command = CallSignal {
-            call: LocalId::new(call).unwrap(),
-            to: SignalPeer::Sfu,
-            signal,
-        };
-        let data = serde_json::to_value(command).unwrap();
-        self.ws.command("call.signal", data).await
-    }
-
-    /// Read what has arrived, answering the host's offers; the other
-    /// events, in order.
-    async fn drain(&mut self, call: &str) -> Vec<Value> {
-        let mut others = Vec::new();
-        while let Ok(e) = tokio::time::timeout(Duration::from_millis(5), self.ws.event()).await {
-            if e["type"] != "call.signal" {
-                others.push(e);
-                continue;
-            }
-            assert_valid(&schema("ws/call-signal-event.json"), &e);
-            assert_eq!(e["data"]["from"], "sfu", "{e}");
-            assert!(e["data"].get("fromUser").is_none(), "{e}");
-            let event: CallSignalEvent = serde_json::from_value(e["data"].clone()).unwrap();
-            assert_eq!(event.call.as_str(), call);
-            if let Some(answer) = self.peer.take(&event.signal) {
-                self.signal(call, answer).await;
-            }
-            self.from_host.push(event.signal);
-        }
-        others
-    }
-
-    /// The host's offers so far.
-    fn offers(&self) -> Vec<&Signal> {
-        self.from_host
-            .iter()
-            .filter(|s| matches!(s, Signal::Offer { .. }))
-            .collect()
-    }
-}
-
-/// The `(source, session)` labels of `signal`, sorted.
-fn labels(signal: &Signal) -> Vec<(String, String)> {
-    let (Signal::Offer { tracks, .. } | Signal::Answer { tracks, .. }) = signal else {
-        panic!("not a description: {signal:?}");
-    };
-    let mut v: Vec<_> = tracks
-        .iter()
-        .map(|t| {
-            let session = t.session.as_ref().expect("the host labels every section");
-            (format!("{:?}", t.source), session.to_string())
-        })
-        .collect();
-    v.sort();
-    v
-}
-
-/// Pump every member's media and signalling, sending a frame on each
-/// section every round, until `done` or [`SETTLE`] runs out.
-async fn run_until(
-    call: &str,
-    members: &mut [&mut Member],
-    mut done: impl FnMut(&[&mut Member]) -> bool,
-) {
-    let start = Instant::now();
-    let mut tag = 0_u8;
-    while !done(members) {
-        assert!(start.elapsed() < SETTLE, "never settled");
-        tag = tag.wrapping_add(1);
-        for m in members.iter_mut() {
-            m.peer.pump();
-            m.peer.send(MIC, &opus_frame(tag));
-            m.peer.send(CAM, &vp8_frame(tag));
-            m.drain(call).await;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-}
-
-/// Whether `m` has had media of both kinds from each of `from`.
-fn hears(m: &Member, from: &[&SessionId]) -> bool {
-    from.iter()
-        .all(|s| m.peer.got(s, MIC) > 0 && m.peer.got(s, CAM) > 0)
-}
+use serde_json::json;
+use sfu_member::{MIC, Member, hears, labels, run_until};
 
 #[tokio::test]
 async fn three_clients_forward_through_the_host_and_are_relabelled_on_leave() {

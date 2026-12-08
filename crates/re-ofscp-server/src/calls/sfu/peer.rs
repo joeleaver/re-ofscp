@@ -31,19 +31,25 @@ use str0m::net::Protocol;
 use str0m::{Candidate, Input, Output, Rtc, RtcError};
 
 use super::roster::MediaFlags;
-use super::route;
+use super::{route, sdp};
 
 /// How long the host waits for the answer to its offer.
 pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The fewest time between two keyframe requests for one received track.
+/// The fewest time between two keyframe requests for one received track,
+/// and between two a receiver may have passed on for one forwarded
+/// section.
 const KEYFRAME_INTERVAL: Duration = Duration::from_secs(1);
 
-/// A received track: one section of one sender.
+/// A received track: one section of one sender's connection.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TrackKey {
     /// The sender's session.
     pub session: SessionId,
+    /// Which of its connections (a new initial offer replaces one,
+    /// §9.3), so a section of the old one is never taken for the new
+    /// one's section at the same `mid`.
+    pub conn: u64,
     /// The section's `mid` on the sender's connection.
     pub mid: Mid,
 }
@@ -63,6 +69,17 @@ struct OutTrack {
     from: TrackKey,
     source: TrackSource,
     state: OutState,
+    /// When the client's last keyframe request on it was passed on.
+    last_keyframe_request: Option<Instant>,
+}
+
+/// The host's offer in flight.
+#[derive(Debug)]
+struct Pending {
+    offer: SdpPendingOffer,
+    since: Instant,
+    /// Its number on this connection (see [`Peer::undelivered`]).
+    seq: u64,
 }
 
 /// Where a forwarded section is in its negotiation.
@@ -106,6 +123,8 @@ pub enum PeerEvent {
 /// One participant's connection with the forwarding unit.
 #[derive(Debug)]
 pub struct Peer {
+    /// Which connection of the unit's this is.
+    pub conn: u64,
     /// Its call.
     pub call: LocalId,
     /// Its flags, as the roster holds them.
@@ -114,7 +133,13 @@ pub struct Peer {
     /// The sections the client sends, by `mid`.
     pub tracks_in: HashMap<Mid, InTrack>,
     tracks_out: Vec<OutTrack>,
-    pending: Option<(SdpPendingOffer, Instant)>,
+    pending: Option<Pending>,
+    /// How many offers the host has made.
+    offers: u64,
+    /// The `sess-id` of the client's peer connection, once it offered.
+    remote_session: Option<u64>,
+    /// The host's ICE username fragment, once it answered.
+    ufrag: Option<String>,
     /// The host has answered the client's first offer.
     answered: bool,
     /// The host's last offer was rolled back; it waits for the client.
@@ -124,10 +149,12 @@ pub struct Peer {
 }
 
 impl Peer {
-    /// A connection for a participant of `call` with `flags`, whose one
-    /// host candidate is `public` (0028, *How it forwards*), and whose
-    /// host offers are rolled back after `answer_timeout` unanswered.
+    /// Connection `conn`, for a participant of `call` with `flags`,
+    /// whose one host candidate is `public` (0028, *How it forwards*),
+    /// and whose host offers are rolled back after `answer_timeout`
+    /// unanswered.
     pub fn new(
+        conn: u64,
         call: LocalId,
         flags: MediaFlags,
         public: SocketAddr,
@@ -147,12 +174,16 @@ impl Peer {
         let candidate = Candidate::host(public, "udp")?;
         rtc.add_local_candidate(candidate);
         Ok(Self {
+            conn,
             call,
             flags,
             rtc,
             tracks_in: HashMap::new(),
             tracks_out: Vec::new(),
             pending: None,
+            offers: 0,
+            remote_session: None,
+            ufrag: None,
             answered: false,
             stalled: false,
             deadline: None,
@@ -163,6 +194,16 @@ impl Peer {
     /// Whether the connection still lives.
     pub fn is_alive(&self) -> bool {
         self.rtc.is_alive()
+    }
+
+    /// The `sess-id` of the client's peer connection, once it offered.
+    pub fn remote_session(&self) -> Option<u64> {
+        self.remote_session
+    }
+
+    /// The host's ICE username fragment, once it answered.
+    pub fn ufrag(&self) -> Option<&str> {
+        self.ufrag.as_deref()
     }
 
     /// Whether `input` is this connection's.
@@ -188,10 +229,7 @@ impl Peer {
 
     /// When the connection next wants [`Self::tick`].
     pub fn deadline(&self) -> Option<Instant> {
-        let answer = self
-            .pending
-            .as_ref()
-            .map(|(_, since)| *since + self.answer_timeout);
+        let answer = self.pending.as_ref().map(|p| p.since + self.answer_timeout);
         match (self.deadline, answer) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -230,7 +268,7 @@ impl Peer {
     /// was.
     pub fn accept_offer(
         &mut self,
-        sdp: &str,
+        offer: SdpOffer,
         labels: &[TrackLabel],
         now: Instant,
     ) -> Option<Signal> {
@@ -238,7 +276,7 @@ impl Peer {
         if self.pending.is_some() {
             return None;
         }
-        let offer = SdpOffer::from_sdp_string(sdp).ok()?;
+        let remote_session = sdp::session_of(&offer);
         let answer = match self.rtc.sdp_api().accept_offer(offer) {
             Ok(answer) => answer,
             Err(e) => {
@@ -248,6 +286,8 @@ impl Peer {
         };
         self.answered = true;
         self.stalled = false;
+        self.remote_session = Some(remote_session);
+        self.ufrag = sdp::local_ufrag(&answer);
         self.relabel(labels);
         Some(Signal::Answer {
             sdp: answer.to_sdp_string(),
@@ -258,7 +298,7 @@ impl Peer {
     /// The client's `answer` to the host's offer. Returns the forwarded
     /// video sections it opened, whose senders should send a keyframe.
     pub fn accept_answer(&mut self, sdp: &str, labels: &[TrackLabel]) -> Vec<TrackKey> {
-        let Some((pending, _)) = self.pending.take() else {
+        let Some(Pending { offer: pending, .. }) = self.pending.take() else {
             // No offer of ours is waiting (it timed out, or this is a
             // stray): nothing to apply.
             return Vec::new();
@@ -310,10 +350,12 @@ impl Peer {
         }
     }
 
-    /// The host's offer did not reach the client: roll it back and wait for
-    /// the client.
-    pub fn undelivered(&mut self) {
-        if self.pending.is_some() {
+    /// The host's offer `seq` did not reach the client: roll it back, if
+    /// it is still the one in flight, and wait for the client. (It is
+    /// reported after the fact, so a later offer may be in flight by
+    /// then; that one is left alone.)
+    pub fn undelivered(&mut self, seq: u64) {
+        if self.pending.as_ref().is_some_and(|p| p.seq == seq) {
             self.rollback();
             self.stalled = true;
         }
@@ -347,15 +389,16 @@ impl Peer {
                     from: key.clone(),
                     source: *source,
                     state: OutState::ToOpen,
+                    last_keyframe_request: None,
                 });
             }
         }
     }
 
-    /// The host's own offer, when its forwarded sections differ from what
-    /// was negotiated and it may offer now (§9.4: the host renegotiates
-    /// whenever that set changes).
-    pub fn negotiate(&mut self, now: Instant) -> Option<Signal> {
+    /// The host's own offer, with its number, when its forwarded sections
+    /// differ from what was negotiated and it may offer now (§9.4: the
+    /// host renegotiates whenever that set changes).
+    pub fn negotiate(&mut self, now: Instant) -> Option<(Signal, u64)> {
         self.expire(now);
         if !self.answered || self.stalled || self.pending.is_some() || !self.rtc.is_alive() {
             return None;
@@ -393,11 +436,17 @@ impl Peer {
             return None;
         }
         let (offer, pending) = change.apply()?;
-        self.pending = Some((pending, now));
-        Some(Signal::Offer {
+        self.offers += 1;
+        self.pending = Some(Pending {
+            offer: pending,
+            since: now,
+            seq: self.offers,
+        });
+        let signal = Signal::Offer {
             sdp: offer.to_sdp_string(),
             tracks: self.sending_labels(),
-        })
+        };
+        Some((signal, self.offers))
     }
 
     /// The `mid` the host forwards `key` on, once negotiated.
@@ -408,12 +457,23 @@ impl Peer {
         })
     }
 
-    /// Whose track the forwarded section `mid` carries.
-    pub fn source_of(&self, mid: Mid) -> Option<&TrackKey> {
-        self.tracks_out
-            .iter()
-            .find(|t| t.state.sending_mid() == Some(mid))
-            .map(|t| &t.from)
+    /// The client asked for a keyframe on the forwarded section `mid`:
+    /// whose track to ask, unless this client already had one passed on
+    /// for it within [`KEYFRAME_INTERVAL`] (a receiver cannot make a
+    /// sender produce keyframe after keyframe).
+    pub fn keyframe_wanted(&mut self, mid: Mid, now: Instant) -> Option<TrackKey> {
+        let track = self
+            .tracks_out
+            .iter_mut()
+            .find(|t| t.state.sending_mid() == Some(mid))?;
+        if track
+            .last_keyframe_request
+            .is_some_and(|t| now.saturating_duration_since(t) < KEYFRAME_INTERVAL)
+        {
+            return None;
+        }
+        track.last_keyframe_request = Some(now);
+        Some(track.from.clone())
     }
 
     /// Write `data`, from another participant, on the forwarded section
@@ -462,10 +522,17 @@ impl Peer {
     /// label the description does not bear out (no such section, one the
     /// host does not receive on, or a source of the other kind) is
     /// ignored, and a section with no label is not forwarded: whose and
-    /// what it is would be unknown (§9.4).
+    /// what it is would be unknown (§9.4). Only the first section labelled
+    /// with each `source` is taken: a participant sends one microphone,
+    /// one camera, one screen and one `screenAudio` (§9.5), and
+    /// `maxVideoTracks` counts them so (§9.1). The others are not
+    /// forwarded.
     fn relabel(&mut self, labels: &[TrackLabel]) {
-        let mut tracks = HashMap::new();
+        let mut tracks: HashMap<Mid, InTrack> = HashMap::new();
         for label in labels {
+            if tracks.values().any(|t| t.source == label.source) {
+                continue;
+            }
             let mid = Mid::from(label.mid.as_str());
             let Some(media) = self.rtc.media(mid) else {
                 continue;
@@ -509,7 +576,7 @@ impl Peer {
         if self
             .pending
             .as_ref()
-            .is_some_and(|(_, since)| now.saturating_duration_since(*since) >= self.answer_timeout)
+            .is_some_and(|p| now.saturating_duration_since(p.since) >= self.answer_timeout)
         {
             self.rollback();
             self.stalled = true;
