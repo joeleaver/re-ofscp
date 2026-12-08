@@ -15,6 +15,7 @@ use common::harness::SIGNED_AT;
 use common::upgrade::{PASSWORD, account, merge, setup};
 use futures_util::stream::{self, StreamExt as _};
 use re_ofscp_server::blocks::MAX_BLOCKS;
+use re_ofscp_server::blocks::count::BlockCounts;
 use re_ofscp_server::blocks::store::BlockStore;
 use re_ofscp_server::db::Ql;
 use re_ofscp_server::media::rows::{MediaRows, NewUpload};
@@ -47,7 +48,13 @@ async fn a_merge_past_the_block_limit_keeps_every_block() {
     let (s, p) = merge(&env, &guest, "bob", PASSWORD).await;
     assert_eq!(s, StatusCode::OK, "{p}");
 
-    // Every block of both, none twice: three past the limit.
+    // Every block of both, none twice: three past the limit, and the
+    // count (made from bob's rows, then raised by the guest's) says so;
+    // the guest's count is gone (docs/decisions/0038).
+    let counts = BlockCounts::new(env.state.db.clone(), BlockStore::new(env.state.db.clone()));
+    let count = counts.get(&t).await.unwrap().map(|c| c.count);
+    assert_eq!(count, Some(MAX_BLOCKS as i64 + 3));
+    assert_eq!(counts.get(&g).await.unwrap(), None);
     let listed = blocks(&env, &bob).await;
     assert_eq!(listed.len(), MAX_BLOCKS + 3);
     let distinct: BTreeSet<&String> = listed.iter().collect();
@@ -71,6 +78,8 @@ async fn a_merge_past_the_block_limit_keeps_every_block() {
     assert_eq!(s, StatusCode::CREATED, "{b}");
     let (s, b) = block(&env, &bob, "newer@d.example").await;
     assert_eq!(s, StatusCode::CONFLICT, "{b}");
+    let count = counts.get(&t).await.unwrap().map(|c| c.count);
+    assert_eq!(count, Some(MAX_BLOCKS as i64));
 }
 
 #[tokio::test]

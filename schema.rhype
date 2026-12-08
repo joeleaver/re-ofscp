@@ -911,6 +911,23 @@ type Block {
     created_at: DateTime
 }
 
+// How many `Block` rows `owner` holds, and blocks in flight
+// (docs/decisions/0038). A new block reserves its place here first, with a
+// compare-and-set on `rev` (new on every change of `count`) that refuses
+// at the limit; an unblock gives it back. Made from a count of the rows
+// when first needed. `seen_rev`, `seen_rows` and `seen_at` (unix seconds)
+// are the last look at the rows while the count was at the limit: a count
+// still at `seen_rev`, and rows still `seen_rows`, a grace later are
+// corrected to the rows. `seen_rev` is empty when nobody looked.
+type BlockCount {
+    owner: String @unique
+    count: i64
+    rev: String
+    seen_rev: String
+    seen_rows: i64
+    seen_at: i64
+}
+
 // A local user's DM preferences (docs/decisions/0030): `allow` is
 // "authenticated", "sharedGroups", "contacts" or "nobody"; `others` is
 // "requests" or "refuse". A user with no row has the defaults
