@@ -9,7 +9,7 @@
 //!   none. Half of a pair is an error. `CALLS_TURN_TTL` bounds every
 //!   credential's life (§9.9).
 //! * **SFU**: `CALLS_SFU_PUBLIC_IP` and `CALLS_SFU_PUBLIC_PORT` (both or
-//!   neither), its caps and its egress budgets.
+//!   neither), its caps, its egress rate and its monthly egress ceiling.
 //!
 //! What this configuration lets the provider advertise in
 //! `capabilities.calls` (§9.1) is [`CallsConfig::capabilities`].
@@ -33,6 +33,9 @@ pub const DEFAULT_SFU_MAX_PARTICIPANTS: u32 = 25;
 pub const DEFAULT_SFU_MAX_VIDEO_TRACKS: u32 = 16;
 /// Default `CALLS_SFU_EGRESS_BPS`: 24 MiB per second, in bytes per second.
 pub const DEFAULT_SFU_EGRESS_BYTES_PER_SEC: u64 = 24 * 1024 * 1024;
+/// Default `CALLS_SFU_MONTHLY_BYTES`: 60 GiB, in bytes. It keeps SFU
+/// egress well inside the project's 100 GiB monthly quota.
+pub const DEFAULT_SFU_MONTHLY_BYTES: u64 = 60 * 1024 * 1024 * 1024;
 /// Largest accepted SFU participant and video-track cap.
 pub const MAX_SFU_CAP: u32 = 1_000;
 /// Shortest accepted `CALLS_TURN_COTURN_SECRET`: anyone holding it can
@@ -95,9 +98,12 @@ pub struct SfuConfig {
     /// The provider-wide egress budget, in **bytes** per second
     /// (`CALLS_SFU_EGRESS_BPS`, default 24 MiB/s).
     pub egress_bytes_per_sec: u64,
-    /// The monthly egress quota, in bytes (`CALLS_SFU_MONTHLY_BYTES`);
-    /// `None`: unmetered.
-    pub monthly_bytes: Option<u64>,
+    /// The SFU's monthly egress ceiling, in bytes
+    /// (`CALLS_SFU_MONTHLY_BYTES`, default [`DEFAULT_SFU_MONTHLY_BYTES`],
+    /// positive). Once a month's SFU egress reaches it, new `sfu` joins
+    /// are refused, so calls can never use up the project's quota and
+    /// hibernate the provider.
+    pub monthly_bytes: u64,
 }
 
 impl CallsConfig {
@@ -122,7 +128,8 @@ impl CallsConfig {
                 )?,
                 egress_bytes_per_sec: positive(get, "CALLS_SFU_EGRESS_BPS")?
                     .unwrap_or(DEFAULT_SFU_EGRESS_BYTES_PER_SEC),
-                monthly_bytes: positive(get, "CALLS_SFU_MONTHLY_BYTES")?,
+                monthly_bytes: positive(get, "CALLS_SFU_MONTHLY_BYTES")?
+                    .unwrap_or(DEFAULT_SFU_MONTHLY_BYTES),
             },
         })
     }

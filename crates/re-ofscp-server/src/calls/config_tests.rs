@@ -43,7 +43,7 @@ fn nothing_set_means_no_provider_and_the_defaults() {
     assert_eq!(c.sfu.max_participants, 25);
     assert_eq!(c.sfu.max_video_tracks, 16);
     assert_eq!(c.sfu.egress_bytes_per_sec, 25_165_824);
-    assert_eq!(c.sfu.monthly_bytes, None);
+    assert_eq!(c.sfu.monthly_bytes, 64_424_509_440);
     assert_eq!(c.capabilities(), None);
 }
 
@@ -209,7 +209,7 @@ fn sfu_caps_and_budgets_are_read_and_bounded() {
     assert_eq!(c.sfu.max_participants, 50);
     assert_eq!(c.sfu.max_video_tracks, 25);
     assert_eq!(c.sfu.egress_bytes_per_sec, 1_000_000);
-    assert_eq!(c.sfu.monthly_bytes, Some(1_099_511_627_776));
+    assert_eq!(c.sfu.monthly_bytes, 1_099_511_627_776);
     for (name, bad) in [
         ("CALLS_SFU_MAX_PARTICIPANTS", "1"),
         ("CALLS_SFU_MAX_PARTICIPANTS", "1001"),
@@ -219,6 +219,7 @@ fn sfu_caps_and_budgets_are_read_and_bounded() {
         ("CALLS_SFU_EGRESS_BPS", "24MiB"),
         ("CALLS_SFU_MONTHLY_BYTES", "0"),
         ("CALLS_SFU_MONTHLY_BYTES", "-5"),
+        ("CALLS_SFU_MONTHLY_BYTES", ""),
     ] {
         assert_eq!(invalid_name(load(&[(name, bad)])), name, "{bad:?}");
     }
