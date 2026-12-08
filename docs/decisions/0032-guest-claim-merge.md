@@ -183,12 +183,12 @@ module keeps rules on who writes its rows. Decision 0020 lets only
 `groups/row_write.rs` write a `Membership` row and only
 `groups/owner_store.rs` write a group's `owner`, each under the row's
 version or the group's revision (a test greps the source for any other
-writer). So the group steps call `rekey_row`/`delete_row` and
-`rekey_owner`/`rekey_transfer_from` there: a membership moves under its
-version as read and takes a fresh one, and an ownership moves as the
-group's next revision, so a transfer prepared against the guest's row or
-the group as it was meets a version it never read and stops. The
-contact and block stores likewise re-key a row under its `rev` and give
+writer). So the group steps drive the writes there, through
+`groups/guest_upgrade.rs` (*Group records obey "one writer each"*
+below): a membership moves under its version as read and takes a fresh
+one, and an ownership moves as the group's next revision, so a transfer
+prepared against the guest's row or the group as it was meets a version
+it never read and stops. The contact and block stores likewise re-key a row under its `rev` and give
 it a new one. Every write of a table that stores a guest declares it
 (`Ql::actor`/`Ql::names`), for the fence above.
 
@@ -280,6 +280,45 @@ it alone. Its membership row stays, dormant, as an owner's row does
 ignores it; a later transfer rewrites it). Deleting it instead would
 need a sweep of every group the target owns to be resumable, and would
 touch rows of groups the merge never moved.
+
+Only active groups are handed over; a group being deleted keeps naming
+the guest until its purge (no transfer can commit on it, and its rows
+are `ended`). An old release's unfinished transfer from the guest is
+settled (0020), which clears `transfer_from`, rather than re-keyed.
+
+### Group records obey "one writer each"
+
+The upgrade writes no `Membership` row and no `Group.owner` itself
+(0020, *One writer each*): `groups/guest_upgrade.rs` drives the writes
+of `groups/row_write.rs` and `groups/owner_store.rs`, each round run as
+the provider's own group change, under an edits permit and an
+announcing guard (0014), so a membership's end or start is announced
+with the write that made it, and only when that write may have changed
+something.
+
+- **H, the handover** of a group the guest owns is T2, T4 and T5 of a
+  transfer: read the group (active, owned by the guest; settle an old
+  release's transfer first), mark the target's active row under its
+  version as read (stamping an unversioned one first), then one
+  compare-and-set of the group on that revision (`hand_over`), moving
+  it. An edit or removal of the target that read the mark fences the
+  group, so the handover misses; one that read an older version misses
+  its own write.
+- **U, moving a row** is an edit of the guest: stamp an unversioned
+  row; read its group, and fence it (W3) if the row is marked, so no
+  transfer that read the group before can commit; then one write under
+  the version as read: the row re-keyed to the target (`rekey`:
+  key, actor and role, a fresh unmarked version) or deleted where the
+  target's standing wins (`delete_as_read`). A target row that is
+  `leaving` is deleted by `delete_leaving` and the round starts over.
+- A write known to have missed starts its round over from a fresh read;
+  32 of them in one run end it with `Contended`, and the upgrade
+  resumes later (the sweeper, or the fence's next round). So does a
+  target's join still being recorded. A write whose outcome is unknown
+  ends the run with its error; the resumed step reads afresh, so a row
+  is never dropped by mistake nor moved twice. A re-key lost in flight
+  is proven by the target's row bearing its version, as every row
+  write is.
 
 ### What a claimed account keeps
 
