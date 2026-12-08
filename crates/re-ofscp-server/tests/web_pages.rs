@@ -195,8 +195,8 @@ async fn the_invite_token_in_the_link_reaches_no_log() {
         .finish();
     let _guard = tracing::subscriber::set_default(subscriber);
 
-    // The link as shared, the same with more in its query, and the page's
-    // own post (a wrong one, then the right one).
+    // The link as shared, the same with more in its query or a trailing
+    // slash; then the page's own post, which spends the token.
     for path in [
         format!("/register?invite={token}"),
         format!("/register?x=1&invite={token}"),
