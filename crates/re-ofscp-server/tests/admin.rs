@@ -80,7 +80,7 @@ async fn sessions_are_restricted_until_totp_is_enrolled() {
     let res = login(&env, "root", "owner password 1", None).await;
     assert_eq!(res.status, StatusCode::OK, "{}", res.json);
     let set_cookie = res.headers[header::SET_COOKIE].to_str().unwrap().to_owned();
-    for attr in ["HttpOnly", "Secure", "SameSite=Strict", "Path=/api/admin"] {
+    for attr in ["HttpOnly", "Secure", "SameSite=Strict", "; Path=/;"] {
         assert!(set_cookie.contains(attr), "{set_cookie}");
     }
     assert_eq!(res.json["restricted"], true);
