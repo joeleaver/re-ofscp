@@ -29,6 +29,7 @@ mod run;
 mod steps_accounts;
 mod steps_content;
 mod steps_groups;
+mod steps_media;
 mod steps_personal;
 mod steps_relations;
 pub mod tombstone;

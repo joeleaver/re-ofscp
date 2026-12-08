@@ -1,12 +1,11 @@
-//! Re-keying what the guest wrote, uploaded and was told (§4.8.1): the
+//! Re-keying what the guest wrote and was told (§4.8.1): the
 //! messages of every log (channel or direct conversation), reactions,
-//! uploads and notifications.
+//! notifications (uploads are `steps_media`).
 
 use futures_util::future::BoxFuture;
 
 use super::rekey::{Keyed, Rekey, RekeyStep, move_keyed, owner_prefix};
 use crate::db::{DbError, Ql};
-use crate::media::rows::MediaRows;
 
 /// `Message`, `MessageTally` and a `ChannelLog`'s pending create: every
 /// message the guest wrote becomes the target's, renumbered among the
@@ -62,26 +61,6 @@ impl RekeyStep for Reactions {
             move_keyed(r.db(), &REACTIONS, &r.from(), &r.to())
                 .await
                 .map(drop)
-        })
-    }
-}
-
-/// `Upload` and `MediaUsage`: the guest's uploads become the target's, and
-/// so do the bytes they charge, even past the target's quota (it then
-/// uploads nothing more until under it; docs/decisions/0032, *Caps*).
-pub struct Media;
-
-impl RekeyStep for Media {
-    fn tables(&self) -> &'static [&'static str] {
-        &["Upload", "MediaUsage"]
-    }
-
-    fn run<'a>(&'a self, r: &'a Rekey<'a>) -> BoxFuture<'a, Result<(), DbError>> {
-        Box::pin(async move {
-            let rows = MediaRows::new(r.state.db.clone());
-            let (from, to) = (r.from(), r.to());
-            rows.move_uploads(&from, &to).await?;
-            rows.move_usage(&from, &to).await
         })
     }
 }

@@ -65,6 +65,14 @@ struct Usage {
     bytes: i64,
 }
 
+#[derive(Debug, Deserialize)]
+struct UploadId {
+    upload_id: String,
+}
+
+/// Uploads [`MediaRows::move_uploads`] reads per batch.
+const MOVE_BATCH: u64 = 100;
+
 /// The outcome of [`MediaRows::charge`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Charge {
@@ -174,42 +182,6 @@ impl MediaRows {
             .is_empty())
     }
 
-    /// A guest upgrade (docs/decisions/0032): every upload of `from`
-    /// becomes `to`'s. Idempotent.
-    pub async fn move_uploads(&self, from: &str, to: &str) -> Result<(), DbError> {
-        let q = Ql::new("Upload.filter(.uploader == ")
-            .str(from)
-            .raw(").update({ uploader: ")
-            .str(to)
-            .raw(" })");
-        self.db.execute(&q).await
-    }
-
-    /// A guest upgrade (docs/decisions/0032): `from`'s usage moves to
-    /// `to`, whatever `to`'s quota (past it, `to` uploads nothing more until
-    /// under), and `from`'s emptied row is deleted. Each step adds to `to`
-    /// first and then takes the same off `from`, so a usage is never lost:
-    /// a crash between the two counts those bytes twice, an over-count, as
-    /// an upload that fails part-way does. Run after [`Self::move_uploads`],
-    /// so a removal meanwhile credits whichever row then holds its bytes.
-    pub async fn move_usage(&self, from: &str, to: &str) -> Result<(), DbError> {
-        for _ in 0..USAGE_ATTEMPTS {
-            match self.usage(from).await? {
-                None => return Ok(()),
-                Some(bytes) if bytes <= 0 => {
-                    let q = usage_of(from).raw(" && .bytes <= 0).delete()");
-                    self.db.execute(&q).await?;
-                }
-                Some(bytes) => {
-                    let bytes = bytes.unsigned_abs();
-                    self.charge(to, bytes, u64::MAX).await?;
-                    self.credit(from, bytes).await?;
-                }
-            }
-        }
-        Err(DbError::Contended("media usage".to_owned()))
-    }
-
     /// Create an `Upload` row in state [`STORING`].
     pub async fn create_upload(&self, u: &NewUpload<'_>) -> Result<(), DbError> {
         let q = Ql::new("Upload.create({ upload_id: ")
@@ -299,5 +271,64 @@ impl MediaRows {
             .str(token)
             .raw(").delete()");
         self.db.write_one_object(&q).await.map(|_| ())
+    }
+
+    /// Make every upload of `from` (a guest, §4.8.1) `to`'s: the upgrade's
+    /// re-keying (docs/decisions/0032). Idempotent: each row is written
+    /// with a filter that still names `from`.
+    pub async fn move_uploads(&self, from: &str, to: &str) -> Result<(), DbError> {
+        let read = Ql::new("Upload.filter(.uploader == ")
+            .str(from)
+            .raw(").limit(")
+            .uint(MOVE_BATCH)
+            .raw(")");
+        loop {
+            let rows = self.db.fetch::<UploadId>(&read).await?;
+            if rows.is_empty() {
+                return Ok(());
+            }
+            for row in rows {
+                let q = upload(&row.data.upload_id)
+                    .raw(" && .uploader == ")
+                    .str(from)
+                    .raw(").update({ uploader: ")
+                    .actor(to)
+                    .raw(" })");
+                self.db.write_one_object(&q).await?;
+            }
+        }
+    }
+
+    /// Fold `from`'s usage (a guest's, §4.8.1) into `to`'s: the upgrade's
+    /// re-keying (docs/decisions/0032). Where `to` has no row (always, in
+    /// a claim), `from`'s is renamed. Otherwise its bytes are charged to
+    /// `to` past any quota, then its row is emptied if it still holds
+    /// them (set to 0, then deleted); a row changed meanwhile has the
+    /// charge taken back and is tried again. A crash between the charge
+    /// and emptying the row charges the bytes twice on the rerun: an
+    /// over-count, never an under-count, as for an upload (decision 0029).
+    pub async fn move_usage(&self, from: &str, to: &str) -> Result<(), DbError> {
+        for _ in 0..USAGE_ATTEMPTS {
+            let Some(bytes) = self.usage(from).await? else {
+                return Ok(());
+            };
+            let rename = usage_of(from)
+                .raw(").update({ owner: ")
+                .actor(to)
+                .raw(" })");
+            match self.db.write_one_object(&rename).await {
+                Ok(_) => return Ok(()),
+                Err(DbError::Conflict(_)) => {}
+                Err(e) => return Err(e),
+            }
+            let amount = u64::try_from(bytes).unwrap_or(0);
+            self.charge(to, amount, u64::MAX).await?;
+            if self.swap_usage(from, Some(bytes), 0).await? {
+                let q = usage_of(from).raw(" && .bytes == 0).delete()");
+                return self.db.write_one_object(&q).await.map(|_| ());
+            }
+            self.credit(to, amount).await?;
+        }
+        Err(DbError::Contended("media usage".to_owned()))
     }
 }

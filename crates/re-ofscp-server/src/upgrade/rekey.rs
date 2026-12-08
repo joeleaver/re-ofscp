@@ -31,7 +31,9 @@ use re_ofscp_types::Actor;
 use serde::Deserialize;
 
 use super::record::Kind;
-use super::{steps_accounts, steps_content, steps_groups, steps_personal, steps_relations};
+use super::{
+    steps_accounts, steps_content, steps_groups, steps_media, steps_personal, steps_relations,
+};
 use crate::AppState;
 use crate::db::{Db, DbError, Ql};
 
@@ -96,7 +98,6 @@ pub fn registry() -> &'static [&'static dyn RekeyStep] {
         &steps_groups::GroupRecords,
         &steps_content::Messages,
         &steps_content::Reactions,
-        &steps_content::Media,
         &steps_personal::ReadMarkers,
         &steps_personal::Follows,
         &steps_personal::GroupPointers,
@@ -105,6 +106,7 @@ pub fn registry() -> &'static [&'static dyn RekeyStep] {
         &steps_relations::DmPrefs,
         &steps_content::Notifications,
         &steps_personal::PushSubscriptions,
+        &steps_media::Media,
     ]
 }
 
@@ -233,7 +235,7 @@ mod tests {
         // A peer provider; `added_by` names an admin, not an actor.
         "KnownProvider",
         "TimelineEvent",
-        // An upload's served objects: their upload names the uploader.
+        // An upload's servable object; its upload names the uploader.
         "MediaObject",
     ];
 
