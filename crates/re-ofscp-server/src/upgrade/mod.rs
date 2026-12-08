@@ -15,10 +15,13 @@
 //! * `rekey.rs`: the registry of per-table re-keying steps, and the
 //!   `steps_*.rs` files that make it up.
 //! * `tombstone.rs`: what a finished upgrade leaves, for good.
+//! * `actor_fields.rs`: the fields of the covered tables that hold actors,
+//!   which debug builds hold every write to (`db::declared`).
 //! * `fence.rs`: re-keying writes that land under a guest's name after its
 //!   upgrade re-keyed it.
 //! * `routes.rs`: the endpoints.
 
+pub mod actor_fields;
 mod claim;
 mod fence;
 mod merge;
@@ -51,25 +54,23 @@ use crate::ratelimit::RateLimiter;
 ///   A write whose round trip failed is noted for the fence then
 ///   ([`crate::db::named`]), but the database may still apply it: the
 ///   client gives up after [`crate::db::QUERY_TIMEOUT`], and rhypedb's
-///   query governor ends a query that runs past [`SERVER_QUERY_BUDGET`].
-///   The fence's pass may come before that apply, so it leaves the record
-///   settling and touched, and the final pass waits this long after it.
-///   The bound is checked below with a margin for a query that waited in
-///   the server's queue before it began.
+///   query governor ends a query only once it runs past its wall-clock
+///   budget (and only at the points where it checks, so a write may still
+///   commit just after). The fence's pass may come before that apply, so
+///   it leaves the record settling and touched, and the final pass waits
+///   this long after it. That holds only for a database budget of at most
+///   [`MAX_DB_QUERY_BUDGET`], which the configuration enforces at startup
+///   (`DB_QUERY_BUDGET_MS`, [`crate::Config::db_query_budget`]).
 pub const RESUME_AFTER_SECS: i64 = 120;
 
-/// rhypedb's default wall-clock budget for one query (`max_duration` of
-/// its query governor, `RHYPEDB_MAX_QUERY_*` on the managed platform):
-/// past it a query fails rather than applies.
-pub const SERVER_QUERY_BUDGET: Duration = Duration::from_secs(30);
-
-// A write applied late lands at most the client's timeout plus the
-// server's budget after it was sent: the final pass waits at least twice
-// that.
-const _: () = assert!(
-    RESUME_AFTER_SECS as u64
-        >= 2 * (crate::db::QUERY_TIMEOUT.as_secs() + SERVER_QUERY_BUDGET.as_secs())
-);
+/// The longest per-query wall-clock budget the database may have for
+/// [`RESUME_AFTER_SECS`] to hold: a write applied late lands at most the
+/// client's timeout plus that budget after it was sent, and the final pass
+/// waits at least twice that, a margin for a query that waited in the
+/// server's queue before its budget began and for one that commits after
+/// the governor's last check. 50 s, against rhypedb's default of 30 s.
+pub const MAX_DB_QUERY_BUDGET: Duration =
+    Duration::from_secs((RESUME_AFTER_SECS as u64) / 2 - crate::db::QUERY_TIMEOUT.as_secs());
 
 /// How often the sweeper looks for upgrades to resume.
 pub const SWEEP_INTERVAL: Duration = Duration::from_secs(60);

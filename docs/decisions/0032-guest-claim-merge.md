@@ -130,11 +130,17 @@ the store layer:
   are the ones whose writes declare: a new table that names actors adds
   a step and declares its writes. **Nothing in a query's type says which
   literals are stored**, so builds with debug assertions (every test
-  run) check each write to a covered table before it is sent: a guest
-  token in a string literal outside the write's `filter(…)` clauses, a
-  JSON document included, must be declared, or the write panics
-  (`db::declared`). A store that forgets fails every test that drives
-  that write.
+  run) check each write before it is sent (`db::declared::check`). The
+  check goes by field, not by text: `upgrade/actor_fields.rs` lists, per
+  covered table, the fields that hold actors and where in the value they
+  are (the whole value, given words of a space-joined key, or a JSON
+  list). Every guest a write stores in one of those fields, outside its
+  `filter(…)` clauses, must be declared, or the write panics. What a user
+  wrote (a message body, a reaction's name) is never in an actor field,
+  so text such as "hi guest_bob" is never taken for a guest. Unit tests
+  keep the list true to `schema.rhype` (every field named exists) and to
+  the registry (every covered table has its fields). A store that forgets
+  a declaration fails every test that drives that write.
 - **The fence** (`upgrade/fence.rs`, `Upgrades::fence_forever`, started
   by `main`) takes the notes in batches and looks the local guests up:
   one with an upgrade in flight, or a tombstone, gets one more registry
@@ -169,13 +175,27 @@ backstop for two things the in-memory notes cannot cover:
 
 - **A write applied after its caller gave up.** The client times out
   after `db::QUERY_TIMEOUT` (10 s) and notes the write then, but the
-  server may still apply it, up to its query governor's budget (30 s by
-  default, `upgrade::SERVER_QUERY_BUDGET`) after it began. The fence's
-  pass for that note may come first. Because the fence leaves the record
-  settling and touched, the final pass comes at least two minutes after
-  it: more than twice the longest such lag (a compile-time assertion
-  holds `RESUME_AFTER_SECS` to that), with a margin for a query that
-  waited in the server's queue.
+  server may still apply it, up to its query governor's wall-clock budget
+  after it began (rhypedb's `RHYPEDB_MAX_QUERY_MS`, 30 s by default; the
+  governor checks it at points during a query, so a write may commit just
+  after its last check). The fence's pass for that note may come first.
+  Because the fence leaves the record settling and touched, the final
+  pass comes at least `RESUME_AFTER_SECS` (two minutes) after it. That is
+  enough only while the budget is at most `upgrade::MAX_DB_QUERY_BUDGET`
+  (50 s), so twice the client timeout plus the budget fits, with a margin
+  for a query that waited in the server's queue and one that commits
+  after the last check. **The budget is verified at startup.** rhypedb
+  does not report its limits (not over the binary protocol, nor in its
+  HTTP `/status` or `/health`, nor an admin endpoint), so the provider is
+  told it by a required secret, `DB_QUERY_BUDGET_MS`, set to the
+  database's `RHYPEDB_MAX_QUERY_MS`. With no value, `0` (no limit: a late
+  write could land at any time), or more than 50000, the server refuses
+  to start and says why (`config::db_budget`). Refusing was chosen over
+  lengthening the wait to fit: a budget that long is a misconfiguration
+  for this provider, and a fixed interval keeps how long an upgrade takes
+  to settle predictable. If rhypedb comes to report its governor limits,
+  the provider should read the budget from the database and drop the
+  secret.
 - **A shutdown or crash.** The shutdown flushes the queues whose jobs
   write rows naming guests (joins, notifications, pushes), then stops the
   fence's task (its taken notes go back) and runs one last fence round,

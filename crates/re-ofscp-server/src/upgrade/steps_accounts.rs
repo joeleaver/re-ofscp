@@ -101,16 +101,23 @@ fn replace_in(actors: &mut Vec<String>, from: &str, to: &str) {
 /// in each. Where that leaves `to` in both (the owner allowed one of the
 /// two and denied the other), the deny wins and `to` leaves the allow list
 /// (docs/decisions/0032).
-fn replaced(allow: &str, deny: &str, from: &str, to: &str) -> Result<(String, String), DbError> {
+fn replaced(
+    allow: &str,
+    deny: &str,
+    from: &str,
+    to: &str,
+) -> Result<(Vec<String>, Vec<String>), DbError> {
     let (mut allow, mut deny) = (parse_list(allow)?, parse_list(deny)?);
     replace_in(&mut allow, from, to);
     replace_in(&mut deny, from, to);
     if deny.iter().any(|a| a == to) {
         allow.retain(|a| a != to);
     }
-    let json =
-        |l: &Vec<String>| serde_json::to_string(l).map_err(|e| DbError::Decode(e.to_string()));
-    Ok((json(&allow)?, json(&deny)?))
+    Ok((allow, deny))
+}
+
+fn json(list: &[String]) -> Result<String, DbError> {
+    serde_json::to_string(list).map_err(|e| DbError::Decode(e.to_string()))
 }
 
 /// Every other user's allow and deny list naming the guest.
@@ -133,17 +140,23 @@ async fn lists(r: &Rekey<'_>) -> Result<(), DbError> {
             let row = row.data;
             let (allow, deny) = replaced(&row.allow_list, &row.deny_list, &from, &to)?;
             // Compare-and-set on both lists as read: a concurrent change is
-            // read again on the next pass.
-            let q = Ql::new("PrivacySettings.filter(.handle == ")
+            // read again on the next pass. The lists may name other guests,
+            // which the write declares as every write of them does.
+            let q = allow
+                .iter()
+                .chain(&deny)
+                .fold(Ql::new("PrivacySettings.filter(.handle == "), |q, a| {
+                    q.names(a)
+                })
                 .str(&row.handle)
                 .raw(" && .allow_list == ")
                 .str(&row.allow_list)
                 .raw(" && .deny_list == ")
                 .str(&row.deny_list)
                 .raw(").update({ allow_list: ")
-                .str(&allow)
+                .str(&json(&allow)?)
                 .raw(", deny_list: ")
-                .str(&deny)
+                .str(&json(&deny)?)
                 .raw(" })");
             r.db().write_one_object(&q).await?;
         }
@@ -152,7 +165,19 @@ async fn lists(r: &Rekey<'_>) -> Result<(), DbError> {
 
 #[cfg(test)]
 mod tests {
-    use super::replaced;
+    use super::{json, replaced as replace_lists};
+    use crate::db::DbError;
+
+    /// [`replace_lists`], as the stored JSON.
+    fn replaced(
+        allow: &str,
+        deny: &str,
+        from: &str,
+        to: &str,
+    ) -> Result<(String, String), DbError> {
+        let (allow, deny) = replace_lists(allow, deny, from, to)?;
+        Ok((json(&allow)?, json(&deny)?))
+    }
 
     #[test]
     fn a_list_names_the_target_once() {

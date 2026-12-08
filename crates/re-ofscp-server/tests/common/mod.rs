@@ -42,6 +42,10 @@ use std::path::PathBuf;
 /// `PROVIDER_SIGNING_KEY` in tests (bytes 32..64).
 pub const PROVIDER_SIGNING_KEY: &str = "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=";
 
+/// `DB_QUERY_BUDGET_MS` in tests: the query budget the test database is
+/// started with (`rhypedb.rs`), rhypedb's default.
+pub const DB_QUERY_BUDGET_MS: &str = "30000";
+
 /// The sibling `ofscp` spec checkout (`OFSCP_SPEC_DIR` overrides). CI clones
 /// `lost-conn/ofscp` beside this repository. Missing → the test fails, never
 /// silently skips.

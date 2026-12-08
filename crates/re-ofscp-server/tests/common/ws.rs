@@ -328,6 +328,7 @@ impl Provider {
         let cfg = Config::from_lookup(|k| match k {
             "DOMAIN" => Some("providera.com".into()),
             "PROVIDER_SIGNING_KEY" => Some(super::PROVIDER_SIGNING_KEY.into()),
+            "DB_QUERY_BUDGET_MS" => Some(super::DB_QUERY_BUDGET_MS.into()),
             // No database: these tests never touch the account store.
             "RHYPEDB_ADDR" => Some("127.0.0.1:9".into()),
             "CLIENT_IP_HEADER" => Some("x-test-ip".into()),

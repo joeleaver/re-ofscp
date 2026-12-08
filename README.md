@@ -34,7 +34,8 @@ cargo test
 cargo run --release -p rhypedb-server -- --schema ../re-ofscp/schema.rhype --data-dir ./data
 
 # Run the server against it
-DOMAIN=localhost:8080 PROVIDER_SIGNING_KEY=$(openssl rand -base64 32) cargo run -p re-ofscp-server
+DOMAIN=localhost:8080 PROVIDER_SIGNING_KEY=$(openssl rand -base64 32) DB_QUERY_BUDGET_MS=30000 \
+  cargo run -p re-ofscp-server
 
 # Admin UI (needs `cargo install trunk`)
 cd admin-web && trunk serve
@@ -46,6 +47,7 @@ cd admin-web && trunk serve
 jkbase project create re-ofscp
 jkbase secret set DOMAIN=<public host>
 jkbase secret set PROVIDER_SIGNING_KEY=$(openssl rand -base64 32)
+jkbase secret set DB_QUERY_BUDGET_MS=30000                       # the database's RHYPEDB_MAX_QUERY_MS
 jkbase secret set VAPID_PRIVATE_KEY=$(openssl rand -base64 32)   # optional: Web Push
 jkbase secret set SHARE_KNOWN_PROVIDERS=true                      # optional: share known providers
 jkbase deploy
@@ -53,6 +55,7 @@ jkbase deploy
 
 `DOMAIN` must be the public host that clients use, because OFSCP signatures bind to it (§4.4.2).
 `PROVIDER_SIGNING_KEY` is the provider's Ed25519 seed; discovery publishes its public half (§8.1, `docs/decisions/0007-discovery-and-cors.md`). Generate it once and keep it: changing it rotates the provider key.
+`DB_QUERY_BUDGET_MS` must equal the managed rhypedb's per-query time budget (its `RHYPEDB_MAX_QUERY_MS`; 30000 is rhypedb's default), which rhypedb does not report. The server refuses to start without it, with `0` (no limit), or above 50000: a guest upgrade's final pass relies on a late write landing within that bound (`docs/decisions/0032-guest-claim-merge.md`).
 `VAPID_PRIVATE_KEY` identifies the provider to browsers' push services (§10.3, `docs/decisions/0024-web-push.md`). Without it the server runs with Web Push off. Generate it once and keep it: changing it ends every browser's push subscription.
 `SHARE_KNOWN_PROVIDERS=true` publishes the known-providers list at `GET /api/providers` (§8.6). It is off by default, because the list exposes who your users federate with (`docs/decisions/0034-known-providers-and-discover-feed.md`).
 

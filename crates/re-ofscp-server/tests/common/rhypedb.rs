@@ -172,6 +172,10 @@ impl RhypeServer {
             .arg("--tcp-listen")
             .arg(self.tcp_addr())
             .arg("--no-sync")
+            // The budget the provider is told (`DB_QUERY_BUDGET_MS`), as the
+            // managed database is given it, whatever this process inherits.
+            .env("RHYPEDB_MAX_QUERY_MS", super::DB_QUERY_BUDGET_MS)
+            .env_remove("RHYPEDB_QUERY_GOVERNOR")
             .stdout(Stdio::null())
             .stderr(
                 std::fs::OpenOptions::new()
