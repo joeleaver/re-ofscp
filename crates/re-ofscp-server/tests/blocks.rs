@@ -1,5 +1,5 @@
-//! Blocks and DM preferences (docs/decisions/0030 *Blocking*, *DM
-//! consent*; security requirement 9), on a real rhypedb-server: the
+//! Blocks (§6.8) and DM settings (§6.9; docs/decisions/0030 *Blocking*,
+//! *DM consent*; security requirement 9), on a real rhypedb-server: the
 //! `/api/me/blocks` and `/api/me/dm-settings` endpoints, and what a block
 //! does to contacts, privacy (§6.1) and notifications (§10.1).
 
@@ -7,13 +7,15 @@ mod common;
 
 use axum::http::StatusCode;
 use common::contacts::{
-    accept, actor, ask, block, blocks, entry, event, list, presence, remove, seed, states,
+    accept, actor, ask, block, blocks, entry, event, list, presence, seed, seed_blocks, states,
     status_for, unblock,
 };
 use common::groups::{call, env_with_remotes, local, remote};
 use common::harness::SIGNED_AT;
 use common::messages::{post, reply, text};
 use common::notifications::{Cast, all_entries, set};
+use common::{assert_valid, schema};
+use re_ofscp_server::blocks::MAX_BLOCKS;
 use serde_json::{Value, json};
 
 const SETTINGS: &str = "/api/me/dm-settings";
@@ -47,15 +49,61 @@ async fn block_list_and_unblock() {
         ["zed@b.example", "bob@providera.com"]
     );
 
-    // Not oneself, and not a malformed reference.
-    let (s, b) = block(&env, &alice, "alice").await;
-    assert_problem(s, &b, StatusCode::BAD_REQUEST, "bad_request");
+    // Not oneself, in any form, and not a malformed reference.
+    for me in ["alice", "alice@providera.com"] {
+        let (s, b) = block(&env, &alice, me).await;
+        assert_problem(s, &b, StatusCode::BAD_REQUEST, "bad_request");
+    }
     let (s, b) = block(&env, &alice, "Bad Ref").await;
     assert_problem(s, &b, StatusCode::BAD_REQUEST, "bad_request");
+    // A local reference names a user hosted here: an unknown or disabled
+    // one is `404`, as on the profile routes (§6.8, §6.1 *Subject*).
+    local(&env, "dora").await;
+    let dora = env.state.accounts.store.find_user("dora").await.unwrap();
+    let dora = dora.unwrap();
+    env.state.accounts.disable_account(&dora, 0).await.unwrap();
+    for gone in ["nobody", "dora@providera.com"] {
+        let (s, b) = block(&env, &alice, gone).await;
+        assert_problem(s, &b, StatusCode::NOT_FOUND, "not_found");
+    }
 
+    // Unblocking is never refused, for an unknown actor either.
     assert_eq!(unblock(&env, &alice, "bob").await, StatusCode::NO_CONTENT);
     assert_eq!(unblock(&env, &alice, "bob").await, StatusCode::NO_CONTENT);
+    assert_eq!(
+        unblock(&env, &alice, "nobody").await,
+        StatusCode::NO_CONTENT
+    );
     assert_eq!(blocks(&env, &alice).await, ["zed@b.example"]);
+}
+
+/// §6.8: an existing block is `200` whatever the count, and a new one past
+/// the limit `409`, after the `400` and `404` checks.
+#[tokio::test]
+async fn blocks_past_the_limit_are_refused() {
+    let env = env_with_remotes(&[]).await;
+    let alice = local(&env, "alice").await;
+    let me = actor("alice@providera.com");
+    seed_blocks(&env, &me, MAX_BLOCKS - 1, |i| {
+        actor(&format!("user{i}@b.example"))
+    })
+    .await;
+    // The last one allowed, then no more.
+    let (s, b) = block(&env, &alice, "last@b.example").await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, b) = block(&env, &alice, "over@b.example").await;
+    assert_problem(s, &b, StatusCode::CONFLICT, "conflict");
+    // Existing blocks still answer `200`; the earlier checks still come
+    // first.
+    assert_eq!(
+        block(&env, &alice, "user7@b.example").await.0,
+        StatusCode::OK
+    );
+    let (s, b) = block(&env, &alice, "alice").await;
+    assert_problem(s, &b, StatusCode::BAD_REQUEST, "bad_request");
+    let (s, b) = block(&env, &alice, "nobody").await;
+    assert_problem(s, &b, StatusCode::NOT_FOUND, "not_found");
+    assert_eq!(blocks(&env, &alice).await.len(), MAX_BLOCKS);
 }
 
 #[tokio::test]
@@ -89,7 +137,7 @@ async fn a_block_ends_the_contact_and_refuses_new_requests() {
         "alice@providera.com",
     )
     .await;
-    assert_eq!(s, StatusCode::OK);
+    assert_eq!(s, StatusCode::CREATED);
     assert_eq!(
         block(&env, &alice, "bob@b.example").await.0,
         StatusCode::CREATED
@@ -118,30 +166,72 @@ async fn a_block_ends_the_contact_and_refuses_new_requests() {
     );
 }
 
-/// An accept is refused across a block as a request is. A block deletes
-/// the pair's row, so the rows here are seeded as a request racing the
-/// block could leave them.
+/// An accept skips the *Blocks* step (§6.7 step 6, §6.8 item 1): the block
+/// deleted the pair's entries, so an accept from either side finds none
+/// and is `404`, exactly as without a block.
 #[tokio::test]
-async fn an_accept_across_a_block_is_refused() {
+async fn an_accept_across_a_block_finds_nothing_to_accept() {
+    let bob = remote("bob", "b.example");
+    let env = env_with_remotes(&[&bob]).await;
+    let alice = local(&env, "alice").await;
+    let carol = local(&env, "carol").await;
+    assert_eq!(
+        ask(&env, &alice, "carol@providera.com").await.0,
+        StatusCode::CREATED
+    );
+    // Carol's own request to bob, which his `accept` would answer.
+    assert_eq!(
+        ask(&env, &carol, "bob@b.example").await.0,
+        StatusCode::CREATED
+    );
+    assert_eq!(block(&env, &carol, "alice").await.0, StatusCode::CREATED);
+    assert_eq!(
+        block(&env, &carol, "bob@b.example").await.0,
+        StatusCode::CREATED
+    );
+    assert!(list(&env, &carol).await.is_empty());
+
+    for (by, user) in [
+        (&carol, "alice@providera.com"),
+        (&alice, "carol@providera.com"),
+    ] {
+        let (s, b) = accept(&env, by, user).await;
+        assert_problem(s, &b, StatusCode::NOT_FOUND, "not_found");
+    }
+    let (s, b) = event(&env, &bob, "accept", "bob@b.example", "carol@providera.com").await;
+    assert_problem(s, &b, StatusCode::NOT_FOUND, "not_found");
+    assert!(list(&env, &alice).await.is_empty());
+    assert!(list(&env, &carol).await.is_empty());
+}
+
+/// Only a new request meets the *Blocks* step. A row that raced the block
+/// (seeded here as such a race could leave it) is crossed or repeated, so
+/// it skips the step; the blocker's repeated `PUT` deletes it again
+/// (§6.8 item 1).
+#[tokio::test]
+async fn crossed_and_repeated_requests_skip_the_blocks_step() {
     let env = env_with_remotes(&[]).await;
     let alice = local(&env, "alice").await;
     let carol = local(&env, "carol").await;
     let (a, c) = (actor("alice@providera.com"), actor("carol@providera.com"));
     assert_eq!(block(&env, &carol, "alice").await.0, StatusCode::CREATED);
 
-    // The blocker accepting: `409`, as asking would be.
+    // Alice's racing request, repeated: `200` unchanged, not refused.
     seed(&env, 1, |_| (a.clone(), c.clone())).await;
-    let (s, b) = accept(&env, &carol, "alice@providera.com").await;
+    let (s, b) = ask(&env, &alice, "carol@providera.com").await;
+    assert_eq!((s, b["state"].as_str()), (StatusCode::OK, Some("pending")));
+    // Carol's crossing request: an acceptance, not `409`.
+    let (s, b) = ask(&env, &carol, "alice@providera.com").await;
+    assert_eq!((s, b["state"].as_str()), (StatusCode::OK, Some("accepted")));
+    // The repeated block deletes the pair's row, accepted or not.
+    assert_eq!(block(&env, &carol, "alice").await.0, StatusCode::OK);
+    assert!(list(&env, &alice).await.is_empty());
+    assert!(list(&env, &carol).await.is_empty());
+    // New again, so refused again.
+    let (s, b) = ask(&env, &carol, "alice@providera.com").await;
     assert_problem(s, &b, StatusCode::CONFLICT, "conflict");
-    // The blocked party accepting: `contact_refused`.
-    assert_eq!(remove(&env, &carol, "alice").await, StatusCode::NO_CONTENT);
-    seed(&env, 1, |_| (c.clone(), a.clone())).await;
-    let (s, b) = accept(&env, &alice, "carol@providera.com").await;
+    let (s, b) = ask(&env, &alice, "carol@providera.com").await;
     assert_problem(s, &b, StatusCode::FORBIDDEN, "contact_refused");
-    assert_eq!(
-        states(&env, &alice).await,
-        [entry("carol@providera.com", "pending", "incoming")]
-    );
 }
 
 #[tokio::test]
@@ -213,16 +303,24 @@ async fn dm_settings_default_and_change() {
     let env = env_with_remotes(&[&carol]).await;
     let alice = local(&env, "alice").await;
 
-    let defaults = json!({"allow": "sharedGroups", "others": "requests"});
+    let settings = schema("dm-settings.json");
+    let update = schema("dm-settings-update-request.json");
+    let defaults = json!({"allow": "sharedGroups", "others": "requests", "metadata": []});
     let (s, b) = call(&env, Some(&alice), "GET", SETTINGS, None).await;
+    assert_valid(&settings, &b);
     assert_eq!((s, b), (StatusCode::OK, defaults));
 
     for (allow, others) in [("contacts", "refuse"), ("nobody", "requests")] {
-        let body = json!({"allow": allow, "others": others});
-        let (s, b) = call(&env, Some(&alice), "PUT", SETTINGS, Some(body.clone())).await;
-        assert_eq!((s, &b), (StatusCode::OK, &body));
+        // The request's own `metadata` is not kept.
+        let meta = json!([{"schema": "https://x.example/s", "version": "1", "data": null}]);
+        let body = json!({"allow": allow, "others": others, "metadata": meta});
+        assert_valid(&update, &body);
+        let want = json!({"allow": allow, "others": others, "metadata": []});
+        let (s, b) = call(&env, Some(&alice), "PUT", SETTINGS, Some(body)).await;
+        assert_valid(&settings, &b);
+        assert_eq!((s, &b), (StatusCode::OK, &want));
         let (s, b) = call(&env, Some(&alice), "GET", SETTINGS, None).await;
-        assert_eq!((s, b), (StatusCode::OK, body));
+        assert_eq!((s, b), (StatusCode::OK, want));
     }
 
     for bad in [
@@ -231,8 +329,12 @@ async fn dm_settings_default_and_change() {
         json!({"allow": "friends", "others": "refuse"}),
         json!({"allow": "contacts", "others": "maybe"}),
         json!({"allow": 1, "others": "refuse"}),
+        json!({"allow": "contacts", "others": "refuse", "metadata": null}),
+        json!({"allow": "contacts", "others": "refuse", "metadata": [{}]}),
         json!(["contacts"]),
+        json!(["contacts", "refuse"]),
     ] {
+        assert!(!update.is_valid(&bad), "{bad}");
         let (s, b) = call(&env, Some(&alice), "PUT", SETTINGS, Some(bad)).await;
         assert_problem(s, &b, StatusCode::BAD_REQUEST, "bad_request");
     }

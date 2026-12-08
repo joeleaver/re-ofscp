@@ -1,16 +1,17 @@
-//! DM preferences (docs/decisions/0030, *DM consent*): `GET|PUT
+//! DM settings (§6.9; docs/decisions/0030, *DM consent*): `GET|PUT
 //! /api/me/dm-settings`, stored as one `DmPreferences` row per user
 //! (`owner` `@unique`). A user with no row has the defaults.
 
 use std::sync::Arc;
 
+use ofscp_core::wire::{DmSettingsUpdate, SetDmAllow, SetDmOthers};
 use re_ofscp_types::Actor;
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::db::{Db, DbError, Ql};
 use crate::privacy::RelError;
-use crate::privacy::dm_prefs::{DmAllow, DmOthers, DmPreferences};
+use crate::privacy::dm_prefs::DmPreferences;
 use crate::privacy::seams::{DmPreferencesSource, RelFuture};
 
 /// How often a `PUT` tries again when a concurrent first `PUT` created the
@@ -27,29 +28,30 @@ impl PrefsRow {
     fn decode(self, owner: &str) -> Result<DmPreferences, DbError> {
         let bad = |what: &str| DbError::Decode(format!("dm preferences of {owner}: bad {what}"));
         Ok(DmPreferences {
-            allow: DmAllow::parse(&self.allow).ok_or_else(|| bad("allow"))?,
-            others: DmOthers::parse(&self.others).ok_or_else(|| bad("others"))?,
+            allow: SetDmAllow::parse(&self.allow).ok_or_else(|| bad("allow"))?,
+            others: SetDmOthers::parse(&self.others).ok_or_else(|| bad("others"))?,
         })
     }
 }
 
-/// Read a `PUT /api/me/dm-settings` body: a JSON object with both `allow`
-/// and `others`, each one of its values (`400` otherwise). Other members
-/// are ignored.
+/// Read a `PUT /api/me/dm-settings` body (`dm-settings-update-request.json`):
+/// a JSON object with both `allow` and `others`, each a value §6.9 lists,
+/// and `metadata`, when present, a metadata list (`400` otherwise). Other
+/// members are ignored, and `metadata` is not kept.
 pub fn put_body(body: &[u8]) -> Result<DmPreferences, String> {
     let value: Value = crate::json_text::from_slice(body)
         .map_err(|e| format!("the body must be a JSON object: {e}"))?;
-    let obj = value
-        .as_object()
-        .ok_or_else(|| "the body must be a JSON object".to_owned())?;
-    let text = |name: &str| obj.get(name).and_then(Value::as_str);
-    let allow = text("allow").and_then(DmAllow::parse).ok_or_else(|| {
-        "`allow` must be \"authenticated\", \"sharedGroups\", \"contacts\" or \"nobody\"".to_owned()
+    // Checked first: serde would also take a struct from a JSON array.
+    if !value.is_object() {
+        return Err("the body must be a JSON object".to_owned());
+    }
+    let update: DmSettingsUpdate = serde_json::from_value(value).map_err(|e| {
+        format!(
+            "`allow` must be \"authenticated\", \"sharedGroups\", \"contacts\" or \"nobody\", \
+             `others` \"requests\" or \"refuse\", and `metadata` a metadata list: {e}"
+        )
     })?;
-    let others = text("others")
-        .and_then(DmOthers::parse)
-        .ok_or_else(|| "`others` must be \"requests\" or \"refuse\"".to_owned())?;
-    Ok(DmPreferences { allow, others })
+    Ok(update.into())
 }
 
 /// Local users' DM preferences.
@@ -131,12 +133,21 @@ mod tests {
     #[test]
     fn put_bodies_need_both_known_values() {
         let p = put_body(br#"{"allow":"contacts","others":"refuse","x":[1]}"#).unwrap();
-        assert_eq!(p.allow, DmAllow::Contacts);
-        assert_eq!(p.others, DmOthers::Refuse);
+        assert_eq!(p.allow, SetDmAllow::Contacts);
+        assert_eq!(p.others, SetDmOthers::Refuse);
+        let meta = br#"{"allow":"nobody","others":"requests","metadata":[
+            {"schema":"https://x.example/s","version":"1","data":null}]}"#;
+        assert_eq!(put_body(meta).unwrap().allow, SetDmAllow::Nobody);
+        assert!(put_body(br#"{"allow":"nobody","others":"requests","metadata":[]}"#).is_ok());
         for bad in [
             &b""[..],
             b"[]",
+            br#"["contacts","refuse"]"#,
+            br#"["contacts","refuse",[]]"#,
             b"{}",
+            br#"{"allow":"contacts","others":"refuse","metadata":null}"#,
+            br#"{"allow":"contacts","others":"refuse","metadata":{}}"#,
+            br#"{"allow":"contacts","others":"refuse","metadata":[1]}"#,
             br#"{"allow":"contacts"}"#,
             br#"{"others":"refuse"}"#,
             br#"{"allow":"everyone","others":"refuse"}"#,

@@ -1,11 +1,11 @@
 # 0030: Contacts, blocking and DM consent
 
-- **Status:** accepted (blocking and consent proposed upstream; see
-  *Upstream*)
-- **Date:** 2026-12-07
+- **Status:** accepted (blocking and consent are now spec §6.8 and §6.9;
+  see *Upstream*)
+- **Date:** 2026-12-07; revised 2026-12-08 to the final §6.7/§6.8 text
 - **Spec:** §6.1 (the `contacts` tier), §6.7 (contacts and their
-  federation), §7.3 (extension error codes), §7.4 (DMs), §9.7 (*Who may
-  ring*)
+  federation), §6.8 (blocking), §6.9 (DM consent), §7.3 (error codes),
+  §7.4 (DMs), §9.7 (*Who may ring*)
 - **Security requirements:** 1 (identity is `(handle, domain)`), 4
   (federated `accept` only answers an outgoing request), 9 (DMs need
   blocking and consent)
@@ -70,21 +70,28 @@ forms, as on the profile routes.
   holds for `accept`: accepting a user whose provider is now denied would
   start a relationship the policy forbids. `DELETE` is never refused, so
   a user can always end a relationship.
-- A request to a local user who has blocked the caller is `403`
-  `contact_refused` (*Blocking*). So is a request whose target is a local
-  user who is full: more than `MAX_INCOMING_PENDING` (1,000) incoming
-  requests, or more than `MAX_CONTACTS` rows in all. A remote target's
-  caps are its own provider's to enforce: counting a remote user's rows
-  here would let local users lock each other out of asking them.
-- A request to someone the caller has blocked is `409`: no row may exist
-  while either side blocks the other, so the caller must unblock first.
-- An `accept` across a block is refused the same way: `403`
-  `contact_refused` when the requester has blocked the caller, `409` when
-  the caller has blocked the requester. (A block deletes the pair's row,
-  so this meets only a row a racing request left; see *Blocking*.)
+- **The *Blocks* step (§6.7 step 6), for a new `POST` only** (the caller
+  holds no row for the pair). A request to someone the caller blocks is
+  `409` `conflict`: no row may exist while either side blocks the other,
+  so the caller must unblock first. Then a request to a local user who
+  blocks the caller is `403` `contact_refused`. So is a new request whose
+  target is a local user who is full: as many incoming requests as
+  `MAX_INCOMING_PENDING` (1,000) allows, or `MAX_CONTACTS` rows in all
+  (an incoming request would take a row the total has no room for, so
+  the total bounds the incoming limit too). A limit refusal is the same
+  answer, body and all, as a block refusal (§6.8 *What the blocked actor
+  can observe*). A remote target's blocks and caps are its own
+  provider's to enforce: counting a remote user's rows here would let
+  local users lock each other out of asking them.
+- **A crossed or repeated `POST`, and every `accept`, skip that step.** A
+  block deleted the pair's row, so while it lasts every request is new
+  and an `accept` finds no row: `404`, exactly as without a block. A row
+  they meet in a race is one the blocker deletes (*Blocking*).
 - A caller holds at most `MAX_OUTGOING_PENDING` (200) outgoing requests
   and `MAX_CONTACTS` (5,000) rows in all; past either, a new request is
-  `409`. The same caps count a remote asker's rows here.
+  `409`. The same caps count a remote asker's rows here. Like the
+  incoming limit, these apply only to a new request: a crossed or
+  repeated one adds no row.
 - Requests (`POST`, `accept`, and the federation route) are rate-limited
   per actor, and the federation route also per remote provider
   (`ratelimit.rs`). Past either, `429` with `Retry-After`.
@@ -135,19 +142,26 @@ request *from its own user* to the other.
 
 `POST /api/federation/contacts` `{action, from, to}`, user-signed:
 
+In §6.7's order of checks:
+
 1. A body that does not parse, or a non-canonical actor, is `400`.
 2. The signer is not `from`: `403` (§6.7 MUST).
-3. `to` is not an active local user: `404`. `from` equal to `to`: `400`.
-   This comes before the action is looked at, so an unknown `to` is
-   `404` for every action, `remove` included.
+3. `from` equal to `to`: `400`. Then `to` is not an active local user:
+   `404`. This comes before the action is looked at, so an unknown `to`
+   is `404` for every action, `remove` included. A `remove` naming a
+   local handle is applied first, deleting the row whatever the
+   account's state, and then answered with the same `404`: a disabled
+   account's row would otherwise come back when it is re-enabled.
 4. `request`: as the local `POST` with the roles swapped (`from` asks
-   `to`). A new row is `pending` with requester `from`. Blocked by `to`,
-   or `to` over its incoming cap: `403` `contact_refused`. Answer
-   **`200`** with `to`'s `Contact` (Forumall does the same).
+   `to`). A new row is `pending` with requester `from`. A new request
+   blocked by `to`, or with `to` at its incoming limit: `403`
+   `contact_refused` (crossed and repeated requests skip this). Answer
+   **`201`** with `to`'s `Contact` when it records a new row, **`200`**
+   when crossed or repeated.
 5. `accept`: valid **only** when the row is `pending` with requester
    `to` (requirement 4; the spec's MUST). Otherwise **`404`** and nothing
-   changes. Across a block, refused as the local `accept` is. Answer
-   **`200`** with `to`'s `Contact`.
+   changes. It skips the *Blocks* step: across a block there is no row,
+   so it is `404`. Answer **`200`** with `to`'s `Contact`.
 6. `remove`: delete the row; **`204`** whether or not there was one (an
    unknown `to` is still `404`, by step 3).
 
@@ -163,16 +177,22 @@ this work adds **no outbound request path**.
 once the local side is accepted, which §6.7 reaches only after the
 reverse `accept`.
 
-## Blocking (proposed extension)
+## Blocking (§6.8)
 
-A local user may block any actor, local or remote.
+A local user may block any actor, local or remote. Discovery advertises
+`capabilities.blocking: true` (§3.1). The bodies are ofscp-core's
+`Block` and `BlocksResponse`, each with `"metadata": []`.
 
-- `GET /api/me/blocks` → `{ "blocks": [ { "user", "createdAt" } ],
-  "metadata": [] }`, newest first.
-- `PUT /api/me/blocks/{userRef}` → **`201`** with the `Block` when new,
-  **`200`** when already blocked. Blocking yourself is `400`.
-- `DELETE /api/me/blocks/{userRef}` → **`204`**, idempotent.
-- At most `MAX_BLOCKS` (10,000) per user; past that `409`.
+- `GET /api/me/blocks` → `{ "blocks": [ { "user", "createdAt",
+  "metadata": [] } ], "metadata": [] }`, newest first.
+- `PUT /api/me/blocks/{userRef}`, in §6.8's order: a malformed
+  `{userRef}`, or the caller in any form, `400`; a local `{userRef}`
+  naming no active user here, `404` (a remote actor is not looked up);
+  already blocked, **`200`** with the existing `Block`; a new block past
+  `MAX_BLOCKS` (10,000) per user, `409` `conflict`; otherwise **`201`**
+  with the new `Block`.
+- `DELETE /api/me/blocks/{userRef}` → **`204`**, idempotent, never
+  refused for an unknown or disabled actor.
 - Signed local-account endpoints, as above. Stored as `Block` rows keyed
   `"{owner} {blocked}"` (`@unique`), `owner` and `blocked` `@indexed`.
 - `PUT` and `DELETE` define no body and ignore one (§2.5).
@@ -185,23 +205,27 @@ then deletes the pair's row. A request creates its row, then checks for a
 block in either direction and, if it finds one, deletes the pair's row
 whatever it holds by then (accepted meanwhile too), as the blocker does.
 Whichever order the steps interleave in, no row survives both. An
-`accept` needs no such second check: the row it accepts was created
-either before the blocker's delete, which then removes it (accepted or
-not) or leaves the accept nothing to find, or after the block, by a
-request whose own check then sees the block and deletes the row,
-accepted or not.
+`accept`, and a crossed or repeated request, skip the *Blocks* step and
+need no second check, since none creates a row: the row they meet was
+created either before the blocker's delete, which then removes it
+(accepted or not) or leaves them nothing to find, or after the block, by
+a request whose own check then sees the block and deletes the row,
+accepted or not. Should the blocker's delete itself fail, the `PUT`
+fails and the repeated `PUT` deletes the row (§6.8 item 1).
 
 When B blocks A:
 
 1. **Contacts:** the pair's row is deleted. If A is remote, B's client
-   mirrors `remove` to A's provider, as for any removal. A's contact
-   requests to B are refused `403` `contact_refused`.
+   mirrors `remove` to A's provider, as for any removal. A's new contact
+   requests to B are refused `403` `contact_refused`, and B's own new
+   request naming A `409`; an accept from either side finds no row and
+   is `404`.
 2. **DMs to B:** every delivery from A to B (messages, edits, reactions,
    typing, decision 0036) is refused `403` `dm_refused`; typing over
-   WebSocket gets an `error` `forbidden`, correlated. A may still delete
-   messages A already sent (a sender can always retract), and both keep
-   reading the conversation's history: a block stops new contact, it does
-   not rewrite what was said.
+   WebSocket gets an `error` `dm_refused`, correlated (§6.8 item 2). A
+   may still delete messages A already sent (a sender can always
+   retract), and both keep reading the conversation's history: a block
+   stops new contact, it does not rewrite what was said.
 3. **Direct calls:** A may not ring B (§9.7 *Who may ring*: whoever may
    not DM B may not call B). The calls work asks `DmGate` (below).
 4. **Privacy:** A is treated as if in B's `denyList` (§6.1 step 2), so A
@@ -224,13 +248,18 @@ discretion.
 only place a block can be enforced; telling A's provider would reveal the
 block and enforce nothing more.
 
-## DM consent (proposed extension)
+## DM consent (§6.9)
 
-Each local user has DM preferences, `GET|PUT /api/me/dm-settings`:
+Each local user has DM settings, `GET|PUT /api/me/dm-settings`, carried
+as ofscp-core's `DmSettings` and `DmSettingsUpdate`:
 
 ```json
-{ "allow": "sharedGroups", "others": "requests" }
+{ "allow": "sharedGroups", "others": "requests", "metadata": [] }
 ```
+
+`capabilities.dmConsent` is not advertised yet: the settings are served,
+but the message requests they lead to (the conversation's consent state,
+accept and decline) come with DMs (decision 0036).
 
 - `allow` is the tier whose members may DM the user directly:
   `authenticated` (anyone), `sharedGroups` (shares a group hosted here,
@@ -238,7 +267,9 @@ Each local user has DM preferences, `GET|PUT /api/me/dm-settings`:
 - `others` is what happens to a sender outside `allow`: `requests` (the
   message is delivered as a *message request*) or `refuse` (`403`
   `dm_refused`). Default **`requests`**.
-- `PUT` replaces both (each required); unknown values are `400`. Stored
+- `PUT` replaces both (each required); unknown values, a body that is
+  not an object, and a `metadata` that is not a metadata list are `400`.
+  The request's `metadata` is not kept; the answer's is `[]`. Stored
   as a `DmPreferences` row per user (`blocks::DmSettings`, behind the
   `DmPreferencesSource` seam); a user with no row has the defaults.
 
@@ -345,13 +376,16 @@ of them. Where the rewrite clashes:
 
 ## Errors
 
-Extension codes (§7.3: each paired with its nearest registry status):
+The spec now registers all three as standard codes (§7.3 registry). This
+provider still lists them among its extensions (`problem::EXTENSIONS`)
+until ofscp-core's `ErrorCode` registry gains them, a separate change to
+that published API; the wire answer is the same either way.
 
 | Code | Status | When |
 | --- | --- | --- |
 | `dm_refused` | 403 | blocked, declined, or `others: refuse` |
 | `dm_request_pending` | 403 | a requester past the request limit, or reacting |
-| `contact_refused` | 403 | a contact request to someone who blocked you or is full |
+| `contact_refused` | 403 | a new contact request to someone who blocked you or is full |
 
 Each has a description at `/problems/{code}` like the registry codes
 (decision 0002).
@@ -371,10 +405,12 @@ Proposed to the OFSCP oracle on 2026-12-07, which answered the same day:
   answering `204`. These land in one spec PR (oracle questions
   Q108–Q111); code comments cite "spec Q108–Q111" where the behaviour
   depends on them, until the PR has a number.
-- **Blocking and DM consent** are new public API, so they go to Joe and
-  Seth to decide. Meanwhile the three extension codes (`dm_refused`,
-  `dm_request_pending`, `contact_refused`, all `403`) are allowed now as
-  extension codes (§7.3), and everything else stays this provider's
-  extension, behind the seams above.
+- **Blocking and DM consent** were new public API, so they went to Joe
+  and Seth. They are now spec §6.8 and §6.9 (lost-conn/ofscp#70),
+  with the three codes registered. This record was revised on
+  2026-12-08 to match the final text: the `409` for the caller's own
+  request across a block, the `404` for an accept across one, the limits
+  applying only to new requests, the federation route's `201`, and the
+  `blocking` capability.
 - **The consent state** stays out of `DmConversation`'s top level until
   the spec adopts it: it travels as the metadata object above.

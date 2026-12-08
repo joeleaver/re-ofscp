@@ -11,7 +11,8 @@ use axum::http::StatusCode;
 use common::contacts::{FEDERATION, accept, ask, entry, event, list, states};
 use common::groups::{call, env_with_remotes, local, local_guest, remote};
 use common::ws::denying;
-use re_ofscp_types::Authority;
+use re_ofscp_server::contacts::store::PairStore;
+use re_ofscp_types::{Actor, Authority};
 use serde_json::{Value, json};
 
 const ALICE: &str = "alice@providera.com";
@@ -28,9 +29,9 @@ async fn a_remote_request_answered_locally() {
     let env = env_with_remotes(&[&bob]).await;
     let alice = local(&env, "alice").await;
 
-    // `request` answers 200 with `to`'s Contact (spec Q108–Q111).
+    // A new `request` answers 201 with `to`'s Contact (§6.7 *Answers*).
     let (s, c) = event(&env, &bob, "request", BOB, ALICE).await;
-    assert_eq!(s, StatusCode::OK, "{c}");
+    assert_eq!(s, StatusCode::CREATED, "{c}");
     assert_eq!(c["user"], BOB);
     assert_eq!(c["state"], "pending");
     assert_eq!(c["direction"], "incoming");
@@ -124,18 +125,54 @@ async fn checks_come_in_the_decided_order() {
     assert_problem(s, &b, StatusCode::FORBIDDEN, "forbidden");
     let (s, b) = event(&env, &alice, "accept", BOB, ALICE).await;
     assert_problem(s, &b, StatusCode::FORBIDDEN, "forbidden");
-    // 3. `to` must be an active local user; `from` and `to` must differ.
+    // 3. `from` and `to` must differ (§6.7 step 4), before `to` is looked
+    // up: a remote `to` equal to `from` is `400`, not `404`.
+    let (s, b) = event(&env, &alice, "request", ALICE, ALICE).await;
+    assert_problem(s, &b, StatusCode::BAD_REQUEST, "bad_request");
+    let (s, b) = event(&env, &bob, "request", BOB, BOB).await;
+    assert_problem(s, &b, StatusCode::BAD_REQUEST, "bad_request");
+    // 4. `to` must be an active local user (step 5).
     for to in ["dave@providera.com", "alice@b.example", "carol@b.example"] {
         let (s, b) = event(&env, &bob, "request", BOB, to).await;
         assert_problem(s, &b, StatusCode::NOT_FOUND, "not_found");
     }
-    let (s, b) = event(&env, &alice, "request", ALICE, ALICE).await;
-    assert_problem(s, &b, StatusCode::BAD_REQUEST, "bad_request");
     assert!(list(&env, &alice).await.is_empty());
     // Unsigned: 401.
     let body = json!({"action": "request", "from": BOB, "to": ALICE});
     let (s, b) = call(&env, None, "POST", FEDERATION, Some(body)).await;
     assert_problem(s, &b, StatusCode::UNAUTHORIZED, "unauthorized");
+}
+
+/// §6.7 step 5: a `remove` for a disabled account is still applied, then
+/// answered with the same `404` as an unknown one, so the entry does not
+/// come back when the account is re-enabled.
+#[tokio::test]
+async fn a_remove_for_a_disabled_account_is_applied() {
+    let bob = remote("bob", "b.example");
+    let env = env_with_remotes(&[&bob]).await;
+    local(&env, "alice").await;
+    assert_eq!(
+        event(&env, &bob, "request", BOB, ALICE).await.0,
+        StatusCode::CREATED
+    );
+    let user = env.state.accounts.store.find_user("alice").await.unwrap();
+    env.state
+        .accounts
+        .disable_account(&user.unwrap(), 0)
+        .await
+        .unwrap();
+    let (s, gone) = event(&env, &bob, "remove", BOB, ALICE).await;
+    assert_problem(s, &gone, StatusCode::NOT_FOUND, "not_found");
+    let (s, unknown) = event(&env, &bob, "remove", BOB, "dave@providera.com").await;
+    assert_eq!(
+        (s, &gone["detail"]),
+        (StatusCode::NOT_FOUND, &unknown["detail"])
+    );
+    // The entry is gone from the store itself.
+    let pairs = PairStore::new(env.state.db.clone());
+    let a = Actor::parse_canonical(ALICE).unwrap();
+    let b = Actor::parse_canonical(BOB).unwrap();
+    assert!(pairs.get(&a, &b).await.unwrap().is_none());
 }
 
 #[tokio::test]
@@ -156,7 +193,7 @@ async fn a_local_from_acts_as_the_local_endpoint() {
     let alice = local(&env, "alice").await;
     let bob = local(&env, "bob").await;
     let (s, c) = event(&env, &alice, "request", ALICE, "bob@providera.com").await;
-    assert_eq!(s, StatusCode::OK, "{c}");
+    assert_eq!(s, StatusCode::CREATED, "{c}");
     // The answer is `to`'s view.
     assert_eq!(
         (c["user"].as_str(), c["direction"].as_str()),
