@@ -242,3 +242,26 @@ async fn a_block_takes_back_a_row_an_abandoned_unblock_marked() {
     assert!(store.get(&alice, &again).await.unwrap().is_some());
     assert_eq!(held(&env, &alice).await, (MAX_BLOCKS, MAX_BLOCKS as i64));
 }
+
+/// An account that blocked before counts existed: an unblock of someone it
+/// does not block writes nothing and makes no count (so it never lists the
+/// account's rows); the first unblock that finds a block makes the count
+/// from the rows and then gives that block's place back.
+#[tokio::test]
+async fn a_no_op_unblock_makes_no_count() {
+    let env = env_with_remotes(&[]).await;
+    let alice = local(&env, "alice").await.id();
+    seed_blocks(&env, &alice, 3, |i| actor(&format!("user{i}@b.example"))).await;
+    let now = SIGNED_AT.unix_timestamp();
+    let list = list(&env);
+
+    list.unblock(&alice, &actor("stranger@c.example"), now)
+        .await
+        .unwrap();
+    assert!(counts(&env).get(&alice).await.unwrap().is_none());
+
+    list.unblock(&alice, &actor("user1@b.example"), now)
+        .await
+        .unwrap();
+    assert_eq!(held(&env, &alice).await, (2, 2));
+}
