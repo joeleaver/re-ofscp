@@ -6,51 +6,16 @@
 mod common;
 
 use axum::http::StatusCode;
-use common::calls::{QUIET, World, participant_event};
-use common::groups::{Party, call, create_channel, id};
-use common::ws::Client;
-use common::{SCHEMA_ID_BASE, assert_valid, schema, schema_value};
-use serde_json::{Value, json};
-
-/// The participant route for `who`, with `rest` appended.
-fn participant(w: &World, who: &Party, rest: &str) -> String {
-    w.path(&format!("/call/participants/{}{rest}", who.actor))
-}
-
-/// A problem+json refusal with `status`.
-fn refused(s: StatusCode, body: &Value, status: StatusCode) {
-    assert_eq!(s, status, "{body}");
-    assert_valid(&schema("problem-details.json"), body);
-    assert_eq!(body["status"], status.as_u16());
-}
-
-/// A validator for `defs/calls.json#/$defs/<name>`.
-fn call_def(name: &str) -> jsonschema::Validator {
-    schema_value(json!({
-        "$id": format!("{SCHEMA_ID_BASE}call-def-{name}.json"),
-        "$ref": format!("./defs/calls.json#/$defs/{name}"),
-    }))
-}
-
-/// alice, mia and max in the call; alice's and mia's connections.
-async fn full_call(w: &World) -> (Client, Client, Client) {
-    let mut alice = w.connect(&w.alice, "10.2.0.1").await;
-    let mut mia = w.connect(&w.mia, "10.2.0.2").await;
-    let mut max = w.connect(&w.max, "10.2.0.3").await;
-    w.join_call(&mut alice, json!({})).await;
-    w.join_call(&mut mia, json!({})).await;
-    participant_event(&mut alice).await;
-    w.join_call(&mut max, json!({})).await;
-    participant_event(&mut alice).await;
-    participant_event(&mut mia).await;
-    (alice, mia, max)
-}
+use common::calls::{QUIET, World, call_def, participant_event, refused};
+use common::groups::{call, create_channel, id};
+use common::{assert_valid, schema};
+use serde_json::json;
 
 #[tokio::test]
 async fn server_mute_needs_its_permission() {
     let w = World::new().await;
-    let (mut alice, mut mia, _max) = full_call(&w).await;
-    let path = participant(&w, &w.mia, "");
+    let (mut alice, mut mia, _max) = w.full_call().await;
+    let path = w.participant_path(&w.mia, "");
 
     // max, a plain member, may not.
     let body = json!({"serverMuted": true});
@@ -80,7 +45,7 @@ async fn server_mute_needs_its_permission() {
 #[tokio::test]
 async fn a_channel_grant_widens_who_may_mute() {
     let w = World::new().await;
-    let (_alice, mut mia, _max) = full_call(&w).await;
+    let (_alice, mut mia, _max) = w.full_call().await;
     let grant = json!({"permissions": {"call:mute": ["member"]}});
     let (s, ch) = call(&w.env, Some(&w.alice), "PATCH", &w.path(""), Some(grant)).await;
     assert_eq!(s, StatusCode::OK, "{ch}");
@@ -90,7 +55,7 @@ async fn a_channel_grant_widens_who_may_mute() {
         &w.env,
         Some(&w.max),
         "PATCH",
-        &participant(&w, &w.mia, ""),
+        &w.participant_path(&w.mia, ""),
         Some(mute.clone()),
     )
     .await;
@@ -105,7 +70,7 @@ async fn a_channel_grant_widens_who_may_mute() {
         &w.env,
         Some(&w.max),
         "PATCH",
-        &participant(&w, &w.mia, ""),
+        &w.participant_path(&w.mia, ""),
         Some(deafen),
     )
     .await;
@@ -114,7 +79,7 @@ async fn a_channel_grant_widens_who_may_mute() {
         &w.env,
         Some(&w.max),
         "PATCH",
-        &participant(&w, &w.alice, ""),
+        &w.participant_path(&w.alice, ""),
         Some(mute),
     )
     .await;
@@ -124,8 +89,8 @@ async fn a_channel_grant_widens_who_may_mute() {
 #[tokio::test]
 async fn removal_needs_its_permission() {
     let w = World::new().await;
-    let (mut alice, mut mia, _max) = full_call(&w).await;
-    let path = participant(&w, &w.mia, "");
+    let (mut alice, mut mia, _max) = w.full_call().await;
+    let path = w.participant_path(&w.mia, "");
     let (s, p) = call(&w.env, Some(&w.max), "DELETE", &path, None).await;
     refused(s, &p, StatusCode::FORBIDDEN);
 
@@ -156,8 +121,8 @@ async fn a_move_needs_its_permission_and_a_call_channel() {
     .await);
     let text =
         id(&create_channel(&w.env, &w.alice, &w.g, json!({"type": "text", "name": "t"})).await);
-    let (mut alice, mut mia, _max) = full_call(&w).await;
-    let path = participant(&w, &w.mia, "/move");
+    let (mut alice, mut mia, _max) = w.full_call().await;
+    let path = w.participant_path(&w.mia, "/move");
 
     let (s, p) = call(
         &w.env,
@@ -207,7 +172,7 @@ async fn a_move_needs_its_permission_and_a_call_channel() {
 #[tokio::test]
 async fn ending_the_call_needs_its_permission() {
     let w = World::new().await;
-    let (_alice, mut mia, mut max) = full_call(&w).await;
+    let (_alice, mut mia, mut max) = w.full_call().await;
     let path = w.path("/call/end");
     let (s, p) = call(&w.env, Some(&w.max), "POST", &path, None).await;
     refused(s, &p, StatusCode::FORBIDDEN);
@@ -247,7 +212,7 @@ async fn the_snapshot_routes_answer_what_is_hosted() {
 #[tokio::test]
 async fn deleting_the_channel_ends_its_call() {
     let w = World::new().await;
-    let (_alice, mut mia, mut max) = full_call(&w).await;
+    let (_alice, mut mia, mut max) = w.full_call().await;
     let (s, p) = call(&w.env, Some(&w.alice), "DELETE", &w.path(""), None).await;
     assert_eq!(s, StatusCode::NO_CONTENT, "{p}");
     for c in [&mut mia, &mut max] {
