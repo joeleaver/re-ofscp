@@ -22,6 +22,7 @@ pub mod due;
 pub mod form;
 pub mod holders;
 pub mod hosted;
+pub mod ready;
 pub mod recount;
 pub mod refs;
 pub mod routes;
@@ -43,6 +44,7 @@ use re_ofscp_types::Authority;
 use url::Url;
 
 use self::config::MediaConfig;
+use self::ready::Readiness;
 use self::recount::Recount;
 use self::rows::MediaRows;
 use self::store::ObjectStore;
@@ -67,9 +69,8 @@ pub struct Media {
     rows: MediaRows,
     clock: Arc<dyn Clock>,
     recount: Recount,
-    /// Set once [`Media::backfill`] has run in this process
-    /// ([`Media::ready`]).
-    backfilled: tokio::sync::OnceCell<()>,
+    /// Whether [`Media::backfill`] has run in this process (`ready.rs`).
+    readiness: Readiness,
 }
 
 impl std::fmt::Debug for Media {
@@ -101,7 +102,7 @@ impl Media {
             rows: MediaRows::new(db),
             clock,
             recount: Recount::default(),
-            backfilled: tokio::sync::OnceCell::new(),
+            readiness: Readiness::default(),
         }
     }
 

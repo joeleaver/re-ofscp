@@ -93,7 +93,7 @@ impl Media {
         // Never before rows from before `claims` are made whole
         // (`backfill.rs`): they would stop the pass, or lose their
         // reactions' images.
-        self.ready().await?;
+        self.run_backfill().await?;
         let mut swept = Swept::default();
         for due in self.rows.due(now, limit).await? {
             // Read afresh: a claim, a release or a removal may have
