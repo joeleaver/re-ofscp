@@ -163,7 +163,8 @@ impl KnownProviders {
     }
 
     /// The entries the policy permits now, by domain: what is shared and
-    /// fetched from. None while the policy has not loaded.
+    /// fetched from. Empty while the policy has not loaded, since an
+    /// unloaded policy decides every other domain `Unknown`.
     pub async fn permitted(&self) -> Result<Vec<StoredPeer>, DbError> {
         Ok(self
             .all()
