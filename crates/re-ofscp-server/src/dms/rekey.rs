@@ -12,9 +12,10 @@
 //!   (a merge), the target's stands, keeping its pointer and preview,
 //!   with the stronger of the two consent states (`declined` over
 //!   `accepted` over `request`, §6.9), and the guest's is deleted.
-//! - A `declined` a merge decides (the stronger of two states, or the
-//!   guest's decline moved beside the target's contacts) is timed at the
-//!   merge, so no contact accepted before it overturns it
+//! - A `declined` a merge decides (the stronger of two states, where it
+//!   changes the target's, or the guest's decline moved beside the
+//!   target's contacts) is timed at the merge; one the target already
+//!   held keeps its time, so no contact accepted before it overturns it
 //!   (`Dms::settle_contact`, §6.9: `declined` wins in a merge).
 //! - The messages of a conversation stay in the DM log of its old `dmId`
 //!   until that log is re-keyed too (a later step), so a moved entry drops
@@ -105,15 +106,17 @@ async fn move_entry(r: &Rekey<'_>, old: &Entry) -> Result<(), DbError> {
     let written = match store.entry(&owner, &dm_id).await? {
         Some(mut kept) => {
             let consent = kept.consent.stronger(old.consent);
-            if consent == Consent::Declined {
+            if consent == kept.consent {
+                // Unchanged by the merge, a target-side `declined` too:
+                // it keeps the time it was decided.
+                Written::Done(Box::new(kept))
+            } else if consent == Consent::Declined {
                 // The merge decided it: timed now, so a contact either
                 // account held before cannot overturn it
                 // (`Dms::settle_contact`).
                 kept.consent = consent;
                 kept.consent_at = kept.consent_at.max(now);
                 store.write(&kept).await?
-            } else if consent == kept.consent {
-                Written::Done(Box::new(kept))
             } else {
                 kept.consent = consent;
                 kept.consent_at = kept.consent_at.max(old.consent_at);
