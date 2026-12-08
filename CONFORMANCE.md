@@ -147,7 +147,7 @@ re-ofscp means to implement the whole spec, optional parts included, so no item 
 | Y11 | Support DM typing for any participant (no `post` grant), answering… | In progress | Session `dms-contacts` | `45b1b2a5d8ce` |
 | Y12 | Support DM replies: reject (`400`) a `reference` whose `type` is… | Done | `src/dms/send.rs`, `src/dms/read.rs`; `tests/dms_send.rs::replies_name_a_parent_here_or_on_a_participants_provider`; decision 0036 | `03fed5571d8c` |
 | Y13 | Keep read markers and unread counts by message id, with… | In progress | `src/read_markers/`; Channel scopes done: `tests/read_markers.rs`, `tests/read_marker_counts.rs`; decision 0022. DM scopes come with DMs (session `dms-contacts`) | `ae977d2fb4b2` |
-| Y14 | Host calls (§9): advertise `capabilities.calls` (§9.1); bind each participation to… | In progress | Session `calls` | `24b9e0f16e7b` |
+| Y14 | Host calls (§9): advertise `capabilities.calls` (§9.1); bind each participation to… | In progress | Session `calls` | `3499b6d9fcdd` |
 | Y15 | For call signalling: deliver a `call.signal` only to the participant… | In progress | Session `calls` | `b2d93a9df701` |
 | Y16 | For call state: keep the §9.5 participant flags, refuse a… | In progress | Session `calls` | `9046974e2cc1` |
 | Y17 | For channel calls: carry the `call` summary on every `call`… | In progress | Session `calls` | `479519958238` |
@@ -179,7 +179,7 @@ re-ofscp means to implement the whole spec, optional parts included, so no item 
 | C18 | Render `text/plain` and CommonMark `text/markdown`, showing raw HTML in Markdown… | N/A | Client duty (see *Client items*) | `ee9c48f322b4` |
 | C19 | Resolve `attachment:<id>` references against the message's own attachments, show unreferenced… | N/A | Client duty (see *Client items*) | `4cbe55930ebc` |
 | C20 | Treat attachment metadata and files as untrusted, never opening a… | N/A | Client duty (see *Client items*) | `4ca9e041ecca` |
-| C21 | When supporting calls: re-read a call's snapshot after connecting, reconnecting,… | N/A | Client duty (see *Client items*) | `234c0e08ed99` |
+| C21 | When supporting calls: re-read a call's snapshot after connecting, reconnecting,… | N/A | Client duty (see *Client items*) | `73237daff4ee` |
 
 ### Client SHOULD
 
