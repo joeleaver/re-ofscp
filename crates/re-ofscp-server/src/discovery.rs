@@ -89,6 +89,9 @@ pub fn document(config: &Config) -> DiscoveryDocument {
                 shares_known_providers: Some(config.share_known_providers),
                 discover_feed: Some(true),
             }),
+            // No calls are hosted yet (docs/decisions/0028): the §9.1
+            // refusals apply.
+            calls: None,
         },
         endpoints: None,
     }
