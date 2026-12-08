@@ -86,6 +86,8 @@ rest_samples! {
     "channel-list.sample.json" => ChannelsResponse,
     "channel.sample.json" => Channel,
     "contact-create-request.sample.json" => ContactCreateRequest,
+    "contact-event-accept.sample.json" => ContactEvent,
+    "contact-event-remove.sample.json" => ContactEvent,
     "contact-event.sample.json" => ContactEvent,
     "contact.sample.json" => Contact,
     "contacts-response.sample.json" => ContactsResponse,
@@ -157,12 +159,14 @@ rest_samples! {
 }
 
 /// The samples the spec marks invalid, each refused by a test below (the
-/// call samples' in `calls.rs`).
+/// call samples' in `calls.rs`, the contact events' in `contacts.rs`).
 const INVALID: &[&str] = &[
     "call-participant-update-request.empty.invalid.json",
     "call.channel-ringing.invalid.json",
     "channel-update-request.zero-call-limit.invalid.json",
     "channel.text-with-call.invalid.json",
+    "contact-event.no-to.invalid.json",
+    "contact-event.unknown-action.invalid.json",
     "device-key-registration.spki.invalid.json",
     "dm-message-create-request.reference-not-reply.invalid.json",
     "join-create-request.null-message.invalid.json",
