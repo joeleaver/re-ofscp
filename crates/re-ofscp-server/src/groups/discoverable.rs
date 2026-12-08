@@ -1,5 +1,5 @@
 //! The local channels the discovery feed may show a caller (§11.2, §11.3;
-//! security requirement 5; docs/decisions/0030).
+//! security requirement 5; docs/decisions/0034).
 //!
 //! A channel is surfaced only when its group's tier **and** its own tier
 //! are both `discoverable`, and the caller can read it now under the one

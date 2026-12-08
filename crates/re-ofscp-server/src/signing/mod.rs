@@ -51,7 +51,7 @@ use crate::problem::Problem;
 /// with the home provider of every remote actor whose signature verifies
 /// (signed HTTP and the WebSocket handshake alike), after the federation
 /// policy permitted it and the nonce was recorded. Called on the request
-/// path, so it must return at once (docs/decisions/0030).
+/// path, so it must return at once (docs/decisions/0034).
 pub trait PeerSink: Send + Sync {
     /// A remote actor of `provider` just verified.
     fn verified(&self, provider: &Authority);

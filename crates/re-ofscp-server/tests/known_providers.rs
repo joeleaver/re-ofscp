@@ -1,4 +1,4 @@
-//! The known-providers list (spec §8.6; docs/decisions/0030) against a
+//! The known-providers list (spec §8.6; docs/decisions/0034) against a
 //! real rhypedb-server: `GET /api/providers` and its `403`, learning peers
 //! from verified remote signers, the federation policy keeping denied
 //! peers out, and admin curation with its audit entries.

@@ -85,7 +85,7 @@ pub struct Config {
     pub vapid: Option<Arc<VapidKey>>,
     /// Whether `GET /api/providers` shares the known-providers list
     /// (`SHARE_KNOWN_PROVIDERS`: `true` or `false`, default `false`; §8.6,
-    /// docs/decisions/0030). Off, the endpoint answers `403`. Sharing
+    /// docs/decisions/0034). Off, the endpoint answers `403`. Sharing
     /// exposes part of the federation graph, so it is opt-in, and it is
     /// advertised in discovery as `capabilities.discovery.sharesKnownProviders`.
     pub share_known_providers: bool,

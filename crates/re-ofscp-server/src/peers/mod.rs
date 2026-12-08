@@ -1,4 +1,4 @@
-//! The known-providers list (spec §3.5, §8.6; docs/decisions/0030).
+//! The known-providers list (spec §3.5, §8.6; docs/decisions/0034).
 //!
 //! * **Learned from federation.** The verifier reports the home provider
 //!   of every remote actor whose signature verifies here ([`PeerSink`]):
@@ -16,7 +16,7 @@
 //!   from. An entry whose peer is denied later stays stored (lifting the
 //!   denial restores it) but is left out of everything but the admin view.
 //! * Peers' own lists are **not** scraped (a MAY of §8.6): see decision
-//!   0030 for why.
+//!   0034 for why.
 
 pub mod routes;
 pub mod store;

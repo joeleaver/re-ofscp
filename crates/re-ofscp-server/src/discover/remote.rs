@@ -1,5 +1,5 @@
 //! Known providers' discovery feeds, fetched in the background
-//! (§11.2, §8.6; docs/decisions/0030).
+//! (§11.2, §8.6; docs/decisions/0034).
 //!
 //! Every [`REFRESH_INTERVAL`] the feed of each known provider the
 //! federation policy permits is fetched through the SSRF-safe

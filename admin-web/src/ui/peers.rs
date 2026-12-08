@@ -1,4 +1,4 @@
-//! The known-providers list (spec §8.6, docs/decisions/0030): peers
+//! The known-providers list (spec §8.6, docs/decisions/0034): peers
 //! learned from federation and added by admins. Operators add, pin and
 //! remove entries; whether the list is shared is deployment configuration,
 //! shown here but not switched.

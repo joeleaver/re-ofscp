@@ -1,4 +1,4 @@
-//! The discovery feed, `GET /api/discover` (§11.2; docs/decisions/0030).
+//! The discovery feed, `GET /api/discover` (§11.2; docs/decisions/0034).
 //!
 //! The feed lists **pointers** to discoverable channels:
 //!

@@ -1,5 +1,5 @@
 //! The discovery feed, `GET /api/discover` (§11.2, §11.3;
-//! docs/decisions/0030), against a real rhypedb-server: which local
+//! docs/decisions/0034), against a real rhypedb-server: which local
 //! channels each viewer sees, samples, paging, the spec's schema, and
 //! known providers' feeds fetched from a fake peer.
 

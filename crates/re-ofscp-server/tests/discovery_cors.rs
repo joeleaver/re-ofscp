@@ -153,7 +153,7 @@ async fn discovery_validates_against_the_spec_schema() {
     }
     // The known-providers list is shared only on the operator's say-so
     // (`SHARE_KNOWN_PROVIDERS`, tested in `known_providers.rs`); the
-    // discovery feed is always offered (docs/decisions/0030).
+    // discovery feed is always offered (docs/decisions/0034).
     assert_eq!(caps["discovery"]["sharesKnownProviders"], false);
     assert_eq!(caps["discovery"]["discoverFeed"], true);
 }

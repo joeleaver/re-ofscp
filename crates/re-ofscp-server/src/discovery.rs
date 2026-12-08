@@ -84,7 +84,7 @@ pub fn document(config: &Config) -> DiscoveryDocument {
             }),
             // The known-providers list is always kept, and shared only
             // when the operator opts in; the discovery feed is always
-            // offered (§8.6, §11.2; docs/decisions/0030).
+            // offered (§8.6, §11.2; docs/decisions/0034).
             discovery: Some(DiscoveryCapabilities {
                 shares_known_providers: Some(config.share_known_providers),
                 discover_feed: Some(true),

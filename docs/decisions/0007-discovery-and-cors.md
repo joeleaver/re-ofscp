@@ -130,7 +130,7 @@ invalid for every reader, so we publish a real key.
     subscribes to whatever channel it can read (§8.5; 0010).
   - `discovery`: `discoverFeed: true`, and `sharesKnownProviders` from
     `SHARE_KNOWN_PROVIDERS` (default `false`). Both were `false` until
-    the known-providers list and the discovery feed landed (0030).
+    the known-providers list and the discovery feed landed (0034).
   - `metadataSchemas` and `limits` are omitted: we define no metadata
     schemas, and uploads (`limits.maxUploadBytes`, §5.8) are not built.
 

@@ -241,7 +241,7 @@ type Channel {
     group_id: String @indexed
     // "text" or "call"; immutable.
     kind: String
-    // Indexed so the discovery feed (§11.2, docs/decisions/0030) finds the
+    // Indexed so the discovery feed (§11.2, docs/decisions/0034) finds the
     // `discoverable` channels without reading every channel.
     tier: String @indexed
     // "pending" (written, not yet confirmed: invisible) or "active"; the
@@ -374,7 +374,7 @@ type FederationRule {
     created_at: DateTime
 }
 
-// A known provider (peer, spec §8.6; docs/decisions/0030), by canonical
+// A known provider (peer, spec §8.6; docs/decisions/0034), by canonical
 // authority. Learned when a remote actor's signature verifies here (source
 // "federated"), or added by an admin (source "manual"). Bounded by
 // peers::MAX_KNOWN_PROVIDERS: a new federated peer evicts the federated

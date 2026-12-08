@@ -1,4 +1,4 @@
-# 0030: Known providers and the discovery feed
+# 0034: Known providers and the discovery feed
 
 - **Status:** accepted
 - **Date:** 2026-12-07

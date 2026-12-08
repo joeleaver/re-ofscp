@@ -1,4 +1,4 @@
-//! The candidates of the discovery feed (§11.2; docs/decisions/0030): the
+//! The candidates of the discovery feed (§11.2; docs/decisions/0034): the
 //! active channels whose own tier is `discoverable`, found through the
 //! index on `Channel.tier`. Their groups and the viewer's access are judged
 //! afterwards (`Groups::discoverable_channels`).

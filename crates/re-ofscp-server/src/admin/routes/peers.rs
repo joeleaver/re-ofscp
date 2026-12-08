@@ -1,4 +1,4 @@
-//! The known-providers list, for admins (spec §8.6, docs/decisions/0030).
+//! The known-providers list, for admins (spec §8.6, docs/decisions/0034).
 //!
 //! Reading it needs `read_only`; adding and removing entries `operator`,
 //! as for federation rules. Whether the list is shared is configuration

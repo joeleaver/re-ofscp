@@ -1,4 +1,4 @@
-//! The known-providers screen's logic (docs/decisions/0030): how an entry
+//! The known-providers screen's logic (docs/decisions/0034): how an entry
 //! reads, and the add form. The server checks again and more (the
 //! federation policy, this provider's own domain, the bound); this catches
 //! typing mistakes before a request is sent.

@@ -1,5 +1,5 @@
 //! `GET /api/providers`: the known-providers list, when the operator
-//! shares it (spec §8.6; docs/decisions/0030).
+//! shares it (spec §8.6; docs/decisions/0034).
 
 use axum::Json;
 use axum::extract::State;

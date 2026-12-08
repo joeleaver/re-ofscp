@@ -1,4 +1,4 @@
-//! The known-providers list (spec §8.6; docs/decisions/0030) as the admin
+//! The known-providers list (spec §8.6; docs/decisions/0034) as the admin
 //! API (`/api/admin/known-providers*`) shows and changes it. The public
 //! `GET /api/providers` uses the protocol's own
 //! [`ProvidersResponse`](crate::wire::ProvidersResponse). Like the rest of

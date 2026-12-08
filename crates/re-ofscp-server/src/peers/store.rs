@@ -1,5 +1,5 @@
 //! The stored known-providers list (`KnownProvider` in `schema.rhype`;
-//! docs/decisions/0030). Every query is built with [`Ql`].
+//! docs/decisions/0034). Every query is built with [`Ql`].
 
 use std::sync::Arc;
 
