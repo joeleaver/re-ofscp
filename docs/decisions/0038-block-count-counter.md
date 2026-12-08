@@ -43,6 +43,12 @@ One `BlockCount` row per account (`owner` `@unique`, `count`, `rev`),
   else marked deletes it and gives nothing back. `delete` returns no
   rows, so without the mark two unblocks could not tell which one
   removed it.
+  Under sustained contention an unblock can now answer `409`
+  (contended, retry) where it was always `204` before: when its mark
+  keeps missing because the block keeps changing, or when giving its
+  place back keeps missing. In the second case the block is already
+  gone, a retry answers `204`, and the place stays counted until the
+  reconcile below (an over-count).
 - **Invariant:** every write that adds or removes an owner's row runs
   after that owner's count exists, and moves the count on its safe side:
   up before a row is added, down after one is removed. A crash or a lost
