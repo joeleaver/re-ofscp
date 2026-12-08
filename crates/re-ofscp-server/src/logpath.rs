@@ -25,7 +25,7 @@ const ID_PREFIXES: [&str; 5] = ["grp", "chn", "msg", "inv", "jrq"];
 /// (`db::doc`). A token's own part is 43 (`groups::invite_model`).
 const ID_LEN: usize = 26;
 /// The routes [`template`] knows, as the router spells them.
-const TEMPLATES: [&str; 17] = [
+const TEMPLATES: [&str; 20] = [
     "/.well-known/ofscp/users/{handle}/keys",
     "/api/users/{user_ref}/groups",
     "/api/users/{user_ref}/presence",
@@ -34,6 +34,9 @@ const TEMPLATES: [&str; 17] = [
     "/api/groups/{group_id}/members/{user_ref}/display-name",
     "/api/groups/{group_id}/channels/{channel_id}/messages/{message_id}/reactions/{key}",
     "/api/me/follows/{channel_ref}",
+    "/api/me/contacts/{user_ref}",
+    "/api/me/contacts/{user_ref}/accept",
+    "/api/me/blocks/{user_ref}",
     "/api/me/groups/{group_ref}",
     "/api/auth/device-keys/{key_id}",
     "/api/admin/accounts/{handle}",

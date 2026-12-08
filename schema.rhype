@@ -737,3 +737,44 @@ type MediaUsage {
     owner: String @unique
     bytes: i64
 }
+
+// A contact relationship (§6.7, docs/decisions/0030), one row per pair of
+// actors this provider knows. `key` is "{lo} {hi}", the two canonical
+// actors sorted; `a` and `b` are the same two, sorted. When both are local
+// the row is both users' entry; when one is remote it is the local user's
+// side only. `requester` is who sent the request; `state` is "pending" or
+// "accepted". `rev` is new on every create, so a write meant for one row
+// never touches a later row of the same pair. Every actor field is indexed,
+// so guest claim/merge (§4.8.1) can find and re-key them.
+type ContactPair {
+    key: String @unique
+    a: String @indexed
+    b: String @indexed
+    requester: String @indexed
+    state: String
+    rev: String
+    created_at: DateTime
+    updated_at: DateTime
+}
+
+// A block (docs/decisions/0030): `owner` (local) blocked `blocked` (any
+// actor). `key` is "{owner} {blocked}". Never federated. `rev` is new on
+// every create, as for `ContactPair`.
+type Block {
+    key: String @unique
+    owner: String @indexed
+    blocked: String @indexed
+    rev: String
+    created_at: DateTime
+}
+
+// A local user's DM preferences (docs/decisions/0030): `allow` is
+// "authenticated", "sharedGroups", "contacts" or "nobody"; `others` is
+// "requests" or "refuse". A user with no row has the defaults
+// (sharedGroups, requests).
+type DmPreferences {
+    owner: String @unique
+    allow: String
+    others: String
+    updated_at: DateTime
+}
