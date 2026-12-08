@@ -37,6 +37,7 @@ mod deletion;
 mod detached;
 mod ending;
 mod entries;
+pub mod guests;
 pub mod invite_model;
 pub mod invite_routes;
 mod invite_store;
@@ -77,6 +78,7 @@ use re_ofscp_types::{Actor, Authority};
 use tokio::sync::{Semaphore, broadcast};
 use tokio_util::task::TaskTracker;
 
+use crate::accounts::AccountStore;
 use crate::db::{Db, DbError};
 use crate::signing::Clock;
 use store::GroupStore;
@@ -179,6 +181,8 @@ pub enum Caller {
 pub struct Groups {
     /// Storage.
     pub store: GroupStore,
+    /// The accounts, read for the guest rules (`guests.rs`).
+    accounts: AccountStore,
     home: Authority,
     clock: Arc<dyn Clock>,
     changes: broadcast::Sender<AccessChange>,
@@ -211,6 +215,7 @@ impl Groups {
     /// `clock` (revision claims and the sweeper).
     pub fn new(home: Authority, db: Arc<Db>, clock: Arc<dyn Clock>) -> Self {
         Self {
+            accounts: AccountStore::new(db.clone()),
             store: GroupStore::new(db),
             clock,
             changes: broadcast::channel(CHANGE_BUFFER).0,

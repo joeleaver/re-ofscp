@@ -50,13 +50,14 @@ const TARGET_OWNS_TOO_MANY: &str = "that member owns the most groups this provid
 const OWNER_IN_TOO_MANY: &str =
     "you are a member of the most groups this provider allows, so you could not stay in this one";
 
-/// The role `owner` takes on handing `group` on: always `admin` until
-/// guest accounts exist (a guest owner would become `guest`; section 11 of
-/// the design). T3d's only source of that role. It is also the role §5.7
-/// gives an extra owner (lost-conn/ofscp#59, Q97: `guest` only for one
-/// this provider's records show to be or have been its own guest account,
-/// `admin` for everyone else); here no membership can hold `owner`, so
-/// there are none to demote (docs/decisions/0026).
+/// The role `owner` takes on handing `group` on: always `admin`. §5.7
+/// gives `guest` to a guest owner, but no guest account owns a group here:
+/// a guest cannot create one, nor be handed one (`guests.rs`,
+/// docs/decisions/0031). T3d's only source of that role. It is also the
+/// role §5.7 gives an extra owner (lost-conn/ofscp#59, Q97: `guest` only
+/// for one this provider's records show to be or have been its own guest
+/// account, `admin` for everyone else); here no membership can hold
+/// `owner`, so there are none to demote (docs/decisions/0026).
 fn former_owner_role(_group: &StoredGroup, _owner: &Actor) -> &'static str {
     roles::ADMIN
 }
@@ -96,6 +97,8 @@ impl Groups {
                 changed: false,
             }]);
         }
+        // Step 2: no guest account may be handed the group (§4.8, §5.7).
+        self.guest_keeps_guest_role(target, roles::OWNER).await?;
         let gid = &group.id;
         let mut rounds = Rounds::new();
         loop {

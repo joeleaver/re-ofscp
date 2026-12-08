@@ -13,6 +13,7 @@ pub mod discovery;
 pub mod federation;
 pub mod follows;
 pub mod groups;
+pub mod guest_provision;
 pub mod inflight;
 pub mod json_text;
 pub mod logpath;

@@ -40,6 +40,10 @@ impl Groups {
     /// non-member's to a `request` group, before the pending-request check
     /// (so a repeat's too); every other join ignores it
     /// (lost-conn/ofscp#44).
+    ///
+    /// A guest account that is not a member is refused (`403`) before the
+    /// join policy is asked, unless the group is the one it is bound to and
+    /// it has not expired; it then joins, or asks to, as `guest` (§4.8).
     pub async fn join(
         &self,
         actor: &Actor,
@@ -53,9 +57,10 @@ impl Groups {
             return Ok(Joined::Already(m));
         }
         let group = placed.group;
+        let role = self.joining_role(actor, &group.id, roles::MEMBER).await?;
         match access::join_gate(&group.policy()) {
             JoinGate::InviteOnly => Err(GroupError::Forbidden(INVITE_ONLY)),
-            JoinGate::Open => self.join_open(&group, actor).await,
+            JoinGate::Open => self.join_open(&group, actor, role).await,
             JoinGate::Request => {
                 let message = body.into_message()?;
                 self.request_to_join(&group, actor, message.as_deref())
@@ -64,12 +69,17 @@ impl Groups {
         }
     }
 
-    async fn join_open(&self, group: &StoredGroup, actor: &Actor) -> Result<Joined, GroupError> {
+    async fn join_open(
+        &self,
+        group: &StoredGroup,
+        actor: &Actor,
+        role: &str,
+    ) -> Result<Joined, GroupError> {
         let added = self
             .join_member(
                 &group.id,
                 actor,
-                roles::MEMBER,
+                role,
                 self.now(),
                 Admission::Open,
                 Some(actor),
@@ -189,7 +199,9 @@ impl Groups {
 
     /// `POST /api/groups/{groupId}/requests/{requestId}/approve`: the
     /// requester becomes a `member` (default 5 of docs/decisions/0020: no
-    /// subset rule, and always that role). Someone already a member is
+    /// subset rule, and always that role), or a `guest` if a guest account
+    /// (§4.8). A guest account not bound to the group, or expired, is
+    /// refused (`403`) and its request kept, unless it is already a member. Someone already a member is
     /// answered as they are. A group that is joined by invitation only now
     /// (it became private, or its policy `invite`) admits no one this way,
     /// even when it became so while this ran ([`Admission`]): `409`, the
@@ -210,11 +222,28 @@ impl Groups {
         if access::join_gate(&group.policy()) == JoinGate::InviteOnly {
             return Err(GroupError::Conflict(NO_LONGER_REQUESTS));
         }
+        let role = match self
+            .joining_role(&request.actor, &group.id, roles::MEMBER)
+            .await
+        {
+            Ok(role) => role,
+            // A guest who is already a member gets the usual answer, as
+            // anyone already a member does below: nothing is written.
+            Err(refused @ GroupError::Forbidden(_)) => {
+                let Some(member) = self.member_of(&group, &request.actor).await? else {
+                    return Err(refused);
+                };
+                self.admits(&group, &Admission::Approval).await?;
+                self.store.delete_request(&request.id).await?;
+                return Ok(member);
+            }
+            Err(e) => return Err(e),
+        };
         let added = self
             .join_member(
                 &group.id,
                 &request.actor,
-                roles::MEMBER,
+                role,
                 self.now(),
                 Admission::Approval,
                 Some(actor),

@@ -6,7 +6,7 @@
 //! | `GET /api/groups/{g}/invites` | `manage` |
 //! | `DELETE /api/groups/{g}/invites/{i}` | `manage` |
 //! | `POST /api/invites/{token}/redeem` | anyone signed, local or remote |
-//! | `POST /api/invites/{token}/guest` | nobody: guests are unsupported (`403`) |
+//! | `POST /api/invites/{token}/guest` | unsigned: provisions a guest (`crate::guest_provision`) |
 //!
 //! Every route but `/guest` needs a user signature: unsigned is `401`, and
 //! so is a provider signature. A token is never logged: it is a path
@@ -30,8 +30,6 @@ use crate::signing::Authenticated;
 /// Largest request body these routes accept: an invite's terms.
 pub const INVITE_BODY_LIMIT: usize = 16 * 1024;
 
-const GUESTS_UNSUPPORTED: &str = "this provider does not offer guest accounts (§4.8); redeem the invite with an existing account";
-
 /// The invite routes, merged into the signed router.
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -44,7 +42,10 @@ pub fn routes() -> Router<AppState> {
             delete(revoke_invite),
         )
         .route("/api/invites/{token}/redeem", post(redeem))
-        .route("/api/invites/{token}/guest", post(guest))
+        .route(
+            "/api/invites/{token}/guest",
+            post(crate::guest_provision::provision),
+        )
         .layer(DefaultBodyLimit::max(INVITE_BODY_LIMIT))
 }
 
@@ -99,11 +100,4 @@ async fn redeem(
     let actor = auth.actor();
     let redeemed = state.groups.redeem_invite(actor, &token).await?;
     Ok(Json(redeemed.response))
-}
-
-/// `POST /api/invites/{token}/guest` (§5.6, §4.8): always `403`. Guests
-/// are optional and this provider offers none, so no invite grants one
-/// (`grantsGuest: true` is refused at creation).
-async fn guest() -> Problem {
-    Problem::forbidden().with_detail(GUESTS_UNSUPPORTED)
 }
