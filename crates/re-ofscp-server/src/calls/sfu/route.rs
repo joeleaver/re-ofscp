@@ -13,9 +13,11 @@
 //!   on every packet against the flags as the machine holds them now.
 //!
 //! `screenAudio` belongs to the screen share ("a screen-share track (with
-//! its optional `screenAudio`)", §9.5), so it follows `screen`, and it is
-//! audio, so it is silenced as audio is: §9.5 says a muted participant
-//! "sends no audio", with no exception for a screen's.
+//! its optional `screenAudio`)", §9.5), so it follows `screen`. It is
+//! audio, but `muted` does not silence it: §9.5 has a muted participant
+//! send no *microphone* audio (lost-conn/ofscp#75), so a muted presenter's
+//! shared video keeps its sound. `serverMuted` and `serverDeafened`
+//! silence every audio track, screen audio included.
 
 use ofscp_core::wire::TrackSource;
 use str0m::media::MediaKind;
@@ -46,9 +48,10 @@ pub fn forwards(source: TrackSource, sender: MediaFlags, receiver: MediaFlags) -
     if !visible(source, sender) {
         return false;
     }
-    match kind_of(source) {
-        MediaKind::Audio => sender.sends_audio() && receiver.receives_audio(),
-        MediaKind::Video => true,
+    match source {
+        TrackSource::Microphone => sender.sends_microphone() && receiver.receives_audio(),
+        TrackSource::ScreenAudio => sender.sends_any_audio() && receiver.receives_audio(),
+        TrackSource::Camera | TrackSource::Screen => true,
     }
 }
 
@@ -63,23 +66,50 @@ mod tests {
     }
 
     #[test]
-    fn audio_is_dropped_from_a_muted_sender_in_every_way() {
+    fn a_muted_sender_keeps_its_screen_audio() {
         let open = MediaFlags::default();
+        let muted = flags(|f| f.muted = true);
         assert!(forwards(TrackSource::Microphone, open, open));
+        assert!(!forwards(TrackSource::Microphone, muted, open));
+        let sharing = MediaFlags {
+            screen: true,
+            ..muted
+        };
+        assert!(forwards(TrackSource::ScreenAudio, sharing, open));
+        // Without `screen` there is no screen audio, muted or not.
+        assert!(!forwards(TrackSource::ScreenAudio, muted, open));
+        assert!(!forwards(TrackSource::ScreenAudio, open, open));
+    }
+
+    #[test]
+    fn server_mute_and_deafen_silence_every_audio_track() {
+        let open = MediaFlags::default();
         for silenced in [
-            flags(|f| f.muted = true),
             flags(|f| f.server_muted = true),
             flags(|f| f.server_deafened = true),
+            // Deafened implies muted (§9.5); muted adds nothing here.
+            flags(|f| {
+                f.server_deafened = true;
+                f.muted = true;
+            }),
         ] {
-            assert!(!forwards(TrackSource::Microphone, silenced, open));
             let sharing = MediaFlags {
                 screen: true,
                 ..silenced
             };
+            assert!(!forwards(TrackSource::Microphone, sharing, open));
             assert!(!forwards(TrackSource::ScreenAudio, sharing, open));
-            // Video still flows (§9.5: deafening is about audio).
+            // Video still flows (§9.5: these are about audio).
             assert!(forwards(TrackSource::Screen, sharing, open));
         }
+    }
+
+    #[test]
+    fn a_server_deafened_receiver_gets_no_screen_audio() {
+        let sharing = flags(|f| f.screen = true);
+        let deaf = flags(|f| f.server_deafened = true);
+        assert!(!forwards(TrackSource::ScreenAudio, sharing, deaf));
+        assert!(forwards(TrackSource::Screen, sharing, deaf));
     }
 
     #[test]
