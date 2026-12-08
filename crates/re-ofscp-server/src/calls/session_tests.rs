@@ -275,15 +275,15 @@ fn a_grace_for_a_replaced_session_is_ignored() {
 #[test]
 fn losing_access_ends_the_participation_access() {
     let mut h = Harness::new();
-    h.enter("jane@a.com", 1, VOICE, t(0));
-    h.enter("bob@b.com", 2, VOICE, t(1));
+    let jane = h.enter("jane@a.com", 1, VOICE, t(0));
+    let bob = h.enter("bob@b.com", 2, VOICE, t(1));
     let effects = h
         .calls
-        .access_lost(&actor("bob@b.com"), &scope(VOICE), t(2));
+        .access_lost(&actor("bob@b.com"), &scope(VOICE), &bob.session, t(2));
     assert_eq!(describe(&effects), ["left bob@b.com access"]);
     let effects = h
         .calls
-        .access_lost(&actor("jane@a.com"), &scope(VOICE), t(3));
+        .access_lost(&actor("jane@a.com"), &scope(VOICE), &jane.session, t(3));
     assert_eq!(
         describe(&effects),
         ["left jane@a.com access", "ended empty"]
@@ -291,7 +291,7 @@ fn losing_access_ends_the_participation_access() {
     // Nobody left to lose it.
     assert!(
         h.calls
-            .access_lost(&actor("jane@a.com"), &scope(VOICE), t(4))
+            .access_lost(&actor("jane@a.com"), &scope(VOICE), &jane.session, t(4))
             .is_empty()
     );
 }
@@ -299,21 +299,59 @@ fn losing_access_ends_the_participation_access() {
 #[test]
 fn losing_access_elsewhere_or_as_a_namesake_does_nothing() {
     let mut h = Harness::new();
-    h.enter("alice@a.com", 1, VOICE, t(0));
+    let alice = h.enter("alice@a.com", 1, VOICE, t(0));
     let before = h.fingerprint();
     assert!(
         h.calls
-            .access_lost(&actor("alice@b.com"), &scope(VOICE), t(1))
+            .access_lost(&actor("alice@b.com"), &scope(VOICE), &alice.session, t(1))
             .is_empty()
     );
     assert!(
         h.calls
-            .access_lost(&actor("alice@a.com"), &scope(LOUNGE), t(1))
+            .access_lost(&actor("alice@a.com"), &scope(LOUNGE), &alice.session, t(1))
             .is_empty()
     );
     assert_eq!(h.fingerprint(), before);
     let ps = h.calls.channel_participants(&id(GROUP));
-    assert_eq!(ps, [(id(VOICE), actor("alice@a.com"))]);
+    assert_eq!(ps, [(id(VOICE), actor("alice@a.com"), alice.session)]);
+}
+
+/// The re-check's race (0028, *Access*): it reads the participants, then
+/// awaits the database. If the actor left and joined again meanwhile, the
+/// verdict it reaches is about the participation it read, not the new
+/// one, whose join checked access afresh; the new one stays.
+#[test]
+fn losing_access_spares_a_participation_begun_since_the_read() {
+    let mut h = Harness::new();
+    h.enter("jane@a.com", 1, VOICE, t(0));
+    let bob = h.enter("bob@b.com", 2, VOICE, t(1));
+    let read = h.calls.channel_participants(&id(GROUP));
+    let (_, _, read_session) = read
+        .iter()
+        .find(|(_, a, _)| *a == actor("bob@b.com"))
+        .cloned()
+        .unwrap();
+    assert_eq!(read_session, bob.session);
+
+    // While the check awaits: bob leaves and joins again.
+    h.calls
+        .leave(&actor("bob@b.com"), conn(2), &bob.call.id, t(2))
+        .unwrap();
+    let again = h.enter("bob@b.com", 2, VOICE, t(3));
+    assert_ne!(again.session, read_session);
+
+    let before = h.fingerprint();
+    let effects = h
+        .calls
+        .access_lost(&actor("bob@b.com"), &scope(VOICE), &read_session, t(4));
+    assert!(effects.is_empty(), "{:?}", describe(&effects));
+    assert_eq!(h.fingerprint(), before);
+
+    // A re-check that reads the new participation still ends it.
+    let effects = h
+        .calls
+        .access_lost(&actor("bob@b.com"), &scope(VOICE), &again.session, t(5));
+    assert_eq!(describe(&effects), ["left bob@b.com access"]);
 }
 
 #[test]

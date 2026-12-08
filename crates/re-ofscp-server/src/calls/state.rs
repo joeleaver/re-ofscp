@@ -378,11 +378,12 @@ impl Calls {
         rings.into_iter().map(LiveCall::snapshot).collect()
     }
 
-    /// Every participant of `group_id`'s channel calls, with its channel:
-    /// what the shell re-checks when the group's access changes (0028,
-    /// *Access*).
-    pub fn channel_participants(&self, group_id: &LocalId) -> Vec<(LocalId, Actor)> {
-        let mut out: Vec<(LocalId, Actor)> = self
+    /// Every participant of `group_id`'s channel calls, with its channel
+    /// and session: what the shell re-checks when the group's access
+    /// changes (0028, *Access*). The session names the participation the
+    /// re-check read, so it ends that one and no newer one.
+    pub fn channel_participants(&self, group_id: &LocalId) -> Vec<(LocalId, Actor, SessionId)> {
+        let mut out: Vec<(LocalId, Actor, SessionId)> = self
             .calls
             .values()
             .filter_map(|c| match &c.scope {
@@ -393,8 +394,13 @@ impl Calls {
                 _ => None,
             })
             .flat_map(|(channel_id, ps)| {
-                ps.iter()
-                    .map(move |p| (channel_id.clone(), p.wire.user.clone()))
+                ps.iter().map(move |p| {
+                    (
+                        channel_id.clone(),
+                        p.wire.user.clone(),
+                        p.wire.session.clone(),
+                    )
+                })
             })
             .collect();
         out.sort();

@@ -172,12 +172,22 @@ impl Calls {
 
     /// `actor` can no longer read the call's channel, or lost `call:join`
     /// there (§9.3, *Losing access*): end its participation in `scope`'s
-    /// call with `access`. Nothing happens if it is not in that call.
-    pub fn access_lost(&mut self, actor: &Actor, scope: &CallScope, now: Timestamp) -> Vec<Effect> {
+    /// call with `access`, if that is still the participation `session`
+    /// the re-check read before it looked. Nothing happens otherwise: not
+    /// in that call, or in it with a newer session (it left and joined
+    /// again while the check ran), whose join read access afresh.
+    pub fn access_lost(
+        &mut self,
+        actor: &Actor,
+        scope: &CallScope,
+        session: &SessionId,
+        now: Timestamp,
+    ) -> Vec<Effect> {
         let mut effects = Vec::new();
-        let found = self
-            .live_for(scope)
-            .and_then(|c| Some((c.id.clone(), c.index_of_actor(actor)?)));
+        let found = self.live_for(scope).and_then(|c| {
+            let index = c.index_of_actor(actor)?;
+            (c.participants[index].wire.session == *session).then(|| (c.id.clone(), index))
+        });
         if let Some((id, index)) = found {
             let departure = Departure::plain(ParticipantLeftReason::Access);
             self.end_participation(&id, index, departure, now, &mut effects);
