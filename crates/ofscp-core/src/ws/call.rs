@@ -466,4 +466,14 @@ pub struct CallParticipantEvent {
     /// The moderator: present for `moved` and `removed`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<Actor>,
+    /// Whether this `updated` is the one a resume emits (§9.3,
+    /// lost-conn/ofscp#74): sent as `resumed: true`, absent otherwise. An
+    /// event, so read leniently: the schema refuses `resumed` on any other
+    /// `state`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub resumed: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
