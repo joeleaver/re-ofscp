@@ -14,6 +14,12 @@
 //! that then fails (a taken handle, a `503`, a server error) is refunded,
 //! so only requests that make an account spend those budgets.
 //!
+//! `POST /api/auth/recover` is also charged for [`Charge::Recovery`]:
+//! budgets per client and per /48 only, never per handle, so a refusal
+//! (`429`) says nothing about any account (§4.1.3, lost-conn/ofscp#71).
+//! The per-account and provider-wide caps on recovery mail are silent
+//! (`recovery::limits`).
+//!
 //! A request is charged to every budget of a charge or to none: all are
 //! peeked, then all are taken, under one lock, so a refusal by one budget
 //! spends nothing from the others, and never adds a key to a table it was
@@ -40,6 +46,9 @@ pub enum Charge {
     /// [`Charge::Auth`]: the creation budgets per client, per /48 and
     /// provider-wide.
     Creation,
+    /// A recovery-mail request, on top of [`Charge::Auth`]: the recovery
+    /// budgets per client and per /48 (never per handle).
+    Recovery,
 }
 
 /// The budgets of the unauthenticated account endpoints.
@@ -55,6 +64,10 @@ pub struct AuthLimits {
     create_network: RateLimiter,
     /// Open registrations provider-wide: 50 at once, then 300 per hour.
     create_provider: RateLimiter,
+    /// Recovery requests per client: 5 at once, then 20 per hour.
+    recover_source: RateLimiter,
+    /// Recovery requests per IPv6 /48: 10 at once, then 60 per hour.
+    recover_network: RateLimiter,
     /// Held around every access to the limiters above (from the peeks to
     /// the takes, and for a refund), so a charge is all or nothing.
     charging: Mutex<()>,
@@ -68,6 +81,8 @@ impl Default for AuthLimits {
             create_source: RateLimiter::per_hour(3, 10, CAPACITY),
             create_network: RateLimiter::per_hour(5, 20, CAPACITY),
             create_provider: RateLimiter::per_hour(50, 300, 1),
+            recover_source: RateLimiter::per_hour(5, 20, CAPACITY),
+            recover_network: RateLimiter::per_hour(10, 60, CAPACITY),
             charging: Mutex::new(()),
         }
     }
@@ -93,6 +108,11 @@ impl AuthLimits {
                 network.map(|n| (&self.create_network, n)),
                 Some((&self.create_provider, PROVIDER)),
             ],
+            Charge::Recovery => [
+                Some((&self.recover_source, source)),
+                network.map(|n| (&self.recover_network, n)),
+                None,
+            ],
         };
         budgets.into_iter().flatten()
     }
@@ -101,9 +121,22 @@ impl AuthLimits {
     /// a token from every budget it needs, or none, with the longest wait
     /// among the budgets that refused it.
     pub fn charge(&self, client: &ClientKeys, charge: Charge, now: i64) -> Result<(), Limited> {
+        self.charge_all(client, &[charge], now)
+    }
+
+    /// Charge a request of `client` for every one of `charges` at once: a
+    /// token from every budget of each, or none at all, with the longest
+    /// wait among the budgets that refused it. (Charging them one by one
+    /// would leave the first spent when a later one refuses.)
+    pub fn charge_all(
+        &self,
+        client: &ClientKeys,
+        charges: &[Charge],
+        now: i64,
+    ) -> Result<(), Limited> {
         let _held = self.charging.lock().unwrap_or_else(PoisonError::into_inner);
-        let refused = self
-            .budgets(client, charge)
+        let budgets = || charges.iter().flat_map(|&c| self.budgets(client, c));
+        let refused = budgets()
             .filter_map(|(limiter, key)| limiter.peek(key, now).err())
             .max_by_key(|l| l.retry_after);
         if let Some(l) = refused {
@@ -113,8 +146,9 @@ impl AuthLimits {
         // can take a token, or fill a table, between the peeks above and
         // the takes here: a take cannot fail once its peek succeeded. If it
         // ever did, the error still refuses the request (failing closed),
-        // though the budgets taken before it stay spent.
-        for (limiter, key) in self.budgets(client, charge) {
+        // though the budgets taken before it stay spent. (No two charges
+        // share a budget, so peeking each once is enough.)
+        for (limiter, key) in budgets() {
             let taken = limiter.check(key, now);
             debug_assert!(taken.is_ok(), "a take failed after its peek succeeded");
             taken?;
@@ -234,6 +268,45 @@ mod tests {
             assert_eq!(fresh.charge(&v4(1), Charge::Auth, T), Ok(()));
         }
         assert!(fresh.create_source.peek(&v4(1).key, T).is_ok());
+    }
+
+    #[test]
+    fn recovery_requests_have_their_own_budgets_per_client_only() {
+        let l = AuthLimits::default();
+        for _ in 0..5 {
+            assert_eq!(l.charge(&v4(1), Charge::Recovery, T), Ok(()));
+        }
+        let refused = l.charge(&v4(1), Charge::Recovery, T).unwrap_err();
+        assert_eq!(refused.retry_after, 180, "20 per hour");
+        // Other clients, and the same client's logins, are unaffected.
+        assert_eq!(l.charge(&v4(2), Charge::Recovery, T), Ok(()));
+        assert_eq!(l.charge(&v4(1), Charge::Auth, T), Ok(()));
+        // Per /48: ten, whichever /64s they come from.
+        for n in 0..10 {
+            assert_eq!(l.charge(&v6(n), Charge::Recovery, T), Ok(()), "{n}");
+        }
+        assert!(l.charge(&v6(10), Charge::Recovery, T).is_err());
+    }
+
+    #[test]
+    fn charging_several_at_once_spends_none_when_one_refuses() {
+        let l = AuthLimits::default();
+        let both = [Charge::Auth, Charge::Recovery];
+        for _ in 0..5 {
+            assert_eq!(l.charge_all(&v4(1), &both, T), Ok(()));
+        }
+        // The recovery budget is spent: refused with its wait, and the
+        // auth budget is not charged for the refusals.
+        let refused = l.charge_all(&v4(1), &both, T).unwrap_err();
+        assert_eq!(refused.retry_after, 180);
+        for _ in 0..3 {
+            assert!(l.charge_all(&v4(1), &both, T).is_err());
+        }
+        // Ten auth requests at once, five spent: five remain.
+        for i in 0..5 {
+            assert_eq!(l.charge(&v4(1), Charge::Auth, T), Ok(()), "{i}");
+        }
+        assert!(l.charge(&v4(1), Charge::Auth, T).is_err());
     }
 
     #[test]

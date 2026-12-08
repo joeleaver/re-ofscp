@@ -22,7 +22,8 @@ use re_ofscp_types::Actor;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lifetime {
     /// No expiry: the key stays valid until it is revoked, and revocation
-    /// is announced in this process (local accounts, static keys).
+    /// is announced in this process (static keys). Local accounts' keys
+    /// are [`Lifetime::Until`] a bound (docs/decisions/0033).
     Unbounded,
     /// Until this unix second: the `cache_until` of the cache entry the
     /// answer came from, or that the fetch made for it created.

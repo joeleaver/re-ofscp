@@ -10,6 +10,7 @@ use axum::http::{Request, StatusCode, header};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use ed25519_dalek::SigningKey;
+use re_ofscp_server::mail::MailSender;
 use re_ofscp_server::media::store::ObjectStore;
 use re_ofscp_server::outbound::OutboundClient;
 use re_ofscp_server::privacy::{GroupMemberships, Liveness};
@@ -74,6 +75,8 @@ pub struct EnvOptions {
     pub vars: Vec<(&'static str, String)>,
     /// `SHARE_KNOWN_PROVIDERS=true`.
     pub share_known_providers: bool,
+    /// The recovery mail sender (recovery is off without one).
+    pub mail: Option<Arc<dyn MailSender>>,
     /// Resolves every signing key (`AppStateBuilder::keys`).
     pub keys: Option<Arc<dyn KeyResolver>>,
 }
@@ -157,6 +160,9 @@ pub async fn env_with(opts: EnvOptions) -> Env {
     }
     if let Some(n) = opts.group_list_backlog {
         b = b.group_list_backlog(n);
+    }
+    if let Some(m) = opts.mail {
+        b = b.mail_sender(m);
     }
     if let Some(c) = opts.ws_config {
         b = b.ws_config(c);

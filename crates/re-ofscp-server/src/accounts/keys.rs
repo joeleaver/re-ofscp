@@ -6,14 +6,22 @@
 //! included: no route accepts them (lost-conn/ofscp#42,
 //! docs/decisions/0021).
 //!
-//! Local keys are cached briefly (positive results only). Revoking a key or
-//! disabling an account invalidates the cache at once, in this process; a
-//! `fresh` lookup (the verifier's retry after a failure) always reads the
+//! Local keys are cached briefly (positive results only). Revoking a key,
+//! resetting a password or disabling an account invalidates the cache at
+//! once, in the process that did it; a `fresh` lookup (the verifier's retry
+//! after a failure, a WebSocket re-confirming its key) always reads the
 //! store.
+//!
+//! What no invalidation reaches (another process over the same database,
+//! a write that landed after its caller saw an error) is bounded by time
+//! (docs/decisions/0033): a local key is relied on for at most
+//! [`LOCAL_KEY_TTL_SECS`] after the store read that found it. The cache
+//! keeps an entry no longer, and every answer carries
+//! [`Lifetime::Until`] that read plus the TTL, so a WebSocket connection
+//! re-confirms its key before then (`ws::lease`) and closes if it can't.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
 
 use ed25519_dalek::VerifyingKey;
 use re_ofscp_types::{Actor, Authority};
@@ -21,12 +29,15 @@ use re_ofscp_types::{Actor, Authority};
 use super::store::AccountStore;
 use crate::signing::canonical::decode_public_key;
 use crate::signing::{
-    KeyError, KeyFuture, KeyResolver, Lifetime, ReconfirmFuture, Reconfirmed, Requester, Resolved,
-    classify,
+    Clock, KeyError, KeyFuture, KeyResolver, Lifetime, ReconfirmFuture, Reconfirmed, Requester,
+    Resolved, classify,
 };
 
-/// How long a resolved local key is cached.
-const CACHE_TTL: Duration = Duration::from_secs(60);
+/// How long, in seconds, a local key may be relied on after the store read
+/// that found it: cached for HTTP requests, held by a WebSocket connection.
+/// This bounds how long a key stays usable in a process that no
+/// invalidation reached (docs/decisions/0033).
+pub const LOCAL_KEY_TTL_SECS: i64 = 60;
 /// Most cached keys; past this the cache is cleared and refilled on demand.
 const CACHE_MAX: usize = 10_000;
 /// `Retry-After` when the account store cannot be read.
@@ -50,7 +61,8 @@ type CacheKey = (String, String);
 /// into the cache after the invalidation cleared it.
 #[derive(Default)]
 struct Cache {
-    entries: HashMap<CacheKey, (VerifyingKey, Instant)>,
+    /// Each key with the unix second its store read began.
+    entries: HashMap<CacheKey, (VerifyingKey, i64)>,
     epoch: u64,
 }
 
@@ -59,6 +71,7 @@ pub struct ProviderKeys {
     local: Authority,
     store: AccountStore,
     remote: Arc<dyn KeyResolver>,
+    clock: Arc<dyn Clock>,
     cache: Mutex<Cache>,
 }
 
@@ -71,14 +84,25 @@ impl std::fmt::Debug for ProviderKeys {
 }
 
 impl ProviderKeys {
-    /// Resolve `local`'s actors from `store`, others via `remote`.
-    pub fn new(local: Authority, store: AccountStore, remote: Arc<dyn KeyResolver>) -> Self {
+    /// Resolve `local`'s actors from `store`, others via `remote`, timing
+    /// cached keys by `clock` (the verifier's).
+    pub fn new(
+        local: Authority,
+        store: AccountStore,
+        remote: Arc<dyn KeyResolver>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
         Self {
             local,
             store,
             remote,
+            clock,
             cache: Mutex::new(Cache::default()),
         }
+    }
+
+    fn now(&self) -> i64 {
+        self.clock.now().unix_timestamp()
     }
 
     fn cache(&self) -> std::sync::MutexGuard<'_, Cache> {
@@ -100,13 +124,16 @@ impl ProviderKeys {
         fresh: bool,
     ) -> Result<Resolved, KeyError> {
         let cache_key = (handle.to_owned(), key_id.to_owned());
+        // Taken before the read, so the lifetime never outlasts what the
+        // read can vouch for.
+        let read_at = self.now();
         let epoch = {
             let cache = self.cache();
             if !fresh
                 && let Some((key, at)) = cache.entries.get(&cache_key)
-                && at.elapsed() < CACHE_TTL
+                && (*at..at.saturating_add(LOCAL_KEY_TTL_SECS)).contains(&read_at)
             {
-                return Ok(Resolved::cached(Some(*key)));
+                return Ok(Resolved::cached(Some(*key)).lasting(until(*at)));
             }
             cache.epoch
         };
@@ -115,12 +142,15 @@ impl ProviderKeys {
             .find_user(handle)
             .await
             .map_err(|e| store_unavailable(e.to_string()))?;
-        if !user.is_some_and(|u| u.is_active()) {
+        let Some(user) = user.filter(|u| u.is_active()) else {
             return Ok(Resolved::authoritative(None));
-        }
+        };
+        // Only a key registered under the account's current credential
+        // stamp: a password reset's one write kills the rest
+        // (docs/decisions/0033).
         let Some(stored) = self
             .store
-            .active_key(handle, key_id)
+            .active_key(&user, key_id)
             .await
             .map_err(|e| store_unavailable(e.to_string()))?
         else {
@@ -135,10 +165,16 @@ impl ProviderKeys {
             if cache.entries.len() >= CACHE_MAX {
                 cache.entries.clear();
             }
-            cache.entries.insert(cache_key, (key, Instant::now()));
+            cache.entries.insert(cache_key, (key, read_at));
         }
-        Ok(Resolved::authoritative(Some(key)))
+        Ok(Resolved::authoritative(Some(key)).lasting(until(read_at)))
     }
+}
+
+/// How long a key found by a store read that began at `read_at` may be
+/// relied on.
+fn until(read_at: i64) -> Lifetime {
+    Lifetime::Until(read_at.saturating_add(LOCAL_KEY_TTL_SECS))
 }
 
 impl KeyResolver for ProviderKeys {

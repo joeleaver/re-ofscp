@@ -5,6 +5,13 @@
 //! `POST /api/auth/device-keys`, and consumed by the first *successful*
 //! registration (a request rejected for a bad key leaves it usable).
 //!
+//! Each token also carries the account's credential stamp as the login
+//! read it, together with the password hash it verified. Registration
+//! refuses the token unless that stamp is still the account's, and writes
+//! it on the new key, so a token from a login that verified the old
+//! password just before a reset can never register a key that outlives
+//! the reset (§4.1.3; docs/decisions/0033).
+//!
 //! Tokens live in memory, keyed by their SHA-256, never stored in the clear.
 //! A restart forgets them; the user simply logs in again, so persistence
 //! would add risk without value. The store is bounded; when full it refuses
@@ -25,8 +32,18 @@ const PREFIX: &str = "bt_";
 
 #[derive(Debug)]
 struct Entry {
-    handle: String,
+    bound: Bound,
     expires: i64,
+}
+
+/// What an outstanding token is bound to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bound {
+    /// The account that proved its password.
+    pub handle: String,
+    /// The account's credential stamp as read with the verified password
+    /// hash ([`super::User::credential_stamp`]).
+    pub stamp: String,
 }
 
 /// Why a token could not be issued.
@@ -64,8 +81,10 @@ impl BootstrapTokens {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Issue a token for `handle`, valid until `now + BOOTSTRAP_TTL_SECS`.
-    pub fn issue(&self, handle: &str, now: i64) -> Result<String, IssueError> {
+    /// Issue a token for `handle`, whose password was verified against the
+    /// row with credential stamp `stamp`, valid until
+    /// `now + BOOTSTRAP_TTL_SECS`.
+    pub fn issue(&self, handle: &str, stamp: &str, now: i64) -> Result<String, IssueError> {
         let mut bytes = [0u8; 32];
         getrandom::fill(&mut bytes).map_err(|e| IssueError::Random(e.to_string()))?;
         let token = format!("{PREFIX}{}", B64URL.encode(bytes));
@@ -79,23 +98,26 @@ impl BootstrapTokens {
         map.insert(
             digest(&token),
             Entry {
-                handle: handle.to_owned(),
+                bound: Bound {
+                    handle: handle.to_owned(),
+                    stamp: stamp.to_owned(),
+                },
                 expires: now + BOOTSTRAP_TTL_SECS,
             },
         );
         Ok(token)
     }
 
-    /// The handle `token` is bound to, if it is outstanding and unexpired.
-    /// Does not consume it.
-    pub fn peek(&self, token: &str, now: i64) -> Option<String> {
+    /// What `token` is bound to, if it is outstanding and unexpired. Does
+    /// not consume it.
+    pub fn peek(&self, token: &str, now: i64) -> Option<Bound> {
         if !token.starts_with(PREFIX) {
             return None;
         }
         let map = self.lock();
         map.get(&digest(token))
             .filter(|e| e.expires > now)
-            .map(|e| e.handle.clone())
+            .map(|e| e.bound.clone())
     }
 
     /// Consume `token` if it is still outstanding, unexpired and bound to
@@ -104,7 +126,7 @@ impl BootstrapTokens {
         let mut map = self.lock();
         let key = digest(token);
         match map.get(&key) {
-            Some(e) if e.expires > now && e.handle == handle => {
+            Some(e) if e.expires > now && e.bound.handle == handle => {
                 map.remove(&key);
                 true
             }
@@ -115,7 +137,7 @@ impl BootstrapTokens {
     /// Forget every token bound to `handle` (account disabled, password
     /// changed).
     pub fn revoke_handle(&self, handle: &str) {
-        self.lock().retain(|_, e| e.handle != handle);
+        self.lock().retain(|_, e| e.bound.handle != handle);
     }
 }
 
@@ -128,8 +150,8 @@ mod tests {
     #[test]
     fn tokens_are_long_random_and_prefixed() {
         let s = BootstrapTokens::new(10);
-        let a = s.issue("alice", T).unwrap();
-        let b = s.issue("alice", T).unwrap();
+        let a = s.issue("alice", "", T).unwrap();
+        let b = s.issue("alice", "", T).unwrap();
         assert!(a.starts_with("bt_"));
         assert_eq!(a.len(), 3 + 43, "256 bits, base64url");
         assert_ne!(a, b);
@@ -138,20 +160,35 @@ mod tests {
     #[test]
     fn single_use_bound_to_handle_and_expiring() {
         let s = BootstrapTokens::new(10);
-        let t = s.issue("alice", T).unwrap();
-        assert_eq!(s.peek(&t, T).as_deref(), Some("alice"));
+        let t = s.issue("alice", "", T).unwrap();
+        assert_eq!(s.peek(&t, T).map(|b| b.handle).as_deref(), Some("alice"));
         assert!(!s.consume(&t, "bob", T), "bound to alice");
         assert!(s.consume(&t, "alice", T));
         assert!(!s.consume(&t, "alice", T), "single use");
         assert_eq!(s.peek(&t, T), None);
 
-        let t = s.issue("alice", T).unwrap();
+        let t = s.issue("alice", "", T).unwrap();
         assert_eq!(
-            s.peek(&t, T + BOOTSTRAP_TTL_SECS - 1).as_deref(),
+            s.peek(&t, T + BOOTSTRAP_TTL_SECS - 1)
+                .map(|b| b.handle)
+                .as_deref(),
             Some("alice")
         );
         assert_eq!(s.peek(&t, T + BOOTSTRAP_TTL_SECS), None);
         assert!(!s.consume(&t, "alice", T + BOOTSTRAP_TTL_SECS));
+    }
+
+    #[test]
+    fn a_token_carries_the_stamp_it_was_issued_under() {
+        let s = BootstrapTokens::new(10);
+        let t = s.issue("alice", "stamp-1", T).unwrap();
+        assert_eq!(
+            s.peek(&t, T),
+            Some(Bound {
+                handle: "alice".to_owned(),
+                stamp: "stamp-1".to_owned()
+            })
+        );
     }
 
     #[test]
@@ -165,21 +202,21 @@ mod tests {
     #[test]
     fn bounded_without_evicting_live_tokens() {
         let s = BootstrapTokens::new(2);
-        let a = s.issue("a", T).unwrap();
-        s.issue("b", T).unwrap();
-        assert_eq!(s.issue("c", T), Err(IssueError::Full));
-        assert_eq!(s.peek(&a, T).as_deref(), Some("a"));
+        let a = s.issue("a", "", T).unwrap();
+        s.issue("b", "", T).unwrap();
+        assert_eq!(s.issue("c", "", T), Err(IssueError::Full));
+        assert_eq!(s.peek(&a, T).map(|b| b.handle).as_deref(), Some("a"));
         // Expired tokens make room.
-        assert!(s.issue("c", T + BOOTSTRAP_TTL_SECS).is_ok());
+        assert!(s.issue("c", "", T + BOOTSTRAP_TTL_SECS).is_ok());
     }
 
     #[test]
     fn revoking_a_handle_drops_its_tokens() {
         let s = BootstrapTokens::new(10);
-        let a = s.issue("alice", T).unwrap();
-        let b = s.issue("bob", T).unwrap();
+        let a = s.issue("alice", "", T).unwrap();
+        let b = s.issue("bob", "", T).unwrap();
         s.revoke_handle("alice");
         assert_eq!(s.peek(&a, T), None);
-        assert_eq!(s.peek(&b, T).as_deref(), Some("bob"));
+        assert_eq!(s.peek(&b, T).map(|b| b.handle).as_deref(), Some("bob"));
     }
 }

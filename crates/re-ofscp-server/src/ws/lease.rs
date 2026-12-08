@@ -13,9 +13,14 @@
 //!   and the first attempt that does not complete closes with `4001`.
 //! * A completed fetch that no longer publishes the key closes with
 //!   `4003`, at once.
-//! * A key with no expiry ([`Lifetime::Unbounded`]: local accounts) is
-//!   never re-confirmed here: revocation is announced and closes the
-//!   connection directly.
+//! * A key with no expiry ([`Lifetime::Unbounded`]: static keys) is never
+//!   re-confirmed here: revocation is announced and closes the connection
+//!   directly.
+//! * A local account's key is held [`Lifetime::Until`] its last store read
+//!   plus `accounts::keys::LOCAL_KEY_TTL_SECS`, like a remote one, so it is
+//!   re-read before then. A revocation in this process is announced and
+//!   closes the connection at once; this bounds one the announcement never
+//!   reached (another process, docs/decisions/0033).
 //!
 //! Times are unix seconds on the verifier's clock, the one key caches
 //! expire by.
@@ -216,7 +221,7 @@ mod tests {
     }
 
     #[test]
-    fn local_keys_are_never_reconfirmed() {
+    fn unbounded_keys_are_never_reconfirmed() {
         let mut lease = Lease::new(Lifetime::Unbounded, T);
         assert_eq!(lease.poll(i64::MAX - 1), Step::Idle);
     }

@@ -22,6 +22,7 @@ pub mod hosts;
 pub mod inflight;
 pub mod json_text;
 pub mod logpath;
+pub mod mail;
 pub mod media;
 pub mod messages;
 pub mod my_groups;
@@ -97,6 +98,9 @@ pub struct AppState {
     pub db: Arc<Db>,
     /// Accounts, passwords, bootstrap tokens and device keys.
     pub accounts: Arc<Accounts>,
+    /// Password recovery by mail (§4.1.3, docs/decisions/0033): off,
+    /// answering `503`, when no mail transport is configured.
+    pub recovery: Arc<accounts::recovery::Recovery>,
     /// Admin identity, sessions and the audit log.
     pub admins: Arc<Admins>,
     /// Groups, channels and membership (§5.2, §5.5).
