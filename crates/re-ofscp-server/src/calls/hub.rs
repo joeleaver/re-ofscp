@@ -6,7 +6,9 @@
 //! * **Audience** (§9.8; 0028, *Audience*). A channel call's event goes to
 //!   each participant's bound connection at once, under the lock, and to
 //!   the channel's other subscribers through the fan-out worker
-//!   (`fanout.rs`), which reads their access afresh. A direct call's event
+//!   (`fanout.rs`), which reads their access afresh, delivers only to
+//!   subscriptions older than the event, and closes with `1013` those it
+//!   could not deliver to. A direct call's event
 //!   goes to every connection of both parties. A signal goes to the one
 //!   connection its addressee is bound to.
 //! * **Ordering** (0028, *Ordering*). Because a step's events are queued
@@ -30,14 +32,14 @@ use ofscp_core::wire::{IceServer, SessionId, Timestamp};
 use ofscp_core::ws::{Body as _, Event, ParticipantChange};
 use tokio::runtime::Handle;
 
-use super::fanout::{self, FanOut, FanOutQueue, Pushed};
+use super::fanout::{self, FanOut, FanOutQueue};
 use super::ice::IceProvider;
 use super::limits::{ACTOR_BURST, ACTOR_RATE, ActorBuckets};
 use super::live::CallBook;
 use super::{Audience, CallError, Effect};
 use crate::groups::Groups;
 use crate::signing::Clock;
-use crate::ws::protocol::{self, Close, ErrorEvent as _, WsError, close};
+use crate::ws::protocol::{self, ErrorEvent as _, WsError};
 use crate::ws::{ConnId, Hub};
 
 /// How long a client is told to wait after the ICE provider failed.
@@ -287,27 +289,21 @@ impl CallHub {
                         shared.deliver(text.clone());
                     }
                 }
-                let call = event_call(event);
                 let job = FanOut {
                     group_id,
                     channel_id,
-                    call,
+                    call: event_call(event),
                     kind,
                     text,
                     skip: participants,
+                    // Under the lock, with the step: a subscription made
+                    // after this never receives the event (`fanout.rs`).
+                    mark: ws.registry().mark(),
                 };
                 // Never waits (this runs under the lock). An event the full
                 // queue refuses closes the subscribers it would have reached,
                 // so they reconnect and re-read (`fanout.rs`).
-                if let Pushed::Full(job) = self.fanout.push(job) {
-                    let close = Close::abandon(close::TRY_AGAIN, "call events backed up");
-                    ws.registry().close_subscribers(
-                        job.channel_id.as_str(),
-                        &job.kind,
-                        |id| job.skip.contains(&id),
-                        close,
-                    );
-                }
+                self.fanout.offer(ws.registry(), job);
             }
         }
     }

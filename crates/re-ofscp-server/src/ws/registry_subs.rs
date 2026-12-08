@@ -8,7 +8,9 @@ use std::sync::Arc;
 
 use re_ofscp_types::Actor;
 
-use super::{AccessChange, ConnId, ConnShared, Ended, Held, Hold, OverCap, Registry, Sub, unindex};
+use super::{
+    AccessChange, ConnId, ConnShared, Ended, Held, Hold, OverCap, Registry, Sub, SubMark, unindex,
+};
 use crate::ws::protocol::{Close, close};
 
 impl Registry {
@@ -262,14 +264,24 @@ impl Registry {
             .collect()
     }
 
-    /// Close, with `close`, every connection that a [`Registry::publish`] of
-    /// a `kind` event on `topic` would reach, except those `spare` keeps:
-    /// for an event that could not be delivered and has no replay, so the
-    /// client reconnects and re-reads rather than miss it unaware.
+    /// The mark of this moment in the order subscriptions are made: every
+    /// subscription that exists now is before it, and every one made from
+    /// now on is not (see the parent module).
+    pub fn mark(&self) -> SubMark {
+        SubMark(self.lock().next_generation)
+    }
+
+    /// Close, with `close`, every connection that a
+    /// [`Registry::publish_marked`] of a `kind` event on `topic` at `mark`
+    /// would reach, except those `spare` keeps: for an event that could not
+    /// be delivered and has no replay, so the client reconnects and
+    /// re-reads rather than miss it unaware. A subscription made at or
+    /// after `mark` is newer than the event, so it is left alone.
     pub fn close_subscribers(
         &self,
         topic: &str,
         kind: &str,
+        mark: SubMark,
         spare: impl Fn(ConnId) -> bool,
         close: Close,
     ) {
@@ -284,12 +296,10 @@ impl Registry {
             let Some(conn) = s.conns.get(id) else {
                 continue;
             };
-            let filtered = conn
-                .subs
-                .get(topic)
-                .and_then(|sub| sub.include.as_ref())
-                .is_some_and(|inc| !inc.contains(kind));
-            if !filtered {
+            let Some(sub) = conn.subs.get(topic) else {
+                continue;
+            };
+            if sub.before(mark) && sub.admits(kind) {
                 conn.shared.close(close);
             }
         }
@@ -308,22 +318,52 @@ impl Registry {
         admit: impl Fn(ConnId) -> bool,
         origin: Option<(ConnId, &Arc<str>)>,
     ) {
+        self.publish_where(topic, kind, text, |id, _| admit(id), origin);
+    }
+
+    /// [`Registry::publish_to`], with no origin, of an event that happened
+    /// at `mark`: only subscriptions made before it are offered to `admit`.
+    /// For an event delivered after it happened, so that it never reaches a
+    /// subscription newer than itself, whose client may already have
+    /// re-read a state that includes it but not what followed it.
+    pub fn publish_marked(
+        &self,
+        topic: &str,
+        kind: &str,
+        text: &Arc<str>,
+        mark: SubMark,
+        admit: impl Fn(ConnId) -> bool,
+    ) {
+        self.publish_where(
+            topic,
+            kind,
+            text,
+            |id, sub| sub.before(mark) && admit(id),
+            None,
+        );
+    }
+
+    fn publish_where(
+        &self,
+        topic: &str,
+        kind: &str,
+        text: &Arc<str>,
+        admit: impl Fn(ConnId, &Sub) -> bool,
+        origin: Option<(ConnId, &Arc<str>)>,
+    ) {
         let mut s = self.lock();
         let s = &mut *s;
         let mut origin_sent = false;
         if let Some(ids) = s.by_topic.get(topic) {
             for id in ids {
                 let own = origin.filter(|(o, _)| o == id).map(|(_, t)| t);
-                if own.is_none() && !admit(*id) {
-                    continue;
-                }
                 let Some(conn) = s.conns.get_mut(id) else {
                     continue;
                 };
                 let Some(sub) = conn.subs.get_mut(topic) else {
                     continue;
                 };
-                if own.is_none() && sub.include.as_ref().is_some_and(|inc| !inc.contains(kind)) {
+                if own.is_none() && !(admit(*id, sub) && sub.admits(kind)) {
                     continue;
                 }
                 origin_sent |= own.is_some();
@@ -344,5 +384,17 @@ impl Registry {
         {
             conn.shared.deliver(own.clone());
         }
+    }
+}
+
+impl Sub {
+    /// Whether this subscription was made before `mark`.
+    fn before(&self, mark: SubMark) -> bool {
+        self.generation < mark.0
+    }
+
+    /// Whether its `include` filter takes a `kind` event.
+    fn admits(&self, kind: &str) -> bool {
+        self.include.as_ref().is_none_or(|inc| inc.contains(kind))
     }
 }

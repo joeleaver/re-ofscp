@@ -6,25 +6,38 @@
 //! worker, in the order the steps happened. Each event goes only to the
 //! subscribers who can read the channel now, read afresh
 //! ([`crate::ws::Hub::channel_readers`], as for message events: decision
-//! 0010, "The window between a commit and its hold"); if that read fails,
-//! the event goes to no subscriber (fail closed, logged). Call events have
-//! no cursor and are never replayed (§9.8), so a subscriber that misses one
-//! reads the channel's summary or the call snapshot instead.
+//! 0010, "The window between a commit and its hold").
+//!
+//! Call events have no cursor and are never replayed, and §9.8 gives a
+//! connected client no way to learn it missed one: it re-reads the call
+//! snapshot only after it connects or gets a `truncated` subscribe (§9.2).
+//! So two rules hold for every event:
+//!
+//! * **Never older than the subscription.** Each job carries the
+//!   registry's [`SubMark`], taken under the call lock as its step
+//!   happened, and reaches only subscriptions made before it
+//!   ([`Registry::publish_marked`]). A client that subscribed later, and
+//!   may already have re-read a snapshot that includes the event, never
+//!   receives it late, without what followed. (A subscription made before
+//!   the event gets every later event too, in order, or is closed.)
+//! * **Never silently missed.** An event that cannot be delivered closes,
+//!   with `1013`, every connection it would have reached: the channel's
+//!   subscriptions made before its mark whose `include` takes it, less the
+//!   participants, who have it already or hold a newer snapshot
+//!   ([`Registry::close_subscribers`]). They reconnect and re-read the
+//!   channel's `call` summary or the snapshot, as a connection that falls
+//!   behind is closed (`ws/registry.rs`). That happens when the queue is
+//!   full ([`FanOutQueue::offer`]), or when the access read fails: the
+//!   event cannot be delivered to anyone safely then (fail closed), and
+//!   closing tells no one anything about the channel.
 //!
 //! A connection that is a participant of the call when the worker delivers
-//! is skipped too, so a subscriber that joined since never receives an
-//! event older than its own `call.joined` after it.
+//! is skipped too: its `call.joined` acknowledgement carried a snapshot at
+//! least as new as the event.
 //!
 //! The queue holds at most [`FANOUT_QUEUE`] events. The worker awaits a
 //! database read for each, so a slow database must not grow it without
-//! bound. Queueing never waits (it runs under the call lock). An event that
-//! finds the queue full cannot reach the subscribers, and §9.8 gives a
-//! connected client no way to learn it missed one (it re-reads only after
-//! connecting or a `truncated` subscribe), so the hub closes those
-//! subscribers' connections with `1013` instead ([`Pushed::Full`]), as a
-//! connection that falls behind is closed (`ws/registry.rs`). They
-//! reconnect and re-read the summary or the snapshot. The participants
-//! already have the event.
+//! bound. Queueing never waits (it runs under the call lock).
 
 use std::collections::HashSet;
 use std::sync::{Arc, Weak};
@@ -34,7 +47,9 @@ use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 
 use super::hub::CallHub;
-use crate::ws::ConnId;
+use super::state::Calls;
+use crate::ws::protocol::{Close, close};
+use crate::ws::{ConnId, Registry, SubMark};
 
 /// Channel-call events waiting for the fan-out worker, at most.
 pub const FANOUT_QUEUE: usize = 4_096;
@@ -54,8 +69,19 @@ impl FanOutQueue {
         (Self(tx), rx)
     }
 
-    /// Queue `job` without waiting.
-    pub fn push(&self, job: FanOut) -> Pushed {
+    /// Queue `job` without waiting. If the queue is full, close the
+    /// connections it would have reached in `registry` instead.
+    pub fn offer(&self, registry: &Registry, job: FanOut) {
+        if let Pushed::Full(job) = self.push(job) {
+            job.missed(
+                registry,
+                |id| job.skip.contains(&id),
+                "call events backed up",
+            );
+        }
+    }
+
+    fn push(&self, job: FanOut) -> Pushed {
         match self.0.try_send(job) {
             Ok(()) => Pushed::Queued,
             Err(TrySendError::Full(job)) => {
@@ -76,7 +102,7 @@ impl FanOutQueue {
 
 /// What became of a job offered to the queue.
 #[derive(Debug)]
-pub enum Pushed {
+enum Pushed {
     /// Queued for the worker.
     Queued,
     /// Refused: the queue is full. The job comes back so its subscribers
@@ -101,6 +127,23 @@ pub struct FanOut {
     pub text: Arc<str>,
     /// The connections that already got it.
     pub skip: Vec<ConnId>,
+    /// When it happened, among subscriptions: taken under the call lock
+    /// with the step that caused it ([`Registry::mark`]).
+    pub mark: SubMark,
+}
+
+impl FanOut {
+    /// The event could not be delivered: close the connections it would
+    /// have reached, except those `spare` keeps.
+    fn missed(&self, registry: &Registry, spare: impl Fn(ConnId) -> bool, why: &'static str) {
+        registry.close_subscribers(
+            self.channel_id.as_str(),
+            &self.kind,
+            self.mark,
+            spare,
+            Close::abandon(close::TRY_AGAIN, why),
+        );
+    }
 }
 
 /// Deliver `jobs` in order until the hub is gone.
@@ -119,84 +162,48 @@ async fn deliver(hub: &CallHub, job: FanOut) {
     };
     let (group_id, channel_id) = (job.group_id.as_str(), job.channel_id.as_str());
     let readers = match ws.channel_readers(&hub.groups, group_id, channel_id).await {
-        Ok(readers) => readers,
+        Ok(readers) if readers.is_empty() => return,
+        Ok(readers) => Some(readers),
         Err(e) => {
             tracing::warn!(
                 error = %e,
                 channel = channel_id,
-                "access check for a call event failed; delivering to no subscriber"
+                "access check for a call event failed; closing the channel's subscribers"
             );
-            return;
+            None
         }
     };
-    if readers.is_empty() {
-        return;
-    }
     // Held across the delivery, so no join can slip between reading the
     // participants and delivering (lock order: book, then registry).
     let calls = hub.book().lock();
-    let mut skip: HashSet<ConnId> = job.skip.into_iter().collect();
-    if let Some(call) = &job.call {
-        skip.extend(calls.bound_conns(call));
-    }
-    ws.registry().publish_to(
-        channel_id,
-        &job.kind,
-        &job.text,
-        |id| readers.contains(&id) && !skip.contains(&id),
-        None,
-    );
+    finish(ws.registry(), &calls, &job, readers.as_ref());
     drop(calls);
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn job(n: usize) -> FanOut {
-        FanOut {
-            group_id: LocalId::new("g").unwrap(),
-            channel_id: LocalId::new("c").unwrap(),
-            call: None,
-            kind: "call.participant".to_owned(),
-            text: Arc::from(n.to_string()),
-            skip: Vec::new(),
-        }
+/// Deliver `job` to the subscribers among `readers` that are not
+/// participants of its call in `calls`, or, when who may read the channel
+/// is unknown (`None`), close every connection it would have reached.
+fn finish(registry: &Registry, calls: &Calls, job: &FanOut, readers: Option<&HashSet<ConnId>>) {
+    let mut skip: HashSet<ConnId> = job.skip.iter().copied().collect();
+    if let Some(call) = &job.call {
+        skip.extend(calls.bound_conns(call));
     }
-
-    /// The hub's queue is bounded at `FANOUT_QUEUE`, and a push past it is
-    /// refused at once rather than waiting or growing the queue.
-    #[test]
-    fn the_queue_is_bounded_and_drops_past_it() {
-        let (queue, mut rx) = FanOutQueue::new();
-        assert_eq!(rx.max_capacity(), FANOUT_QUEUE);
-        for n in 0..FANOUT_QUEUE {
-            assert!(matches!(queue.push(job(n)), Pushed::Queued), "{n} fits");
-        }
-        let refused = queue.push(job(FANOUT_QUEUE));
-        assert!(
-            matches!(&refused, Pushed::Full(j) if *j.text == *FANOUT_QUEUE.to_string()),
-            "past the bound is handed back"
-        );
-        assert_eq!(rx.len(), FANOUT_QUEUE);
-        // The queued ones keep their order; the dropped one is not among them.
-        assert_eq!(&*rx.try_recv().unwrap().text, "0");
-        assert!(
-            matches!(queue.push(job(FANOUT_QUEUE + 1)), Pushed::Queued),
-            "room again once drained"
-        );
-        let rest: Vec<String> = std::iter::from_fn(|| rx.try_recv().ok())
-            .map(|j| j.text.to_string())
-            .collect();
-        assert_eq!(rest.len(), FANOUT_QUEUE);
-        assert!(!rest.contains(&FANOUT_QUEUE.to_string()));
-        assert_eq!(rest.last(), Some(&(FANOUT_QUEUE + 1).to_string()));
-    }
-
-    #[test]
-    fn a_gone_worker_drops_without_waiting() {
-        let (queue, rx) = FanOutQueue::with_capacity(1);
-        drop(rx);
-        assert!(matches!(queue.push(job(0)), Pushed::Gone));
+    match readers {
+        Some(readers) => registry.publish_marked(
+            job.channel_id.as_str(),
+            &job.kind,
+            &job.text,
+            job.mark,
+            |id| readers.contains(&id) && !skip.contains(&id),
+        ),
+        None => job.missed(
+            registry,
+            |id| skip.contains(&id),
+            "call event access check failed",
+        ),
     }
 }
+
+#[cfg(test)]
+#[path = "fanout_tests.rs"]
+mod tests;
