@@ -33,7 +33,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock, Weak};
 
 use ofscp_core::wire::{
-    Notification, NotificationCounts, NotificationKind, NotificationSetting, NotificationsResponse,
+    Notification, NotificationCounts, NotificationKind, NotificationSetting, NotificationSubject,
+    NotificationsResponse,
 };
 use ofscp_core::{Actor, Authority, LocalId};
 
@@ -308,6 +309,9 @@ fn counts(entries: &[StoredEntry]) -> NotificationCounts {
         mention: unseen(kind::MENTION),
         reply: unseen(kind::REPLY),
         message: Some(unseen(kind::MESSAGE)),
+        // No missed-call entries exist until direct calls do
+        // (docs/decisions/0028, PR 6), so the optional count is left out.
+        missed_call: None,
     }
 }
 
@@ -319,9 +323,11 @@ fn to_wire(e: &StoredEntry) -> Result<Notification, DbError> {
     Ok(Notification {
         id: id(&e.id, "id")?,
         kind: NotificationKind::from(e.kind.as_str()),
-        source_message_id: id(&e.message_id, "message id")?,
-        channel_id: id(&e.channel_id, "channel id")?,
-        group_id: id(&e.group_id, "group id")?,
+        subject: NotificationSubject::Message {
+            source_message_id: id(&e.message_id, "message id")?,
+            channel_id: id(&e.channel_id, "channel id")?,
+            group_id: id(&e.group_id, "group id")?,
+        },
         author: Actor::parse_canonical(&e.author).map_err(|_| bad("author"))?,
         created_at: timefmt::timestamp(e.created_at),
         seen_at: set(e.seen_at),
