@@ -5,15 +5,17 @@
 //! still make them without end, and each one is a write and a broadcast to
 //! every subscriber of the group. So every group change a caller starts
 //! (`entries.rs`: group and channel edits, role, nickname and member
-//! changes, leaving, deletions) also takes a token from a bucket of the
-//! actor's and, for a remote actor, one of its provider's, as DM writes do
-//! (`dms/mod.rs`). Joins and redemptions are not counted here: they have
-//! their own pool and shares. The provider's own changes (`None`) are never
-//! counted.
+//! changes, leaving, deletions; `invites.rs`: invites created and revoked)
+//! also takes a token from a bucket of the actor's and, for a remote actor,
+//! one of its provider's, as DM writes do (`dms/mod.rs`). Joins and
+//! redemptions are not counted here: they have their own pool and shares.
+//! The provider's own changes (`None`) are never counted.
 //!
 //! The token is taken after the permit, so a change refused `503` (the pool
 //! is full) or `429` for its share costs no token; a change refused for its
-//! rate gives its permit back at once, having read and written nothing.
+//! rate gives its permit back at once, having read and written nothing. An
+//! invite created or revoked takes no permit (it is one write, not a
+//! membership change) and takes its token first, before anything is read.
 
 use re_ofscp_types::Actor;
 use re_ofscp_types::Authority;

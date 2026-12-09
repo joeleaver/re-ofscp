@@ -376,4 +376,62 @@ mod tests {
             USED.payload + 32_000
         );
     }
+
+    /// Through [`SfuCore::plan`], with a real peer: a receiver forwarded
+    /// audio and a camera's middle layer (the rig's rates), held to `cap`
+    /// of the provider-wide budget, with its own limit `own_wire` on the
+    /// wire. What the estimator is given as its minimum.
+    fn planned_minimum(own_wire: u64, cap: Option<u64>) -> u64 {
+        use crate::calls::sfu::ANSWER_TIMEOUT;
+        use crate::calls::sfu::peer::Peer;
+
+        let now = Instant::now();
+        let mut core = SfuCore::new("127.0.0.1:3478".parse().unwrap());
+        let receiver = SessionId::new("cps_receiver").unwrap();
+        let call = LocalId::new("call_1").unwrap();
+        let peer = Peer::new(
+            1,
+            call,
+            MediaFlags::default(),
+            core.public,
+            ANSWER_TIMEOUT,
+            core.initial_estimate,
+            now,
+        )
+        .unwrap();
+        core.peers.insert(receiver.clone(), peer);
+        let rate = |payload, wire| Rate { payload, wire };
+        let g = Gathered {
+            receiver,
+            audio: rate(32_000, 56_000),
+            keys: Vec::new(),
+            rids: Vec::new(),
+            videos: vec![Video {
+                layers: vec![
+                    rate(40_000, 64_000),
+                    rate(160_000, 184_000),
+                    rate(480_000, 528_000),
+                ],
+                screen: false,
+            }],
+            current: None,
+            limits: Limits {
+                estimate: u64::MAX,
+                wire: own_wire,
+            },
+        };
+        core.plan(g, cap, now).unwrap().minimum
+    }
+
+    #[test]
+    fn plan_pads_a_receiver_held_back_only_within_its_wire_room() {
+        // Held to 300 kbit/s: audio and the middle layer (240 on the wire,
+        // 192 of payload), and 60 of room that buys 48 of padding.
+        assert_eq!(planned_minimum(u64::MAX, Some(300_000)), 192_000 + 48_000);
+        // Its own limit, tighter than its share, binds the room: 40 of
+        // room, 32 of padding.
+        assert_eq!(planned_minimum(280_000, Some(300_000)), 192_000 + 32_000);
+        // Not held back: padded up to its next step, the top layer.
+        assert_eq!(planned_minimum(300_000, None), 512_000);
+    }
 }

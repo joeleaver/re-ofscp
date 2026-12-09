@@ -124,8 +124,9 @@ The shares bound how many changes a caller has *running*, not how many it
 and each one is a write and a broadcast to the group's subscribers (on a
 failed access read, a `1013` close of each of them, 0020). So every group
 change a caller starts (group and channel edits, role, nickname and
-member changes, kicks, leaving, deletions, group creation) also takes a
-token from a bucket, as DM writes do (0036) (`groups/edit_rate.rs`):
+member changes, kicks, leaving, deletions, group creation, and invites
+created or revoked) also takes a token from a bucket, as DM writes do
+(0036) (`groups/edit_rate.rs`):
 
 - **Per actor:** 30 at once, refilled at 60 a minute. A moderator clearing
   a raid by hand stays well inside it; a script flooding edits does not.
@@ -136,11 +137,19 @@ token from a bucket, as DM writes do (0036) (`groups/edit_rate.rs`):
   change refused `503` (full pool) or `429` for its share costs no token,
   and one refused its token returns its permit unused, having read and
   written nothing. A remote actor refused by its own bucket gives its
-  provider's token back.
+  provider's token back. Invites are created and revoked without a permit
+  (each is one write to the group's invites, not a membership change), so
+  they take their token first, before anything is read.
+- **Invites share the bucket.** Creating or revoking one is a manager's
+  write to the group like any other change, by the same callers, so it
+  is counted with them rather than under a sibling limit: one number to
+  tune, and a caller cannot double its writes by alternating kinds.
 - **Answer:** `429` `too_many_requests`, with the bucket's own
   `Retry-After`.
 - **Not counted:** joins and redemptions, which have their own pool and
-  shares, and the provider's own changes (the seams).
+  shares; a manager's approval or denial of a join request, which spends
+  one pending request, itself bounded per group and made by a join; and
+  the provider's own changes (the seams).
 
 Limits that a group holds (`MAX_CHANNELS_PER_GROUP`, `MAX_GROUPS_PER_OWNER`
 and the rest) are still reached, only over minutes rather than at once.

@@ -10,7 +10,8 @@ mod common;
 use axum::http::StatusCode;
 use common::accounts::{EnvOptions, NOW, env_with};
 use common::groups::{
-    Env, Party, call, create_channel, create_group, env_with_remotes, id, join, local, remote,
+    Env, Party, call, create_channel, create_group, env_with_remotes, env_without_edit_rate, id,
+    join, local, remote,
 };
 use common::harness::{SIGNED_AT, new_key, send, signed, signed_as};
 use common::invites::{
@@ -555,7 +556,9 @@ async fn a_deleted_groups_invites_go_with_it() {
 
 #[tokio::test]
 async fn a_group_holds_a_bounded_number_of_invites() {
-    let env = env_with_remotes(&[]).await;
+    // More invites than the edit rate's burst (decision 0026, *Rates*),
+    // which is not what this tests.
+    let env = env_without_edit_rate(&[]).await;
     let alice = local(&env, "alice").await;
     let g = group(&env, &alice, "private", "invite").await;
     let mut last = Value::Null;

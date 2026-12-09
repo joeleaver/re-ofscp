@@ -77,3 +77,37 @@ async fn an_actor_past_its_edit_burst_is_refused_until_it_refills() {
     assert_eq!(s, StatusCode::OK, "{g}");
     assert_eq!(g["name"], "after", "{g}");
 }
+
+/// Invites created and revoked are counted in the same bucket as the
+/// group's other changes, and a refused one writes nothing.
+#[tokio::test]
+async fn invites_created_and_revoked_share_the_edit_rate() {
+    let env = env_with_remotes(&[]).await;
+    let alice = local(&env, "alice").await;
+    // One token for the group, one for the invite to revoke.
+    let gid = id(&create_group(&env, &alice, group_body("G", "group")).await);
+    let invites = format!("/api/groups/{gid}/invites");
+    let (s, kept) = call(&env, Some(&alice), "POST", &invites, Some(json!({}))).await;
+    assert_eq!(s, StatusCode::CREATED, "{kept}");
+    // Edits spend the rest of the burst.
+    let path = format!("/api/groups/{gid}");
+    for i in 2..PER_ACTOR_BURST {
+        let body = Some(json!({"name": format!("G{i}")}));
+        let (s, g) = call(&env, Some(&alice), "PATCH", &path, body).await;
+        assert_eq!(s, StatusCode::OK, "{i}: {g}");
+    }
+    let (s, before) = call(&env, Some(&alice), "GET", &invites, None).await;
+    assert_eq!(s, StatusCode::OK, "{before}");
+
+    let (s, c) = call(&env, Some(&alice), "POST", &invites, Some(json!({}))).await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{c}");
+    assert_eq!(c["errorCode"], "too_many_requests", "{c}");
+    let revoke = format!("/api/groups/{gid}/invites/{}", id(&kept));
+    let (s, c) = call(&env, Some(&alice), "DELETE", &revoke, None).await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{c}");
+    assert_eq!(c["errorCode"], "too_many_requests", "{c}");
+
+    let (s, after) = call(&env, Some(&alice), "GET", &invites, None).await;
+    assert_eq!(s, StatusCode::OK, "{after}");
+    assert_eq!(after, before, "nothing created or revoked");
+}
