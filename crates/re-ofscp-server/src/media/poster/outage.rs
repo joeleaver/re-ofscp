@@ -19,27 +19,34 @@ pub const RETRY_AFTER: Duration = Duration::from_secs(300);
 #[derive(Debug)]
 pub(super) struct Outage {
     retry_after: Duration,
-    /// The end of the hold-off, while there is an outage.
-    until: Mutex<Option<Instant>>,
+    /// While there is an outage: when it began, and the end of its
+    /// hold-off.
+    down: Mutex<Option<Down>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Down {
+    began: Instant,
+    until: Instant,
 }
 
 impl Outage {
     pub(super) fn new(retry_after: Duration) -> Self {
         Self {
             retry_after,
-            until: Mutex::new(None),
+            down: Mutex::new(None),
         }
     }
 
-    fn state(&self) -> MutexGuard<'_, Option<Instant>> {
-        // The guarded value is a plain `Option<Instant>`: a panic while
+    fn state(&self) -> MutexGuard<'_, Option<Down>> {
+        // The guarded value is plain data, written whole: a panic while
         // it was held cannot have left it half-written.
-        self.until.lock().unwrap_or_else(PoisonError::into_inner)
+        self.down.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Whether a worker may be started now.
     pub(super) fn may_start(&self) -> bool {
-        self.state().is_none_or(|until| Instant::now() >= until)
+        self.state().is_none_or(|down| Instant::now() >= down.until)
     }
 
     /// A worker could not start, or could not take its limits: hold off
@@ -47,16 +54,30 @@ impl Outage {
     /// outage (the one failure worth logging loudly), false when a retry
     /// failed again.
     pub(super) fn failed(&self) -> bool {
-        let mut until = self.state();
-        let began = until.is_none();
-        *until = Some(Instant::now() + self.retry_after);
-        began
+        let mut down = self.state();
+        let now = Instant::now();
+        let began = down.map_or(now, |d| d.began);
+        let new = down.is_none();
+        *down = Some(Down {
+            began,
+            until: now + self.retry_after,
+        });
+        new
     }
 
-    /// A worker started and took its limits. True when this ends an
-    /// outage.
-    pub(super) fn worked(&self) -> bool {
-        self.state().take().is_some()
+    /// A worker that was set going at `attempted` started and took its
+    /// limits. That ends an outage which began before `attempted`, not
+    /// one a later failure began while this worker ran. True when this
+    /// ends an outage.
+    pub(super) fn worked(&self, attempted: Instant) -> bool {
+        let mut down = self.state();
+        match *down {
+            Some(d) if d.began <= attempted => {
+                *down = None;
+                true
+            }
+            _ => false,
+        }
     }
 
     pub(super) fn retry_after(&self) -> Duration {
@@ -75,9 +96,20 @@ mod tests {
         assert!(o.failed(), "the first failure begins it");
         assert!(!o.may_start(), "held off");
         assert!(!o.failed(), "a second failure is the same outage");
-        assert!(o.worked(), "a success ends it");
+        assert!(o.worked(Instant::now()), "a success ends it");
         assert!(o.may_start());
-        assert!(!o.worked(), "no outage to end");
+        assert!(!o.worked(Instant::now()), "no outage to end");
+    }
+
+    #[test]
+    fn a_worker_set_going_before_an_outage_does_not_end_it() {
+        let o = Outage::new(Duration::from_secs(3600));
+        let earlier = Instant::now();
+        std::thread::sleep(Duration::from_millis(2));
+        assert!(o.failed());
+        assert!(!o.worked(earlier), "it ran before the outage began");
+        assert!(!o.may_start(), "still held off");
+        assert!(o.worked(Instant::now()));
     }
 
     #[test]

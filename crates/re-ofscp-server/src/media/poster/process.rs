@@ -16,7 +16,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
@@ -222,9 +222,10 @@ async fn end(child: &mut Child) {
 }
 
 impl ProcessPoster {
-    /// A worker started and took its limits, whatever it then made.
-    fn worked(&self) {
-        if self.outage.worked() {
+    /// A worker set going at `attempted` started and took its limits,
+    /// whatever it then made.
+    fn worked(&self, attempted: Instant) {
+        if self.outage.worked(attempted) {
             tracing::info!("poster frames: a worker started again");
         }
     }
@@ -243,9 +244,10 @@ impl PosterDecoder for ProcessPoster {
             if !self.outage.may_start() {
                 return None;
             }
+            let attempted = Instant::now();
             match self.run(video).await {
                 Ok(frame) => {
-                    self.worked();
+                    self.worked(attempted);
                     frame
                 }
                 // Before any worker started: no outage begins or ends.
@@ -272,7 +274,7 @@ impl PosterDecoder for ProcessPoster {
                     None
                 }
                 Err(e) => {
-                    self.worked();
+                    self.worked(attempted);
                     tracing::warn!(error = %e, mime, "no poster frame");
                     None
                 }

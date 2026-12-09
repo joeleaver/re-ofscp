@@ -147,6 +147,13 @@ way, so failing per upload would only repeat it (`media/poster/outage.rs`):
   costs one failed spawn per five minutes, not one per upload.
 - A worker that starts and takes its limits ends the outage (logged at
   info), whatever it then decodes.
+  Only one set going after the outage began counts: a worker already
+  running when another failed to start does not end that outage.
+- A spawn that fails for a passing reason (`EAGAIN` or `EMFILE` under
+  load) also begins an outage, so a load spike can cost five minutes of
+  poster frames. That is accepted: the failure is logged, uploads are
+  unaffected, and telling a passing failure from a lasting one is not
+  reliable.
 
 Tests: `uploads_go_on_without_poster_frames_while_no_worker_can_start`
 (`tests/media_poster.rs`) and

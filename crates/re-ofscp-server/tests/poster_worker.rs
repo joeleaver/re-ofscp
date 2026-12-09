@@ -13,6 +13,10 @@ use re_ofscp_server::media::poster::process::{LIMITS, ProcessPoster};
 use re_ofscp_server::media::poster::worker::{self, Limits};
 use re_ofscp_server::media::poster::{PosterDecoder, wire};
 
+mod common;
+
+use common::web::capture_logs;
+
 const H264: &[u8] = include_bytes!("fixtures/media/clip-h264.mp4");
 const MPEG4: &[u8] = include_bytes!("fixtures/media/clip.mp4");
 const WEBM: &[u8] = include_bytes!("fixtures/media/clip.webm");
@@ -194,30 +198,50 @@ async fn a_worker_that_misbehaves_gives_no_frame() {
     assert_eq!(frame_of(&missing, "video/mp4", H264).await, None);
 }
 
+/// Put the stand-in at `to`: written apart and copied into place by
+/// `cp`, so no descriptor open for writing it is in this process (see
+/// the hang test).
+fn place(script_text: &str, to: &std::path::Path) {
+    let src = to.with_extension("src");
+    std::fs::write(&src, script_text).unwrap();
+    std::fs::set_permissions(&src, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let copied = Command::new("cp").arg(&src).arg(to).status().unwrap();
+    assert!(copied.success());
+}
+
 /// After a worker could not start, none is started until the hold-off
-/// is over; then one is tried again, and a worker that starts ends the
-/// outage.
+/// is over; then one is tried again. A worker that starts ends the
+/// outage, so the next failure is a new outage, warned about again.
 #[tokio::test]
 async fn a_worker_that_could_not_start_is_tried_again_after_the_hold_off() {
+    let (logs, _guard) = capture_logs();
     let dir = tempfile::tempdir().unwrap();
     let worker = dir.path().join("worker");
     let poster = ProcessPoster::new(&worker).with_retry_after(Duration::from_millis(500));
     assert_eq!(frame_of(&poster, "video/mp4", H264).await, None);
     let ran = dir.path().join("ran");
-    std::fs::write(
+    place(
+        &format!("#!/bin/sh\n: > '{}'\nexit 1\n", ran.display()),
         &worker,
-        format!("#!/bin/sh\n: > '{}'\nexit 1\n", ran.display()),
-    )
-    .unwrap();
-    std::fs::set_permissions(&worker, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    );
     assert_eq!(frame_of(&poster, "video/mp4", H264).await, None);
     assert!(!ran.exists(), "started during the hold-off");
     tokio::time::sleep(Duration::from_millis(600)).await;
     assert_eq!(frame_of(&poster, "video/mp4", H264).await, None);
     assert!(ran.exists(), "not tried again after the hold-off");
-    // That worker started (and failed), which ends the outage: the real
-    // one, put in its place, is started at once.
+    // The real worker, in its place, makes a frame.
     std::fs::remove_file(&worker).unwrap();
     std::os::unix::fs::symlink(BIN, &worker).unwrap();
     assert_eq!(frame_of(&poster, "video/mp4", H264).await, Some((480, 270)));
+    // Gone again: a new outage, so a new warning, at once.
+    std::fs::remove_file(&worker).unwrap();
+    assert_eq!(frame_of(&poster, "video/mp4", H264).await, None);
+    let text = logs.text();
+    let count = |what: &str| text.lines().filter(|l| l.contains(what)).count();
+    assert_eq!(
+        count("no poster frames: the worker could not start"),
+        2,
+        "{text}"
+    );
+    assert_eq!(count("poster frames: a worker started again"), 1, "{text}");
 }
