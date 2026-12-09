@@ -22,6 +22,7 @@ pub mod due;
 pub mod form;
 pub mod holders;
 pub mod hosted;
+pub mod probe;
 pub mod ready;
 pub mod recount;
 pub mod refs;
@@ -32,6 +33,7 @@ pub mod serve;
 pub mod sniff;
 pub mod store;
 pub mod sweep;
+pub mod thumbnail;
 pub mod token;
 pub mod upload;
 
@@ -71,6 +73,8 @@ pub struct Media {
     recount: Recount,
     /// Whether [`Media::backfill`] has run in this process (`ready.rs`).
     readiness: Readiness,
+    /// Bounds the probes and thumbnails running at once (`probe.rs`).
+    probing: Arc<tokio::sync::Semaphore>,
 }
 
 impl std::fmt::Debug for Media {
@@ -103,6 +107,7 @@ impl Media {
             clock,
             recount: Recount::default(),
             readiness: Readiness::default(),
+            probing: Arc::new(tokio::sync::Semaphore::new(probe::PROBES_AT_ONCE)),
         }
     }
 

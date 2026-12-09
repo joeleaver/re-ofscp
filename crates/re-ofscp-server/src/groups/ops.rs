@@ -80,6 +80,11 @@ pub enum GroupError {
     /// (`shares.rs`, docs/decisions/0026). Nothing was read or written.
     #[error("you have too many group changes in progress; retry shortly")]
     OverShare,
+    /// `503` with `Retry-After`: the change took too long after claiming
+    /// its avatar's upload (`media::refs::CLAIM_WRITE_SECS`), so it was not
+    /// written. Nothing changed; a retry claims afresh.
+    #[error("the group change took too long; retry it")]
+    Slow,
     /// `503` with `Retry-After`: the database failed, or the task running
     /// the operation did, so what the operation did is unknown. It may have
     /// had its whole effect, may have it later, or none; never half of it
@@ -243,7 +248,7 @@ impl Groups {
         if self.store.owned_count(owner, cap + 1).await? >= cap {
             return Err(GroupError::Forbidden(GROUP_LIMIT));
         }
-        let group = self.store.create_group(owner, &fields, now).await?;
+        let group = self.create_group_row(owner, &fields, now).await?;
         // Checked again after the write, as for channels: a create that
         // finds its owner over the limit takes its group back.
         if self.store.owned_count(owner, cap + 1).await? > cap {
@@ -306,6 +311,9 @@ impl Groups {
             let Some(fields) = model::patch_group(&group, patch)? else {
                 return Ok(group.to_wire());
             };
+            // Checked once the caller may manage the group (§5.5: `403`
+            // before `400`), and claimed before the write.
+            let avatar = self.prepare_avatar(actor, &group, &fields).await?;
             // Only the holder of the claim on the next revision writes it
             // (claims.rs: a guarded update is now compare-and-set, so the claim is
             // belt and braces that could be simplified away).
@@ -318,10 +326,15 @@ impl Groups {
                 lost_claim(attempt).await;
                 continue;
             }
+            if !avatar.claim.fresh(self.now()) {
+                self.store.release(&next, claimed_at).await?;
+                return Err(GroupError::Slow);
+            }
             let guard = self.guard(group_id, vec![News::Group]);
             let written = self.store.update_group(&group, &fields, now).await;
             guard.settle(&written, Option::is_none);
             if let Some(updated) = written? {
+                self.settle_avatar(&group, &fields, &avatar).await;
                 return Ok(updated.to_wire());
             }
             // Wrote nothing: free the revision for the retry (claims.rs).

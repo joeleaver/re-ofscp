@@ -147,6 +147,9 @@ impl Groups {
         if let Some(group) = self.store.group_owner(group_id).await? {
             self.tell_listeners(group_id, &group.owner);
         }
-        self.store.purge_group(group_id).await
+        self.store.purge_group(group_id).await?;
+        // The group holds no avatar from now on (§5.8 *Revocation*).
+        self.release_deleted_avatar(group_id).await;
+        Ok(())
     }
 }

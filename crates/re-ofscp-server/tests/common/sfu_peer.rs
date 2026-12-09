@@ -33,6 +33,8 @@ pub struct ClientPeer {
     pub keyframe_requests: usize,
     /// ICE and DTLS are up.
     pub connected: bool,
+    /// The host's `sess-id`, from the remote description.
+    pub remote_session: Option<u64>,
     rtp_time: u64,
 }
 
@@ -60,7 +62,33 @@ impl ClientPeer {
             received: HashMap::new(),
             keyframe_requests: 0,
             connected: false,
+            remote_session: None,
             rtp_time: 0,
+        }
+    }
+
+    /// Close its peer connection and start a new one, on the same socket,
+    /// that sends nothing yet.
+    pub fn reset(&mut self) {
+        let mut rtc = Rtc::builder().build(Instant::now());
+        rtc.add_local_candidate(Candidate::host(self.addr, "udp").unwrap());
+        self.rtc = rtc;
+        self.pending = None;
+        self.sending.clear();
+        self.forwarded.clear();
+        self.connected = false;
+        self.remote_session = None;
+    }
+
+    /// An offer restarting ICE on its connection (a rejoiner's, §9.3).
+    pub fn restart(&mut self) -> Signal {
+        let mut change = self.rtc.sdp_api();
+        change.ice_restart(true);
+        let (offer, pending) = change.apply().unwrap();
+        self.pending = Some(pending);
+        Signal::Offer {
+            sdp: offer.to_sdp_string(),
+            tracks: self.labels(),
         }
     }
 
@@ -72,6 +100,12 @@ impl ClientPeer {
     /// An offer adding a section for each of `sources` (§9.4: the client
     /// offers first, labelling what it sends).
     pub fn offer(&mut self, sources: &[TrackSource]) -> Signal {
+        self.offer_as(sources, Direction::SendOnly)
+    }
+
+    /// [`ClientPeer::offer`], its sections offered `direction` (a browser
+    /// offers `sendrecv` for a track it adds by default).
+    pub fn offer_as(&mut self, sources: &[TrackSource], direction: Direction) -> Signal {
         let mut change = self.rtc.sdp_api();
         let mut added = Vec::new();
         for source in sources {
@@ -79,7 +113,7 @@ impl ClientPeer {
                 TrackSource::Camera | TrackSource::Screen => MediaKind::Video,
                 TrackSource::Microphone | TrackSource::ScreenAudio => MediaKind::Audio,
             };
-            let mid = change.add_media(kind, Direction::SendOnly, None, None, None);
+            let mid = change.add_media(kind, direction, None, None, None);
             added.push((mid, *source));
         }
         let (offer, pending) = change.apply().unwrap();
@@ -96,15 +130,26 @@ impl ClientPeer {
         match signal {
             Signal::Answer { sdp, tracks } => {
                 let answer = SdpAnswer::from_sdp_string(sdp).unwrap();
+                self.remote_session = Some(*answer.session.id);
                 let pending = self.pending.take().expect("an offer in flight");
                 self.rtc.sdp_api().accept_answer(pending, answer).unwrap();
                 self.relabel(tracks);
                 None
             }
             Signal::Offer { sdp, tracks } => {
+                let offer = SdpOffer::from_sdp_string(sdp).unwrap();
+                let session = *offer.session.id;
+                // An initial offer (§9.3) is answered on a new connection,
+                // whichever side is polite; so is one crossing ours (the
+                // client is polite in `sfu`).
+                if self.remote_session != Some(session)
+                    && (self.remote_session.is_some() || self.pending.is_some())
+                {
+                    self.reset();
+                }
+                self.remote_session = Some(session);
                 // Polite (§9.4): a colliding offer of ours is rolled back.
                 self.pending = None;
-                let offer = SdpOffer::from_sdp_string(sdp).unwrap();
                 let answer = self.rtc.sdp_api().accept_offer(offer).unwrap();
                 // Sections of a rolled-back offer of ours never existed.
                 let rtc = &self.rtc;

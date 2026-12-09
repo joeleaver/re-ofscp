@@ -19,6 +19,7 @@
 //! - `belonging.rs`: every group a user belongs to, read so that none is
 //!   missing while it changes hands.
 //! - `deletion.rs`: deleting a group.
+//! - `avatar.rs`: checking, claiming and releasing a group's avatar (§5.5).
 //! - `detached.rs`: the task, permit and announcing guard every group
 //!   change runs under; `entries.rs`: the public operations, each run so.
 //! - [`calls`]: hosting calls in `call` channels: the live summary and
@@ -33,6 +34,7 @@
 
 pub mod access;
 mod admission;
+mod avatar;
 mod belonging;
 pub mod calls;
 mod claims;
@@ -213,6 +215,9 @@ pub struct Groups {
     /// The live calls, set once at startup when this provider hosts calls
     /// (`calls.rs`; §9.1).
     calls: OnceLock<Arc<CallBook>>,
+    /// The uploads, set once at startup when this provider stores media:
+    /// group avatars are checked and claimed against them (`avatar.rs`).
+    media: OnceLock<Arc<crate::media::Media>>,
 }
 
 impl std::fmt::Debug for Groups {
@@ -246,6 +251,7 @@ impl Groups {
                 shares::MAX_EDITS_PER_PROVIDER,
             )),
             calls: OnceLock::new(),
+            media: OnceLock::new(),
             home,
         }
     }

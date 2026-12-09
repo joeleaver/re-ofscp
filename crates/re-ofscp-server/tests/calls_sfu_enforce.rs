@@ -4,7 +4,8 @@
 //! peers over real WebSockets; a participant mutes itself with
 //! `call.update`, a moderator server-mutes and server-deafens through the
 //! §9.6 participant route, and the audio stops and resumes accordingly
-//! while video keeps flowing. An offer sending on too many sections is
+//! while video keeps flowing; a self-muted presenter's screen audio keeps
+//! flowing until a server mute (lost-conn/ofscp#75). An offer sending on too many sections is
 //! refused with `bad_request`.
 
 mod common;
@@ -21,9 +22,13 @@ use axum::http::StatusCode;
 use common::calls::{World, error_for};
 use common::groups::{Party, call};
 use ofscp_core::wire::SessionId;
+use ofscp_core::wire::TrackSource;
 use re_ofscp_server::calls::sfu::MAX_SENDING_SECTIONS;
 use serde_json::{Value, json};
 use sfu_member::{CAM, MIC, Member, hears, run_for, run_until};
+
+const SCREEN: TrackSource = TrackSource::Screen;
+const SCREEN_AUDIO: TrackSource = TrackSource::ScreenAudio;
 
 /// Long enough for media already in flight when a flag changed to land.
 const LAND: Duration = Duration::from_millis(300);
@@ -131,6 +136,53 @@ async fn mute_server_mute_and_server_deafen_are_enforced_through_the_hub() {
     );
     moderate(&w, &w.max, json!({"serverDeafened": false})).await;
     resumes(&call, ms, &[(2, &a), (2, &m), (0, &x)]).await;
+}
+
+/// §9.5 as amended by lost-conn/ofscp#75: `muted` drops only the
+/// microphone, so a self-muted presenter's screen audio still reaches the
+/// call; a moderator's server mute drops it too.
+#[tokio::test]
+async fn a_self_muted_presenter_keeps_screen_audio_until_server_muted() {
+    let w = World::sfu().await;
+    let (mut alice, call) = Member::join(&w, &w.alice, "10.4.4.1").await;
+    let (mut mia, _) = Member::join_with(
+        &w,
+        &w.mia,
+        "10.4.4.2",
+        json!({"camera": true}),
+        &[MIC, CAM, SCREEN, SCREEN_AUDIO],
+    )
+    .await;
+    let m = mia.session.clone();
+    let ms = &mut [&mut alice, &mut mia];
+    // `call.join` takes no `screen` (§9.3): mia shares once she has joined.
+    update(&call, ms, 1, json!({"screen": true})).await;
+    run_until(&call, ms, |ms| {
+        hears(ms[0], &[&m]) && ms[0].peer.got(&m, SCREEN_AUDIO) > 0
+    })
+    .await;
+    // What alice has had from mia: (microphone, screen audio, screen).
+    let had = |ms: &[&mut Member]| {
+        let p = &ms[0].peer;
+        (p.got(&m, MIC), p.got(&m, SCREEN_AUDIO), p.got(&m, SCREEN))
+    };
+
+    update(&call, ms, 1, json!({"muted": true})).await;
+    run_for(&call, ms, LAND).await;
+    let before = had(ms);
+    run_for(&call, ms, HOLD).await;
+    let after = had(ms);
+    assert_eq!(after.0, before.0, "muted: no microphone");
+    assert!(after.1 > before.1, "muted: screen audio still flows");
+    assert!(after.2 > before.2, "muted: the screen still flows");
+
+    moderate(&w, &w.mia, json!({"serverMuted": true})).await;
+    run_for(&call, ms, LAND).await;
+    let before = had(ms);
+    run_for(&call, ms, HOLD).await;
+    let after = had(ms);
+    assert_eq!(after.1, before.1, "server-muted: no screen audio");
+    assert!(after.2 > before.2, "server-muted: the screen still flows");
 }
 
 #[tokio::test]

@@ -122,15 +122,17 @@ refuses to start, naming what is missing.
   is absent, malformed, or an inline type the bytes do not confirm.
 - **`size` and `hash`** come from the stored bytes; `hash` is
   `sha-256:<base64>` (standard alphabet, padded).
-- **Dimensions.** Images get `width`/`height` from their header
-  (`imagesize`). A supplied `width`, `height` or `durationMs` part is
-  copied only for a value we did not determine; one that is not a
-  non-negative decimal integer is `400`.
+- **Dimensions and durations.** Images get `width`/`height` from their
+  header (`imagesize`). Video and audio get them from their container
+  (*Dimensions, durations and thumbnails* below). A supplied `width`,
+  `height` or `durationMs` part is copied only for a value we did not
+  determine; one that is not a non-negative decimal integer is `400`.
 - **Thumbnails.** A `thumbnail` part must sniff as a raster image (PNG,
-  JPEG, GIF, WebP, AVIF): anything else is `400`. It is stored beside the
-  file and returned as `thumbnail`, with its own id, URL, size, hash and
-  dimensions. It is part of its parent: it cannot be posted as an attachment
-  on its own, and it goes when the parent goes.
+  JPEG, GIF, WebP, AVIF): anything else is `400`. Without one, we make one
+  for a large image (below). Either is stored beside the file and returned
+  as `thumbnail`, with its own id, URL, size, hash and dimensions. It is
+  part of its parent: it cannot be posted as an attachment on its own, and
+  it goes when the parent goes.
 - **Quota.** Each account's stored bytes (file plus thumbnail) are counted
   in a `MediaUsage` row, charged by compare-and-set before the bytes are
   written. Nothing ever subtracts from it: whenever bytes are given back
@@ -303,6 +305,31 @@ request is never authenticated or read):
   `400`, including every URL we do not host: we follow the SHOULD and never
   fetch a remote avatar. Without media configured every avatar URL is
   `400`; `null` (remove) is always accepted.
+- **Group avatars** (§5.5 *Setting a group's avatar*; `groups/avatar.rs`).
+  `POST /api/groups` and `PATCH /api/groups/{groupId}` (`manage`, checked
+  first, so a non-manager gets `403` before any avatar check) take an
+  `avatar`, stored in its own `Group.avatar` column. `null` clears it. A
+  value equal to the avatar the group returns is no change and is not
+  checked, so a manager who sends back the group as read, with another
+  edit, is not refused for another manager's avatar. Any other value must
+  be `https` (`400` otherwise), then: a URL on our media origin must be
+  the file URL of a live local upload by the caller with an `image/*`
+  `mime` (the user-avatar rule, `Media::avatar_upload`), which a remote
+  caller never has, so the MUST on another actor's upload refuses it; a
+  URL we do not host is refused from a local caller (whose client uploads
+  here) and accepted from a remote manager (the spec's MAY), stored as
+  given and never fetched. Without media configured, a local caller's
+  avatar is always refused and a remote manager's is accepted as above. A
+  refusal fails the whole request, changing nothing. A hosted upload is
+  claimed as holder `g {groupId}` before the write (a new group's id is
+  chosen before its row is written, so the claim can name it), the write
+  checks the claim is under `CLAIM_WRITE_SECS` old (`503`, `Retry-After:
+  1`, otherwise), and the group's former uploads are released before and
+  after the write, as for a profile. Deleting a group releases them once
+  its rows are purged (by the request, or by the groups sweeper). A
+  group being deleted holds nothing. A stored non-`https` avatar is never
+  returned and is cleared by the group's next write. We hold no copies of
+  remote groups, so there is nothing to filter on the receiving side.
 - **Reaction `image`.** Still any `https` URL (§7.1). When it is the URL of
   a live local upload by the reaction's author, the reaction references
   it; anyone else's upload is only a string, and does not keep it. A
@@ -322,9 +349,9 @@ request is never authenticated or read):
 ## Revocation: references and the sweeper
 
 - **A reference is a row.** `UploadUse { key: "{uploadId} {holder}",
-  claimed_at }` where `holder` is `m {messageId}`, `a {handle}` or
-  `r {reactionId}`, and `scope` is the channel log of a message or
-  reaction (empty for an avatar). It is created (or its `claimed_at`
+  claimed_at }` where `holder` is `m {messageId}`, `a {handle}`,
+  `g {groupId}` (a group's avatar) or `r {reactionId}`, and `scope` is the
+  channel log of a message or reaction (empty for an avatar). It is created (or its `claimed_at`
   refreshed) *before* the message, profile or reaction that holds it is
   written. It is deleted only by the sweeper, once its holder no longer
   holds the upload.
@@ -359,7 +386,7 @@ request is never authenticated or read):
   (the pending period §5.8 asks us to keep), and every release lowers it.
   For a live local upload it checks each use row against its holder (does
   the message exist, undeleted, with the attachment in its current
-  version? is it still the user's avatar? does the reaction still exist,
+  version? is it still the user's or the active group's avatar? does the reaction still exist,
   by the uploader, with that image?). A held upload gets `sweep_at` = 0
   (no visit until the next release). Fresh rows put the visit off until
   they are stale. Stale rows whose holder no longer holds the upload are
@@ -495,6 +522,36 @@ invariant (every row has `claims`) something the backfill establishes
 before any reader runs, and a row that broke it would fail loudly at
 the read. Only the backfill reads `claims` as optional.
 
+## Dimensions, durations and thumbnails
+
+§5.8 says a provider SHOULD set `width`, `height` and `durationMs` from the
+bytes where it can, and MAY make a thumbnail. `src/media/probe.rs` does both
+after the upload is read and before anything is stored.
+
+- **Video and audio** are read with `symphonia`, built for the containers
+  only (MP4/M4A, Matroska/WebM, Ogg, MP3, FLAC, WAV, ADTS AAC): it reads
+  headers and decodes no sample. A video gets its first video track's
+  `width`/`height`; audio never gets a size. `durationMs` is the
+  container's own duration where it states one, else the longest
+  track's. A container it cannot read gives nothing, and the
+  supplied values stand.
+- **Thumbnails** are made with `image` (PNG, JPEG, GIF, WebP) only for an
+  image whose larger side is over 480 pixels and that the uploader sent no
+  `thumbnail` for. It is scaled to fit 480×480, keeping its shape, and
+  turned upright by its EXIF orientation, and encoded as JPEG (quality
+  82), or PNG when a pixel is not opaque. It is
+  dropped when it would not be smaller than the original. It counts
+  against the uploader's quota like a sent thumbnail.
+- **Limits.** Decoding is bounded: the image's declared size must be at
+  most 50 megapixels, the decoder refuses to go past that declared size or
+  to allocate over 256 MiB, and at most two probes run at once,
+  each on a blocking thread, holding their place until they end even if
+  the request is dropped. A probe that fails or panics gives nothing;
+  the upload still succeeds.
+- **No poster frames yet.** A video gets no generated thumbnail: that needs
+  a video decoder, which `symphonia` is not. The uploader's `thumbnail`
+  part covers it until then.
+
 ## Discovery
 
 `capabilities.limits.maxUploadBytes` is `MEDIA_MAX_UPLOAD_BYTES` when media
@@ -505,7 +562,11 @@ is on.
 The first PR stores, serves and advertises uploads; the second adds
 attachments, avatars, reaction images, references and the sweeper.
 
-- Generated thumbnails and video/audio dimensions and durations (both MAY
-  / SHOULD-when-able), in their own PR.
+- Poster frames for video: a decoder in a separate process, so a hostile
+  file cannot take the server down.
 - Pre-signed two-step uploads (`POST /api/media/uploads`, OPTIONAL).
-- Group avatars and a provider icon: the provider has neither field yet.
+- A provider icon: the provider has no such field yet.
+- Fetching and caching a remote manager's group avatar that we do not
+  host (§5.5 MAY), so viewers are not sent to its home provider. The
+  fetch must go through `outbound` (§8); until then it is stored as given
+  and never fetched.
