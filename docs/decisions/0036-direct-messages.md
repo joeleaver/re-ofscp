@@ -373,6 +373,15 @@ cursor; a repeated delete is `204` and emits nothing. A reaction add
   entry is still `accepted` with its author, and they have not blocked
   the author; otherwise it is not sent, so a decline or block made
   after the message was queued holds.
+- At most one push per delivery, within one process: only the write
+  that records the delivery in the recipient's entry pushes, whether a
+  first delivery's or a retry's repair (`dms::send`), and the dms lock
+  that orders those writes is held per process. Across processes a
+  first delivery and a repair can both find the delivery unrecorded and
+  both push. That is accepted: the cost is a duplicate notification
+  (with the same tag, `dm:<dmId>`, which replaces the earlier one where
+  the client honours tags), with no effect on data: the entry, the
+  pointers and the log are written the same either way.
 
 ## For the direct-calls work (§9.7)
 
