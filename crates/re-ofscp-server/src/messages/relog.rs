@@ -1,0 +1,397 @@
+//! Moving a direct conversation's log to another `dmId` (§4.8.1, §7.4;
+//! docs/decisions/0036, *Guests*): a guest upgrade re-derives the `dmId`
+//! of every conversation the guest took part in, and the log moves with
+//! it. Every row keyed by the log (`Message`, `TimelineEvent`, `Reaction`,
+//! `MessageTally`, `UploadUse`, `ChannelLog`) and every key built from
+//! its `dmId` (`pos`, `client_key`, `apos`, `foreign_parent`, the tally
+//! keys) moves.
+//!
+//! **A merge of two logs.** Where the new `dmId` already has a log (the
+//! target already talked with the same counterparty), the two are merged:
+//! the items of both (messages, and the edits and deletes on the
+//! timeline) are interleaved by their stored time (`createdAt`, an
+//! event's `at`), each log keeping its own order, the target's first on a
+//! tie, and handed positions `1, 2, 3…` afresh, so the merged timeline
+//! has no gaps and `seq` order is time order. A log moved where the new
+//! `dmId` has none is the same merge with an empty side: it keeps its
+//! order, its gaps closed up. Message ids never change, so replies
+//! (`reply_pos`, keyed by the parent's id) and reactions (`rpos`) stand.
+//! Every message is then numbered afresh (`numbering.rs`): creation
+//! ordinals, author ordinals and tallies. A moved message whose
+//! `clientMessageId` its author already used in the merged log has it
+//! cleared (§4.8.1: re-keyed messages are never dropped).
+//!
+//! **Fencing, and crashes.** Both logs leave `open` first, so no write
+//! anywhere takes a position in them until the merge ends (a write that
+//! took one just before takes its write back, `scoped.rs`), and a reader
+//! meets a log that is not there for a moment. Each step is idempotent,
+//! and the log rows' states say which step comes next, so a crash
+//! anywhere is finished by running the move again:
+//!
+//! 1. the old log and the new one go `moving` (a missing new log is made
+//!    so); each item of the new log moves to a placeholder position
+//!    `"{new}:~t{seq}"`, and each of the old one to `"{new}:~g{seq}"`,
+//!    re-keyed to the new `dmId`. Placeholders keep each side's order,
+//!    and the log rows keep each side's last position;
+//! 2. the new log goes `merging`, and the placeholders are handed their
+//!    final positions in merged order, one at a time, so those handed out
+//!    are always `1..=k` and a resumed walk goes on from `k + 1`
+//!    (`relog_walk.rs`);
+//! 3. the reactions and upload uses follow, the old tallies go, the old
+//!    log goes `settling` and the new one `open`, to be numbered;
+//! 4. the caller re-keys what else names the old `dmId` (read markers,
+//!    conversation entries) and then [`Messages::relogged`] marks the old
+//!    log `rekeyed`. It stays, so no write can ever open a log under the
+//!    old `dmId` again; a row that lands there anyway (a writer that took
+//!    a position before step 1 and died before taking its write back, or
+//!    a reaction, which takes no position) is found by the next move and
+//!    merged the same way.
+//!
+//! A conversation that becomes one with oneself (the guest's with its
+//! own target) is dropped instead ([`Messages::drop_log`]): its old log
+//! goes `rekeyed` and its rows are purged as a deleted channel's are.
+
+use futures_util::stream::{self, StreamExt, TryStreamExt};
+use serde::Deserialize;
+
+use super::Messages;
+use super::log::{self, state};
+use super::store::position;
+use crate::db::lookup::lookup;
+use crate::db::{DbError, Ql};
+
+/// Positions read per batch.
+pub(super) const BATCH: i64 = 100;
+/// Rows rewritten at once in step 1.
+const WRITES: usize = 16;
+/// Attempts at fencing an open log that keeps changing.
+const FENCE_ATTEMPTS: usize = 32;
+
+/// The placeholder tag of the new log's own items.
+pub(super) const TARGET: char = 't';
+/// The placeholder tag of the moved log's items.
+pub(super) const MOVED: char = 'g';
+
+/// The placeholder position of an item of side `tag` at `seq`.
+pub(super) fn placeholder(new: &str, tag: char, seq: i64) -> String {
+    format!("{new}:~{tag}{seq}")
+}
+
+/// The `apos` a message holds until it is numbered: no lookup by ordinal
+/// asks for it, and it is unique.
+fn held_apos(new: &str, author: &str, message_id: &str) -> String {
+    format!("{new} {author} ~{message_id}")
+}
+
+#[derive(Deserialize)]
+struct MovingMessage {
+    message_id: String,
+    seq: i64,
+    author: String,
+    client_key: String,
+    #[serde(default)]
+    foreign_parent: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct MovingEvent {
+    seq: i64,
+}
+
+#[derive(Deserialize)]
+struct AnyRow {
+    #[allow(dead_code)]
+    channel_id: String,
+}
+
+/// What [`Messages::relog`] left to the caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Relogged {
+    /// Nothing was left under the old `dmId`.
+    Nothing,
+    /// The old log's rows are in the new one: re-key what else names the
+    /// old `dmId`, then call [`Messages::relogged`].
+    Settling,
+}
+
+impl Messages {
+    /// Move the log of `old` into `new`'s (module docs).
+    pub async fn relog(&self, old: &str, new: &str) -> Result<Relogged, DbError> {
+        let (lo, hi) = if old < new { (old, new) } else { (new, old) };
+        let _w1 = self.locks.lock(lo).await;
+        let _w2 = self.locks.lock(hi).await;
+        let settling = {
+            let _n1 = self.numbering.lock(lo).await;
+            let _n2 = self.numbering.lock(hi).await;
+            self.relog_locked(old, new).await?
+        };
+        if settling == Relogged::Settling {
+            self.number(new).await?;
+        }
+        // Rows that take no position, landed under the old `dmId` late.
+        self.move_loose(old, new).await?;
+        Ok(settling)
+    }
+
+    /// The steps of [`Messages::relog`] under both logs' locks.
+    async fn relog_locked(&self, old: &str, new: &str) -> Result<Relogged, DbError> {
+        let db = self.store.db();
+        let new_state = log::raw_state(db, new).await?;
+        if let Some((s, _)) = &new_state
+            && s == state::MERGING
+        {
+            return self.merge_and_settle(old, new).await;
+        }
+        match log::raw_state(db, old).await? {
+            None => return Ok(Relogged::Nothing),
+            Some((s, _)) if s == state::SETTLING => return Ok(Relogged::Settling),
+            Some((s, last)) if s == state::REKEYED => {
+                if !self.has_rows(old, false).await? {
+                    return Ok(Relogged::Nothing);
+                }
+                log::set_state(db, old, state::REKEYED, last, state::MOVING).await?;
+            }
+            Some((s, _)) if s == state::OPEN => self.fence(old, state::MOVING).await?,
+            Some((s, _)) if s == state::MOVING => {}
+            Some((s, _)) => {
+                return Err(DbError::Decode(format!(
+                    "dm log {old}: unexpected state {s:?}"
+                )));
+            }
+        }
+        match new_state {
+            None => log::create_in(db, new, state::MOVING).await?,
+            Some((s, _)) if s == state::OPEN => self.fence(new, state::MOVING).await?,
+            Some((s, _)) if s == state::MOVING => {}
+            Some((s, _)) => {
+                return Err(DbError::Decode(format!(
+                    "dm log {new}: unexpected state {s:?}"
+                )));
+            }
+        }
+        let a = self.last_of(new).await?;
+        let b = self.last_of(old).await?;
+        self.hold_side(new, new, TARGET, a).await?;
+        self.hold_side(old, new, MOVED, b).await?;
+        log::set_state(db, new, state::MOVING, 0, state::MERGING).await?;
+        self.merge_and_settle(old, new).await
+    }
+
+    /// Steps 2 and 3 (module docs).
+    async fn merge_and_settle(&self, old: &str, new: &str) -> Result<Relogged, DbError> {
+        let db = self.store.db();
+        let a = self.last_of(new).await?;
+        let b = self.last_of(old).await?;
+        let last = self.walk(new, a, b).await?;
+        self.move_loose(old, new).await?;
+        let tallies = Ql::new("MessageTally.filter(.channel_id == ")
+            .str(old)
+            .raw(").delete()");
+        db.execute(&tallies).await?;
+        if let Some((s, _)) = log::raw_state(db, old).await?
+            && s == state::MOVING
+        {
+            log::set_state(db, old, state::MOVING, 0, state::SETTLING).await?;
+        }
+        log::reopen_uncounted(db, new, last).await?;
+        Ok(Relogged::Settling)
+    }
+
+    /// Step 4's end: the old log of a settled move is `rekeyed` for good.
+    pub async fn relogged(&self, old: &str) -> Result<(), DbError> {
+        log::set_state(self.store.db(), old, state::SETTLING, 0, state::REKEYED)
+            .await
+            .map(drop)
+    }
+
+    /// Drop the conversation `old` (module docs): its log goes `rekeyed`
+    /// and its rows are purged, as a deleted channel's are.
+    pub async fn drop_log(&self, old: &str) -> Result<(), DbError> {
+        let db = self.store.db();
+        let _write = self.locks.lock(old).await;
+        let _turn = self.numbering.lock(old).await;
+        match log::raw_state(db, old).await? {
+            None => return Ok(()),
+            Some((s, _)) if s == state::OPEN => self.fence(old, state::REKEYED).await?,
+            Some((s, _)) if s == state::REKEYED => {
+                if !self.has_rows(old, true).await? {
+                    return Ok(());
+                }
+            }
+            Some((s, last)) => {
+                log::set_state(db, old, &s, last, state::REKEYED).await?;
+            }
+        }
+        // Markers first: a crash after them leaves the messages, which the
+        // next drop finds.
+        crate::read_markers::store::MarkerStore::purge_scope(db, old).await?;
+        crate::notifications::purge_channel(db, old).await?;
+        self.uploads.release_scope(old, self.now()).await?;
+        self.store.purge_channel(old).await
+    }
+
+    /// Whether a message or a timeline event (or, with `reactions`, a
+    /// reaction) is still stored under the log key `old`.
+    async fn has_rows(&self, old: &str, reactions: bool) -> Result<bool, DbError> {
+        let all = [
+            "Message.filter(.channel_id == ",
+            "TimelineEvent.filter(.channel_id == ",
+            "Reaction.filter(.channel_id == ",
+        ];
+        let heads = if reactions { &all[..] } else { &all[..2] };
+        for head in heads {
+            let q = Ql::new(head).str(old).raw(").limit(1)");
+            if !self.store.db().fetch::<AnyRow>(&q).await?.is_empty() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The last position the log of `channel_id` handed out, whatever its
+    /// state (0 for none).
+    async fn last_of(&self, channel_id: &str) -> Result<i64, DbError> {
+        Ok(log::raw_state(self.store.db(), channel_id)
+            .await?
+            .map_or(0, |(_, last)| last))
+    }
+
+    /// Take the open log of `channel_id` out of `open`, into `to`, once
+    /// its pending create (if any) is settled.
+    async fn fence(&self, channel_id: &str, to: &str) -> Result<(), DbError> {
+        let db = self.store.db();
+        for _ in 0..FENCE_ATTEMPTS {
+            let Some(c) = log::read_counts(db, channel_id).await? else {
+                // No longer open: whoever moved it decides.
+                return Ok(());
+            };
+            if let Some(p) = &c.pending {
+                self.settle_pending(channel_id, p).await?;
+                continue;
+            }
+            if log::set_state(db, channel_id, state::OPEN, c.last_seq, to).await? {
+                return Ok(());
+            }
+        }
+        Err(DbError::Contended(format!(
+            "dm log {channel_id}: kept changing while a guest upgrade moved it"
+        )))
+    }
+
+    /// Rows of `old` that hold no position (reactions and upload uses)
+    /// follow it to `new`.
+    async fn move_loose(&self, old: &str, new: &str) -> Result<(), DbError> {
+        let db = self.store.db();
+        let q = Ql::new("Reaction.filter(.channel_id == ")
+            .str(old)
+            .raw(").update({ channel_id: ")
+            .str(new)
+            .raw(" })");
+        db.execute(&q).await?;
+        let q = Ql::new("UploadUse.filter(.scope == ")
+            .str(old)
+            .raw(").update({ scope: ")
+            .str(new)
+            .raw(" })");
+        db.execute(&q).await
+    }
+
+    /// Step 1 for one side: every item at positions `1..=last` of `from`
+    /// moves to its placeholder of side `tag` in `new`.
+    async fn hold_side(&self, from: &str, new: &str, tag: char, last: i64) -> Result<(), DbError> {
+        let db = self.store.db();
+        let mut start = 1;
+        while start <= last {
+            let end = last.min(start + BATCH - 1);
+            let keys: Vec<String> = (start..=end).map(|s| position(from, s)).collect();
+            let messages: Vec<MovingMessage> =
+                lookup(db, "Message.filter(", ".pos == ", &keys).await?;
+            stream::iter(messages)
+                .map(|m| self.hold_message(from, new, tag, m))
+                .buffer_unordered(WRITES)
+                .try_collect::<Vec<()>>()
+                .await?;
+            let events: Vec<MovingEvent> =
+                lookup(db, "TimelineEvent.filter(", ".pos == ", &keys).await?;
+            stream::iter(events)
+                .map(|e| async move {
+                    let q = Ql::new("TimelineEvent.filter(.pos == ")
+                        .str(&position(from, e.seq))
+                        .raw(").update({ channel_id: ")
+                        .str(new)
+                        .raw(", pos: ")
+                        .str(&placeholder(new, tag, e.seq))
+                        .raw(" })");
+                    db.write_one_object(&q).await.map(drop)
+                })
+                .buffer_unordered(WRITES)
+                .try_collect::<Vec<()>>()
+                .await?;
+            start = end + 1;
+        }
+        Ok(())
+    }
+
+    /// Step 1 for one message: its placeholder position and author
+    /// ordinal, and its keys re-keyed to `new`.
+    async fn hold_message(
+        &self,
+        from: &str,
+        new: &str,
+        tag: char,
+        m: MovingMessage,
+    ) -> Result<(), DbError> {
+        let db = self.store.db();
+        let id = m.message_id.as_str();
+        let cleared = format!("m {id}");
+        let client_key = match m.client_key.strip_prefix(&format!("c {from} ")) {
+            Some(rest) => format!("c {new} {rest}"),
+            None => m.client_key.clone(),
+        };
+        let foreign = m.foreign_parent.as_deref().and_then(|f| {
+            f.strip_prefix(&format!("{from} "))
+                .map(|rest| format!("{new} {rest}"))
+        });
+        let write = |client_key: &str| {
+            let q = Ql::new("Message.filter(.message_id == ")
+                .str(id)
+                .raw(" && .pos == ")
+                .str(&position(from, m.seq))
+                .raw(").update({ channel_id: ")
+                .str(new)
+                .raw(", pos: ")
+                .str(&placeholder(new, tag, m.seq))
+                .raw(", client_key: ")
+                .names(&m.author)
+                .str(client_key)
+                .raw(", author_n: -1, apos: ")
+                .names(&m.author)
+                .str(&held_apos(new, &m.author, id));
+            match &foreign {
+                Some(f) => q.raw(", foreign_parent: ").str(f).raw(" })"),
+                None => q.raw(" })"),
+            }
+        };
+        match db.write_one_object(&write(&client_key)).await {
+            Ok(_) => Ok(()),
+            // Its author used the same `clientMessageId` in the merged
+            // log: cleared (§4.8.1).
+            Err(DbError::Conflict(_)) => db.write_one_object(&write(&cleared)).await.map(drop),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{held_apos, placeholder};
+
+    #[test]
+    fn placeholders_are_never_positions_or_ordinals() {
+        let p = placeholder("dm_x", 't', 7);
+        assert_eq!(p, "dm_x:~t7");
+        assert!(super::super::store::position_n("dm_x", &p).is_none());
+        let a = held_apos("dm_x", "ada@a.example", "msg_1");
+        assert!(a.rsplit(' ').next().unwrap().parse::<i64>().is_err());
+    }
+}

@@ -402,16 +402,45 @@ names the guest, the only time a counterparty may change (§7.4). The
   `consent_at` becomes the merge's time, so a contact the target held
   from before the merge does not undo it when the entry is next settled
   (*New rows*, `consent_at`); the same holds for a guest's `declined`
-  entry that moves under a merge. A moved entry drops its record of
-  the last message received, which names a message of the old `dmId`'s
-  log.
-- In the shared channel tables, every row whose `channel_id` is the old
-  `dmId` (`Message`, `Reaction`, `TimelineEvent`, `ChannelLog`,
-  `MessageTally`): `channel_id` itself, and the keys built from it
-  (`pos`, `client_key`, `apos`, `reply_pos`, `rpos`, `foreign_parent`,
-  and the log and tally keys). **Not done yet**: until it is, a merged
-  conversation's earlier messages stay under the old `dmId`, which no
-  participant derives any more.
+  entry that moves under a merge. A moved entry keeps its record of the
+  last message received, at that message's position in the moved log;
+  where the target's entry stands, it takes the later of the two.
+- The log (`messages::relog`, `dms::relog`), moved before the row naming
+  its old `dmId` is deleted, so a crash never loses a log still to
+  move. Every row whose `channel_id` is the old `dmId` (`Message`,
+  `TimelineEvent`, `Reaction`, `UploadUse.scope`) moves, with the keys
+  built from it (`pos`, `client_key`, `apos`, `foreign_parent`); the old
+  tallies go and the new log is numbered afresh. `reply_pos` and `rpos`
+  are keyed by message ids, which never change.
+  - **Two logs merge** where the target already talked with the same
+    counterparty (the conservative reading of §4.8.1, which says moved
+    messages are never dropped but not how they are ordered): the items
+    of both (messages, and the edits and deletes on the timeline) are
+    interleaved by stored time, each log keeping its own order, the
+    target's first on a tie, and given positions `1, 2, 3…` afresh. A
+    log moved with no counterpart keeps its order, gaps closed. So
+    positions, and cursors handed out before the merge (`t{seq}`), shift:
+    a client resuming from one may see a message twice or miss one moved
+    in before it, as after any history re-key; a fresh read is exact. A
+    moved message whose `clientMessageId` its author already used in the
+    merged log has it cleared (§4.8.1).
+  - **Fencing.** Both logs leave `open` (`moving`, then `merging`) for
+    the move, so no write takes a position in either meanwhile. The old
+    log ends `rekeyed` and is never opened again: a write under the old
+    `dmId` is refused, or taken back if it raced the fence. Rows that land
+    there anyway (a reaction, or a writer that died before taking its
+    write back) are found by the upgrade's later passes (decision 0032,
+    *Writes that land late*), which move such a log again, looking under
+    the old `dmId` of each of the target's counterparties.
+  - **Read markers** of the old `dmId` move to the new one; where an
+    owner then holds two (the target, or the counterparty), the
+    further-forward one in the merged timeline is kept (§4.8.1,
+    lost-conn/ofscp#68), and the owner is told with `read.updated`, as for
+    a merge's channel markers. Each marker's ordinal and own-message
+    count are recomputed in the merged log.
+  - **A conversation with oneself** (the guest's with its own target) is
+    dropped with its markers, notifications and upload uses, as a deleted
+    channel's log is; its log row stays `rekeyed`.
 
 The contact, block and
 DM-preference fields are listed in decision 0030 *What names an actor*.

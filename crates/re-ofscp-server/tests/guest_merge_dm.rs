@@ -3,8 +3,9 @@
 //! and reactions there become the target's, as in a channel's.
 //!
 //! The conversations (`DmPair`, `DmEntry`) are re-keyed under the
-//! re-derived `dmId` (`dms::rekey`); the log itself still keeps its old
-//! `dmId` here.
+//! re-derived `dmId` (`dms::rekey`). The first test's log has no
+//! conversation records naming it, so it stays where it is; a recorded
+//! conversation's log moves with it (tests/guest_merge_dm_log.rs).
 
 mod common;
 

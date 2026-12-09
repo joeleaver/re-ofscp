@@ -236,6 +236,8 @@ mod tests {
         "FederationRule",
         // A peer provider; `added_by` names an admin, not an actor.
         "KnownProvider",
+        // Names no actor; a direct conversation's moves with its log
+        // (`dms::relog`).
         "TimelineEvent",
         // An upload's servable object; its upload names the uploader.
         "MediaObject",

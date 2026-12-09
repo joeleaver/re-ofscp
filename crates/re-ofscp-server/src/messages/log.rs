@@ -25,12 +25,25 @@ use super::scope::{DM_GROUP, DM_PREFIX};
 use crate::db::lookup::lookup;
 use crate::db::{Db, DbError, Ql};
 
-/// `ChannelLog.state` values.
-mod state {
+/// `ChannelLog.state` values. Every state but `open` refuses positions,
+/// and only `closed` logs are purged by the sweeper.
+pub(super) mod state {
     /// Positions may be taken.
     pub const OPEN: &str = "open";
     /// The channel was deleted: no position may be taken.
     pub const CLOSED: &str = "closed";
+    /// A direct conversation's log being moved to another `dmId` by a
+    /// guest upgrade, or being merged into (`relog.rs`).
+    pub const MOVING: &str = "moving";
+    /// The log a moved conversation is being merged into, its positions
+    /// being handed out afresh (`relog.rs`).
+    pub const MERGING: &str = "merging";
+    /// A moved conversation's old log: its rows are in the new one, which
+    /// is being settled (`relog.rs`).
+    pub const SETTLING: &str = "settling";
+    /// A moved conversation's old log, for good: kept so that no write can
+    /// open the old `dmId`'s log again (`relog.rs`).
+    pub const REKEYED: &str = "rekeyed";
 }
 
 /// How often a position is tried for while other writers keep winning.
@@ -553,4 +566,69 @@ pub async fn delete_closed(db: &Db, channel_id: &str) -> Result<(), DbError> {
         .str(state::CLOSED)
         .raw(").delete()");
     db.write_one_object(&q).await.map(|_| ())
+}
+
+/// The state and last position of `channel_id`'s log, whatever its
+/// state: `None` when it has none (`relog.rs`).
+pub async fn raw_state(db: &Db, channel_id: &str) -> Result<Option<(String, i64)>, DbError> {
+    let q = by_channel(channel_id).raw(")");
+    Ok(db
+        .fetch::<LogRow>(&q)
+        .await?
+        .into_iter()
+        .next()
+        .map(|r| (r.data.state, r.data.last_seq)))
+}
+
+/// Move `channel_id`'s log from state `from` to `to`, if it is in `from`
+/// (and, for an open log, if nothing is pending and no position was taken
+/// after `last_seq`). Returns whether it applied.
+pub async fn set_state(
+    db: &Db,
+    channel_id: &str,
+    from: &str,
+    last_seq: i64,
+    to: &str,
+) -> Result<bool, DbError> {
+    let mut q = by_channel(channel_id).raw(" && .state == ").str(from);
+    if from == state::OPEN {
+        q = q
+            .raw(" && .pending_id == \"\" && .last_seq == ")
+            .int(last_seq);
+    }
+    let q = q.raw(").update({ state: ").str(to).raw(" })");
+    Ok(!db.write_one_object(&q).await?.into_objects().is_empty())
+}
+
+/// Create the log of the direct conversation `dm_id` in state `state`,
+/// empty, if it has none (`relog.rs`).
+pub async fn create_in(db: &Db, dm_id: &str, state: &str) -> Result<(), DbError> {
+    let q = Ql::new("ChannelLog.create({ channel_id: ")
+        .str(dm_id)
+        .raw(", group_id: ")
+        .str(DM_GROUP)
+        .raw(", last_seq: 0, state: ")
+        .str(state)
+        .raw(", purged_at: 0");
+    match db.execute(&new_counts(q)).await {
+        Ok(()) | Err(DbError::Conflict(_)) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Open the merged log of `channel_id` again, with positions
+/// `1..=last_seq` handed out and its messages to be numbered (the state
+/// [`mark_uncounted`] leaves), if it is still `merging` (`relog.rs`).
+/// Returns whether it applied.
+pub async fn reopen_uncounted(db: &Db, channel_id: &str, last_seq: i64) -> Result<bool, DbError> {
+    let q = by_channel(channel_id)
+        .raw(" && .state == ")
+        .str(state::MERGING)
+        .raw(").update({ state: ")
+        .str(state::OPEN)
+        .raw(", last_seq: ")
+        .int(last_seq)
+        .raw(", counted: 0, message_count: 0, pending_id: \"\", pending_author: \"\", ")
+        .raw("pending_parent: \"\" })");
+    Ok(!db.write_one_object(&q).await?.into_objects().is_empty())
 }

@@ -17,19 +17,30 @@
 //!   target's contacts) is timed at the merge; one the target already
 //!   held keeps its time, so no contact accepted before it overturns it
 //!   (`Dms::settle_contact`, §6.9: `declined` wins in a merge).
-//! - The messages of a conversation stay in the DM log of its old `dmId`
-//!   until that log is re-keyed too (a later step), so a moved entry drops
-//!   its record of the last message received: it would name a message the
-//!   new `dmId`'s log does not hold.
+//! - A conversation's log moves with it, before the row that names its
+//!   old `dmId` is deleted (`relog.rs`, `messages::relog`), so a crash
+//!   never loses track of a log still to move. A moved entry keeps its
+//!   record of the last message received, at that message's position in
+//!   the moved log; where the target's entry stands, it keeps the later
+//!   of the two records.
+//! - Logs left under an old `dmId` by writes that landed late are moved
+//!   at the end of every pass ([`super::relog::leftovers`]), and so are
+//!   the guest's messages such a write left there
+//!   (`Messages::move_author`).
 
 use futures_util::future::BoxFuture;
 use ofscp_core::{Actor, DmId};
 
+use super::relog::{Fate, leftovers, move_conversation};
 use super::store::{Consent, Entry, Written};
 use crate::db::DbError;
 use crate::upgrade::rekey::{BATCH, Rekey, RekeyStep};
 
-/// The DM rows' step.
+/// The DM rows' step, with the logs of the conversations they record.
+/// The tables of a log (`Message`, `Reaction`, `MessageTally`,
+/// `ChannelLog`, `UploadUse`) are listed by the steps that re-key their
+/// actors; `TimelineEvent`, which names no actor, by none
+/// (`upgrade::rekey`'s tests), though it moves here with its log.
 pub struct DmRows;
 
 impl RekeyStep for DmRows {
@@ -40,9 +51,30 @@ impl RekeyStep for DmRows {
     fn run<'a>(&'a self, r: &'a Rekey<'a>) -> BoxFuture<'a, Result<(), DbError>> {
         Box::pin(async move {
             pairs(r).await?;
-            entries(r).await
+            entries(r).await?;
+            leftovers(r).await?;
+            let messages = &r.state.messages;
+            for channel in messages.channels_of_author(&r.guest).await? {
+                messages.move_author(&channel, &r.guest, &r.target).await?;
+            }
+            Ok(())
         })
     }
+}
+
+/// Where the conversation of `a` and `b` (renamed) goes.
+fn fate<'a>(r: &Rekey<'_>, new: &'a DmId, a: &'a Actor, b: &'a Actor) -> Fate<'a> {
+    if a == b {
+        Fate::Dropped
+    } else if *a == r.target {
+        Fate::Moved(new, b)
+    } else {
+        Fate::Moved(new, a)
+    }
+}
+
+fn parse_dm(s: &str) -> Result<DmId, DbError> {
+    DmId::parse(s).map_err(|_| DbError::Decode(format!("dm row: bad dmId {s:?}")))
 }
 
 /// `actor` with the guest replaced by the target.
@@ -69,9 +101,11 @@ async fn pairs(r: &Rekey<'_>) -> Result<(), DbError> {
         }
         for (dm_id, a, b) in batch {
             let (a, b) = (renamed(r, &parse(&a)?), renamed(r, &parse(&b)?));
+            let new = DmId::derive(&a, &b);
             if a != b {
-                store.put_pair(&DmId::derive(&a, &b), &a, &b).await?;
+                store.put_pair(&new, &a, &b).await?;
             }
+            move_conversation(r, &parse_dm(&dm_id)?, fate(r, &new, &a, &b)).await?;
             store.delete_pair(&dm_id, &guest).await?;
         }
     }
@@ -98,29 +132,52 @@ async fn move_entry(r: &Rekey<'_>, old: &Entry) -> Result<(), DbError> {
     let store = r.state.dms.store();
     let owner = renamed(r, &old.owner);
     let peer = renamed(r, &old.peer);
+    let dm_id = DmId::derive(&owner, &peer);
+    move_conversation(r, &old.dm_id, fate(r, &dm_id, &owner, &peer)).await?;
     if owner == peer {
         return store.delete_entry(old).await;
     }
-    let dm_id = DmId::derive(&owner, &peer);
     let now = r.state.dms.now_micros();
+    // The old record of the last message received, at its position in
+    // the moved log (0, unknown, if the log no longer holds it).
+    let received = match &old.received {
+        Some((id, _)) => r
+            .state
+            .messages
+            .store()
+            .message(dm_id.as_str(), id.as_str())
+            .await?
+            .map_or(0, |m| m.seq),
+        None => 0,
+    };
     let written = match store.entry(&owner, &dm_id).await? {
         Some(mut kept) => {
+            let mut changed = false;
             let consent = kept.consent.stronger(old.consent);
-            if consent == kept.consent {
-                // Unchanged by the merge, a target-side `declined` too:
-                // it keeps the time it was decided.
-                Written::Done(Box::new(kept))
-            } else if consent == Consent::Declined {
-                // The merge decided it: timed now, so a contact either
-                // account held before cannot overturn it
-                // (`Dms::settle_contact`).
+            // Unchanged by the merge, a target-side `declined` too keeps
+            // the time it was decided.
+            if consent != kept.consent {
+                kept.consent_at = if consent == Consent::Declined {
+                    // The merge decided it: timed now, so a contact either
+                    // account held before cannot overturn it
+                    // (`Dms::settle_contact`).
+                    kept.consent_at.max(now)
+                } else {
+                    kept.consent_at.max(old.consent_at)
+                };
                 kept.consent = consent;
-                kept.consent_at = kept.consent_at.max(now);
+                changed = true;
+            }
+            if old.received.is_some() && received > kept.received_seq {
+                kept.received = old.received.clone();
+                kept.received_seq = received;
+                kept.updated_at = kept.updated_at.max(old.updated_at);
+                changed = true;
+            }
+            if changed {
                 store.write(&kept).await?
             } else {
-                kept.consent = consent;
-                kept.consent_at = kept.consent_at.max(old.consent_at);
-                store.write(&kept).await?
+                Written::Done(Box::new(kept))
             }
         }
         None => {
@@ -136,16 +193,7 @@ async fn move_entry(r: &Rekey<'_>, old: &Entry) -> Result<(), DbError> {
                 owner,
                 consent_at,
                 peer,
-                received: if dm_id == old.dm_id {
-                    old.received.clone()
-                } else {
-                    None
-                },
-                received_seq: if dm_id == old.dm_id {
-                    old.received_seq
-                } else {
-                    0
-                },
+                received_seq: received,
                 rev: String::new(),
                 dm_id,
                 ..old.clone()
