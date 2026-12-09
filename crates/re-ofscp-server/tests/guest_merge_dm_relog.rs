@@ -9,7 +9,7 @@ mod common;
 
 use common::groups::{Env, Party, env_with_remotes, local};
 use common::harness::SIGNED_AT;
-use re_ofscp_server::db::Ql;
+use re_ofscp_server::db::{DbError, Ql};
 use re_ofscp_server::messages::pager::Mark;
 use re_ofscp_server::messages::{Created, Draft, RelogStop, Relogged, Scope, log, validate};
 use re_ofscp_server::query::QueryParams;
@@ -310,4 +310,40 @@ async fn a_late_row_on_a_rekeyed_log_is_merged_in_a_new_generation() {
         .unwrap()
         .is_some()
     );
+}
+
+#[tokio::test]
+async fn a_step_four_that_finds_the_move_moved_on_is_contended() {
+    let l = Logs::new().await;
+    l.fill().await;
+    let messages = &l.env.state.messages;
+    let (old, new) = (Logs::key(&l.old), Logs::key(&l.new));
+    messages
+        .relog_until(old, new, RelogStop::Fenced)
+        .await
+        .unwrap();
+    // The old log is `moving`, not `settling`: nothing to mark.
+    let e = messages.relogged(old).await.unwrap_err();
+    assert!(matches!(e, DbError::Contended(_)), "{e:?}");
+    assert_eq!(l.state(&l.old).await.as_deref(), Some("moving"));
+}
+
+#[tokio::test]
+async fn a_drop_whose_compare_and_set_fails_purges_nothing() {
+    let l = Logs::new().await;
+    l.fill().await;
+    let messages = &l.env.state.messages;
+    let (old, new) = (Logs::key(&l.old), Logs::key(&l.new));
+    messages
+        .relog_until(old, new, RelogStop::Fenced)
+        .await
+        .unwrap();
+    let rows = l.rows_under(&l.old).await;
+    assert!(rows > 0);
+    // Read as `settling`, but another process has since moved it on.
+    let stale = Some(("settling".to_owned(), 0));
+    let e = messages.drop_log_seen(old, stale).await.unwrap_err();
+    assert!(matches!(e, DbError::Contended(_)), "{e:?}");
+    assert_eq!(l.state(&l.old).await.as_deref(), Some("moving"));
+    assert_eq!(l.rows_under(&l.old).await, rows);
 }

@@ -211,7 +211,10 @@ impl Messages {
                 let set = log::set_state(db, old, state::REKEYED, last, state::MOVING).await?;
                 moved_on(set, old, state::REKEYED)?;
             }
-            Some((s, _)) if s == state::OPEN => self.fence(old, state::MOVING).await?,
+            Some((s, _)) if s == state::OPEN => {
+                let fenced = self.fence(old, state::MOVING).await?;
+                moved_on(fenced, old, state::OPEN)?;
+            }
             Some((s, _)) if s == state::MOVING => {}
             Some((s, _)) => {
                 return Err(DbError::Decode(format!(
@@ -221,7 +224,10 @@ impl Messages {
         }
         match new_state {
             None => log::create_in(db, new, state::MOVING).await?,
-            Some((s, _)) if s == state::OPEN => self.fence(new, state::MOVING).await?,
+            Some((s, _)) if s == state::OPEN => {
+                let fenced = self.fence(new, state::MOVING).await?;
+                moved_on(fenced, new, state::OPEN)?;
+            }
             Some((s, _)) if s == state::MOVING => {}
             Some((s, _)) => {
                 return Err(DbError::Decode(format!(
@@ -281,28 +287,54 @@ impl Messages {
     }
 
     /// Step 4's end: the old log of a settled move is `rekeyed` for good.
+    /// [`DbError::Contended`] if the old log is no longer `settling`:
+    /// someone else moved it on, and running the move again resumes.
     pub async fn relogged(&self, old: &str) -> Result<(), DbError> {
-        log::set_state(self.store.db(), old, state::SETTLING, 0, state::REKEYED)
-            .await
-            .map(drop)
+        let set = log::set_state(self.store.db(), old, state::SETTLING, 0, state::REKEYED).await?;
+        moved_on(set, old, state::SETTLING)
     }
 
     /// Drop the conversation `old` (module docs): its log goes `rekeyed`
-    /// and its rows are purged, as a deleted channel's are.
+    /// and its rows are purged, as a deleted channel's are. The rows go
+    /// only once this call's compare-and-set took the log `rekeyed`, or
+    /// found it so; otherwise [`DbError::Contended`].
     pub async fn drop_log(&self, old: &str) -> Result<(), DbError> {
-        let db = self.store.db();
         let _write = self.locks.lock(old).await;
         let _turn = self.numbering.lock(old).await;
-        match log::raw_state(db, old).await? {
+        let seen = log::raw_state(self.store.db(), old).await?;
+        self.drop_locked(old, seen).await
+    }
+
+    /// [`Messages::drop_log`] with the log's state read as `seen`, which
+    /// may be stale by now (for race tests: another process moved the log
+    /// on after `seen` was read).
+    pub async fn drop_log_seen(
+        &self,
+        old: &str,
+        seen: Option<(String, i64)>,
+    ) -> Result<(), DbError> {
+        let _write = self.locks.lock(old).await;
+        let _turn = self.numbering.lock(old).await;
+        self.drop_locked(old, seen).await
+    }
+
+    /// The steps of [`Messages::drop_log`] under the log's locks.
+    async fn drop_locked(&self, old: &str, seen: Option<(String, i64)>) -> Result<(), DbError> {
+        let db = self.store.db();
+        match seen {
             None => return Ok(()),
-            Some((s, _)) if s == state::OPEN => self.fence(old, state::REKEYED).await?,
+            Some((s, _)) if s == state::OPEN => {
+                let fenced = self.fence(old, state::REKEYED).await?;
+                moved_on(fenced, old, state::OPEN)?;
+            }
             Some((s, _)) if s == state::REKEYED => {
                 if !self.has_rows(old, true).await? {
                     return Ok(());
                 }
             }
             Some((s, last)) => {
-                log::set_state(db, old, &s, last, state::REKEYED).await?;
+                let set = log::set_state(db, old, &s, last, state::REKEYED).await?;
+                moved_on(set, old, &s)?;
             }
         }
         // Markers first: a crash after them leaves the messages, which the
@@ -340,20 +372,20 @@ impl Messages {
     }
 
     /// Take the open log of `channel_id` out of `open`, into `to`, once
-    /// its pending create (if any) is settled.
-    async fn fence(&self, channel_id: &str, to: &str) -> Result<(), DbError> {
+    /// its pending create (if any) is settled: whether this call did so
+    /// (`false`: it was no longer open, and whoever moved it decides).
+    async fn fence(&self, channel_id: &str, to: &str) -> Result<bool, DbError> {
         let db = self.store.db();
         for _ in 0..FENCE_ATTEMPTS {
             let Some(c) = log::read_counts(db, channel_id).await? else {
-                // No longer open: whoever moved it decides.
-                return Ok(());
+                return Ok(false);
             };
             if let Some(p) = &c.pending {
                 self.settle_pending(channel_id, p).await?;
                 continue;
             }
             if log::set_state(db, channel_id, state::OPEN, c.last_seq, to).await? {
-                return Ok(());
+                return Ok(true);
             }
         }
         Err(DbError::Contended(format!(
