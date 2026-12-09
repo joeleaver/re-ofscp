@@ -7,7 +7,8 @@
 //! [`Peer::pick`]. The section keeps carrying the layer it had until a
 //! keyframe of the chosen one arrives, so the client's decoder never gets
 //! a frame it cannot decode; the switch asks the sender for that keyframe
-//! (PLI), at most once per [`KEYFRAME_INTERVAL`], and a keyframe the
+//! (PLI), at most once per [`KEYFRAME_INTERVAL`] while its target stays
+//! the same (a new target is asked for at once), and a keyframe the
 //! client asks for while a switch waits is asked of the layer switched
 //! to, so the client's own requests never hold a switch back. The layers of one
 //! track have their own RTP clocks, so the section's media time is
@@ -18,8 +19,8 @@ use std::time::Instant;
 use str0m::bwe::{Bitrate, BweKind};
 use str0m::media::{MediaData, MediaKind, MediaTime, Mid, Rid};
 
+use super::keyframes::KEYFRAME_INTERVAL;
 use super::negotiation::OutState;
-use super::received::KEYFRAME_INTERVAL;
 use super::{Peer, TrackKey};
 use crate::calls::sfu::route;
 use ofscp_core::wire::TrackSource;
@@ -44,6 +45,31 @@ pub(super) struct Pick {
 }
 
 impl Pick {
+    /// Carry layer `target` from its next keyframe, or pause (`None`); see
+    /// [`Peer::pick`]. A new target is asked for at once: a request made
+    /// for an earlier one does not hold it back (the sender's own limit,
+    /// [`super::keyframes`], still bounds what it is asked).
+    fn retarget(&mut self, target: Option<Option<Rid>>, now: Instant) -> Option<Option<Rid>> {
+        self.chosen = true;
+        if self.target != target {
+            self.switch_requested = None;
+        }
+        self.target = target;
+        let Some(layer) = target else {
+            self.current = None;
+            return None;
+        };
+        if self.current == target
+            || self
+                .switch_requested
+                .is_some_and(|t| now.saturating_duration_since(t) < KEYFRAME_INTERVAL)
+        {
+            return None;
+        }
+        self.switch_requested = Some(now);
+        Some(layer)
+    }
+
     /// Start forwarding `data`'s layer, `data` being a keyframe of it:
     /// the section's time runs on from its last frame by the time that
     /// passed since.
@@ -135,8 +161,8 @@ impl Peer {
     /// Forward layer `target` of `key`'s track to this client from its
     /// next keyframe (`Some(None)`: the track's one stream), or pause it
     /// (`None`). The layer to ask the sender a keyframe of, if the client
-    /// now waits for one and none was asked for the switch within
-    /// [`KEYFRAME_INTERVAL`]; otherwise the next choice asks again.
+    /// now waits for one and none was asked for the switch to that layer
+    /// within [`KEYFRAME_INTERVAL`]; otherwise the next choice asks again.
     pub fn pick(
         &mut self,
         key: &TrackKey,
@@ -146,22 +172,7 @@ impl Peer {
         let track = self.tracks_out.iter_mut().find(|t| {
             &t.from == key && matches!(t.state, OutState::Open(_) | OutState::ToStop(_))
         })?;
-        let pick = &mut track.pick;
-        pick.chosen = true;
-        pick.target = target;
-        let Some(layer) = target else {
-            pick.current = None;
-            return None;
-        };
-        if pick.current == target
-            || pick
-                .switch_requested
-                .is_some_and(|t| now.saturating_duration_since(t) < KEYFRAME_INTERVAL)
-        {
-            return None;
-        }
-        pick.switch_requested = Some(now);
-        Some(layer)
+        track.pick.retarget(target, now)
     }
 
     /// The client asked for a keyframe on the forwarded section `mid`:
@@ -232,5 +243,51 @@ impl Peer {
         if let Err(e) = writer.write(pt, data.network_time, time, data.data.clone()) {
             tracing::debug!(error = %e, "forwarding to an sfu peer failed");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    fn rid(name: &str) -> Option<Option<Rid>> {
+        Some(Some(Rid::from(name)))
+    }
+
+    /// A switch asks for its keyframe once per interval, and a section
+    /// already carrying its target, or paused, asks nothing.
+    #[test]
+    fn a_switch_asks_once_per_interval() {
+        let t0 = Instant::now();
+        let mut pick = Pick::default();
+        assert_eq!(pick.retarget(rid("h"), t0), rid("h"));
+        assert_eq!(pick.retarget(rid("h"), t0 + KEYFRAME_INTERVAL / 2), None);
+        assert_eq!(pick.retarget(rid("h"), t0 + KEYFRAME_INTERVAL), rid("h"));
+        pick.current = rid("h");
+        assert_eq!(pick.retarget(rid("h"), t0 + 3 * KEYFRAME_INTERVAL), None);
+        assert_eq!(pick.retarget(None, t0 + 4 * KEYFRAME_INTERVAL), None);
+    }
+
+    /// A target that changes while a switch waits is asked for at once,
+    /// not held back by the request made for the earlier one.
+    #[test]
+    fn a_new_target_is_asked_for_at_once() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut pick = Pick {
+            current: rid("h"),
+            ..Pick::default()
+        };
+        assert_eq!(pick.retarget(rid("m"), at(0)), rid("m"));
+        assert_eq!(pick.retarget(rid("m"), at(100)), None);
+        assert_eq!(pick.retarget(rid("l"), at(500)), rid("l"));
+        assert_eq!(pick.retarget(rid("l"), at(600)), None);
+        // Back to one asked for before: a new target again.
+        assert_eq!(pick.retarget(rid("m"), at(700)), rid("m"));
+        // Paused, then resumed: asked for at once.
+        assert_eq!(pick.retarget(None, at(800)), None);
+        assert_eq!(pick.retarget(rid("m"), at(900)), rid("m"));
     }
 }

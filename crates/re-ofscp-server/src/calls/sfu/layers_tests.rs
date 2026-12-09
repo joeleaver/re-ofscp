@@ -237,10 +237,9 @@ fn a_hovering_estimate_does_not_flip_layers() {
     }
 }
 
-/// Over the margin, the step up waits for the hold; below the current
-/// choice's need, the step down is at once.
+/// Over the margin, the step up waits for the hold.
 #[test]
-fn steps_up_after_the_hold_and_down_at_once() {
+fn steps_up_after_the_hold() {
     let t0 = Instant::now();
     let at = |ms: u64| t0 + Duration::from_millis(ms);
     let videos = [cam(&THREE)];
@@ -265,18 +264,79 @@ fn steps_up_after_the_hold_and_down_at_once() {
     );
     let a = ladder.choose(at(hold), roomy, 100_000, &videos, Some(vec![Some(0)]));
     assert_eq!(a.layers, vec![Some(0)], "the hold started again");
-    // Down: as soon as the current layer does not fit, to what does.
-    let a = ladder.choose(
-        at(hold + 1),
-        need(1) - 1,
-        100_000,
-        &videos,
-        Some(vec![Some(1)]),
+}
+
+/// The layers a [`Ladder`] chooses every half second (as the core
+/// chooses) for a receiver of one `THREE` camera beside 100 kbit/s of
+/// audio, starting on `layer`, whose estimate takes each of `estimates`
+/// in turn.
+fn ride(estimates: &[u64], layer: usize) -> Vec<Option<usize>> {
+    let t0 = Instant::now();
+    let videos = [cam(&THREE)];
+    let mut ladder = Ladder::default();
+    let mut current = Some(layer);
+    let mut chosen = Vec::new();
+    for (i, available) in (0_u64..).zip(estimates) {
+        let at = t0 + Duration::from_millis(500 * i);
+        let a = ladder.choose(at, *available, 100_000, &videos, Some(vec![current]));
+        current = a.layers[0];
+        chosen.push(current);
+    }
+    chosen
+}
+
+/// A single low sample of the estimate, however low, does not step the
+/// receiver down; a shortfall beyond the margin at two choices in a row
+/// does, at the second, within a second of the drop: to what fits,
+/// pausing video and keeping the audio when nothing does.
+#[test]
+fn a_far_shortfall_steps_down_at_its_second_choice() {
+    let top = need(2);
+    let far = need(1);
+    // A dip, alone: the layer is kept.
+    assert_eq!(ride(&[top, far, top, top], 2), [Some(2); 4]);
+    assert_eq!(ride(&[top, 100_000, top], 2), [Some(2); 3]);
+    // Two apart are two dips, not a shortfall held.
+    assert_eq!(ride(&[top, far, top, far, top], 2), [Some(2); 5]);
+    // A sustained drop: down at the second choice that sees it.
+    assert_eq!(
+        ride(&[top, far, far, far], 2),
+        [Some(2), Some(2), Some(1), Some(1)]
     );
-    assert_eq!(a.layers, vec![Some(0)]);
-    let a = ladder.choose(at(hold + 2), 100_000, 100_000, &videos, Some(vec![Some(0)]));
-    assert_eq!(a.layers, vec![None], "then paused, the audio kept");
-    assert_eq!(a.used, 100_000);
+    assert_eq!(
+        ride(&[top, 100_000, 100_000], 2),
+        [Some(2), Some(2), None],
+        "paused, the audio kept"
+    );
+}
+
+/// After a step up, what the receiver is sent sits close to its
+/// estimate, and one delay-based decrease (str0m: 0.85 times the rate
+/// acknowledged) puts the estimate just under it. The layer rides that
+/// out while the estimate climbs back, and steps down only when the
+/// slight shortfall lasts [`STEP_DOWN_SLIGHT_HOLD`].
+#[test]
+fn a_slight_shortfall_steps_down_only_when_it_lasts() {
+    let top = need(2);
+    let decreased = top * 85 / 100;
+    assert!(top * 100 <= decreased * (100 + STEP_DOWN_MARGIN_PERCENT));
+    // Down, then climbing back within the hold: kept.
+    let mut estimates = vec![top, decreased, decreased * 104 / 100, decreased * 108 / 100];
+    estimates.extend([top; 3]);
+    assert_eq!(ride(&estimates, 2), vec![Some(2); 7]);
+    // Down and staying there: stepped down once the hold has passed.
+    let hold = usize::try_from(STEP_DOWN_SLIGHT_HOLD.as_millis() / 500).unwrap();
+    let mut estimates = vec![top];
+    estimates.extend(vec![decreased; hold + 2]);
+    let chosen = ride(&estimates, 2);
+    assert_eq!(chosen[..=hold], vec![Some(2); hold + 1], "{chosen:?}");
+    assert_eq!(chosen[hold + 1..], [Some(1), Some(1)], "{chosen:?}");
+    // Slightly short, then far short: down at the second far choice.
+    let far = need(1);
+    assert_eq!(
+        ride(&[top, decreased, far, far], 2),
+        [Some(2), Some(2), Some(2), Some(1)]
+    );
 }
 
 /// A track new to the receiver, or a layer gone, is chosen for afresh,

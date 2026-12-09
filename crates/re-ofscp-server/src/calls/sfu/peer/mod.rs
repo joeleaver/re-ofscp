@@ -22,6 +22,7 @@ use super::layers::Ladder;
 use super::roster::MediaFlags;
 
 mod forward;
+mod keyframes;
 mod negotiation;
 mod received;
 
@@ -179,8 +180,10 @@ impl Peer {
         self.deadline = None;
     }
 
-    /// Advance the connection's clock to `now`, if it asked to be woken.
+    /// Send the keyframe requests put off until `now`, and advance the
+    /// connection's clock to `now` if it asked to be woken.
     pub fn tick(&mut self, now: Instant) {
+        self.send_due_keyframe_requests(now);
         if self.deadline.is_none_or(|d| d <= now) {
             self.input(Input::Timeout(now));
         }
@@ -194,10 +197,10 @@ impl Peer {
             .as_ref()
             .filter(|_| self.remote_session.is_some())
             .map(|p| p.due(self.answer_timeout));
-        match (self.deadline, answer) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        [self.deadline, answer, self.keyframe_deadline()]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     /// Everything the connection has to say, until it next waits.

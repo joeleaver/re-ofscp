@@ -17,9 +17,10 @@
 //! go on the wire, packet overhead included, since that is what the
 //! estimate measures.
 //!
-//! [`Ladder`] keeps a receiver's choice from flapping: it steps down as
-//! soon as the choice no longer fits, but up only once a bigger one has
-//! fitted with a margin for a while.
+//! [`Ladder`] keeps a receiver's choice from flapping: it steps down once
+//! the choice has not fitted for a moment (longer when it misses only
+//! slightly), and up only once a bigger one has fitted with a margin for a
+//! while.
 
 use std::time::{Duration, Instant};
 
@@ -223,6 +224,28 @@ pub const STEP_UP_MARGIN_PERCENT: u64 = 15;
 /// [`Ladder`] steps up to it.
 pub const STEP_UP_HOLD: Duration = Duration::from_millis(1_500);
 
+/// How far the current choice may exceed the estimate, in percent, and
+/// still count as a slight shortfall, held for [`STEP_DOWN_SLIGHT_HOLD`]
+/// before [`Ladder`] steps down; beyond it the step down waits only for
+/// [`STEP_DOWN_HOLD`]. One delay-based decrease puts str0m's estimate at
+/// 0.85 times the rate acknowledged (what the choice uses, padding
+/// included), which the choice then exceeds by about 18 %: within this
+/// margin.
+pub const STEP_DOWN_MARGIN_PERCENT: u64 = 20;
+
+/// How long the current choice must have exceeded the estimate by more
+/// than [`STEP_DOWN_MARGIN_PERCENT`] before [`Ladder`] steps down: seen at
+/// two choices (`core::CHOOSE_INTERVAL` apart), so one low sample of the
+/// estimate does not cost a switch, while a collapse (clients behind one
+/// NAT filling its bucket) still steps down within a second.
+pub const STEP_DOWN_HOLD: Duration = Duration::from_millis(500);
+
+/// How long the current choice must have exceeded the estimate, by at
+/// most [`STEP_DOWN_MARGIN_PERCENT`], before [`Ladder`] steps down: longer
+/// than str0m's estimate takes to climb back after one delay-based
+/// decrease.
+pub const STEP_DOWN_SLIGHT_HOLD: Duration = Duration::from_millis(2_000);
+
 /// One receiver's choices over time, with hysteresis (0028, **Simulcast**,
 /// *Hysteresis*). An estimate hovering at the boundary between two
 /// choices would otherwise switch layers at every choice, each switch
@@ -230,13 +253,20 @@ pub const STEP_UP_HOLD: Duration = Duration::from_millis(1_500);
 /// after every overuse it detects.
 ///
 /// The current choice is kept while it fits. When it no longer fits, the
-/// receiver steps down at once, to the most that fits. It steps up only to
-/// a choice that fits [`STEP_UP_MARGIN_PERCENT`] under the estimate, once
-/// a bigger choice has fitted so for [`STEP_UP_HOLD`].
+/// receiver steps down to the most that fits, once the choice has not
+/// fitted at every choice for [`STEP_DOWN_HOLD`], or for
+/// [`STEP_DOWN_SLIGHT_HOLD`] while it misses by at most
+/// [`STEP_DOWN_MARGIN_PERCENT`]. It steps up only to a choice that fits
+/// [`STEP_UP_MARGIN_PERCENT`] under the estimate, once a bigger choice
+/// has fitted so for [`STEP_UP_HOLD`].
 #[derive(Debug, Default, Clone)]
 pub struct Ladder {
     /// Since when a bigger choice has fitted with the margin.
     up_since: Option<Instant>,
+    /// Since when the current choice has not fitted.
+    short_since: Option<Instant>,
+    /// Since when it has not fitted by more than the down margin.
+    far_short_since: Option<Instant>,
 }
 
 impl Ladder {
@@ -256,14 +286,20 @@ impl Ladder {
     ) -> Allocation {
         let fitting = allocate(available, audio, videos);
         let Some(current) = current.filter(|c| c.len() == videos.len()) else {
-            self.up_since = None;
+            *self = Self::default();
             return fitting;
         };
         let kept = Allocation::of(audio, videos, current);
         if kept.used > available {
             self.up_since = None;
-            return fitting;
+            return if self.step_down(now, available, kept.used) {
+                fitting
+            } else {
+                kept
+            };
         }
+        self.short_since = None;
+        self.far_short_since = None;
         let cautious = available.saturating_mul(100) / (100 + STEP_UP_MARGIN_PERCENT);
         let bigger = allocate(cautious, audio, videos);
         if bigger.used <= kept.used {
@@ -276,6 +312,29 @@ impl Ladder {
         }
         self.up_since = None;
         bigger
+    }
+
+    /// Whether to step down now, the current choice using `used` bits
+    /// per second beyond the `available`: once it has missed for the
+    /// hold its shortfall calls for.
+    fn step_down(&mut self, now: Instant, available: u64, used: u64) -> bool {
+        let short = *self.short_since.get_or_insert(now);
+        let far =
+            used.saturating_mul(100) > available.saturating_mul(100 + STEP_DOWN_MARGIN_PERCENT);
+        let far_short = if far {
+            Some(*self.far_short_since.get_or_insert(now))
+        } else {
+            self.far_short_since = None;
+            None
+        };
+        let held = |since: Instant, hold: Duration| now.saturating_duration_since(since) >= hold;
+        if held(short, STEP_DOWN_SLIGHT_HOLD) || far_short.is_some_and(|f| held(f, STEP_DOWN_HOLD))
+        {
+            self.short_since = None;
+            self.far_short_since = None;
+            return true;
+        }
+        false
     }
 }
 

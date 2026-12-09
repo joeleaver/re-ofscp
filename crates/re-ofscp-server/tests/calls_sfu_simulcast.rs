@@ -233,3 +233,97 @@ fn a_receiver_whose_bandwidth_collapses_steps_down_and_keeps_audio() {
     r.run(Duration::from_millis(1_000));
     assert!(r.clients[&b].got(&a, MIC) > mics, "the audio flows on");
 }
+
+/// A simulcast sender `a` and `n` receivers, each receiving `a`'s camera
+/// on its top layer.
+fn audience(r: &mut Rig, n: usize) -> (SessionId, Vec<SessionId>) {
+    let a = r.join_simulcast("sim_a", camera_on(), &[MIC, CAM], &LAYERS);
+    let bs: Vec<SessionId> = (0..n)
+        .map(|i| r.join(&format!("sim_b{i}"), MediaFlags::default(), &[MIC]))
+        .collect();
+    r.run_until(SETTLE, |r| bs.iter().all(|b| r.clients[b].got(&a, CAM) > 0));
+    for b in &bs {
+        settle_on(r, &a, b, 3);
+    }
+    (a, bs)
+}
+
+/// `b` asks the host for a keyframe of what it gets of `a`'s camera.
+fn ask_keyframe(r: &mut Rig, a: &SessionId, b: &SessionId) {
+    let mid = r.clients[b].forwarded_mid(a, CAM).unwrap();
+    assert!(r.clients.get_mut(b).unwrap().request_keyframe(mid));
+}
+
+/// How many keyframes of layer `rid` the sender `a` was asked for since
+/// its `from`th request.
+fn asked_for(r: &Rig, a: &SessionId, from: usize, rid: &str) -> usize {
+    r.clients[a].keyframe_rids[from..]
+        .iter()
+        .filter(|x| x.as_deref() == Some(rid))
+        .count()
+}
+
+/// Many receivers switching to one layer at once, each also asking for a
+/// keyframe while it waits, cost the sender one keyframe request: the
+/// one keyframe serves them all, and every one of them switches at it.
+#[test]
+fn receivers_switching_together_ask_the_sender_once() {
+    let mut r = rig(|c| c);
+    let (a, bs) = audience(&mut r, 4);
+    let got: Vec<usize> = bs
+        .iter()
+        .map(|b| r.clients[b].tags(&a, CAM).len())
+        .collect();
+    r.hold_keyframes.insert(a.clone());
+    let asked = r.clients[&a].keyframe_rids.len();
+    r.drop_layer(&a, "h");
+    r.run_until(SETTLE, |r| asked_for(r, &a, asked, "m") > 0);
+    let asked = r.clients[&a].keyframe_rids.len();
+    // Past the requests' gap, every receiver asks in turn, all within
+    // the next.
+    r.run(Duration::from_millis(300));
+    for b in &bs {
+        ask_keyframe(&mut r, &a, b);
+        r.run(Duration::from_millis(30));
+    }
+    r.run(Duration::from_millis(50));
+    assert_eq!(
+        asked_for(&r, &a, asked, "m"),
+        1,
+        "{:?}",
+        &r.clients[&a].keyframe_rids[asked..]
+    );
+    // The sender answers: every receiver switches, at that keyframe.
+    r.hold_keyframes.remove(&a);
+    for (b, got) in bs.iter().zip(got) {
+        settle_on(&mut r, &a, b, 2);
+        let mid = r.clients[b].forwarded_mid(&a, CAM).unwrap();
+        let frames = &r.clients[b].received[&mid][got..];
+        let first = frames
+            .iter()
+            .find(|f| sfu_peer::tag_of(f) == Some(2))
+            .unwrap();
+        assert!(is_key(first), "{b:?} switched at a keyframe");
+    }
+}
+
+/// A receiver asking for a keyframe of a layer just after another's
+/// request was answered gets its own, not at once but at the end of the
+/// requests' gap (200 ms).
+#[test]
+fn a_keyframe_request_after_an_answered_one_waits_for_the_gap() {
+    let mut r = rig(|c| c);
+    let (a, bs) = audience(&mut r, 2);
+    let asked = r.clients[&a].keyframe_rids.len();
+    ask_keyframe(&mut r, &a, &bs[0]);
+    r.run_until(SETTLE, |r| asked_for(r, &a, asked, "h") == 1);
+    // The sender answers at its next frame.
+    r.run(Duration::from_millis(60));
+    ask_keyframe(&mut r, &a, &bs[1]);
+    r.run(Duration::from_millis(80));
+    assert_eq!(asked_for(&r, &a, asked, "h"), 1, "not within the gap");
+    r.run(Duration::from_millis(100));
+    assert_eq!(asked_for(&r, &a, asked, "h"), 2, "at its end");
+    r.run(Duration::from_millis(500));
+    assert_eq!(asked_for(&r, &a, asked, "h"), 2, "once");
+}
