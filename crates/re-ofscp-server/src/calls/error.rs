@@ -1,6 +1,8 @@
 //! Why the machine refused a step. Every refusal changes nothing (§9.3,
 //! *Refusals*; §9.5; §9.6).
 
+use crate::problem::{self, ErrorCode};
+
 /// A refused call step, by its §2.6 registry code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum CallError {
@@ -76,31 +78,29 @@ pub enum Unavailable {
 }
 
 impl CallError {
-    /// The `errorCode` (§2.6 registry).
-    pub fn code(&self) -> &'static str {
+    /// The §2.6 registry code, with the status it pairs with.
+    pub fn error_code(&self) -> &'static ErrorCode {
         match self {
-            Self::BadRequest => "bad_request",
-            Self::NotFound => "not_found",
-            Self::Forbidden => "forbidden",
-            Self::DmRefused => "dm_refused",
-            Self::DmRequestPending => "dm_request_pending",
-            Self::CallFull => "call_full",
-            Self::VideoLimit => "video_limit",
-            Self::Conflict => "conflict",
-            Self::TooManyRequests { .. } => "too_many_requests",
-            Self::ServiceUnavailable { .. } => "service_unavailable",
+            Self::BadRequest => &problem::BAD_REQUEST,
+            Self::NotFound => &problem::NOT_FOUND,
+            Self::Forbidden => &problem::FORBIDDEN,
+            Self::DmRefused => &problem::DM_REFUSED,
+            Self::DmRequestPending => &problem::DM_REQUEST_PENDING,
+            Self::CallFull => &problem::CALL_FULL,
+            Self::VideoLimit => &problem::VIDEO_LIMIT,
+            Self::Conflict => &problem::CONFLICT,
+            Self::TooManyRequests { .. } => &problem::TOO_MANY_REQUESTS,
+            Self::ServiceUnavailable { .. } => &problem::SERVICE_UNAVAILABLE,
         }
+    }
+
+    /// The `errorCode`.
+    pub fn code(&self) -> &'static str {
+        self.error_code().code
     }
 
     /// The HTTP status the code pairs with (§2.6).
     pub fn status(&self) -> u16 {
-        match self {
-            Self::BadRequest => 400,
-            Self::NotFound => 404,
-            Self::Forbidden | Self::DmRefused | Self::DmRequestPending => 403,
-            Self::CallFull | Self::VideoLimit | Self::Conflict => 409,
-            Self::TooManyRequests { .. } => 429,
-            Self::ServiceUnavailable { .. } => 503,
-        }
+        self.error_code().status
     }
 }

@@ -248,5 +248,10 @@ fn every_error_maps_to_its_registry_code_and_status() {
     for (err, code, status) in cases {
         assert_eq!((err.code(), err.status()), (code, status));
         assert_eq!(err.to_string(), code);
+        // A registry code: one ofscp-core's `ErrorCode` names, so a
+        // client can branch on it (§7.3).
+        let named = ofscp_core::wire::ErrorCode::from(code);
+        assert!(named.is_known(), "{code}");
+        assert_eq!(named.status(), Some(status), "{code}");
     }
 }

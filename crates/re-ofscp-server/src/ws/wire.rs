@@ -19,6 +19,7 @@ use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 
 use crate::json_text::{self, Refused};
+use crate::problem;
 
 /// Close codes.
 pub mod close {
@@ -220,61 +221,63 @@ pub struct WsError {
 }
 
 impl WsError {
-    /// An error with `code` and `status`.
-    pub fn new(code: &str, status: u16, message: impl Into<String>) -> Self {
+    /// An error with `code`, and the status it pairs with. Every code is
+    /// one of [`problem`]'s constants, so an `error` event never carries a
+    /// code the §7.3 registry (or this provider's listed extensions) lacks.
+    pub fn new(code: &'static problem::ErrorCode, message: impl Into<String>) -> Self {
         Self {
-            code: code.to_owned(),
+            code: code.code.to_owned(),
             message: message.into(),
-            status,
+            status: code.status,
             details: None,
         }
     }
 
     /// `bad_request` (400).
     pub fn bad_request(message: impl Into<String>) -> Self {
-        Self::new("bad_request", 400, message)
+        Self::new(&problem::BAD_REQUEST, message)
     }
 
     /// `unauthorized` (401).
     pub fn unauthorized(message: impl Into<String>) -> Self {
-        Self::new("unauthorized", 401, message)
+        Self::new(&problem::UNAUTHORIZED, message)
     }
 
     /// `forbidden` (403). Never for a refusal by federation policy: that
     /// is [`WsError::federation_denied`].
     pub fn forbidden(message: impl Into<String>) -> Self {
-        Self::new("forbidden", 403, message)
+        Self::new(&problem::FORBIDDEN, message)
     }
 
     /// `federation_denied` (403): the federation policy refuses the
     /// `authenticate` actor's provider (§7.1, §8 *Authorization*).
     pub fn federation_denied(message: impl Into<String>) -> Self {
-        Self::new("federation_denied", 403, message)
+        Self::new(&problem::FEDERATION_DENIED, message)
     }
 
     /// `not_found` (404).
     pub fn not_found(message: impl Into<String>) -> Self {
-        Self::new("not_found", 404, message)
+        Self::new(&problem::NOT_FOUND, message)
     }
 
     /// `subscription_limit` (409).
     pub fn subscription_limit(message: impl Into<String>) -> Self {
-        Self::new("subscription_limit", 409, message)
+        Self::new(&problem::SUBSCRIPTION_LIMIT, message)
     }
 
     /// `too_many_requests` (429), retry after `retry_after` seconds.
     pub fn too_many_requests(message: impl Into<String>, retry_after: u64) -> Self {
-        Self::new("too_many_requests", 429, message).with_retry_after(retry_after)
+        Self::new(&problem::TOO_MANY_REQUESTS, message).with_retry_after(retry_after)
     }
 
     /// `internal_error` (500).
     pub fn internal(message: impl Into<String>) -> Self {
-        Self::new("internal_error", 500, message)
+        Self::new(&problem::INTERNAL_ERROR, message)
     }
 
     /// `service_unavailable` (503), retry after `retry_after` seconds.
     pub fn service_unavailable(message: impl Into<String>, retry_after: u64) -> Self {
-        Self::new("service_unavailable", 503, message).with_retry_after(retry_after)
+        Self::new(&problem::SERVICE_UNAVAILABLE, message).with_retry_after(retry_after)
     }
 
     /// Set `details`, replacing any (a `retryAfter` among them).
@@ -469,6 +472,33 @@ impl Unsubscribed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every code an `error` event can carry is a §7.3 registry code that
+    /// ofscp-core's `ErrorCode` names (with its status), or one of the
+    /// provider's listed extensions. `new` takes only `problem`'s
+    /// constants, and the named helpers here are all registry codes.
+    #[test]
+    fn error_events_carry_codes_ofscp_core_names() {
+        for e in [
+            WsError::bad_request("m"),
+            WsError::unauthorized("m"),
+            WsError::forbidden("m"),
+            WsError::federation_denied("m"),
+            WsError::not_found("m"),
+            WsError::subscription_limit("m"),
+            WsError::too_many_requests("m", 1),
+            WsError::internal("m"),
+            WsError::service_unavailable("m", 1),
+        ] {
+            let named = ofscp_core::wire::ErrorCode::from(e.code.as_str());
+            assert!(named.is_known(), "{}", e.code);
+            assert_eq!(named.status(), Some(e.status), "{}", e.code);
+        }
+        for c in problem::REGISTRY.iter().chain(problem::EXTENSIONS) {
+            let e = WsError::new(c, "m");
+            assert_eq!((e.code.as_str(), e.status), (c.code, c.status));
+        }
+    }
 
     #[test]
     fn commands_need_an_id_and_a_type_but_not_ts() {
