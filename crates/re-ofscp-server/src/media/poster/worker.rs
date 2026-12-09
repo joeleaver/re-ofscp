@@ -4,7 +4,7 @@
 //!
 //! `main` hands over to [`run_if_asked`] before it sets up anything else.
 //! The worker first limits itself: its address space, its CPU time, no
-//! core dump and no file writes. Only then does it read the video from
+//! core dump, no file writes and no new processes. Only then does it read the video from
 //! stdin (refusing more than its input cap), decode the first keyframe
 //! ([`super::h264`]), shrink it to a thumbnail's size, and write the
 //! [`super::wire`] reply on stdout. A file that makes the decoder crash,
@@ -80,6 +80,12 @@ impl Limits {
         rlimit::setrlimit(Resource::CORE, 0, 0)?;
         // Its only output is the pipe on stdout, which this does not limit.
         rlimit::setrlimit(Resource::FSIZE, 0, 0)?;
+        // No fork, no thread: a decoder taken over cannot start a process
+        // that outlives the server's kill. RLIMIT_NPROC counts every
+        // process of this uid, so 0 refuses this process any new one
+        // (clone fails with EAGAIN) without touching the server's own.
+        // The kernel ignores it for root and CAP_SYS_RESOURCE.
+        rlimit::setrlimit(Resource::NPROC, 0, 0)?;
         Ok(())
     }
 }

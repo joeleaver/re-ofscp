@@ -53,6 +53,8 @@ enum WorkerError {
     Read(std::io::Error),
     #[error("the worker's reply is over {} bytes", wire::MAX_REPLY)]
     ReplyTooLarge,
+    #[error("the worker could not set its resource limits, so it decoded nothing")]
+    Limits,
     #[error("the worker exited with {0}")]
     Exit(ExitStatus),
     #[error("the worker's reply is malformed: {0}")]
@@ -82,7 +84,19 @@ impl ProcessPoster {
 
     /// Run this process's own executable as the worker; `None` if its
     /// path cannot be found.
+    ///
+    /// On Linux that is `/proc/self/exe`, which the kernel resolves at
+    /// each spawn to the file this process was started from, even if the
+    /// path now names a replaced binary. Elsewhere it is the path
+    /// [`std::env::current_exe`] gives now.
     pub fn this_binary() -> Option<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            let own = std::path::Path::new("/proc/self/exe");
+            if own.exists() {
+                return Some(Self::new(own));
+            }
+        }
         match std::env::current_exe() {
             Ok(path) => Some(Self::new(path)),
             Err(e) => {
@@ -158,6 +172,8 @@ async fn exchange(child: &mut Child, video: Bytes) -> Result<Vec<u8>, WorkerErro
     let status = child.wait().await.map_err(WorkerError::Read)?;
     if status.success() {
         Ok(reply)
+    } else if status.code() == Some(worker::EXIT_LIMITS) {
+        Err(WorkerError::Limits)
     } else {
         Err(WorkerError::Exit(status))
     }
@@ -177,8 +193,13 @@ async fn read_bounded(from: impl AsyncRead + Unpin, max: usize) -> Result<Vec<u8
     Ok(out)
 }
 
-/// Kill `child`, if it still runs, and reap it.
+/// Kill `child`, if it still runs, and reap it. A child already reaped
+/// (by [`exchange`], before it found the exit status wanting) needs
+/// nothing.
 async fn end(child: &mut Child) {
+    if let Ok(Some(_)) = child.try_wait() {
+        return;
+    }
     if let Err(e) = child.kill().await {
         tracing::warn!(error = %e, "could not kill a poster worker");
     }
@@ -196,6 +217,12 @@ impl PosterDecoder for ProcessPoster {
             }
             match self.run(video).await {
                 Ok(frame) => frame,
+                Err(e @ WorkerError::Limits) => {
+                    // The host refuses the limits: no video will get a
+                    // poster frame until an operator looks.
+                    tracing::error!(error = %e, mime, "no poster frame: could not set resource limits");
+                    None
+                }
                 Err(e) => {
                     tracing::warn!(error = %e, mime, "no poster frame");
                     None

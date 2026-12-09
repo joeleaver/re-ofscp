@@ -123,6 +123,8 @@ fn the_worker_is_held_to_its_memory_cap() {
         ..LIMITS
     };
     let (status, out) = run_worker(tight, H264);
+    // The limits themselves were set: it is the cap that stopped it.
+    assert_ne!(status, Some(worker::EXIT_LIMITS));
     let frame = (status == Some(worker::EXIT_REPLIED))
         .then(|| wire::decode(&out).ok().flatten())
         .flatten();
@@ -143,12 +145,40 @@ fn the_worker_refuses_bad_arguments() {
 
 #[tokio::test]
 async fn a_worker_that_hangs_is_killed_at_the_timeout() {
-    let poster = ProcessPoster::new(script("hangs.sh")).with_timeout(Duration::from_millis(500));
+    // A copy of the stand-in, in a directory of its own, so that the pid
+    // it writes beside itself is this run's. `cp` makes the copy so that
+    // no descriptor open for writing it is in this process, where a
+    // concurrent spawn could inherit it and make running it fail with
+    // ETXTBSY.
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("poster-hangs-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let hangs = dir.join("hangs.sh");
+    let pid_file = dir.join("hangs.sh.pid");
+    let _ = std::fs::remove_file(&pid_file);
+    let copied = Command::new("cp")
+        .arg(script("hangs.sh"))
+        .arg(&hangs)
+        .status()
+        .unwrap();
+    assert!(copied.success());
+
+    let poster = ProcessPoster::new(&hangs).with_timeout(Duration::from_millis(500));
     let started = Instant::now();
     assert_eq!(frame_of(&poster, "video/mp4", H264).await, None);
     let took = started.elapsed();
     assert!(took >= Duration::from_millis(500), "{took:?}");
     assert!(took < Duration::from_secs(10), "{took:?}");
+
+    // It ran, and it is gone: killed and reaped (a zombie would still
+    // have its /proc entry).
+    let pid = std::fs::read_to_string(&pid_file).unwrap();
+    let pid: u32 = pid.trim().parse().unwrap();
+    assert!(
+        !PathBuf::from(format!("/proc/{pid}")).exists(),
+        "worker {pid} still exists"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[tokio::test]

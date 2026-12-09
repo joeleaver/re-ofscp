@@ -53,14 +53,17 @@ the upload paths.
 ### The worker
 
 `media::poster::ProcessPoster` (`src/media/poster/process.rs`) runs the
-server's own executable again, `std::env::current_exe()`, as
+server's own executable again, as
 `re-ofscp --poster-frame-worker <max input> <max memory> <max cpu>`.
 `main` checks for that flag before it builds a runtime, logging or
 configuration, and hands over to `media::poster::worker`. There is no
 second binary to build, ship or keep in step: jkbase's buildpack
 launches the workspace's single binary, and the worker is that binary.
-Tests pass `env!("CARGO_BIN_EXE_re-ofscp")`, since their own executable
-is the test harness.
+On Linux the program is `/proc/self/exe`, which the kernel resolves
+at each spawn to the file the server was started from, so replacing the
+binary in place cannot change what runs as the worker; elsewhere it is
+`std::env::current_exe()`. Tests pass `env!("CARGO_BIN_EXE_re-ofscp")`,
+since their own executable is the test harness.
 
 One child per video:
 
@@ -71,6 +74,7 @@ One child per video:
 | Address space | 1 GiB (`RLIMIT_AS`, `MAX_MEMORY`). | child |
 | CPU time | 10 s (`RLIMIT_CPU`; SIGXCPU, then SIGKILL a second later). | child |
 | Core dumps, file writes | none (`RLIMIT_CORE` 0, `RLIMIT_FSIZE` 0). | child |
+| New processes and threads | none (`RLIMIT_NPROC` 0: the count is the uid's, so 0 refuses this process any `fork` or `clone`; the kernel ignores it for root). | child |
 | Reply | at most a 480 × 480 frame plus 13 bytes (`wire::MAX_REPLY`, 691,213 bytes); the server reads no more. | server |
 | Environment | empty (`env_clear`), working directory `/`, stderr discarded. | server |
 | At once | counted under the probes' semaphore (`PROBES_AT_ONCE`, 2). | server |
@@ -103,6 +107,21 @@ Why these:
   (0029 *Limits*): the work runs in its own task, so a dropped request
   does not free the slot while a worker still runs. The timeout bounds
   how long that is.
+
+A child that cannot set its limits exits with `EXIT_LIMITS`, and the
+server logs that at error level ("could not set resource limits"),
+since no video will get a poster frame until the host is fixed.
+
+**Limits of the isolation.** These limits bound what a misbehaving
+decoder costs; they do not confine one that an attacker has taken over.
+Code running inside openh264 still runs as the server's uid, with the
+server's view of the filesystem and network. It could, for example,
+read `/proc/<ppid>/environ`, where jkbase passes the server's secrets:
+`env_clear` empties only the child's own environment. The follow-ups
+that would close this are a seccomp filter allowing little beyond
+`read`, `write` and `exit`, `no_new_privs`, user, mount and network
+namespaces, or making the server non-dumpable (`PR_SET_DUMPABLE` 0),
+which makes its `/proc` files unreadable to other processes of its uid.
 
 The reply (`src/media/poster/wire.rs`): `RPF1`, then `0x00` for no
 frame, or `0x01`, width and height (big-endian `u32`, each 1 to 480),
@@ -205,8 +224,9 @@ ffmpeg is built with.
 - **`tests/poster_worker.rs`:** the real binary as a worker: an H.264 MP4
   gives a 480 × 270 frame; MPEG-4 Part 2, WebM, garbage and a cut file
   give none; the input cap on both sides; a 16 MiB address-space cap
-  stops the decode; bad arguments. Stand-in workers
-  (`tests/fixtures/poster/*.sh`) that hang (killed at the timeout), flood
+  stops the decode (and the limits themselves were set); bad arguments.
+  Stand-in workers (`tests/fixtures/poster/*.sh`) that hang (killed and
+  reaped at the timeout: its pid is gone from `/proc`), flood
   stdout, reply short, or fail after replying all give no frame.
 - **`tests/media_poster.rs`:** `POST /api/media` of the H.264 fixture
   stores a 480 × 270 JPEG thumbnail charged to the uploader; the
