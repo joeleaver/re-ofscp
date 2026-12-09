@@ -319,3 +319,43 @@ async fn signals_have_their_own_rate_and_size_limits() {
         Got::Event(e) => panic!("expected a close, got {e}"),
     }
 }
+
+/// Signals keep flowing once the burst is spent: after a pause, batches of
+/// 50 are relayed in full. A smoke check of the wiring; the rate itself
+/// (§9.9, at least 50 in any one second) is pinned by
+/// `ws::conn::tests::the_signal_bucket_allows_fifty_in_every_second_after_its_burst`.
+#[tokio::test]
+async fn signals_keep_flowing_after_the_burst_is_spent() {
+    let w = World::new().await;
+    let mut alice = w.connect(&w.alice, "10.1.7.1").await;
+    let mut mia = w.connect(&w.mia, "10.1.7.2").await;
+    let ack = w.join_call(&mut alice, json!({})).await;
+    let call_id = str_of(&ack["data"]["call"]["id"]);
+    let to = str_of(&ack["data"]["session"]);
+    w.join_call(&mut mia, json!({})).await;
+    participant_event(&mut alice).await;
+
+    // Spend the burst: some are refused, so the bucket is empty.
+    for _ in 0..110 {
+        mia.command("call.signal", ice_signal(&call_id, &to)).await;
+    }
+    let refused = mia.events_for(QUIET).await;
+    assert!(
+        refused
+            .iter()
+            .any(|e| e["data"]["code"] == "too_many_requests"),
+        "the burst was not spent"
+    );
+    alice.events_for(QUIET).await;
+
+    for second in 0..2 {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        for _ in 0..50 {
+            mia.command("call.signal", ice_signal(&call_id, &to)).await;
+        }
+        let errors = mia.events_for(QUIET).await;
+        assert!(errors.is_empty(), "second {second}: refused {errors:?}");
+        let relayed = alice.events_for(QUIET).await;
+        assert_eq!(relayed.len(), 50, "second {second}");
+    }
+}

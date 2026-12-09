@@ -477,4 +477,23 @@ mod tests {
         assert!(!b.take(t + Duration::from_secs(1)));
         assert!(b.abused());
     }
+
+    /// §9.9: "at least 50 signals in any one second", sustained, not only
+    /// from the burst. With the burst spent, each following second holds
+    /// 50 tokens; a rate of 49 would refuse the 50th.
+    #[test]
+    fn the_signal_bucket_allows_fifty_in_every_second_after_its_burst() {
+        let t = Instant::now();
+        let mut b = Bucket::new(SIGNAL_BURST, SIGNAL_RATE, t);
+        for _ in 0..SIGNAL_BURST {
+            assert!(b.take(t));
+        }
+        assert!(!b.take(t), "burst spent");
+        for second in 1..=3 {
+            let now = t + Duration::from_secs(second);
+            for n in 0..50 {
+                assert!(b.take(now), "second {second}: signal {n} refused");
+            }
+        }
+    }
 }

@@ -106,6 +106,13 @@ async fn participants_react_on_either_path_and_subscribers_hear_it() {
             .await;
         assert_eq!(s, StatusCode::CREATED, "{r}");
         common::assert_valid(&reaction, &r);
+        // Stored with its message, here: the reference names the message
+        // and omits `provider` (§7.1, never another provider's).
+        assert_eq!(
+            r["reference"],
+            json!({"type": "message", "id": id(&m)}),
+            "{r}"
+        );
         let got = events(&mut alices).await;
         assert_eq!(got.len(), 1, "{got:?}");
         common::assert_valid(&dm_reaction, &got[0]);

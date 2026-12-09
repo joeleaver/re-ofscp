@@ -216,6 +216,9 @@ async fn a_target_is_recorded_and_makes_a_remote_upload() {
     .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     assert!(body.get("target").is_none());
+    // A remote upload's `url` is stable: no `expiresAt` (§5.8).
+    assert!(body.get("expiresAt").is_none(), "{body}");
+    assert!(body["url"].is_string(), "{body}");
     let rows = upload_rows(&env, &alice.actor).await;
     assert_eq!(rows[0]["target"], "providerb.com");
     assert_eq!(rows[0]["local"], false);
