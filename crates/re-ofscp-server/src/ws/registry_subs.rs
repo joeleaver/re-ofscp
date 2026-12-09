@@ -9,7 +9,8 @@ use std::sync::Arc;
 use re_ofscp_types::Actor;
 
 use super::{
-    AccessChange, ConnId, ConnShared, Ended, Held, Hold, OverCap, Registry, Sub, SubMark, unindex,
+    AccessChange, ConnId, ConnShared, Ended, Held, Hold, OverCap, Registry, Sub, SubMark, Topics,
+    unindex,
 };
 use crate::ws::protocol::{Close, close};
 
@@ -285,21 +286,45 @@ impl Registry {
         spare: impl Fn(ConnId) -> bool,
         close: Close,
     ) {
+        let topics = [topic.to_owned()];
+        self.close_missed(Topics::These(&topics), kind, mark, |id, _| spare(id), close);
+    }
+
+    /// [`Registry::close_subscribers`] over `topics`, sparing those
+    /// `spare` keeps by connection and actor.
+    pub fn close_missed(
+        &self,
+        topics: Topics<'_>,
+        kind: &str,
+        mark: SubMark,
+        spare: impl Fn(ConnId, Option<&Actor>) -> bool,
+        close: Close,
+    ) {
         let s = self.lock();
-        let Some(ids) = s.by_topic.get(topic) else {
-            return;
+        let ids: HashSet<ConnId> = match topics {
+            Topics::These(topics) => topics
+                .iter()
+                .filter_map(|t| s.by_topic.get(t))
+                .flatten()
+                .copied()
+                .collect(),
+            Topics::Every => s.conns.keys().copied().collect(),
         };
         for id in ids {
-            if spare(*id) {
+            let Some(conn) = s.conns.get(&id) else {
+                continue;
+            };
+            if spare(id, conn.actor.as_ref()) {
                 continue;
             }
-            let Some(conn) = s.conns.get(id) else {
-                continue;
-            };
-            let Some(sub) = conn.subs.get(topic) else {
-                continue;
-            };
-            if sub.before(mark) && sub.admits(kind) {
+            let missed = conn.subs.iter().any(|(t, sub)| {
+                let named = match topics {
+                    Topics::These(topics) => topics.contains(t),
+                    Topics::Every => true,
+                };
+                named && sub.before(mark) && sub.admits(kind)
+            });
+            if missed {
                 conn.shared.close(close);
             }
         }

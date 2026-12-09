@@ -210,6 +210,16 @@ pub enum Ended {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SubMark(u64);
 
+/// The subscriptions an undeliverable event concerns
+/// ([`Registry::close_missed`]).
+#[derive(Debug, Clone, Copy)]
+pub enum Topics<'a> {
+    /// Those to these topics.
+    These(&'a [String]),
+    /// Every one, when which topics the event was on is unknown.
+    Every,
+}
+
 #[derive(Debug)]
 struct Sub {
     include: Option<Arc<HashSet<String>>>,
