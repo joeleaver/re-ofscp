@@ -123,6 +123,11 @@ impl ScopedLog<'_> {
                         Err(MessageError::NotFound(NO_MESSAGE))
                     }
                     Some(r) => Ok(self.existing_reaction(&message, r, origin)),
+                    // Taken back meanwhile by an add that found the
+                    // message deleted: so is this one.
+                    None if !self.still_live(&message).await? => {
+                        Err(MessageError::NotFound(NO_MESSAGE))
+                    }
                     None => Err(DbError::Conflict(e).into()),
                 };
             }

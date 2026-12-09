@@ -162,6 +162,14 @@ who can read it.
     before the delete: every reaction position was taken while the
     message was live, and `created_at` against `deleted_at` compares the
     clocks of two processes at a one-second grain.
+  - **A repeat add in that window:** a second add of the same reaction,
+    in another process, that conflicts with the first's row before the
+    first takes it back, and finds the message still live, answers with
+    that reaction (`reaction.added` to its requester). If the first then
+    takes it back, that requester holds a reaction that is gone, with no
+    `reaction.removed`; a listing of the tombstone in that window shows it
+    too. This also needs a transaction to close. A repeat add that finds
+    the row already taken back, and the message a tombstone, is `404`.
 
 ### `replyCount` (§7.2 MAY)
 
