@@ -73,6 +73,27 @@ impl MediaRows {
     }
 }
 
+impl MediaRows {
+    /// Leave the thumbnail out of upload `upload_id`, still [`STORING`]:
+    /// record `doc` and `bytes` (the file's alone). Whether it was storing.
+    pub async fn drop_thumbnail(
+        &self,
+        upload_id: &str,
+        doc: &str,
+        bytes: i64,
+    ) -> Result<bool, DbError> {
+        let q = upload(upload_id)
+            .raw(" && .state == ")
+            .str(STORING)
+            .raw(").update({ doc: ")
+            .str(doc)
+            .raw(", bytes: ")
+            .int(bytes)
+            .raw(" })");
+        self.wrote(q).await
+    }
+}
+
 /// Whether `state` is one an upload is in once its bytes were accepted.
 pub fn accepted(state: &str) -> bool {
     state == STORING || state == LIVE

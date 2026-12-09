@@ -547,25 +547,29 @@ our own server rather than straight to the object store, so the §5.8
   as its essence, or `application/octet-stream` when absent.
 - **Records.** The `Upload` row is created in state `awaiting`, charged
   for `size` at once, with `sweep_at` an hour on. Its `UploadSlot`
-  (schema) holds the SHA-256 of the 128-bit secret in `uploadUrl`, so a
+  (schema) holds the SHA-256 of the 192-bit secret in `uploadUrl`, so a
   reader of the database cannot send the bytes. `uploadUrl` is
   `{MEDIA_BASE_URL}/media/uploads/{id}/{secret}`, on the attachment host.
 - **The `PUT`** is unsigned: the URL is the capability. The upload is
   found before any of the body is read (`404` for a wrong secret, an
   unknown id, a passed window or bytes already sent), and the body is
   read like a `POST /api/media` body: from the same `MEDIA_BUFFER_BYTES`
-  budget, under the uploader's name for the per-account limit, up to
-  `MEDIA_MAX_UPLOAD_BYTES`. Then:
+  budget (charged once, as nothing parses it into parts), under the
+  uploader's name for the per-account limit, up to the declared `size`
+  (`413` past it, the upload still awaiting). Then:
   - bytes of another size or hash: `400`, and the upload still awaits
     them;
   - a type clients show inline that the bytes' signature does not
     confirm: `400`, and the upload is discarded with its charge (§5.8
     MUST; recording `application/octet-stream` instead is not an option,
     since the client already holds the attachment);
-  - otherwise the bytes are probed as above, a generated thumbnail is
-    charged (left out if the quota cannot hold it), and the row moves
-    from `awaiting` to `storing` by compare-and-set, so one `PUT`, or the
-    sweeper, wins. The record gains what the bytes showed, and the upload
+  - otherwise the bytes are probed as above, and the row moves from
+    `awaiting` to `storing` by compare-and-set, so one `PUT`, or the
+    sweeper, wins (the loser gets `409` if the bytes were taken, `404` if
+    the upload was swept). The row counts a generated thumbnail before it
+    is charged, as a single-step upload's row does; one the quota cannot
+    hold, or whose charge fails, is left out of the row again. The record
+    gains what the bytes showed, and the upload
     is stored and made live as a single-step one is. Its 24-hour pending
     period starts then (§5.8: "for a pre-signed upload, after it
     completed"). The answer is `204`.

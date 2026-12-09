@@ -297,52 +297,44 @@ impl Media {
             }
             None => None,
         };
-        // A thumbnail is charged before the row counts it (an over-count,
-        // the safe side); one the quota cannot hold is left out.
-        let quota = self.user_quota_bytes as u64;
-        let thumb = match made {
-            Some(t) => match self
-                .rows
-                .charge(&row.uploader, t.bytes().len() as u64, quota)
-                .await
-            {
-                Ok(Charge::OverQuota) => None,
-                Ok(_) => Some(t),
-                Err(e) => return Err(UploadError::from(e).into()),
-            },
-            None => None,
-        };
-        let record = Attachment {
+        let base = Attachment {
             width: probed.width.or(attachment.width),
             height: probed.height.or(attachment.height),
             duration_ms: probed.duration_ms.or(attachment.duration_ms),
-            thumbnail: thumb
-                .as_ref()
-                .map(|t| self.thumbnail(t))
-                .transpose()
-                .map_err(UploadError::from)?,
             ..attachment
         };
-        let objects: Vec<Prepared> = [Some(file), thumb].into_iter().flatten().collect();
-        let total: u64 = objects.iter().map(|o| o.bytes().len() as u64).sum();
-        let doc = doc::json(&record).map_err(UploadError::from)?;
+        let plain = doc::json(&base).map_err(UploadError::from)?;
+        let with_thumb = match &made {
+            Some(t) => {
+                let thumbnail = Some(self.thumbnail(t).map_err(UploadError::from)?);
+                Some(doc::json(&Attachment { thumbnail, ..base }).map_err(UploadError::from)?)
+            }
+            None => None,
+        };
+        let file_bytes = file.bytes().len() as u64;
+        let thumb_bytes = made.as_ref().map_or(0, |t| t.bytes().len() as u64);
         let now = self.now();
+        // The row counts the thumbnail before it is charged, as `POST
+        // /api/media` counts its row before charging (an over-count, should
+        // a recount fall between, is the safe side).
         let claimed = self
             .rows
             .claim_awaiting(
                 &row.upload_id,
-                &doc,
-                i64::try_from(total).unwrap_or(i64::MAX),
+                with_thumb.as_deref().unwrap_or(&plain),
+                to_i64(file_bytes + thumb_bytes),
                 now + PENDING_SECS,
             )
             .await
             .map_err(UploadError::from)?;
         if !claimed {
-            // Another `PUT`, or the sweeper, came first: give back the
-            // thumbnail's charge.
-            self.give_back(&row.uploader).await;
-            return Err(CompleteError::Done);
+            return Err(self.lost(&row.upload_id).await);
         }
+        let thumb = match made {
+            Some(t) => self.charge_thumbnail(&row, t, &plain, file_bytes).await?,
+            None => None,
+        };
+        let objects: Vec<Prepared> = [Some(file), thumb].into_iter().flatten().collect();
         // The slot has done its work. Should this fail, the row is past
         // awaiting, so the slot opens nothing, and its removal deletes it.
         if let Err(e) = self.rows.delete_slot(&row.upload_id).await {
@@ -379,12 +371,59 @@ impl Media {
         self.abandon(&row.upload_id, &row.uploader, &[]).await;
     }
 
-    /// Recount `owner`'s usage from their rows, giving back what no row
-    /// counts.
-    async fn give_back(&self, owner: &str) {
-        if let Err(e) = self.rows.recount(owner).await {
-            // Over-counted until usage is next recounted: the safe side.
-            tracing::warn!(error = e.kind(), "giving back a thumbnail's bytes failed");
+    /// Charge the thumbnail `t` of upload `row`, just claimed: kept if the
+    /// quota holds it; otherwise (or if charging fails) left out, the row
+    /// going back to `plain`, its record without one, and the file's
+    /// `file_bytes` alone.
+    async fn charge_thumbnail(
+        &self,
+        row: &UploadRow,
+        t: Prepared,
+        plain: &str,
+        file_bytes: u64,
+    ) -> Result<Option<Prepared>, CompleteError> {
+        let quota = self.user_quota_bytes as u64;
+        match self
+            .rows
+            .charge(&row.uploader, t.bytes().len() as u64, quota)
+            .await
+        {
+            Ok(Charge::OverQuota) => {}
+            Ok(_) => return Ok(Some(t)),
+            // Should it have been applied after all, usage over-counts
+            // until the next recount: the safe side.
+            Err(e) => tracing::warn!(
+                error = e.kind(),
+                upload_id = row.upload_id,
+                "charging a thumbnail failed; leaving it out"
+            ),
+        }
+        let dropped = self
+            .rows
+            .drop_thumbnail(&row.upload_id, plain, to_i64(file_bytes))
+            .await;
+        match dropped {
+            Ok(true) => Ok(None),
+            // Only this request moves a row it claimed on from `storing`.
+            Ok(false) => Err(UploadError::from(DbError::Query(
+                "an upload left storing while its bytes were sent".to_owned(),
+            ))
+            .into()),
+            Err(e) => {
+                self.abandon(&row.upload_id, &row.uploader, &[]).await;
+                Err(UploadError::from(e).into())
+            }
+        }
+    }
+
+    /// Why a claim on upload `upload_id` was lost: another `PUT` sent its
+    /// bytes first ([`CompleteError::Done`]), or the sweeper took it
+    /// ([`CompleteError::NotFound`]).
+    async fn lost(&self, upload_id: &str) -> CompleteError {
+        match self.rows.upload_row(upload_id).await {
+            Ok(Some(r)) if slots::accepted(&r.state) => CompleteError::Done,
+            Ok(_) => CompleteError::NotFound,
+            Err(e) => UploadError::from(e).into(),
         }
     }
 
@@ -395,6 +434,11 @@ impl Media {
         let (token, name) = rest.split_once('/')?;
         Some((token.to_owned(), name.to_owned()))
     }
+}
+
+/// `n` as a row's byte count.
+fn to_i64(n: u64) -> i64 {
+    i64::try_from(n).unwrap_or(i64::MAX)
 }
 
 #[cfg(test)]

@@ -116,7 +116,7 @@ impl Media {
             config.buffer_bytes,
         );
         let put_bodies =
-            upload_bodies.sharing(Method::PUT, presign::PUT_PREFIX, config.max_upload_bytes);
+            upload_bodies.sharing(Method::PUT, presign::PUT_PREFIX, config.max_upload_bytes, 1);
         Self {
             home,
             base_url: config.base_url.clone(),

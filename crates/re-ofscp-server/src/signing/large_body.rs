@@ -28,9 +28,9 @@ use http_body_util::BodyExt as _;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Instant, timeout_at};
 
-/// How many times a large body's size is charged: the buffered body, the
-/// multipart parser's copy of it, and the parts it hands out.
-const COPIES: usize = 3;
+/// How many times a multipart body's size is charged: the buffered body,
+/// the multipart parser's copy of it, and the parts it hands out.
+pub const MULTIPART_COPIES: usize = 3;
 
 /// Bodies one holder (a signing account) may have buffered at once.
 pub const PER_HOLDER: usize = 2;
@@ -53,6 +53,8 @@ pub struct LargeBodyRoute {
     method: Method,
     path: &'static str,
     limit: usize,
+    /// How many times a body's size is charged to the budget.
+    copies: usize,
     budget: Arc<Semaphore>,
     budget_bytes: usize,
     /// Bodies being read or held, per holder.
@@ -131,14 +133,16 @@ impl Drop for Slot {
 }
 
 impl LargeBodyRoute {
-    /// Bodies of `method` requests to exactly `path`, up to `limit` bytes,
-    /// charged to a budget of `budget_bytes`.
+    /// Multipart bodies of `method` requests to exactly `path`, up to
+    /// `limit` bytes, charged [`MULTIPART_COPIES`] times to a budget of
+    /// `budget_bytes`.
     pub fn new(method: Method, path: &'static str, limit: usize, budget_bytes: usize) -> Self {
         let permits = budget_bytes.div_ceil(UNIT).min(Semaphore::MAX_PERMITS);
         Self {
             method,
             path,
             limit,
+            copies: MULTIPART_COPIES,
             budget: Arc::new(Semaphore::new(permits)),
             budget_bytes,
             holders: Arc::default(),
@@ -146,14 +150,15 @@ impl LargeBodyRoute {
     }
 
     /// A route for bodies of `method` requests to `path`, up to `limit`
-    /// bytes, that draws on this one's budget and holder slots: the two
-    /// together hold at most `budget_bytes`, and a holder at most
-    /// [`PER_HOLDER`] bodies across both.
-    pub fn sharing(&self, method: Method, path: &'static str, limit: usize) -> Self {
+    /// bytes, each charged `copies` times, that draws on this one's budget
+    /// and holder slots: the two together hold at most `budget_bytes`, and
+    /// a holder at most [`PER_HOLDER`] bodies across both.
+    pub fn sharing(&self, method: Method, path: &'static str, limit: usize, copies: usize) -> Self {
         Self {
             method,
             path,
             limit,
+            copies: copies.max(1),
             budget: self.budget.clone(),
             budget_bytes: self.budget_bytes,
             holders: self.holders.clone(),
@@ -176,8 +181,21 @@ impl LargeBodyRoute {
         &self,
         holder: &str,
         headers: &HeaderMap,
-        mut body: Body,
+        body: Body,
     ) -> Result<(Bytes, Held), LargeBodyError> {
+        self.read_at_most(holder, headers, body, self.limit).await
+    }
+
+    /// [`Self::read`], refusing a body longer than `at_most` bytes (or than
+    /// the route's limit, if that is less) as [`LargeBodyError::TooLarge`].
+    pub async fn read_at_most(
+        &self,
+        holder: &str,
+        headers: &HeaderMap,
+        mut body: Body,
+        at_most: usize,
+    ) -> Result<(Bytes, Held), LargeBodyError> {
+        let limit = at_most.min(self.limit);
         let slot = Slot::take(&self.holders, holder)?;
         let declared = headers
             .get(CONTENT_LENGTH)
@@ -187,13 +205,13 @@ impl LargeBodyRoute {
         let mut charged_units = 0usize;
         if let Some(len) = declared {
             let len = usize::try_from(len).map_err(|_| LargeBodyError::TooLarge)?;
-            if len > self.limit {
+            if len > limit {
                 return Err(LargeBodyError::TooLarge);
             }
             self.charge(&mut held, &mut charged_units, len)?;
         }
-        let mut buf = Vec::with_capacity(declared.map_or(0, |n| n as usize).min(self.limit));
-        let deadline = Instant::now() + allowance(declared.unwrap_or(self.limit as u64));
+        let mut buf = Vec::with_capacity(declared.map_or(0, |n| n as usize).min(limit));
+        let deadline = Instant::now() + allowance(declared.unwrap_or(limit as u64));
         loop {
             let next = (Instant::now() + IDLE_TIMEOUT).min(deadline);
             let Some(frame) = timeout_at(next, body.frame())
@@ -206,7 +224,7 @@ impl LargeBodyRoute {
             let Ok(chunk) = frame.into_data() else {
                 continue;
             };
-            if buf.len() + chunk.len() > self.limit {
+            if buf.len() + chunk.len() > limit {
                 return Err(LargeBodyError::TooLarge);
             }
             buf.extend_from_slice(&chunk);
@@ -228,7 +246,7 @@ impl LargeBodyRoute {
         charged_units: &mut usize,
         len: usize,
     ) -> Result<(), LargeBodyError> {
-        let needed = len.saturating_mul(COPIES).div_ceil(UNIT);
+        let needed = len.saturating_mul(self.copies).div_ceil(UNIT);
         if needed <= *charged_units {
             return Ok(());
         }
@@ -297,6 +315,57 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(e, LargeBodyError::TooLarge);
+    }
+
+    #[tokio::test]
+    async fn a_body_may_be_held_to_less_than_the_limit() {
+        let r = route(10_000, 1 << 20);
+        let e = r
+            .read_at_most("alice", &sized(101), Body::empty(), 100)
+            .await
+            .unwrap_err();
+        assert_eq!(e, LargeBodyError::TooLarge);
+        let e = r
+            .read_at_most("alice", &HeaderMap::new(), Body::from(vec![0u8; 101]), 100)
+            .await
+            .unwrap_err();
+        assert_eq!(e, LargeBodyError::TooLarge);
+        let (bytes, _held) = r
+            .read_at_most("alice", &sized(100), Body::from(vec![0u8; 100]), 100)
+            .await
+            .unwrap();
+        assert_eq!(bytes.len(), 100);
+        // Never past the route's own limit.
+        let e = r
+            .read_at_most("alice", &sized(10_001), Body::empty(), usize::MAX)
+            .await
+            .unwrap_err();
+        assert_eq!(e, LargeBodyError::TooLarge);
+    }
+
+    #[tokio::test]
+    async fn a_shared_route_charges_its_own_copies() {
+        // Room for one 4 KiB body charged three times, or three charged once.
+        let r = route(1 << 20, 12 * 1024);
+        let once = r.sharing(Method::PUT, "/media/uploads/", 1 << 20, 1);
+        let a = once
+            .read("alice", &sized(4096), Body::from(vec![0u8; 4096]))
+            .await
+            .unwrap();
+        let b = once
+            .read("bob", &sized(4096), Body::from(vec![0u8; 4096]))
+            .await
+            .unwrap();
+        let c = once
+            .read("carol", &sized(4096), Body::from(vec![0u8; 4096]))
+            .await
+            .unwrap();
+        let e = once
+            .read("dave", &sized(4096), Body::from(vec![0u8; 4096]))
+            .await
+            .unwrap_err();
+        assert_eq!(e, LargeBodyError::Busy);
+        drop((a, b, c));
     }
 
     #[tokio::test]

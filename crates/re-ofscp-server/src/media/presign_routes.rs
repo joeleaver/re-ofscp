@@ -43,8 +43,9 @@ pub async fn start(
 }
 
 /// `PUT {uploadUrl}`: the bytes of a two-step upload. Unsigned: the URL is
-/// the capability. The upload is found before any of the body is read, and
-/// the body is charged to the upload budget under its uploader's name.
+/// the capability. The upload is found before any of the body is read, the
+/// body is refused with `413` past the declared size, and it is charged to
+/// the upload budget under its uploader's name.
 pub async fn complete(
     State(state): State<AppState>,
     Path((upload_id, secret)): Path<(String, String)>,
@@ -55,11 +56,15 @@ pub async fn complete(
         return Err(unavailable().await);
     };
     let up = media.awaiting(&upload_id, &secret).await.map_err(refused)?;
+    // No more than was declared: a longer body could only mismatch.
     let route = media.put_bodies();
+    let at_most = usize::try_from(up.size())
+        .unwrap_or(usize::MAX)
+        .min(route.limit());
     let (bytes, held) = route
-        .read(up.uploader(), &headers, body)
+        .read_at_most(up.uploader(), &headers, body, at_most)
         .await
-        .map_err(|e| large_body_problem(e, route.limit()))?;
+        .map_err(|e| large_body_problem(e, at_most))?;
     let done = tokio::spawn(async move {
         let result = media.complete_upload(up, bytes).await;
         drop(held);

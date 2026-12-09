@@ -883,15 +883,6 @@ type Upload {
     removal_failures: i64
 }
 
-// A use of an upload (§5.8 *Revocation*; docs/decisions/0029): `key` is
-// "{upload_id} {holder}", where `holder` is "m {messageId}" (a message's
-// attachments), "a {handle}" (a local user's avatar) or "r {reactionId}"
-// (a reaction's image its author uploaded). `scope` is the channel log
-// (channel id or dmId) a message or reaction is in, "" for an avatar, so
-// a deleted channel's purge can find its uses. Created before the holder
-// is written, and refreshed (`claimed_at`, unix seconds) by every claim;
-// only the sweeper deletes one, after finding that its holder no longer
-// holds the upload, guarded on the `claimed_at` it read.
 // A pre-signed upload's slot (media/slots.rs; docs/decisions/0029
 // *Two-step uploads*): `secret` is the SHA-256 of the secret in its
 // `uploadUrl`, so a reader of the database cannot send the bytes. Created
@@ -901,6 +892,16 @@ type UploadSlot {
     upload_id: String @unique
     secret: String
 }
+
+// A use of an upload (§5.8 *Revocation*; docs/decisions/0029): `key` is
+// "{upload_id} {holder}", where `holder` is "m {messageId}" (a message's
+// attachments), "a {handle}" (a local user's avatar) or "r {reactionId}"
+// (a reaction's image its author uploaded). `scope` is the channel log
+// (channel id or dmId) a message or reaction is in, "" for an avatar, so
+// a deleted channel's purge can find its uses. Created before the holder
+// is written, and refreshed (`claimed_at`, unix seconds) by every claim;
+// only the sweeper deletes one, after finding that its holder no longer
+// holds the upload, guarded on the `claimed_at` it read.
 type UploadUse {
     key: String @unique
     upload_id: String @indexed

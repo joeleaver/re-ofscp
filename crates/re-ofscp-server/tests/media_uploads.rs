@@ -138,6 +138,34 @@ async fn bytes_that_do_not_match_are_refused_and_can_be_sent_again() {
 }
 
 #[tokio::test]
+async fn a_body_longer_than_declared_is_refused_unread() {
+    let (env, store) = media_env(&[]).await;
+    let alice = local(&env, "alice").await;
+    let (_, started) = call(
+        &env,
+        Some(&alice),
+        "POST",
+        "/api/media/uploads",
+        Some(describing(PNG_2X3, "image/png", "a.png")),
+    )
+    .await;
+    let url = started["uploadUrl"].as_str().unwrap();
+    let mut longer = PNG_2X3.to_vec();
+    longer.push(0);
+    let (status, _, body) = put(&env, url, &longer).await;
+    assert_eq!(
+        status,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    assert!(store.keys().is_empty());
+    // Still awaiting: the right bytes are taken.
+    let (status, _, _) = put(&env, url, PNG_2X3).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
 async fn an_inline_type_the_bytes_do_not_confirm_is_discarded() {
     let (env, store) = media_env(&[]).await;
     let alice = local(&env, "alice").await;
