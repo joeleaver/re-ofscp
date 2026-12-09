@@ -16,7 +16,10 @@ use common::harness::SIGNED_AT;
 use common::read_markers::{mark, scopes, unread};
 use common::upgrade::{PASSWORD, account, merge, setup};
 use re_ofscp_server::db::Ql;
+use re_ofscp_server::dms::relog::leftovers;
 use re_ofscp_server::messages::Scope;
+use re_ofscp_server::upgrade::record::Kind;
+use re_ofscp_server::upgrade::rekey::Rekey;
 use re_ofscp_types::wire::ReactionPut;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -251,4 +254,48 @@ async fn a_dm_racing_the_merge_is_moved_or_refused() {
     }
     assert_eq!(got.len(), 1 + accepted.len());
     assert_eq!(rows_under(&env, &old).await, 0);
+}
+
+#[tokio::test]
+async fn a_late_row_is_found_where_the_target_holds_no_entry() {
+    let (env, _alice, _chan, guest) = setup().await;
+    let bob = account(&env, "bob").await;
+    let carol = account(&env, "carol").await;
+    let old = dm(&guest, &bob);
+    at(&env, 1);
+    let g1 = id(&sent(&env, &guest, &bob, "g1", "one").await);
+    at(&env, 2);
+    let b1 = id(&sent(&env, &bob, &guest, "b1", "two").await);
+    let (s, p) = merge(&env, &guest, "carol", PASSWORD).await;
+    assert_eq!(s, StatusCode::OK, "{p}");
+    let new = dm(&carol, &bob);
+    assert_eq!(history(&env, &bob, &new).await, [g1.clone(), b1.clone()]);
+
+    // The target no longer holds an entry for the conversation, and a
+    // row lands under the old `dmId` late, at a position its log handed
+    // out before it was fenced.
+    let store = env.state.dms.store();
+    let new_id = ofscp_core::DmId::parse(&new).unwrap();
+    let entry = store.entry(&carol.id(), &new_id).await.unwrap().unwrap();
+    store.delete_entry(&entry).await.unwrap();
+    let late = Ql::new("Message.filter(.message_id == ")
+        .str(&b1)
+        .raw(").update({ channel_id: ")
+        .str(&old)
+        .raw(", pos: ")
+        .str(&format!("{old}:2"))
+        .raw(", seq: 2 })");
+    env.state.db.write_one_object(&late).await.unwrap();
+    assert_eq!(rows_under(&env, &old).await, 1);
+
+    // The next pass finds it by the target's pair with the counterparty.
+    let r = Rekey {
+        state: &env.state,
+        kind: Kind::Merge,
+        guest: guest.id(),
+        target: carol.id(),
+    };
+    leftovers(&r).await.unwrap();
+    assert_eq!(rows_under(&env, &old).await, 0);
+    assert_eq!(history(&env, &bob, &new).await, [g1, b1]);
 }

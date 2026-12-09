@@ -12,6 +12,13 @@
 //! Cursors are opaque strings (§7.2): a one-letter tag naming the endpoint
 //! kind, then the position. A cursor with another endpoint's tag is
 //! refused, as cursors are "only valid on the endpoint that issued them".
+//! A timeline cursor also carries the generation of the log that issued
+//! it ([`Mark`]): a log rebuilt by a guest upgrade hands its positions out
+//! afresh, and a cursor of an earlier generation (or of another
+//! conversation's log) no longer marks the same point (§7.4 *Cursors
+//! across a merge*, lost-conn/ofscp#78; docs/decisions/0036). Generation
+//! 0, a log never rebuilt, is left unstamped (`t{n}`), so cursors issued
+//! before generations existed still resume; a later one is `t{n}g{gen}`.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -35,8 +42,9 @@ const BATCH: i64 = 100;
 /// Which endpoint a cursor belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CursorKind {
-    /// A channel timeline (`…/messages`, and live events' `cursor`).
-    Timeline,
+    /// A log's timeline (`…/messages`, and live events' `cursor`), in the
+    /// given generation of the log ([`Mark`]).
+    Timeline(i64),
     /// A message's replies (`…/replies`).
     Replies,
     /// A message's reactions (`…/reactions`).
@@ -46,7 +54,7 @@ pub enum CursorKind {
 impl CursorKind {
     fn tag(self) -> char {
         match self {
-            CursorKind::Timeline => 't',
+            CursorKind::Timeline(_) => 't',
             CursorKind::Replies => 'r',
             CursorKind::Reactions => 'x',
         }
@@ -55,16 +63,65 @@ impl CursorKind {
 
 /// The cursor for position `pos` of `kind`.
 pub fn encode_cursor(kind: CursorKind, pos: i64) -> String {
-    format!("{}{pos}", kind.tag())
+    match kind {
+        CursorKind::Timeline(generation) => Mark {
+            seq: pos,
+            generation,
+        }
+        .cursor(),
+        _ => format!("{}{pos}", kind.tag()),
+    }
 }
 
-/// The position a cursor of `kind` names, or `None` if it is not one.
+/// The position a cursor of `kind` names, or `None` if it is not one: a
+/// timeline cursor of another generation of the log is not.
 pub fn decode_cursor(kind: CursorKind, cursor: &str) -> Option<i64> {
-    let digits = cursor.strip_prefix(kind.tag())?;
+    match kind {
+        CursorKind::Timeline(generation) => Mark::parse(cursor)
+            .filter(|m| m.generation == generation)
+            .map(|m| m.seq),
+        _ => number(cursor.strip_prefix(kind.tag())?),
+    }
+}
+
+/// A non-negative decimal number of at most 18 digits.
+fn number(digits: &str) -> Option<i64> {
     if digits.is_empty() || digits.len() > 18 || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     digits.parse().ok()
+}
+
+/// A timeline position, and the generation of the log that handed it
+/// out (module docs): what a timeline cursor names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mark {
+    /// The position.
+    pub seq: i64,
+    /// The log's generation: 0 until a guest upgrade first rebuilds it.
+    pub generation: i64,
+}
+
+impl Mark {
+    /// Its cursor: `t{seq}`, then `g{generation}` unless that is 0.
+    pub fn cursor(self) -> String {
+        match self.generation {
+            0 => format!("t{}", self.seq),
+            g => format!("t{}g{g}", self.seq),
+        }
+    }
+
+    /// The mark a timeline cursor names, of whatever generation, or `None`
+    /// if it is not a timeline cursor. A stamped generation is never 0, so
+    /// each mark has one cursor.
+    pub fn parse(cursor: &str) -> Option<Mark> {
+        let rest = cursor.strip_prefix('t')?;
+        let (seq, generation) = match rest.split_once('g') {
+            None => (number(rest)?, 0),
+            Some((seq, g)) => (number(seq)?, number(g).filter(|g| *g > 0)?),
+        };
+        Some(Mark { seq, generation })
+    }
 }
 
 /// The direction of travel (§7.2).

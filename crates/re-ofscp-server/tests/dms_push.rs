@@ -161,3 +161,24 @@ async fn a_delivery_a_retry_records_is_pushed() {
     p.flush().await;
     assert_eq!(browser.received(&p.peer).len(), 2);
 }
+
+#[tokio::test]
+async fn concurrent_retries_push_a_repaired_delivery_once() {
+    let p = PushCast::new().await;
+    let (env, alice, bob) = (&p.cast.env, &p.cast.alice, &p.cast.bob);
+    let browser = p.browser(bob, "/sub/bob").await;
+    let ab = DmId::parse(&dm(alice, bob)).unwrap();
+    sent(env, alice, bob, "r1", "first").await;
+    p.flush().await;
+    assert_eq!(browser.received(&p.peer).len(), 1);
+    let store = env.state.dms.store();
+    let e = store.entry(&bob.id(), &ab).await.unwrap().unwrap();
+    store.delete_entry(&e).await.unwrap();
+    // Both retries may find the delivery unrecorded; only the one whose
+    // write records it pushes.
+    let retry = || common::dms::send(env, alice, bob, "r1", "first");
+    let ((s1, _), (s2, _), (s3, _)) = tokio::join!(retry(), retry(), retry());
+    assert_eq!([s1, s2, s3], [StatusCode::OK; 3]);
+    p.flush().await;
+    assert_eq!(browser.received(&p.peer).len(), 2);
+}

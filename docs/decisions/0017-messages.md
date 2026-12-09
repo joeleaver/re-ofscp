@@ -55,7 +55,10 @@ half in `ws/message_commands.rs`, `ws/typing.rs` and `ws/live.rs`.
 - A cursor is a one-letter tag plus a position: `t{n}` for channel
   history and timeline events, `r{n}` for replies, `x{n}` for reactions.
   A cursor with another endpoint's tag is `400`, since cursors are valid
-  only on the endpoint that issued them (§7.2).
+  only on the endpoint that issued them (§7.2). A direct conversation's
+  log rebuilt by a guest upgrade stamps its timeline cursors with a
+  generation (`t{n}g{gen}`); one of another generation is `400` in
+  history and truncated on resume (decision 0036, *Guests*).
 - Live timeline events carry the `t` cursor of their position, in the
   same space as REST history, so either one works as `since` or `cursor`
   (Q3, confirmed).

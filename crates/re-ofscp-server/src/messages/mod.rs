@@ -66,7 +66,7 @@ pub use fanout::{Fanout, Live, Origin};
 use locks::ChannelLocks;
 pub use notify::{Notify, NotifyFuture};
 pub use reactions::{Added, check_new_key, check_put};
-pub use relog::Relogged;
+pub use relog::{RelogStop, Relogged};
 pub use scope::{DM_GROUP, DM_PREFIX, Scope};
 pub use scoped::{Draft, Parent, ScopedLog};
 pub use scoped_read::{ReplayKind, Replayed};

@@ -38,14 +38,23 @@
 //!    are always `1..=k` and a resumed walk goes on from `k + 1`
 //!    (`relog_walk.rs`);
 //! 3. the reactions and upload uses follow, the old tallies go, the old
-//!    log goes `settling` and the new one `open`, to be numbered;
+//!    log goes `settling` and the new one `open`, to be numbered, in a
+//!    new generation (`log_moves.rs`): its positions were handed out
+//!    afresh, so no cursor issued before marks the same point in it
+//!    (§7.4 *Cursors across a merge*, lost-conn/ofscp#78);
 //! 4. the caller re-keys what else names the old `dmId` (read markers,
 //!    conversation entries) and then [`Messages::relogged`] marks the old
 //!    log `rekeyed`. It stays, so no write can ever open a log under the
 //!    old `dmId` again; a row that lands there anyway (a writer that took
 //!    a position before step 1 and died before taking its write back, or
 //!    a reaction, which takes no position) is found by the next move and
-//!    merged the same way.
+//!    merged the same way, which rebuilds the new log again and so gives
+//!    it a generation again.
+//!
+//! A step whose compare-and-set finds the log moved on by someone else
+//! (another process running the same move) fails with
+//! [`DbError::Contended`] rather than carrying on from a state it did not
+//! read; running the move again resumes from wherever that left it.
 //!
 //! A conversation that becomes one with oneself (the guest's with its
 //! own target) is dropped instead ([`Messages::drop_log`]): its old log
@@ -71,6 +80,17 @@ const FENCE_ATTEMPTS: usize = 32;
 pub(super) const TARGET: char = 't';
 /// The placeholder tag of the moved log's items.
 pub(super) const MOVED: char = 'g';
+
+/// `Ok` if a step's compare-and-set applied; otherwise the log `channel_id`
+/// was no longer `from`: someone else moved it on (module docs).
+fn moved_on(applied: bool, channel_id: &str, from: &str) -> Result<(), DbError> {
+    if applied {
+        return Ok(());
+    }
+    Err(DbError::Contended(format!(
+        "dm log {channel_id}: no longer {from:?} while a guest upgrade moved it"
+    )))
+}
 
 /// The placeholder position of an item of side `tag` at `seq`.
 pub(super) fn placeholder(new: &str, tag: char, seq: i64) -> String {
@@ -104,6 +124,24 @@ struct AnyRow {
     channel_id: String,
 }
 
+/// Where [`Messages::relog_until`] stops a move, as a crash there would
+/// leave it, for crash tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelogStop {
+    /// Both logs `moving`, nothing held yet.
+    Fenced,
+    /// The new log's own items held, the moved log's not yet.
+    TargetHeld,
+    /// Both sides held, the new log `merging`, no final position handed
+    /// out.
+    Merging,
+    /// The new log `merging`, with final positions `1..=n` handed out.
+    Placed(i64),
+    /// The old log `settling`, the new one open in its new generation and
+    /// not yet numbered; nothing of step 4 done.
+    Settling,
+}
+
 /// What [`Messages::relog`] left to the caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Relogged {
@@ -123,7 +161,9 @@ impl Messages {
         let settling = {
             let _n1 = self.numbering.lock(lo).await;
             let _n2 = self.numbering.lock(hi).await;
-            self.relog_locked(old, new).await?
+            self.relog_locked(old, new, None)
+                .await?
+                .unwrap_or(Relogged::Nothing)
         };
         if settling == Relogged::Settling {
             self.number(new).await?;
@@ -133,23 +173,43 @@ impl Messages {
         Ok(settling)
     }
 
-    /// The steps of [`Messages::relog`] under both logs' locks.
-    async fn relog_locked(&self, old: &str, new: &str) -> Result<Relogged, DbError> {
+    /// Run [`Messages::relog`] up to `stop` and leave the move there, as
+    /// a crash at that point would (for crash tests: running the move again
+    /// finishes it).
+    pub async fn relog_until(&self, old: &str, new: &str, stop: RelogStop) -> Result<(), DbError> {
+        let (lo, hi) = if old < new { (old, new) } else { (new, old) };
+        let _w1 = self.locks.lock(lo).await;
+        let _w2 = self.locks.lock(hi).await;
+        let _n1 = self.numbering.lock(lo).await;
+        let _n2 = self.numbering.lock(hi).await;
+        let stop = (stop != RelogStop::Settling).then_some(stop);
+        self.relog_locked(old, new, stop).await.map(drop)
+    }
+
+    /// The steps of [`Messages::relog`] under both logs' locks: `None`
+    /// when stopped at `stop` ([`Messages::relog_until`]).
+    async fn relog_locked(
+        &self,
+        old: &str,
+        new: &str,
+        stop: Option<RelogStop>,
+    ) -> Result<Option<Relogged>, DbError> {
         let db = self.store.db();
         let new_state = log::raw_state(db, new).await?;
         if let Some((s, _)) = &new_state
             && s == state::MERGING
         {
-            return self.merge_and_settle(old, new).await;
+            return self.merge_and_settle(old, new, stop).await;
         }
         match log::raw_state(db, old).await? {
-            None => return Ok(Relogged::Nothing),
-            Some((s, _)) if s == state::SETTLING => return Ok(Relogged::Settling),
+            None => return Ok(Some(Relogged::Nothing)),
+            Some((s, _)) if s == state::SETTLING => return Ok(Some(Relogged::Settling)),
             Some((s, last)) if s == state::REKEYED => {
                 if !self.has_rows(old, false).await? {
-                    return Ok(Relogged::Nothing);
+                    return Ok(Some(Relogged::Nothing));
                 }
-                log::set_state(db, old, state::REKEYED, last, state::MOVING).await?;
+                let set = log::set_state(db, old, state::REKEYED, last, state::MOVING).await?;
+                moved_on(set, old, state::REKEYED)?;
             }
             Some((s, _)) if s == state::OPEN => self.fence(old, state::MOVING).await?,
             Some((s, _)) if s == state::MOVING => {}
@@ -169,20 +229,40 @@ impl Messages {
                 )));
             }
         }
+        if stop == Some(RelogStop::Fenced) {
+            return Ok(None);
+        }
         let a = self.last_of(new).await?;
         let b = self.last_of(old).await?;
         self.hold_side(new, new, TARGET, a).await?;
+        if stop == Some(RelogStop::TargetHeld) {
+            return Ok(None);
+        }
         self.hold_side(old, new, MOVED, b).await?;
-        log::set_state(db, new, state::MOVING, 0, state::MERGING).await?;
-        self.merge_and_settle(old, new).await
+        let set = log::set_state(db, new, state::MOVING, 0, state::MERGING).await?;
+        moved_on(set, new, state::MOVING)?;
+        self.merge_and_settle(old, new, stop).await
     }
 
     /// Steps 2 and 3 (module docs).
-    async fn merge_and_settle(&self, old: &str, new: &str) -> Result<Relogged, DbError> {
+    async fn merge_and_settle(
+        &self,
+        old: &str,
+        new: &str,
+        stop: Option<RelogStop>,
+    ) -> Result<Option<Relogged>, DbError> {
         let db = self.store.db();
         let a = self.last_of(new).await?;
         let b = self.last_of(old).await?;
-        let last = self.walk(new, a, b).await?;
+        let limit = match stop {
+            Some(RelogStop::Merging) => Some(0),
+            Some(RelogStop::Placed(n)) => Some(n),
+            _ => None,
+        };
+        let last = self.walk(new, a, b, limit).await?;
+        if limit.is_some() {
+            return Ok(None);
+        }
         self.move_loose(old, new).await?;
         let tallies = Ql::new("MessageTally.filter(.channel_id == ")
             .str(old)
@@ -191,10 +271,13 @@ impl Messages {
         if let Some((s, _)) = log::raw_state(db, old).await?
             && s == state::MOVING
         {
-            log::set_state(db, old, state::MOVING, 0, state::SETTLING).await?;
+            let set = log::set_state(db, old, state::MOVING, 0, state::SETTLING).await?;
+            moved_on(set, old, state::MOVING)?;
         }
-        log::reopen_uncounted(db, new, last).await?;
-        Ok(Relogged::Settling)
+        let generation = log::next_generation(db, old, new).await?;
+        let reopened = log::reopen_uncounted(db, new, last, generation).await?;
+        moved_on(reopened, new, state::MERGING)?;
+        Ok(Some(Relogged::Settling))
     }
 
     /// Step 4's end: the old log of a settled move is `rekeyed` for good.

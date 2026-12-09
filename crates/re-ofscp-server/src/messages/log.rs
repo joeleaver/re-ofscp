@@ -16,14 +16,24 @@
 //! *pending* on the log until its message is written. `ordinals.rs`
 //! settles a pending create, and `numbering.rs` numbers logs from before
 //! ordinals.
+//!
+//! A direct conversation's log can also be moved to another `dmId`, and
+//! rebuilt, by a guest upgrade; the row's side of that, and the
+//! generation that tells its cursors apart, are in `log_moves.rs`.
 
 use std::collections::BTreeMap;
 
 use serde::Deserialize;
 
+use super::pager::Mark;
 use super::scope::{DM_GROUP, DM_PREFIX};
 use crate::db::lookup::lookup;
 use crate::db::{Db, DbError, Ql};
+
+#[path = "log_moves.rs"]
+mod moves;
+
+pub use moves::{create_in, generation, next_generation, raw_state, reopen_uncounted, set_state};
 
 /// `ChannelLog.state` values. Every state but `open` refuses positions,
 /// and only `closed` logs are purged by the sweeper.
@@ -72,9 +82,17 @@ struct LogRow {
     pending_author: Option<String>,
     #[serde(default)]
     pending_parent: Option<String>,
+    // Absent until a guest upgrade first rebuilds the log (`relog.rs`).
+    #[serde(default)]
+    generation: Option<i64>,
 }
 
 impl LogRow {
+    /// The log's generation (`pager::Mark`): 0 until it is first rebuilt.
+    fn generation(&self) -> i64 {
+        self.generation.unwrap_or(0)
+    }
+
     /// What the log says for counting: its counts if open, or that it is
     /// closed.
     fn standing(&self) -> Standing {
@@ -164,6 +182,8 @@ pub enum CreateTake {
         seq: i64,
         /// Its creation ordinal (`Message.n`).
         n: i64,
+        /// The generation of the log it took them in.
+        generation: i64,
     },
     /// The log is absent or closed: the channel takes no messages.
     Closed,
@@ -181,6 +201,9 @@ pub enum LogState {
     Open {
         /// The last position handed out.
         last: i64,
+        /// The log's generation (`pager::Mark`): 0 until a guest upgrade
+        /// first rebuilds it.
+        generation: i64,
     },
     /// Closed: the channel was deleted.
     Closed,
@@ -190,7 +213,16 @@ impl LogState {
     /// The last position handed out, as far as readers are concerned.
     pub fn last(self) -> i64 {
         match self {
-            LogState::Open { last } => last,
+            LogState::Open { last, .. } => last,
+            LogState::Absent | LogState::Closed => 0,
+        }
+    }
+
+    /// The generation of an open log: 0 for one that is absent or closed,
+    /// whose timeline holds nothing to place a cursor in.
+    pub fn generation(self) -> i64 {
+        match self {
+            LogState::Open { generation, .. } => generation,
             LogState::Absent | LogState::Closed => 0,
         }
     }
@@ -207,6 +239,7 @@ pub async fn read(db: &Db, channel_id: &str) -> Result<LogState, DbError> {
         None => LogState::Absent,
         Some(r) if r.data.state == state::OPEN => LogState::Open {
             last: r.data.last_seq,
+            generation: r.data.generation(),
         },
         Some(_) => LogState::Closed,
     })
@@ -306,10 +339,11 @@ pub async fn open(db: &Db, group_id: &str, channel_id: &str) -> Result<LogState,
 
 /// Take the next position of the open log of `channel_id` for an edit or
 /// a delete: `None` if the log is absent or closed. A create takes its
-/// position with [`take_create`].
-pub async fn take(db: &Db, channel_id: &str) -> Result<Option<i64>, DbError> {
+/// position with [`take_create`]. The position comes with the generation
+/// of the log it was taken in, as the compare-and-set wrote it.
+pub async fn take(db: &Db, channel_id: &str) -> Result<Option<Mark>, DbError> {
     for _ in 0..TAKE_ATTEMPTS {
-        let LogState::Open { last } = read(db, channel_id).await? else {
+        let LogState::Open { last, .. } = read(db, channel_id).await? else {
             return Ok(None);
         };
         let next = last.saturating_add(1);
@@ -321,8 +355,16 @@ pub async fn take(db: &Db, channel_id: &str) -> Result<Option<i64>, DbError> {
             .raw(").update({ last_seq: ")
             .int(next)
             .raw(" })");
-        if !db.write_one_object(&q).await?.into_objects().is_empty() {
-            return Ok(Some(next));
+        if let Some(row) = db
+            .write_one_object_as::<LogRow>(&q)
+            .await?
+            .into_iter()
+            .next()
+        {
+            return Ok(Some(Mark {
+                seq: next,
+                generation: row.data.generation(),
+            }));
         }
     }
     Err(DbError::Contended(format!(
@@ -365,8 +407,17 @@ pub async fn take_create(db: &Db, channel_id: &str, p: &Pending) -> Result<Creat
             .raw(", pending_parent: ")
             .str(p.parent.as_deref().unwrap_or(""))
             .raw(" })");
-        if !db.write_one_object(&q).await?.into_objects().is_empty() {
-            return Ok(CreateTake::Taken { seq, n });
+        if let Some(row) = db
+            .write_one_object_as::<LogRow>(&q)
+            .await?
+            .into_iter()
+            .next()
+        {
+            return Ok(CreateTake::Taken {
+                seq,
+                n,
+                generation: row.data.generation(),
+            });
         }
     }
     Err(DbError::Contended(format!(
@@ -566,69 +617,4 @@ pub async fn delete_closed(db: &Db, channel_id: &str) -> Result<(), DbError> {
         .str(state::CLOSED)
         .raw(").delete()");
     db.write_one_object(&q).await.map(|_| ())
-}
-
-/// The state and last position of `channel_id`'s log, whatever its
-/// state: `None` when it has none (`relog.rs`).
-pub async fn raw_state(db: &Db, channel_id: &str) -> Result<Option<(String, i64)>, DbError> {
-    let q = by_channel(channel_id).raw(")");
-    Ok(db
-        .fetch::<LogRow>(&q)
-        .await?
-        .into_iter()
-        .next()
-        .map(|r| (r.data.state, r.data.last_seq)))
-}
-
-/// Move `channel_id`'s log from state `from` to `to`, if it is in `from`
-/// (and, for an open log, if nothing is pending and no position was taken
-/// after `last_seq`). Returns whether it applied.
-pub async fn set_state(
-    db: &Db,
-    channel_id: &str,
-    from: &str,
-    last_seq: i64,
-    to: &str,
-) -> Result<bool, DbError> {
-    let mut q = by_channel(channel_id).raw(" && .state == ").str(from);
-    if from == state::OPEN {
-        q = q
-            .raw(" && .pending_id == \"\" && .last_seq == ")
-            .int(last_seq);
-    }
-    let q = q.raw(").update({ state: ").str(to).raw(" })");
-    Ok(!db.write_one_object(&q).await?.into_objects().is_empty())
-}
-
-/// Create the log of the direct conversation `dm_id` in state `state`,
-/// empty, if it has none (`relog.rs`).
-pub async fn create_in(db: &Db, dm_id: &str, state: &str) -> Result<(), DbError> {
-    let q = Ql::new("ChannelLog.create({ channel_id: ")
-        .str(dm_id)
-        .raw(", group_id: ")
-        .str(DM_GROUP)
-        .raw(", last_seq: 0, state: ")
-        .str(state)
-        .raw(", purged_at: 0");
-    match db.execute(&new_counts(q)).await {
-        Ok(()) | Err(DbError::Conflict(_)) => Ok(()),
-        Err(e) => Err(e),
-    }
-}
-
-/// Open the merged log of `channel_id` again, with positions
-/// `1..=last_seq` handed out and its messages to be numbered (the state
-/// [`mark_uncounted`] leaves), if it is still `merging` (`relog.rs`).
-/// Returns whether it applied.
-pub async fn reopen_uncounted(db: &Db, channel_id: &str, last_seq: i64) -> Result<bool, DbError> {
-    let q = by_channel(channel_id)
-        .raw(" && .state == ")
-        .str(state::MERGING)
-        .raw(").update({ state: ")
-        .str(state::OPEN)
-        .raw(", last_seq: ")
-        .int(last_seq)
-        .raw(", counted: 0, message_count: 0, pending_id: \"\", pending_author: \"\", ")
-        .raw("pending_parent: \"\" })");
-    Ok(!db.write_one_object(&q).await?.into_objects().is_empty())
 }

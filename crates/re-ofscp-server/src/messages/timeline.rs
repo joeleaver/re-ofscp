@@ -15,10 +15,12 @@
 //! that failed after taking its position) are skipped.
 //!
 //! The resume is truncated, and the client backfills through history
-//! (§7.2), when the cursor is not a timeline cursor of this channel, names
-//! a position past the end, or leaves more than [`MAX_REPLAY`] positions
-//! to replay. Reactions and typing are not timeline events and are never
-//! replayed.
+//! (§7.2), when the cursor is not a timeline cursor of this channel, is of
+//! another generation of the log (a direct conversation's log rebuilt by
+//! a guest upgrade since, or another conversation's: §7.4 *Cursors across
+//! a merge*, lost-conn/ofscp#78; `log_moves.rs`), names a position past
+//! the end, or leaves more than [`MAX_REPLAY`] positions to replay.
+//! Reactions and typing are not timeline events and are never replayed.
 
 use std::sync::Arc;
 
@@ -26,7 +28,7 @@ use ofscp_core::Actor;
 
 use super::Messages;
 use super::error::MessageError;
-use super::pager::{self, CursorKind};
+use super::pager::Mark;
 use super::scope::Scope;
 use super::scoped_read::Replayed;
 use crate::groups::Caller;
@@ -79,7 +81,7 @@ impl Messages {
         since: &str,
     ) -> Result<Replay, MessageError> {
         // A cursor that cannot be this channel's needs no lookup.
-        if pager::decode_cursor(CursorKind::Timeline, since).is_none() {
+        if Mark::parse(since).is_none() {
             return Ok(truncated());
         }
         let Some(group_id) = self.groups.channel_group(channel_id).await? else {
@@ -102,10 +104,10 @@ impl Messages {
     /// conversation's participants (`dms::live`), whose events are
     /// `dm.message`.
     pub async fn replay_scope(&self, scope: &Scope, since: &str) -> Result<Replay, MessageError> {
-        let Some(after) = pager::decode_cursor(CursorKind::Timeline, since) else {
+        let Some(since) = Mark::parse(since) else {
             return Ok(truncated());
         };
-        let Some(replayed) = self.in_scope(scope).replay_after(after).await? else {
+        let Some(replayed) = self.in_scope(scope).replay_after(since).await? else {
             return Ok(truncated());
         };
         let now = self.now();

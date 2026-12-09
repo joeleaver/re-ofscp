@@ -58,6 +58,15 @@ struct Item {
 }
 
 /// Microseconds from a stored timestamp; an unreadable one sorts first.
+///
+/// Every row this reads was written with a time this provider formatted,
+/// so an unreadable one means a damaged row. Sorting it first places it
+/// as early as the merge allows, which is right after its predecessor on
+/// its own side, since each side keeps its order: it stays beside the
+/// items it was written among, rather than drifting to the end of the
+/// merged log (as `i64::MAX` would make it) where it would be read as
+/// the newest. The move never fails on it, so one damaged row cannot
+/// keep a guest upgrade from finishing.
 fn micros(t: &str) -> i64 {
     OffsetDateTime::parse(t, &Rfc3339)
         .map(timefmt::unix_micros)
@@ -132,13 +141,24 @@ impl<'a> Side<'a> {
 impl Messages {
     /// Hand every placeholder of `new` its final position (module docs):
     /// the target's side held positions `1..=a`, the moved side `1..=b`.
-    /// Returns the last position handed out.
-    pub(super) async fn walk(&self, new: &str, a: i64, b: i64) -> Result<i64, DbError> {
+    /// Returns the last position handed out. With `limit`, it stops once
+    /// positions `1..=limit` are handed out (for crash tests,
+    /// `RelogStop`).
+    pub(super) async fn walk(
+        &self,
+        new: &str,
+        a: i64,
+        b: i64,
+        limit: Option<i64>,
+    ) -> Result<i64, DbError> {
         let db = self.store.db();
         let mut k = self.handed_out(new).await?;
         let mut target = Side::new(new, TARGET, a);
         let mut moved = Side::new(new, MOVED, b);
         loop {
+            if limit.is_some_and(|l| k >= l) {
+                return Ok(k);
+            }
             let t = target.head(db).await?.map(|i| i.at);
             let g = moved.head(db).await?.map(|i| i.at);
             let side = match (t, g) {

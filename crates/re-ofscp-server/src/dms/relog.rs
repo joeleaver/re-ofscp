@@ -19,7 +19,9 @@
 //! upgrade's registry (the fence's or the watch's, decision 0032). The
 //! conversation records naming the guest may be gone by then, so every
 //! pass also looks for logs left under the `dmId` the guest had with each
-//! of the target's counterparties ([`leftovers`]).
+//! of the target's counterparties, by its entries and its pairs
+//! ([`leftovers`]). Merging such a row rebuilds the target's log once
+//! more, so its cursors change generation again (`messages::relog`).
 
 use std::collections::BTreeMap;
 
@@ -65,15 +67,31 @@ struct LogKey {
 /// counterparties, or with the target itself, whose old log is still
 /// stored: moved (or dropped) again, so a row that landed there late
 /// follows (module docs).
+///
+/// The counterparties are read from the target's pairs as well as its
+/// entries. The pairs step re-keys each of the guest's pairs to the
+/// target as it moves its log, and a send records its conversation's pair
+/// before it writes to the log (`send.rs`), so every conversation
+/// the guest had is among them, including one that left the target no
+/// entry (one whose entry was deleted, or never written for it).
 pub async fn leftovers(r: &Rekey<'_>) -> Result<(), DbError> {
+    let mut peers: BTreeMap<String, Actor> = BTreeMap::new();
+    for e in r.state.dms.store().entries(&r.target).await? {
+        peers.insert(e.peer.to_string(), e.peer);
+    }
+    let target = r.target.to_string();
+    for (_, a, b) in r.state.dms.store().pairs_of(&r.target).await? {
+        let peer = if a == target { b } else { a };
+        if let Ok(actor) = Actor::parse_canonical(&peer) {
+            peers.insert(peer, actor);
+        }
+    }
     let mut olds: BTreeMap<String, Option<(DmId, Actor)>> = BTreeMap::new();
     olds.insert(DmId::derive(&r.guest, &r.target).to_string(), None);
-    for e in r.state.dms.store().entries(&r.target).await? {
-        if e.peer != r.guest && e.peer != r.target {
-            olds.insert(
-                DmId::derive(&r.guest, &e.peer).to_string(),
-                Some((e.dm_id, e.peer)),
-            );
+    for peer in peers.into_values() {
+        if peer != r.guest && peer != r.target {
+            let new = DmId::derive(&r.target, &peer);
+            olds.insert(DmId::derive(&r.guest, &peer).to_string(), Some((new, peer)));
         }
     }
     let keys: Vec<String> = olds.keys().cloned().collect();

@@ -28,7 +28,7 @@ use ofscp_core::{Actor, DmId};
 use serde_json::Value;
 
 use super::gate::Verdict;
-use super::store::Consent;
+use super::store::{Consent, Entry};
 use super::{DmError, Dms};
 use crate::messages::model::StoredMessage;
 use crate::messages::validate::{self, MAX_CLIENT_MESSAGE_ID_BYTES};
@@ -248,7 +248,10 @@ impl Dms {
     }
 
     /// Record what a delivery of `message` changes (module docs), at
-    /// `consent` as the gate decided it.
+    /// `consent` as the gate decided it. Returns whether this call's
+    /// write of the recipient's entry is the one that recorded `message`
+    /// there: the entry's compare-and-set lets only one of two concurrent
+    /// calls do so, so a repair that pushes only then pushes once.
     async fn delivered(
         &self,
         author: &Actor,
@@ -256,7 +259,7 @@ impl Dms {
         dm_id: &DmId,
         consent: Consent,
         message: &StoredMessage,
-    ) -> Result<(), DmError> {
+    ) -> Result<bool, DmError> {
         let at = self.now_micros();
         let (before, after) = self
             .update_entry(recipient, dm_id, author, consent, |e| {
@@ -277,6 +280,8 @@ impl Dms {
                 e.updated_at = e.updated_at.max(at);
             })
             .await?;
+        let names = |e: &Entry| e.received.as_ref().is_some_and(|(id, _)| *id == message.id);
+        let recorded = names(&after) && !before.as_ref().is_some_and(names);
         let changed = before.is_none_or(|b| !b.listed() || b.consent != after.consent);
         if changed {
             self.announce(&after).await;
@@ -294,7 +299,7 @@ impl Dms {
                 .await?;
             self.announce(&mine).await;
         }
-        Ok(())
+        Ok(recorded)
     }
 
     /// A retried send found its message already stored: record the
@@ -328,9 +333,10 @@ impl Dms {
         match self.delivered(author, recipient, dm_id, consent, m).await {
             // The first attempt recorded nothing, so it pushed nothing:
             // push now, under the same rules as a first delivery
-            // ([`Delivery`]).
-            Ok(()) if consent == Consent::Accepted => self.offer_push(recipient, dm_id, m),
-            Ok(()) => {}
+            // ([`Delivery`]). Only the retry whose write recorded it
+            // pushes, so two concurrent retries push once.
+            Ok(true) if consent == Consent::Accepted => self.offer_push(recipient, dm_id, m),
+            Ok(_) => {}
             Err(e) => {
                 tracing::warn!(dm_id = %dm_id, error = %e, "recording a DM delivery failed");
             }
@@ -393,10 +399,10 @@ impl AfterWrite for Delivery<'_> {
             {
                 // Never for a message request (§10.3, §6.9); the push
                 // re-reads the conversation's state before it is sent.
-                Ok(()) if d.consent == Consent::Accepted => {
+                Ok(_) if d.consent == Consent::Accepted => {
                     d.dms.offer_push(d.recipient, d.dm_id, message);
                 }
-                Ok(()) => {}
+                Ok(_) => {}
                 // The message is stored and goes out; a retry of the send
                 // records what this could not ([`Dms::repair`]). It is not
                 // pushed: the push needs the recorded state.
