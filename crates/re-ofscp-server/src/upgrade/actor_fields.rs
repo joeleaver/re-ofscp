@@ -198,9 +198,18 @@ const NOT_ACTORS: &[(&str, &[&str])] = &[
         ],
     ),
     ("MessageTally", &["channel_id"]),
+    // `call_id`: a missed call's; its `dmId` is derived from
+    // `owner` and `author`, never stored.
     (
         "Notification",
-        &["id", "kind", "message_id", "channel_id", "group_id"],
+        &[
+            "id",
+            "kind",
+            "message_id",
+            "channel_id",
+            "group_id",
+            "call_id",
+        ],
     ),
     ("NotificationSetting", &["scope_type", "scope_id", "mode"]),
     ("Presence", &["availability", "status", "metadata"]),

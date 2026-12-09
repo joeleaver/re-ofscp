@@ -518,6 +518,8 @@ impl AppStateBuilder {
                 let gate: Arc<dyn calls::ringing::RingGate> = dms.clone();
                 Arc::downgrade(&gate)
             },
+            feed: &notifications,
+            push: push.as_ref(),
             sfu_bind: self.sfu_bind,
             db: &db,
             cloudflare_client: self.cloudflare_client,

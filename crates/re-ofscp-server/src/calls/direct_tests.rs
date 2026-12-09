@@ -48,7 +48,10 @@ fn a_join_on_a_conversation_without_a_call_rings_the_callee() {
     let mut req = direct_req(CALLER, 1, dm(CALLER, CALLEE), Some(CALLEE));
     req.flags.video = Some(true);
     let joined = h.join(req, t(0)).unwrap();
-    assert_eq!(describe(&joined.effects), ["started", "ring", "ring-timer"]);
+    assert_eq!(
+        describe(&joined.effects),
+        ["started", "ring", "ring-started", "ring-timer"]
+    );
     assert_eq!(*audience(&joined.effects, 0), both());
     assert_eq!(
         *audience(&joined.effects, 1),

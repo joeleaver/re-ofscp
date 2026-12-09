@@ -220,7 +220,7 @@ pub fn events(effects: &[Effect]) -> Vec<&Event> {
 /// One line per effect, for compact assertions:
 /// `started`, `ring`, `joined alice@a.com`, `updated alice@a.com`,
 /// `left alice@a.com switched`, `ended empty`, `grace cps_1`, `ring-timer`,
-/// `covered ConnId(3)`, `moved`, `ring-ended missed`.
+/// `covered ConnId(3)`, `moved`, `ring-started`, `ring-ended missed`.
 pub fn describe(effects: &[Effect]) -> Vec<String> {
     effects.iter().map(describe_one).collect()
 }
@@ -251,6 +251,10 @@ fn describe_one(effect: &Effect) -> String {
         }
         Effect::Moved { .. } => "moved".to_owned(),
         Effect::Covered { conn, .. } => format!("covered {conn:?}"),
+        Effect::RingStarted { rings_for, .. } => {
+            assert_eq!(*rings_for, Duration::from_secs(u64::from(RING)));
+            "ring-started".to_owned()
+        }
         Effect::RingEnded { outcome, .. } => format!("ring-ended {outcome:?}").to_lowercase(),
     }
 }

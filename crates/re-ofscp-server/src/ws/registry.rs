@@ -455,6 +455,18 @@ impl Registry {
         self.lock().online.contains_key(actor)
     }
 
+    /// Whether `actor` has a confirmed connection authenticated with the
+    /// device key `key_id`: whether that device is online, and so is sent
+    /// `call.ring` rather than a ring push (§9.7, §10.3).
+    pub fn is_key_online(&self, actor: &Actor, key_id: &str) -> bool {
+        let s = self.lock();
+        s.by_actor.get(actor).into_iter().flatten().any(|id| {
+            s.conns
+                .get(id)
+                .is_some_and(|c| c.confirmed && c.key_id.as_deref() == Some(key_id))
+        })
+    }
+
     /// Queue `text` for every authenticated connection of `actor`.
     pub fn send_to_actor(&self, actor: &Actor, text: &Arc<str>) {
         let s = self.lock();

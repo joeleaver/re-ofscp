@@ -6,6 +6,8 @@
 //!   [`crate::messages::Notify`] seam).
 //! - [`background`]: the queue of what a create does not wait for.
 //! - [`all_mode`]: the `message` entries that queue's turns make.
+//! - [`missed_call`]: the `missedCall` entries of direct calls (§9.7),
+//!   made by the call layer (`calls/notices`).
 //! - [`push`]: offering new entries to Web Push (§10.3), and what it sends.
 //! - [`store`]: the `Notification` rows and each user's feed positions.
 //! - [`settings`]: the `NotificationSetting` rows.
@@ -17,12 +19,17 @@
 //! requirements 5 and 7): never made, never listed, never counted and never
 //! marked, so nothing tells the user more than the channel would. Nor is an
 //! entry made about a message by an actor the user has blocked
-//! (docs/decisions/0030), of any kind, so it is never pushed either.
+//! (docs/decisions/0030), of any kind, so it is never pushed either. A
+//! `missedCall` entry belongs to no channel: it is made only where the
+//! caller's DM would be delivered to the callee as an accepted
+//! conversation's (docs/decisions/0028, *Direct calls*), and it is always
+//! listed.
 
 mod all_mode;
 pub mod background;
 pub mod create;
 pub mod mentions;
+pub mod missed_call;
 mod push;
 pub mod request;
 pub mod routes;
@@ -36,7 +43,7 @@ use ofscp_core::wire::{
     Notification, NotificationCounts, NotificationKind, NotificationSetting, NotificationSubject,
     NotificationsResponse,
 };
-use ofscp_core::{Actor, Authority, LocalId};
+use ofscp_core::{Actor, Authority, DmId, LocalId};
 
 use crate::accounts::store::AccountStore;
 use crate::db::{Db, DbError};
@@ -180,15 +187,29 @@ impl Notifications {
         &self.background
     }
 
-    /// `actor`'s entries about channels they can read now.
+    /// `actor`'s entries about channels they can read now, and their
+    /// missed calls.
     async fn visible(&self, actor: &Actor) -> Result<Vec<StoredEntry>, DbError> {
         let entries = self.feed.entries(&actor.to_string()).await?;
-        let channels: BTreeSet<&str> = entries.iter().map(|e| e.channel_id.as_str()).collect();
+        let channels: BTreeSet<&str> = entries
+            .iter()
+            .filter(|e| !e.is_call())
+            .map(|e| e.channel_id.as_str())
+            .collect();
         let ids: Vec<String> = channels.into_iter().map(str::to_owned).collect();
-        let readable = self.groups.readable_among(actor, &ids).await?;
+        let readable = if ids.is_empty() {
+            None
+        } else {
+            Some(self.groups.readable_among(actor, &ids).await?)
+        };
         Ok(entries
             .into_iter()
-            .filter(|e| readable.channels.contains_key(&e.channel_id))
+            .filter(|e| {
+                e.is_call()
+                    || readable
+                        .as_ref()
+                        .is_some_and(|r| r.channels.contains_key(&e.channel_id))
+            })
             .collect())
     }
 
@@ -210,7 +231,10 @@ impl Notifications {
         } else {
             None
         };
-        let items = entries.iter().map(to_wire).collect::<Result<_, _>>()?;
+        let items = entries
+            .iter()
+            .map(|e| to_wire(actor, e))
+            .collect::<Result<_, _>>()?;
         Ok(NotificationsResponse {
             items,
             counts,
@@ -317,26 +341,34 @@ fn counts(entries: &[StoredEntry]) -> NotificationCounts {
         mention: unseen(kind::MENTION),
         reply: unseen(kind::REPLY),
         message: Some(unseen(kind::MESSAGE)),
-        // No missed-call entries exist until direct calls do
-        // (docs/decisions/0028, PR 6), so the optional count is left out.
-        missed_call: None,
+        missed_call: Some(unseen(kind::MISSED_CALL)),
     }
 }
 
-/// An entry's wire form.
-fn to_wire(e: &StoredEntry) -> Result<Notification, DbError> {
+/// The wire form of `owner`'s entry `e`.
+fn to_wire(owner: &Actor, e: &StoredEntry) -> Result<Notification, DbError> {
     let bad = |what: &str| DbError::Decode(format!("notification {}: bad {what}", e.id));
     let id = |v: &str, what: &str| LocalId::new(v).map_err(|_| bad(what));
     let set = |unix: i64| (unix > 0).then(|| timefmt::timestamp(unix));
-    Ok(Notification {
-        id: id(&e.id, "id")?,
-        kind: NotificationKind::from(e.kind.as_str()),
-        subject: NotificationSubject::Message {
+    let author = Actor::parse_canonical(&e.author).map_err(|_| bad("author"))?;
+    let subject = if e.is_call() {
+        NotificationSubject::Call {
+            call_id: id(&e.call_id, "call id")?,
+            dm_id: DmId::derive(owner, &author),
+            video: Some(e.video),
+        }
+    } else {
+        NotificationSubject::Message {
             source_message_id: id(&e.message_id, "message id")?,
             channel_id: id(&e.channel_id, "channel id")?,
             group_id: id(&e.group_id, "group id")?,
-        },
-        author: Actor::parse_canonical(&e.author).map_err(|_| bad("author"))?,
+        }
+    };
+    Ok(Notification {
+        id: id(&e.id, "id")?,
+        kind: NotificationKind::from(e.kind.as_str()),
+        subject,
+        author,
         created_at: timefmt::timestamp(e.created_at),
         seen_at: set(e.seen_at),
         read_at: set(e.read_at),

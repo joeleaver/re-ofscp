@@ -65,7 +65,7 @@ impl Direct {
         .await
     }
 
-    async fn build(opts: EnvOptions) -> Self {
+    pub async fn build(opts: EnvOptions) -> Self {
         let carol = remote("carol", "b.example");
         let keys = StaticKeys::default().with(carol.id(), &carol.key_id, carol.key.verifying_key());
         let mut ws: WsConfig = fast_config();

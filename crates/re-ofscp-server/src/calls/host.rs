@@ -6,7 +6,8 @@
 //! into the groups layer (call channels, `callLimit`, the live `call`
 //! summary), the WebSocket hub (the `call.*` commands, disconnects, the
 //! `call.ring` at authentication), the access follower and the DM layer
-//! (who may ring whom, §9.7). Otherwise nothing is built and every call
+//! (who may ring whom, §9.7), and the notification feed and Web Push (the
+//! ring's pushes and `missedCall` entries, §10). Otherwise nothing is built and every call
 //! surface keeps answering as a provider without `capabilities.calls`.
 //! With the forwarding unit switched on too (`CALLS_SFU_ENABLED`), it
 //! binds its media socket and channel calls are hosted in `sfu` (0028,
@@ -24,13 +25,16 @@ use super::config::{CallsConfig, MESH_CAPS, RING_SECONDS};
 use super::hub::CallHub;
 use super::ice::{IceProvider, IceSetupError};
 use super::live::CallBook;
+use super::notices::{NoticeParts, RingNotices};
 use super::ringing::RingGate;
 use super::sfu::{Capacity, SfuListen};
 use super::sfu_capacity::MeterStore;
 use super::{Policy, PolicyError, follow};
 use crate::db::Db;
 use crate::groups::Groups;
+use crate::notifications::Notifications;
 use crate::outbound::service::ServiceClient;
+use crate::push::Push;
 use crate::signing::Clock;
 use crate::ws::Hub;
 
@@ -64,6 +68,11 @@ pub struct Parts<'a> {
     pub ring: Option<Duration>,
     /// Who may ring whom: the DM layer (§9.7 *Who may ring*).
     pub ring_gate: Weak<dyn RingGate>,
+    /// The notification feed, for `missedCall` entries (§10.1).
+    pub feed: &'a Arc<Notifications>,
+    /// Web Push, when it is offered: the ring, ring-ended and missed-call
+    /// pushes (§10.3).
+    pub push: Option<&'a Arc<Push>>,
     /// The client Cloudflare's API is reached through, in place of one
     /// pinned to its real origin (a local stand-in, in tests).
     pub cloudflare_client: Option<ServiceClient>,
@@ -133,13 +142,22 @@ pub fn host(parts: Parts<'_>) -> Result<Option<Arc<CallHub>>, SetupError> {
         book.clone(),
         ice,
         parts.groups.clone(),
-        parts.clock,
+        parts.clock.clone(),
         parts.runtime.clone(),
         sfu,
         MeterStore::new(parts.db.clone()),
     );
     parts.groups.host_calls(book);
     calls.attach(parts.ws);
+    calls.attach_notices(RingNotices::new(NoticeParts {
+        gate: parts.ring_gate.clone(),
+        feed: parts.feed.clone(),
+        push: parts.push.cloned(),
+        ws: Arc::downgrade(parts.ws),
+        home: parts.groups.home().clone(),
+        clock: parts.clock,
+        runtime: parts.runtime.clone(),
+    }));
     calls.attach_ring_gate(parts.ring_gate);
     parts.ws.host_calls(calls.clone());
     follow::start(

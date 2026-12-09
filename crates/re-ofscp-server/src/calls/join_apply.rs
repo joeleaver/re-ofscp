@@ -232,12 +232,22 @@ impl Calls {
         effects.push(Self::started(&call));
         let snapshot = call.snapshot();
         effects.push(Effect::Emit {
-            audience: super::events::Audience::Actors(vec![callee]),
+            audience: super::events::Audience::Actors(vec![callee.clone()]),
             event: Box::new(Event::CallRing(CallEvent {
                 call: snapshot.clone(),
             })),
         });
         if let Some(after) = self.policy.ring() {
+            if let CallScope::Direct { dm_id } = &call.scope {
+                effects.push(Effect::RingStarted {
+                    call: call.id.clone(),
+                    dm_id: dm_id.clone(),
+                    caller: req.actor.clone(),
+                    callee: callee.clone(),
+                    video: call.video.unwrap_or(false),
+                    rings_for: after,
+                });
+            }
             effects.push(Effect::ScheduleRing {
                 call: call.id.clone(),
                 generation,
