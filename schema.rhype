@@ -280,6 +280,10 @@ type Group {
     revision: i64
     // JSON: description, permissions, roles, metadata (model::GroupDoc).
     doc: String
+    // The group's image (spec §5.5 `avatar`): an https URL. Absent or null
+    // = none. A URL of one of this provider's uploads is held as a
+    // reference (`UploadUse` holder "g {group_id}", docs/decisions/0029).
+    avatar: String
     created_at: DateTime
     updated_at: DateTime
     // The owner's group-scoped nickname (§5.7 `displayNameOverride`): the
@@ -885,8 +889,9 @@ type Upload {
 
 // A use of an upload (§5.8 *Revocation*; docs/decisions/0029): `key` is
 // "{upload_id} {holder}", where `holder` is "m {messageId}" (a message's
-// attachments), "a {handle}" (a local user's avatar) or "r {reactionId}"
-// (a reaction's image its author uploaded). `scope` is the channel log
+// attachments), "a {handle}" (a local user's avatar), "g {groupId}" (a
+// group's avatar) or "r {reactionId}" (a reaction's image its author
+// uploaded). `scope` is the channel log
 // (channel id or dmId) a message or reaction is in, "" for an avatar, so
 // a deleted channel's purge can find its uses. Created before the holder
 // is written, and refreshed (`claimed_at`, unix seconds) by every claim;

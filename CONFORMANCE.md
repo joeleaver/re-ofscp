@@ -31,7 +31,7 @@ re-ofscp means to implement the whole spec, optional parts included, so no item 
 
 | Section | Items | Done | In progress | Partial | Missing | N/A |
 |---|---|---|---|---|---|---|
-| Provider MUST | 77 | 66 | 11 | 0 | 0 | 0 |
+| Provider MUST | 77 | 67 | 10 | 0 | 0 | 0 |
 | Provider SHOULD | 4 | 4 | 0 | 0 | 0 | 0 |
 | Provider MAY (optional) | 20 | 10 | 10 | 0 | 0 | 0 |
 | Client MUST | 21 | 0 | 0 | 0 | 0 | 21 |
@@ -60,7 +60,7 @@ re-ofscp means to implement the whole spec, optional parts included, so no item 
 | M15 | Re-fetch keys or discovery on an unknown `key_id` before rejecting;… | Done | `src/remote_keys/fetch.rs`, `src/remote_keys/reconfirm.rs`; `tests/remote_keys.rs`, `tests/remote_keys_reconfirm.rs`; decision 0006 | `4be8a4ae6870` |
 | M16 | Reject a keys response whose `actor` is not the requested… | Done | `src/remote_keys/document.rs`; `tests/remote_signers.rs` | `1e2b6ba891d5` |
 | M17 | Support group and channel management (create/read/update/delete) with the permission model… | Done | `src/groups/ops.rs`, `src/groups/routes.rs`; `tests/groups.rs`; decision 0014 | `c26abcf866f2` |
-| M18 | Accept an optional group `avatar` on create and on update (`manage`), clear it… | In progress | Session `media` | `09406e6b4b68` |
+| M18 | Accept an optional group `avatar` on create and on update (`manage`), clear it… | Done | `src/groups/avatar.rs`, `src/groups/model.rs`, `src/groups/store_group_writes.rs`, `src/media/holders.rs`; `tests/group_avatar.rs::an_avatar_is_set_on_create_and_on_update_and_returned`, `tests/group_avatar.rs::the_avatar_returned_is_no_change_even_from_another_manager`, `tests/group_avatar.rs::null_clears_the_avatar`, `tests/group_avatar.rs::a_refused_avatar_changes_nothing`, `tests/group_avatar.rs::a_remote_manager_may_set_a_url_on_another_origin_only`, `tests/group_avatar.rs::no_spelling_of_anothers_upload_passes_for_a_url_not_hosted_here`, `tests/group_avatar.rs::a_remote_url_must_be_canonical_and_bounded`, `tests/group_avatar.rs::a_former_avatar_is_swept_after_a_change_a_clear_and_a_delete`; a non-`https` stored one is never returned and the next write clears it (`src/groups/model_tests.rs`). A hosted URL must be the caller's own live local `image/*` upload; an avatar must be a canonical `https` URL of at most 2048 bytes; a URL not hosted here (by parsed origin and path) is refused from a local caller and stored as given, never fetched, from a remote manager (decision 0029, *Group avatars*) | `09406e6b4b68` |
 | M19 | If discovery carries a `provider.icon`, make it a stable `https` URL,… | In progress | Session `media` | `cba54707376e` |
 | M20 | Answer `GET /api/groups/{groupId}/channels` as `GET /api/groups/{groupId}` answers the same caller:… | Done | `list_channels` goes through `read_group` in `src/groups/ops.rs`; `tests/groups_access.rs` | `745cb20b326f` |
 | M21 | Refuse with `400`, changing nothing, a channel `PATCH` whose body… | Done | Calls hosted: a `call` channel takes a positive integer or `null` and refuses anything else, and a `text` channel refuses any `callLimit`, `null` included, each refusal changing nothing (`src/groups/model.rs`; `tests/calls_sessions.rs::call_limit_caps_the_call`, `src/groups/model_tests.rs`). Calls not hosted: every `callLimit` is refused (`tests/calls_gate.rs::a_call_limit_is_refused`). Decision 0028 | `70778dde1e63` |

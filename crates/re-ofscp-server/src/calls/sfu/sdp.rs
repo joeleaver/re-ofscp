@@ -10,9 +10,16 @@
 //! * **How many sections it sends.** A client sends at most one section
 //!   per §9.4 `source`; [`MAX_SENDING_SECTIONS`] leaves room for a stale
 //!   transceiver or two and refuses anything past it.
+//! * **Whether an answer fits the host's offer.** str0m takes the host's
+//!   pending offer whatever the answer, and changes the connection before
+//!   some of its refusals, so an answer it would refuse could not be
+//!   discarded "changing nothing" (§9.3, *Initial offers*).
+//!   [`check_answer`] refuses beforehand what str0m would (0028,
+//!   *Negotiation*).
 
 use std::collections::HashSet;
 
+use str0m::IceCreds;
 use str0m::change::{SdpAnswer, SdpOffer};
 use str0m::media::{Direction, Mid};
 
@@ -48,15 +55,127 @@ pub fn session_of(offer: &SdpOffer) -> u64 {
     *offer.session.id
 }
 
-/// The ICE username fragment the host's `answer` gives: what a client's
-/// connectivity checks name it by. str0m makes new credentials when the
-/// client restarts ICE, so this is read after every answer.
-pub fn local_ufrag(answer: &SdpAnswer) -> Option<String> {
+/// The `sess-id` of `answer`'s `o=` line.
+pub fn answer_session(answer: &SdpAnswer) -> u64 {
+    *answer.session.id
+}
+
+/// The ICE credentials `offer` gives.
+pub fn offer_creds(offer: &SdpOffer) -> Option<IceCreds> {
+    offer
+        .session
+        .ice_creds()
+        .or_else(|| offer.media_lines.iter().find_map(|m| m.ice_creds()))
+}
+
+/// The ICE credentials `answer` gives. The ICE username fragment of the
+/// host's own answer is what a client's connectivity checks name it by;
+/// str0m makes new credentials when the client restarts ICE, so it is read
+/// after every answer.
+pub fn answer_creds(answer: &SdpAnswer) -> Option<IceCreds> {
     answer
         .session
         .ice_creds()
         .or_else(|| answer.media_lines.iter().find_map(|m| m.ice_creds()))
-        .map(|c| c.ufrag)
+}
+
+/// Why a client's answer to the host's offer is refused, before the offer
+/// is handed to str0m with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum AnswerRefused {
+    /// It is ICE-lite, as the host is.
+    #[error("the answer is ICE-lite")]
+    IceLite,
+    /// Its sections are not the offer's, in the offer's order.
+    #[error("the answer's sections are not the offer's")]
+    Sections,
+    /// A section is not self-consistent, or the BUNDLE group does not
+    /// list the live sections in order.
+    #[error("the answer is not consistent")]
+    Inconsistent,
+    /// It gives no ICE credentials, or other ones than the client's
+    /// connection has (the host never restarts ICE).
+    #[error("the answer's ICE credentials are missing or changed")]
+    IceCreds,
+    /// It gives no DTLS fingerprint.
+    #[error("the answer gives no fingerprint")]
+    Fingerprint,
+}
+
+/// Check `answer` against the host's `offer`, as str0m would check it,
+/// without touching the connection: `remote` is the client's ICE
+/// credentials as the connection holds them, if it has a remote
+/// description. An answer to an earlier offer of the host's (a stale one,
+/// §9.3) has other sections, so it is refused here and the offer stays
+/// answerable.
+pub fn check_answer(
+    answer: &SdpAnswer,
+    offer: &SdpOffer,
+    remote: Option<&IceCreds>,
+) -> Result<(), AnswerRefused> {
+    if answer.session.ice_lite() {
+        return Err(AnswerRefused::IceLite);
+    }
+    let same = answer.media_lines.len() == offer.media_lines.len()
+        && answer
+            .media_lines
+            .iter()
+            .zip(&offer.media_lines)
+            .all(|(a, o)| a.mid() == o.mid() && a.typ == o.typ);
+    if !same {
+        return Err(AnswerRefused::Sections);
+    }
+    if answer
+        .media_lines
+        .iter()
+        .any(|m| m.check_consistent().is_some())
+        || !bundle_in_order(answer)
+    {
+        return Err(AnswerRefused::Inconsistent);
+    }
+    match (answer_creds(answer), remote) {
+        (None, _) => return Err(AnswerRefused::IceCreds),
+        (Some(creds), Some(remote)) if &creds != remote => return Err(AnswerRefused::IceCreds),
+        _ => {}
+    }
+    let fingerprint = answer.session.fingerprint().is_some()
+        || answer.media_lines.iter().any(|m| m.fingerprint().is_some());
+    if !fingerprint {
+        return Err(AnswerRefused::Fingerprint);
+    }
+    Ok(())
+}
+
+/// Whether `answer`'s BUNDLE group lists exactly its live sections (not
+/// port 0, or port 0 and listed), in their order, as str0m requires. The
+/// group is read from str0m's own rendering of what it parsed, whose
+/// session lines come first and whose group line is `a=group:BUNDLE`
+/// followed by each mid after a space, so the group read is the one str0m
+/// would use (the first BUNDLE group).
+fn bundle_in_order(answer: &SdpAnswer) -> bool {
+    let text = answer.to_sdp_string();
+    let group = text
+        .split("\r\n")
+        .take_while(|line| !line.starts_with("m="))
+        .find_map(|line| {
+            let rest = line.strip_prefix("a=group:BUNDLE")?;
+            (rest.is_empty() || rest.starts_with(' ')).then_some(rest)
+        });
+    let Some(group) = group else {
+        return false;
+    };
+    let mids: Vec<Mid> = group
+        .split(' ')
+        .filter(|t| !t.is_empty())
+        .map(Mid::from)
+        .collect();
+    let live: Vec<Mid> = answer
+        .media_lines
+        .iter()
+        .filter(|m| !m.disabled || mids.contains(&m.mid()))
+        .map(|m| m.mid())
+        .collect();
+    live == mids
 }
 
 /// Every mid the offer's BUNDLE group could hold, as str0m reads it: each
@@ -264,5 +383,81 @@ mod tests {
         let b = check_offer(&offer(&["sendrecv"], 8)).unwrap();
         assert_eq!(session_of(&a), 7);
         assert_eq!(session_of(&b), 8);
+    }
+
+    /// A str0m offer of `n` audio sections and a str0m client's answer to
+    /// it, as SDP text.
+    fn offer_and_answer(n: usize) -> (SdpOffer, String) {
+        let now = std::time::Instant::now();
+        let mut host = str0m::Rtc::builder().set_ice_lite(true).build(now);
+        let mut change = host.sdp_api();
+        for _ in 0..n {
+            change.add_media(
+                str0m::media::MediaKind::Audio,
+                Direction::SendOnly,
+                None,
+                None,
+                None,
+            );
+        }
+        let (offer, _pending) = change.apply().unwrap();
+        let text = offer.to_sdp_string();
+        let mut client = str0m::Rtc::new(now);
+        let answer = client
+            .sdp_api()
+            .accept_offer(SdpOffer::from_sdp_string(&text).unwrap())
+            .unwrap();
+        (offer, answer.to_sdp_string())
+    }
+
+    fn answer(text: &str) -> SdpAnswer {
+        SdpAnswer::from_sdp_string(text).unwrap()
+    }
+
+    #[test]
+    fn an_answer_is_checked_against_the_offer_before_str0m_sees_it() {
+        let (offer, text) = offer_and_answer(2);
+        let creds = answer_creds(&answer(&text)).unwrap();
+        assert_eq!(check_answer(&answer(&text), &offer, None), Ok(()));
+        assert_eq!(check_answer(&answer(&text), &offer, Some(&creds)), Ok(()));
+        // An answer to another offer: other sections.
+        let (_, other) = offer_and_answer(1);
+        assert_eq!(
+            check_answer(&answer(&other), &offer, None),
+            Err(AnswerRefused::Sections)
+        );
+        // Other ICE credentials than the connection holds.
+        let changed = IceCreds {
+            ufrag: "zzzz".into(),
+            pass: creds.pass.clone(),
+        };
+        assert_eq!(
+            check_answer(&answer(&text), &offer, Some(&changed)),
+            Err(AnswerRefused::IceCreds)
+        );
+        // No fingerprint.
+        let bare: String = text
+            .split_inclusive("\r\n")
+            .filter(|l| !l.starts_with("a=fingerprint"))
+            .collect();
+        assert_eq!(
+            check_answer(&answer(&bare), &offer, None),
+            Err(AnswerRefused::Fingerprint)
+        );
+        // A BUNDLE group out of the sections' order.
+        let mids: Vec<String> = offer
+            .media_lines
+            .iter()
+            .map(|m| m.mid().to_string())
+            .collect();
+        let reordered = text.replace(
+            &format!("a=group:BUNDLE {} {}", mids[0], mids[1]),
+            &format!("a=group:BUNDLE {} {}", mids[1], mids[0]),
+        );
+        assert_ne!(reordered, text);
+        assert_eq!(
+            check_answer(&answer(&reordered), &offer, None),
+            Err(AnswerRefused::Inconsistent)
+        );
     }
 }

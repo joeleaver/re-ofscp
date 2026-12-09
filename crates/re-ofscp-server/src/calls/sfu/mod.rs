@@ -1,14 +1,18 @@
 //! The in-process forwarding unit (§9.4 `sfu`; docs/decisions/0028,
 //! *SFU: str0m, in process*).
 //!
-//! * `roster`: the §9.5 state it enforces, written by the hub under the
-//!   call lock in step with the machine.
+//! * `roster`: the §9.5 state it enforces, and each session's resume
+//!   count, written by the hub under the call lock in step with the
+//!   machine.
 //! * `route`: what is forwarded, and to whom (§9.4, §9.5).
-//! * `sdp`: what is read from a client's offer before it is applied: which
-//!   peer connection sent it, and how many sections it sends.
+//! * `sdp`: what is read from a client's descriptions before they are
+//!   applied: which peer connection sent one, how many sections an offer
+//!   sends, and whether an answer fits the host's offer.
 //! * `peer`: one participant's str0m connection (ICE-lite, one host
-//!   candidate) and its negotiation: the client offers first, then the
-//!   host offers whenever its forwarded set changes (host impolite).
+//!   candidate) and its negotiation (§9.3, §9.4): the client offers
+//!   first, then the host offers whenever its forwarded set changes (host
+//!   impolite); the host follows a rejoiner, and replaces a connection a
+//!   client's answer cannot continue with an initial offer of its own.
 //! * `demux` and `sched`: which connection a datagram is for, and which
 //!   connections are due, so a datagram or a tick costs one connection.
 //! * `core`: the sans-IO unit: signals, datagrams and time in; datagrams
