@@ -54,6 +54,7 @@ pub use self::call_limit::CallLimitAt;
 pub use self::commands::{CALL_COMMANDS, Sender};
 pub use self::error::{CallError, Unavailable};
 pub use self::events::{Audience, Effect, RingOutcome};
+pub use self::fanout::FanOutHold;
 pub use self::hub::CallHub;
 pub use self::join::{Admission, ChannelAccess, JoinFlags, JoinRequest, Joined};
 pub use self::join::{JoinKind, JoinPlan, RingCheck};

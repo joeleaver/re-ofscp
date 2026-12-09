@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
+use common::dms;
 use common::gated::Gated;
 use common::groups::{Env, Party, create_channel, create_group, env_with_remotes, group_body};
 use common::groups::{id, join, local};
@@ -127,6 +128,21 @@ impl World {
             .await;
         assert_eq!(client.event().await["type"], "subscribed");
         client
+    }
+
+    /// `who`, connected and subscribed only to their direct conversation
+    /// with `peer`, which `who` has just written to.
+    async fn watching_a_dm(&self, who: &Party, peer: &Party) -> Client {
+        dms::sent(&self.env, who, peer, "c1", "hello").await;
+        let dm_id = dms::dm(who, peer);
+        let addr = serve(self.env.app.clone()).await;
+        let mut c = Client::connect(addr, "10.0.0.4").await;
+        let now = SIGNED_AT.unix_timestamp();
+        c.authenticate(&who.actor, &who.key_id, &who.key, now).await;
+        c.command("subscribe", json!({ "channels": [dm_id] })).await;
+        let ack = c.event().await;
+        assert_eq!(ack["type"], "subscribed", "{ack}");
+        c
     }
 
     /// `c` missed the event and was closed with `1013` for it, unaware of
@@ -382,14 +398,17 @@ async fn a_failed_check_closes_the_channels_subscribers_and_no_others() {
 }
 
 /// When even the group's channels cannot be listed, which subscriptions a
-/// `member.updated` concerned is unknown, so every one that takes it is
-/// closed, except the member's own, who is told directly.
+/// `member.updated` concerned is unknown, so every channel subscription
+/// that takes it is closed, except the member's own, who is told directly.
+/// A connection subscribed only to a direct conversation is left alone: no
+/// group event is published on one, so it can miss none.
 #[tokio::test]
 async fn a_member_event_whose_channels_cannot_be_listed_closes_every_subscriber() {
     let w = World::new("group").await;
     let mut mia = w.watching(&w.mia).await;
     let mut max = w.watching(&w.max).await;
     let mut elsewhere = w.watching_another_group(&w.alice).await;
+    let mut dm_only = w.watching_a_dm(&w.alice, &w.mia).await;
     let mut gated = Gated::new(&w.env, CHANNEL_READ).await;
     let publishing = w.publish(&gated, Event::Member);
     // The check's first read, then the listing of the group's channels,
@@ -402,6 +421,7 @@ async fn a_member_event_whose_channels_cannot_be_listed_closes_every_subscriber(
     w.missed(&mut mia, Event::Member).await;
     w.missed(&mut elsewhere, Event::Member).await;
     w.spared_only_if_concerned(&mut max, Event::Member).await;
+    assert!(dm_only.silent_for(QUIET).await, "a DM subscriber kept");
 }
 
 /// The same never-settling group, read for a caller that cannot treat it

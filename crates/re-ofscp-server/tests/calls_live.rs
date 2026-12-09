@@ -6,6 +6,8 @@
 
 mod common;
 
+use std::collections::BTreeSet;
+
 use axum::http::StatusCode;
 use common::accounts::{COTURN_SECRET, COTURN_URLS};
 use common::calls::{QUIET, World, error_for, ice_signal, participant_event};
@@ -276,4 +278,77 @@ async fn an_outsider_cannot_signal() {
     let e = error_for(&mut max, &id).await;
     assert_eq!(e["data"]["status"], 404, "{e}");
     assert!(alice.silent_for(QUIET).await, "nothing was relayed");
+}
+
+/// Who is in the call, by a snapshot's `participants`.
+fn users(participants: &Value) -> BTreeSet<String> {
+    participants
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["user"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// PR #96's blocker, through the real hub, registry and fan-out worker
+/// (0028, *Audience*; `calls/snapshots.rs`). max watches the channel. The
+/// worker lags (held, as behind a slow access read) while alice joins;
+/// then max joins, his snapshot already showing her, she leaves (he hears
+/// it as a participant, at once), and he leaves. When the worker catches
+/// up, alice's join must not reach him: his snapshot covered it, and her
+/// leave, which he got first, is not sent again. Delivered late, it would
+/// leave her in his view of the call for good.
+#[tokio::test]
+async fn a_subscriber_that_joins_and_leaves_while_the_fan_out_lags_keeps_a_true_view() {
+    let w = World::new().await;
+    let hub = w.env.state.calls.as_ref().expect("calls are hosted");
+    let mut max = w.watching(&w.max, "10.0.5.1").await;
+    let mut mia = w.connect(&w.mia, "10.0.5.2").await;
+    let mut alice = w.connect(&w.alice, "10.0.5.3").await;
+    let ack = w.join_call(&mut mia, json!({})).await;
+    let call_id = ack["data"]["call"]["id"].as_str().unwrap().to_owned();
+    max.next_of("call.started").await;
+
+    let held = hub.hold_fanout();
+    w.join_call(&mut alice, json!({})).await;
+    let joined = w.join_call(&mut max, json!({})).await;
+    let mut view = users(&joined["data"]["call"]["participants"]);
+    assert!(view.contains(w.alice.actor.as_str()), "{joined}");
+    let id = alice.command("call.leave", json!({"call": call_id})).await;
+    assert_eq!(alice.next_of("call.left").await["correlationId"], id);
+    max.command("call.leave", json!({"call": call_id})).await;
+    // The worker catches up, then delivers mia's update, a later step, to
+    // max: once he has it, he has had everything queued before it.
+    drop(held);
+    let update = json!({"call": call_id, "muted": true});
+    mia.command("call.update", update).await;
+    mia.next_of("call.updated").await;
+
+    let mut heard = Vec::new();
+    loop {
+        let e = max.event().await;
+        heard.push(e.clone());
+        let data = &e["data"];
+        let user = data["participant"]["user"].as_str().unwrap_or_default();
+        match (
+            e["type"].as_str().unwrap_or_default(),
+            data["state"].as_str(),
+        ) {
+            ("call.participant", Some("joined")) => {
+                view.insert(user.to_owned());
+            }
+            ("call.participant", Some("left")) => {
+                view.remove(user);
+            }
+            ("call.participant", Some("updated")) if user == w.mia.actor => break,
+            ("call.left", _) => {
+                view.remove(w.max.actor.as_str());
+            }
+            ("call.ended", _) => view.clear(),
+            _ => {}
+        }
+    }
+    let now = users(&w.snapshot(&w.max).await["participants"]);
+    assert_eq!(now, BTreeSet::from([w.mia.actor.clone()]));
+    assert_eq!(view, now, "max's view went stale: {heard:#?}");
 }

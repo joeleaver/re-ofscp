@@ -1,18 +1,22 @@
 //! Groups over a database behind a proxy that holds chosen queries, so a
 //! test can make a change (through the real database) between two
-//! statements of one operation: the interleaving is forced, not raced.
+//! statements of one operation: the interleaving is forced, not raced. A
+//! whole provider can run through it too ([`Gated::provider`]).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use axum::Router;
 use re_ofscp_server::db::{Db, DbConfig};
 use re_ofscp_server::groups::Groups;
+use re_ofscp_server::{AppState, router};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 
 use super::groups::Env;
+use super::ws::fast_config;
 
 /// The provider's groups, read through a proxy that holds every query
 /// containing any of the given texts until it is released.
@@ -91,6 +95,24 @@ impl Gated {
     /// Where the proxy listens, for another client of the same database.
     pub fn addr(&self) -> &str {
         &self.addr
+    }
+
+    /// A second provider process over `env`'s database, with `env`'s
+    /// configuration (calls included) and the test WebSocket timings, whose
+    /// every query goes through this proxy: an operation that runs inside
+    /// it, such as live delivery's access check, can be held or failed.
+    pub async fn provider(&self, env: &Env) -> (AppState, Router) {
+        let mut config = (*env.state.config).clone();
+        config.rhypedb_addr = self.addr.clone();
+        let state = AppState::builder(config)
+            .clock(env.clock.clone())
+            .ws_config(fast_config())
+            .build()
+            .unwrap();
+        state.restore_replay().await.unwrap();
+        state.load_federation().await.unwrap();
+        let app = router(state.clone());
+        (state, app)
     }
 
     /// From now on hold the queries containing `needle`, or none. One held

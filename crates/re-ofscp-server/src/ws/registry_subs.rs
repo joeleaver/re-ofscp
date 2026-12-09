@@ -12,6 +12,7 @@ use super::{
     AccessChange, ConnId, ConnShared, Ended, Held, Hold, OverCap, Registry, Sub, SubMark, Topics,
     unindex,
 };
+use crate::messages::DM_PREFIX;
 use crate::ws::protocol::{Close, close};
 
 impl Registry {
@@ -300,15 +301,25 @@ impl Registry {
         spare: impl Fn(ConnId, Option<&Actor>) -> bool,
         close: Close,
     ) {
+        // Looked up once per subscription: `These` can name every channel
+        // of a group (up to `MAX_CHANNELS_PER_GROUP`).
+        let named: Option<HashSet<&str>> = match topics {
+            Topics::These(topics) => Some(topics.iter().map(String::as_str).collect()),
+            Topics::Channels => None,
+        };
+        let names = |t: &str| match &named {
+            Some(named) => named.contains(t),
+            None => !t.starts_with(DM_PREFIX),
+        };
         let s = self.lock();
-        let ids: HashSet<ConnId> = match topics {
-            Topics::These(topics) => topics
+        let ids: HashSet<ConnId> = match &named {
+            Some(named) => named
                 .iter()
-                .filter_map(|t| s.by_topic.get(t))
+                .filter_map(|t| s.by_topic.get(*t))
                 .flatten()
                 .copied()
                 .collect(),
-            Topics::Every => s.conns.keys().copied().collect(),
+            None => s.conns.keys().copied().collect(),
         };
         for id in ids {
             let Some(conn) = s.conns.get(&id) else {
@@ -317,13 +328,10 @@ impl Registry {
             if spare(id, conn.actor.as_ref()) {
                 continue;
             }
-            let missed = conn.subs.iter().any(|(t, sub)| {
-                let named = match topics {
-                    Topics::These(topics) => topics.contains(t),
-                    Topics::Every => true,
-                };
-                named && sub.before(mark) && sub.admits(kind)
-            });
+            let missed = conn
+                .subs
+                .iter()
+                .any(|(t, sub)| names(t) && sub.before(mark) && sub.admits(kind));
             if missed {
                 conn.shared.close(close);
             }

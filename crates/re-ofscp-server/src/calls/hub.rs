@@ -32,7 +32,7 @@ use ofscp_core::wire::{IceServer, SessionId, Signal, SignalPeer, Timestamp};
 use ofscp_core::ws::{Body as _, CallSignalEvent, Event, ParticipantChange};
 use tokio::runtime::Handle;
 
-use super::fanout::{self, FanOut, FanOutQueue};
+use super::fanout::{self, FanOut, FanOutHold, FanOutQueue};
 use super::ice::IceProvider;
 use super::limits::{ACTOR_BURST, ACTOR_RATE, ActorBuckets, RING_BURST, RING_INTERVAL};
 use super::live::CallBook;
@@ -111,7 +111,7 @@ impl CallHub {
     ) -> Arc<Self> {
         Arc::new_cyclic(|me: &Weak<Self>| {
             let (fanout, jobs) = FanOutQueue::new();
-            runtime.spawn(fanout::run(me.clone(), jobs));
+            runtime.spawn(fanout::run(me.clone(), jobs, fanout.holds()));
             let sfu = sfu.map(|listen| Sfu::start(listen, me.clone(), &runtime));
             Self {
                 sfu,
@@ -177,6 +177,14 @@ impl CallHub {
         if let Some(notices) = self.notices.get() {
             notices.flush().await;
         }
+    }
+
+    /// Hold the fan-out worker: no channel event reaches a non-participant
+    /// subscriber until the returned hold is dropped, as when the worker
+    /// lags behind a slow access read (`fanout.rs`). A test seam; nothing
+    /// in the server takes one.
+    pub fn hold_fanout(&self) -> FanOutHold {
+        self.fanout.hold()
     }
 
     /// The live calls.
