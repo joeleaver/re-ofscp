@@ -1,5 +1,6 @@
 //! Scaffold-level checks: the deployed schema parses, health answers, and
-//! jkbase sends every web page path to the app.
+//! jkbase sends every web page path to the app and the calls forwarding
+//! unit's UDP port to where it binds.
 
 use std::sync::Arc;
 
@@ -69,6 +70,25 @@ fn routes() -> toml::Table {
         .as_table()
         .expect("[routes] is a table")
         .clone()
+}
+
+/// jkbase forwards `[l4.sfu]` to `127.0.0.1:guest_port` over UDP, which
+/// must be where the forwarding unit binds by default (0028,
+/// *Infrastructure*).
+#[test]
+fn jkbase_forwards_the_sfu_port_to_where_the_unit_binds() {
+    let manifest: toml::Table = include_str!("../../../jkbase.toml")
+        .parse()
+        .expect("jkbase.toml must parse");
+    let sfu = &manifest["l4"]["sfu"];
+    assert_eq!(sfu["proto"].as_str(), Some("udp"));
+    let guest_port = sfu["guest_port"].as_integer().expect("guest_port");
+    assert_eq!(
+        guest_port,
+        i64::from(re_ofscp_server::calls::config::DEFAULT_SFU_GUEST_PORT)
+    );
+    let idle = sfu["idle_timeout"].as_integer().expect("idle_timeout");
+    assert!((15..=600).contains(&idle), "jkbase's bounds: {idle}");
 }
 
 fn to_app(route: &toml::Value) -> bool {

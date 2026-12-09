@@ -33,13 +33,14 @@ mod policy;
 pub mod routes;
 mod session;
 pub mod sfu;
+mod sfu_capacity;
 mod signal;
 mod snapshots;
 mod state;
 
 pub use self::call_limit::CallLimitAt;
 pub use self::commands::{CALL_COMMANDS, Sender};
-pub use self::error::CallError;
+pub use self::error::{CallError, Unavailable};
 pub use self::events::{Audience, Effect, RingOutcome};
 pub use self::hub::CallHub;
 pub use self::join::{Admission, ChannelAccess, JoinFlags, JoinRequest, Joined};

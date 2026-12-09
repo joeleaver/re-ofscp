@@ -247,6 +247,9 @@ mod tests {
         "UploadSlot",
         // Never issued for a guest, which has no password (decision 0033).
         "PasswordReset",
+        // The calls forwarding unit's monthly egress meter; names no one
+        // (decision 0028, *Egress*).
+        "SfuEgressMonth",
     ];
 
     #[test]

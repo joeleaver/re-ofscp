@@ -47,6 +47,7 @@ fn nothing_set_means_no_provider_and_the_defaults() {
     assert!(!c.enabled);
     assert_eq!(c.ice, None);
     assert_eq!(c.turn_ttl_secs, 14_400);
+    assert!(!c.sfu.enabled);
     assert_eq!(c.sfu.public_addr, None);
     assert_eq!(c.sfu.guest_port, 24_000);
     assert_eq!(c.sfu.max_participants, 25);
@@ -309,13 +310,106 @@ fn capabilities_follow_the_configured_infrastructure() {
     );
     let both: Vec<_> = COTURN.iter().chain(sfu.iter()).copied().collect();
     assert!(load(&both).unwrap().enabled, "`sfu` carries the switch");
-    // A configured SFU is read, but never advertised until the forwarding
-    // unit exists (0028, *Delivery*): the capabilities are mesh's alone.
+    // A configured SFU is read, but never advertised until the operator
+    // switches it on (0028, *Delivery*): the capabilities are mesh's alone.
     let both = load(&both).unwrap();
     assert!(both.sfu.public_addr.is_some(), "the SFU is configured");
+    assert!(!both.sfu.enabled, "the SFU switch defaults off");
     assert_eq!(both.capabilities(), mesh_only);
+    assert!(!both.hosts_sfu());
     // Nor does an SFU without an ICE provider advertise anything.
     assert_eq!(load(&sfu).unwrap().capabilities(), None);
+}
+
+const SFU_ON: [(&str, &str); 4] = [
+    ("CALLS_ENABLED", "true"),
+    ("CALLS_SFU_ENABLED", "true"),
+    ("CALLS_SFU_PUBLIC_IP", "54.39.17.150"),
+    ("CALLS_SFU_PUBLIC_PORT", "24000"),
+];
+
+/// `CALLS_SFU_ENABLED=true` with calls hosted and the public address
+/// configured advertises `sfu`, with its caps and `simulcast` (0028,
+/// *Delivery*, stage 4b); every condition is needed.
+#[test]
+fn the_sfu_switch_advertises_sfu_beside_mesh() {
+    let on: Vec<_> = COTURN.iter().chain(SFU_ON.iter()).copied().collect();
+    let config = load(&on).unwrap();
+    assert!(config.sfu.enabled);
+    assert!(config.hosts_sfu());
+    assert_eq!(
+        config.capabilities(),
+        Some(CallsCapabilities {
+            mesh: Some(MESH_CAPS),
+            sfu: Some(config.sfu.caps()),
+            direct_calls: None,
+            ring_seconds: None,
+        })
+    );
+    // Calls switched off: nothing, the SFU switch notwithstanding.
+    let calls_off: Vec<_> = on
+        .iter()
+        .copied()
+        .filter(|(k, _)| *k != "CALLS_ENABLED")
+        .collect();
+    let off = load(&calls_off).unwrap();
+    assert_eq!(off.capabilities(), None);
+    assert!(!off.hosts_sfu());
+    // No ICE provider: no calls at all.
+    let no_ice = load(&SFU_ON).unwrap();
+    assert_eq!(no_ice.capabilities(), None);
+    assert!(!no_ice.hosts_sfu());
+    // Explicitly off is off.
+    let explicit: Vec<_> = on
+        .iter()
+        .map(|(k, v)| {
+            (
+                *k,
+                if *k == "CALLS_SFU_ENABLED" {
+                    "false"
+                } else {
+                    *v
+                },
+            )
+        })
+        .collect();
+    assert_eq!(
+        load(&explicit).unwrap().capabilities().and_then(|c| c.sfu),
+        None
+    );
+}
+
+/// The switch without the public address is refused at startup: the
+/// unit could be advertised and reached by nobody.
+#[test]
+fn the_sfu_switch_needs_the_public_address() {
+    let no_addr: Vec<_> = COTURN
+        .iter()
+        .copied()
+        .chain([("CALLS_ENABLED", "true"), ("CALLS_SFU_ENABLED", "true")])
+        .collect();
+    assert!(
+        matches!(
+            load(&no_addr),
+            Err(ConfigError::Missing("CALLS_SFU_PUBLIC_IP"))
+        ),
+        "{:?}",
+        load(&no_addr)
+    );
+    assert_eq!(
+        invalid_name(load(&[("CALLS_SFU_ENABLED", "yes")])),
+        "CALLS_SFU_ENABLED"
+    );
+}
+
+/// In production the media socket binds loopback at the guest port,
+/// where jkbase's `[l4.sfu]` forwards (0028, *Infrastructure*).
+#[test]
+fn the_unit_binds_loopback_at_the_guest_port() {
+    let c = load(&[]).unwrap();
+    assert_eq!(c.sfu.bind_addr(), "127.0.0.1:24000".parse().unwrap());
+    let c = load(&[("CALLS_SFU_GUEST_PORT", "24123")]).unwrap();
+    assert_eq!(c.sfu.bind_addr(), "127.0.0.1:24123".parse().unwrap());
 }
 
 /// `sfu` is advertised with the forwarding unit's caps and `simulcast`
@@ -346,6 +440,14 @@ fn sfu_caps_carry_simulcast() {
     );
     let wire = serde_json::to_value(caps).unwrap();
     assert_eq!(wire["simulcast"], true);
-    // Not switched on yet: no `sfu`, so no `simulcast` either.
+    // Not switched on: no `sfu`, so no `simulcast` either.
     assert_eq!(config.capabilities().and_then(|c| c.sfu), None);
+    // Switched on, `sfu` carries it.
+    let on: Vec<_> = pairs
+        .iter()
+        .copied()
+        .chain([("CALLS_SFU_ENABLED", "true")])
+        .collect();
+    let sfu = load(&on).unwrap().capabilities().and_then(|c| c.sfu);
+    assert_eq!(sfu.and_then(|s| s.simulcast), Some(true));
 }

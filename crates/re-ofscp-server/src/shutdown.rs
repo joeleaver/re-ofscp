@@ -19,6 +19,9 @@ use tokio::time::{Instant, timeout_at};
 /// ([`crate::ws::WsConfig::shutdown_grace`], part of this) and its requests
 /// answered. Those still running then are left to run beside the rest.
 pub const HTTP: Duration = Duration::from_secs(4);
+/// When the forwarding unit's last egress meter write ends (the calls'
+/// sockets are closed by then; docs/decisions/0028, *Monthly quota*).
+pub const SFU_METER: Duration = Duration::from_millis(4_500);
 /// When waiting for joins and redemptions to settle ends.
 pub const JOINS: Duration = Duration::from_secs(7);
 /// When draining the notification queue ends.
@@ -78,7 +81,7 @@ mod tests {
         assert!(ended.is_ok());
         assert_eq!(began, signalled);
         assert_eq!(began.elapsed(), HTTP);
-        for by in [JOINS, NOTIFICATIONS, MAIL, PUSHES, FENCE] {
+        for by in [SFU_METER, JOINS, NOTIFICATIONS, MAIL, PUSHES, FENCE] {
             assert!(!wait(began, by, pending()).await);
             assert_eq!(began.elapsed(), by);
         }

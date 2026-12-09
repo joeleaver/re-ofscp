@@ -9,18 +9,24 @@
 //!   none. Half of a pair is an error. `CALLS_TURN_TTL` bounds every
 //!   credential's life (§9.9).
 //! * **SFU**: `CALLS_SFU_PUBLIC_IP` and `CALLS_SFU_PUBLIC_PORT` (both or
-//!   neither), its caps, its egress rate and its monthly egress ceiling.
-//! * **The switch**: `CALLS_ENABLED` (`true` or `false`, default `false`).
-//!   Calls are hosted only when the operator turns them on *and* an ICE
-//!   provider is configured (0028, *Capability gate*). §9.1 makes a
+//!   neither), the loopback port it binds (`CALLS_SFU_GUEST_PORT`), its
+//!   caps, its egress rate and its monthly egress ceiling.
+//! * **The switches**: `CALLS_ENABLED` (`true` or `false`, default
+//!   `false`). Calls are hosted only when the operator turns them on *and*
+//!   an ICE provider is configured (0028, *Capability gate*). §9.1 makes a
 //!   provider that hosts calls host direct calls too, which are not built
 //!   yet, so having the TURN secrets set must not by itself make a deploy
-//!   advertise calls.
+//!   advertise calls. `CALLS_SFU_ENABLED` (default `false`) turns the
+//!   forwarding unit on: with calls hosted, it binds
+//!   `127.0.0.1:CALLS_SFU_GUEST_PORT`, hosts channel calls in `sfu` and
+//!   advertises it. It needs the public address, so switching it on
+//!   without `CALLS_SFU_PUBLIC_IP` and `CALLS_SFU_PUBLIC_PORT` fails at
+//!   startup (0028, *Delivery*, stage 4b).
 //!
 //! What this configuration lets the provider advertise in
 //! `capabilities.calls` (§9.1) is [`CallsConfig::capabilities`].
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use ofscp_core::wire::{CallsCapabilities, SfuCaps, TopologyCaps};
 
@@ -97,6 +103,10 @@ pub enum IceConfig {
 /// The forwarding unit's address, caps and budgets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SfuConfig {
+    /// The operator's switch (`CALLS_SFU_ENABLED`, default `false`):
+    /// without it the forwarding unit is neither run nor advertised. Set,
+    /// it needs [`SfuConfig::public_addr`].
+    pub enabled: bool,
     /// The public address clients reach it at (`CALLS_SFU_PUBLIC_IP` and
     /// `CALLS_SFU_PUBLIC_PORT`); nothing inside the VM can learn it.
     /// `None`: no SFU.
@@ -122,6 +132,13 @@ pub struct SfuConfig {
 }
 
 impl SfuConfig {
+    /// Where the media socket binds in production: loopback, at the guest
+    /// port jkbase's `[l4.sfu]` forwards the public port to (0028,
+    /// *Infrastructure*).
+    pub fn bind_addr(&self) -> SocketAddr {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), self.guest_port)
+    }
+
     /// What `capabilities.calls.sfu` says when `sfu` is advertised (§9.1):
     /// the caps, and `simulcast: true`, since the forwarding unit accepts
     /// simulcast and chooses which layer to forward to whom (§9.4; 0028,
@@ -139,12 +156,20 @@ impl SfuConfig {
 impl CallsConfig {
     /// Read the calls configuration through `get`.
     pub fn from_lookup(get: &impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
+        let sfu_enabled = switch(get, "CALLS_SFU_ENABLED")?;
+        let public_addr = sfu_addr(get)?;
+        // The unit tells clients only its public address: switched on
+        // without one, it could be advertised and reached by nobody.
+        if sfu_enabled && public_addr.is_none() {
+            return Err(ConfigError::Missing("CALLS_SFU_PUBLIC_IP"));
+        }
         Ok(Self {
             enabled: switch(get, "CALLS_ENABLED")?,
             ice: ice_config(get)?,
             turn_ttl_secs: bounded(get, "CALLS_TURN_TTL", DEFAULT_TURN_TTL_SECS, TURN_TTL_SECS)?,
             sfu: SfuConfig {
-                public_addr: sfu_addr(get)?,
+                enabled: sfu_enabled,
+                public_addr,
                 guest_port: port(get, "CALLS_SFU_GUEST_PORT")?.unwrap_or(DEFAULT_SFU_GUEST_PORT),
                 max_participants: bounded(
                     get,
@@ -168,15 +193,13 @@ impl CallsConfig {
 
     /// What `capabilities.calls` may advertise (§9.1) under this
     /// configuration: nothing unless the operator switched calls on
-    /// (`CALLS_ENABLED`); then `mesh` once an ICE provider is configured.
-    /// `None` means the provider hosts no calls. This one value gates both
-    /// discovery and hosting (`calls::host`), so the two always agree.
-    ///
-    /// Never `sfu`, even with the SFU configured: the forwarding unit is
-    /// not switched on yet, and §9.1 forbids advertising a topology no
-    /// join can use (0028, *Delivery*). [`SfuConfig`] is still read and
-    /// validated, so a deployment's settings are checked before the SFU
-    /// ships; once `sfu` is advertised, it is with [`SfuConfig::caps`].
+    /// (`CALLS_ENABLED`); then `mesh` once an ICE provider is configured,
+    /// and `sfu` too, with [`SfuConfig::caps`], when the forwarding unit is
+    /// switched on (`CALLS_SFU_ENABLED`, which needs its public address).
+    /// `None` means the provider hosts no calls. This one value gates
+    /// discovery, hosting and the forwarding unit (`calls::host`), so they
+    /// always agree: `sfu` is advertised exactly when channel calls are
+    /// hosted in it (§9.1 forbids advertising a topology no join can use).
     /// `directCalls` and `ringSeconds` are not configuration and are left
     /// unset.
     pub fn capabilities(&self) -> Option<CallsCapabilities> {
@@ -184,12 +207,19 @@ impl CallsConfig {
             return None;
         }
         self.ice.as_ref()?;
+        let sfu = (self.sfu.enabled && self.sfu.public_addr.is_some()).then(|| self.sfu.caps());
         Some(CallsCapabilities {
             mesh: Some(MESH_CAPS),
-            sfu: None,
+            sfu,
             direct_calls: None,
             ring_seconds: None,
         })
+    }
+
+    /// Whether the forwarding unit runs: calls are hosted, and `sfu` is
+    /// advertised ([`CallsConfig::capabilities`]).
+    pub fn hosts_sfu(&self) -> bool {
+        self.capabilities().is_some_and(|c| c.sfu.is_some())
     }
 }
 

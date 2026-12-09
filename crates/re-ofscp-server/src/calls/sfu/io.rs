@@ -21,6 +21,7 @@ use tokio::net::UdpSocket;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 
+use super::capacity::Capacity;
 use super::core::{SfuCore, SfuOutput, Ticket};
 use super::roster::{MediaFlags, Roster};
 use super::sdp::{self, OfferRefused};
@@ -40,7 +41,8 @@ const READ_BATCH: usize = 64;
 /// How long the loop sleeps when no connection has asked to be woken.
 const IDLE: Duration = Duration::from_secs(1);
 
-/// Where the forwarding unit listens, and what it tells clients.
+/// Where the forwarding unit listens, what it tells clients, and what it
+/// may send.
 #[derive(Debug)]
 pub struct SfuListen {
     /// The media socket, already bound (on loopback, at the guest port
@@ -48,6 +50,9 @@ pub struct SfuListen {
     pub socket: UdpSocket,
     /// The host candidate: the public address that reaches `socket`.
     pub public: SocketAddr,
+    /// The egress budget and monthly ceiling, and what is measured
+    /// against them (0028, *Egress*).
+    pub capacity: Arc<Capacity>,
 }
 
 /// A signal for the media loop.
@@ -86,6 +91,7 @@ pub struct Sfu {
     roster: Arc<Roster>,
     signals: mpsc::Sender<Inbound>,
     public: SocketAddr,
+    capacity: Arc<Capacity>,
 }
 
 impl Sfu {
@@ -95,17 +101,25 @@ impl Sfu {
         let roster = Arc::new(Roster::default());
         let (signals, inbound) = mpsc::channel(SIGNAL_QUEUE);
         let public = listen.public;
+        let capacity = listen.capacity.clone();
         runtime.spawn(run(listen, roster.clone(), inbound, hub));
         Self {
             roster,
             signals,
             public,
+            capacity,
         }
     }
 
     /// The host candidate clients are told.
     pub fn public_addr(&self) -> SocketAddr {
         self.public
+    }
+
+    /// The egress budget and monthly ceiling, and what is measured
+    /// against them.
+    pub fn capacity(&self) -> &Arc<Capacity> {
+        &self.capacity
     }
 
     /// Hand `signal`, from `from` in `call`, to the forwarding unit. Under
@@ -165,6 +179,7 @@ impl Sfu {
         let session = &p.participant.session;
         if p.state == ParticipantChange::Left {
             self.roster.remove(session);
+            self.capacity.release(session);
         } else {
             self.roster
                 .update(session, MediaFlags::from(&p.participant));
@@ -182,18 +197,25 @@ async fn run(
     mut inbound: mpsc::Receiver<Inbound>,
     hub: Weak<CallHub>,
 ) {
-    let SfuListen { socket, public } = listen;
+    let SfuListen {
+        socket,
+        public,
+        capacity,
+    } = listen;
     let (deliveries, queue) = mpsc::channel(SIGNAL_QUEUE);
     let (lost, mut undelivered) = mpsc::channel(SIGNAL_QUEUE);
     tokio::spawn(deliver(queue, lost, hub));
-    let mut core = SfuCore::new(public);
+    let mut core = SfuCore::new(public).with_egress_budget(capacity.media_budget());
     let mut buf = vec![0_u8; DATAGRAM_MAX];
     let mut out = Vec::new();
     loop {
         sync(&mut core, &roster);
         let now = Instant::now();
         core.poll(now, &mut out);
-        if !flush(&mut core, &socket, &deliveries, &mut out).await {
+        if let Some(load) = core.take_load() {
+            capacity.publish(load);
+        }
+        if !flush(&mut core, &socket, &capacity, &deliveries, &mut out).await {
             return;
         }
         let deadline = core.deadline().unwrap_or(now + IDLE);
@@ -245,11 +267,12 @@ fn sync(core: &mut SfuCore, roster: &Roster) {
     }
 }
 
-/// Send what the core produced. `false` once the delivery task is gone
-/// (the hub is).
+/// Send what the core produced, metering every datagram sent (0028,
+/// *Monthly quota*). `false` once the delivery task is gone (the hub is).
 async fn flush(
     core: &mut SfuCore,
     socket: &UdpSocket,
+    capacity: &Capacity,
     deliveries: &mpsc::Sender<Delivery>,
     out: &mut Vec<SfuOutput>,
 ) -> bool {
@@ -258,11 +281,10 @@ async fn flush(
             SfuOutput::Transmit {
                 destination,
                 contents,
-            } => {
-                if let Err(e) = socket.send_to(&contents, destination).await {
-                    tracing::debug!(error = %e, "writing the sfu socket failed");
-                }
-            }
+            } => match socket.send_to(&contents, destination).await {
+                Ok(n) => capacity.sent(n),
+                Err(e) => tracing::debug!(error = %e, "writing the sfu socket failed"),
+            },
             SfuOutput::Signal {
                 call,
                 session,
@@ -326,14 +348,26 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_session_the_queue_refuses_is_released_from_the_roster() {
-        let (signals, _inbound) = mpsc::channel(1);
-        let sfu = Sfu {
+    /// A handle on no loop, handing signals to `signals`.
+    fn handle(signals: mpsc::Sender<Inbound>) -> Sfu {
+        let config = crate::calls::config::CallsConfig::from_lookup(&|_: &str| None)
+            .expect("the defaults")
+            .sfu;
+        Sfu {
             roster: Arc::new(Roster::default()),
             signals,
             public: SocketAddr::from(([127, 0, 0, 1], 9)),
-        };
+            capacity: Arc::new(Capacity::new(
+                &config,
+                Arc::new(crate::signing::SystemClock),
+            )),
+        }
+    }
+
+    #[test]
+    fn a_session_the_queue_refuses_is_released_from_the_roster() {
+        let (signals, _inbound) = mpsc::channel(1);
+        let sfu = handle(signals);
         let call = LocalId::new("call_1").unwrap();
         let (a, b) = (
             SessionId::new("cps_a").unwrap(),
@@ -359,11 +393,7 @@ mod tests {
         use ofscp_core::ws::CallParticipantEvent;
 
         let (signals, mut inbound) = mpsc::channel(4);
-        let sfu = Sfu {
-            roster: Arc::new(Roster::default()),
-            signals,
-            public: SocketAddr::from(([127, 0, 0, 1], 9)),
-        };
+        let sfu = handle(signals);
         let call = LocalId::new("call_1").unwrap();
         let a = SessionId::new("cps_a").unwrap();
         let flags = MediaFlags::default();

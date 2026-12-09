@@ -4,7 +4,9 @@
 //! host answers, re-offers on joins and leaves with each forwarded section
 //! labelled by its source `session`, relays the clients' media, and refuses
 //! a signal once the session is gone. Every signal event is validated
-//! against the spec's schema; discovery still does not advertise `sfu`.
+//! against the spec's schema. These run the unit through the test seam
+//! (`sfu_topology`), which never advertises `sfu` by itself
+//! (`calls_sfu_egress.rs` covers the switch).
 
 mod common;
 #[path = "common/sfu_member.rs"]
@@ -133,13 +135,13 @@ async fn a_late_joiner_is_offered_the_others_and_they_are_offered_it() {
 }
 
 #[tokio::test]
-async fn sfu_calls_are_still_not_advertised() {
+async fn the_seam_alone_does_not_advertise_sfu() {
     let w = World::sfu().await;
     let (s, doc) = call(&w.env, None, "GET", PATH, None).await;
     assert_eq!(s, StatusCode::OK, "{doc}");
     assert_valid(&schema("provider-discovery.json"), &doc);
     assert!(
         doc["capabilities"]["calls"].get("sfu").is_none(),
-        "the forwarding unit is not offered before PR B: {doc}"
+        "only CALLS_SFU_ENABLED advertises the forwarding unit: {doc}"
     );
 }

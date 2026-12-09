@@ -1068,3 +1068,15 @@ type DmEntry {
     updated_at: i64
     rev: String
 }
+
+// ---- Calls (spec §9; docs/decisions/0028) ----
+
+// The forwarding unit's egress meter (0028, *Monthly quota*): one row per
+// UTC month, `month` = "YYYY-MM", `bytes` = what the unit sent that month
+// (datagram payloads plus IPv4 and UDP headers). Written every few seconds
+// and at shutdown, and only ever raised (the update is filtered on a lower
+// value), so a restart never resets it and racing writers never lower it.
+type SfuEgressMonth {
+    month: String @unique
+    bytes: i64
+}

@@ -225,10 +225,10 @@ impl AppStateBuilder {
     }
 
     /// Host channel calls in `sfu`, with the forwarding unit's media socket
-    /// bound at `bind` (port 0 picks one), when calls are hosted at all.
-    /// The internal switch for the forwarding unit while it is being built
-    /// (docs/decisions/0028, *Delivery*): discovery still advertises only
-    /// `mesh`, and nothing in production sets it (tests).
+    /// bound at `bind` (port 0 picks one), when calls are hosted at all,
+    /// whether or not `CALLS_SFU_ENABLED` is set. A test seam: it changes
+    /// where the unit binds and that it runs, never what discovery says
+    /// (docs/decisions/0028, *Delivery*). Nothing in production sets it.
     #[must_use]
     pub fn sfu_topology(mut self, bind: std::net::SocketAddr) -> Self {
         self.sfu_bind = Some(bind);
@@ -504,6 +504,7 @@ impl AppStateBuilder {
             config: &config.calls,
             grace: self.call_grace,
             sfu_bind: self.sfu_bind,
+            db: &db,
             cloudflare_client: self.cloudflare_client,
             groups: &groups,
             ws: &ws,
