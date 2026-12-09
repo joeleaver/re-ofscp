@@ -5,6 +5,8 @@
 //! * [`store`] and [`s3`]: where the bytes live.
 //! * [`rows`]: the uploads' records in rhypedb.
 //! * [`sniff`] and [`form`]: what an upload is.
+//! * [`probe`], [`thumbnail`] and [`poster`]: what its bytes show, and the
+//!   thumbnails made from them.
 //! * [`upload`]: storing one ([`Media::upload`]).
 //! * [`routes`] and [`serve`]: `POST /api/media` and the attachment `GET`.
 //! * [`token`]: capability URLs.
@@ -22,6 +24,7 @@ pub mod due;
 pub mod form;
 pub mod holders;
 pub mod hosted;
+pub mod poster;
 pub mod probe;
 pub mod ready;
 pub mod recount;
@@ -46,6 +49,7 @@ use re_ofscp_types::Authority;
 use url::Url;
 
 use self::config::MediaConfig;
+use self::poster::PosterDecoder;
 use self::ready::Readiness;
 use self::recount::Recount;
 use self::rows::MediaRows;
@@ -75,6 +79,8 @@ pub struct Media {
     readiness: Readiness,
     /// Bounds the probes and thumbnails running at once (`probe.rs`).
     probing: Arc<tokio::sync::Semaphore>,
+    /// Makes videos' poster frames; none are made without one.
+    poster: Option<Arc<dyn PosterDecoder>>,
 }
 
 impl std::fmt::Debug for Media {
@@ -89,13 +95,14 @@ impl std::fmt::Debug for Media {
 
 impl Media {
     /// Media for the provider `home`, as `config` sets it up, with bytes in
-    /// `store` and rows in `db`.
+    /// `store`, rows in `db`, and videos' poster frames from `poster`.
     pub fn new(
         home: Authority,
         config: &MediaConfig,
         store: Arc<dyn ObjectStore>,
         db: Arc<Db>,
         clock: Arc<dyn Clock>,
+        poster: Option<Arc<dyn PosterDecoder>>,
     ) -> Self {
         Self {
             home,
@@ -108,6 +115,7 @@ impl Media {
             recount: Recount::default(),
             readiness: Readiness::default(),
             probing: Arc::new(tokio::sync::Semaphore::new(probe::PROBES_AT_ONCE)),
+            poster,
         }
     }
 

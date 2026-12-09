@@ -1,0 +1,7 @@
+# Build OpenH264 (the poster-frame decoder, docs/decisions/0039) from its C++
+# alone, without its x86 assembly. Its build script otherwise uses `nasm` when
+# one is installed and quietly skips the assembly when not, so a developer's
+# machine, GitHub's runners and jkbase's builder would each build a different
+# decoder. One frame per upload needs no SIMD.
+[env]
+OPENH264_NO_ASM = "1"
