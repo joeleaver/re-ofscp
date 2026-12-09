@@ -14,6 +14,10 @@ use ofscp_core::{DmId, LocalId};
 /// The `group_id` column of a DM log's rows: no group has an empty id.
 pub const DM_GROUP: &str = "";
 
+/// The prefix of every `dmId` (§7.4); no channel or other local id the
+/// provider issues starts with it.
+pub const DM_PREFIX: &str = "dm_";
+
 /// The log a message, reaction or timeline event belongs to.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Scope {

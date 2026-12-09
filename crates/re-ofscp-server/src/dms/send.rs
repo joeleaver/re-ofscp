@@ -267,9 +267,6 @@ impl Dms {
                     (Consent::Accepted, _) | (_, Consent::Accepted) => Consent::Accepted,
                     _ => Consent::Request,
                 };
-                if e.consent == Consent::Request {
-                    e.requests += 1;
-                }
                 e.updated_at = e.updated_at.max(at);
             })
             .await?;
@@ -295,20 +292,18 @@ impl Dms {
 
     /// A retried send found its message already stored: record the
     /// delivery if recording it failed the first time (the recipient's
-    /// entry does not have it yet). Not when the recipient refuses the
-    /// author now (blocked, or declined, since the first delivery): the
-    /// message stays readable, but the conversation is not listed,
-    /// counted or announced for an author the recipient refuses.
+    /// entry has neither it nor a later message). Not when the recipient
+    /// refuses the author now (blocked, or declined, since the first
+    /// delivery): the message stays readable, but the conversation is not
+    /// listed or announced for an author the recipient refuses.
     async fn repair(&self, author: &Actor, recipient: &Actor, dm_id: &DmId, m: &StoredMessage) {
-        let entry = match self.store.entry(recipient, dm_id).await {
-            Ok(e) => e,
+        match self.recorded(recipient, dm_id, m).await {
+            Ok(true) => return,
+            Ok(false) => {}
             Err(e) => {
                 tracing::warn!(dm_id = %dm_id, error = %e, "checking a DM delivery failed");
                 return;
             }
-        };
-        if entry.as_ref().is_some_and(|e| e.received.is_some()) {
-            return;
         }
         // The message was delivered: as an accepted conversation's if the
         // gate would deliver it so now, otherwise as a request (past the
@@ -325,6 +320,36 @@ impl Dms {
         if let Err(e) = self.delivered(author, recipient, dm_id, consent, m).await {
             tracing::warn!(dm_id = %dm_id, error = %e, "recording a DM delivery failed");
         }
+    }
+
+    /// Whether `recipient`'s entry for `dm_id` records `m`'s delivery: it
+    /// names `m`, or a message after it in the log (whose delivery
+    /// recorded the conversation since). An entry naming a message the
+    /// log no longer holds records nothing later.
+    async fn recorded(
+        &self,
+        recipient: &Actor,
+        dm_id: &DmId,
+        m: &StoredMessage,
+    ) -> Result<bool, DmError> {
+        let Some((id, _)) = self
+            .store
+            .entry(recipient, dm_id)
+            .await?
+            .and_then(|e| e.received)
+        else {
+            return Ok(false);
+        };
+        if id == m.id {
+            return Ok(true);
+        }
+        let scope = Scope::dm(dm_id.clone());
+        let held = self
+            .messages
+            .store()
+            .message(scope.log_key(), id.as_str())
+            .await?;
+        Ok(held.is_some_and(|r| r.seq > m.seq))
     }
 }
 

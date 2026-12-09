@@ -439,6 +439,9 @@ impl AppStateBuilder {
         // recipient's connections without a subscription.
         let pairs: Arc<dyn ws::live::DmPairs> = dms.clone();
         fanout.attach_dms(&pairs);
+        // `dmId` subscriptions, their resume, and DM typing (§7.4).
+        let topics: Arc<dyn ws::dm_topics::DmTopics> = dms.clone();
+        ws.attach_dms(&topics);
         // Becoming contacts is consent (§6.9).
         let consent: Arc<dyn contacts::BecameContacts> = dms.clone();
         contact_book.attach(&consent);

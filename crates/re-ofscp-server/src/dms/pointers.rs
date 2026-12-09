@@ -93,7 +93,7 @@ impl Dms {
             if entry.consent == consent {
                 return self.view(&entry).await;
             }
-            entry.consent = consent;
+            entry.set_consent(consent, self.now_micros());
             if let Written::Done(after) = self.store.write(&entry).await? {
                 self.announce(&after).await;
                 return self.view(&after).await;
@@ -118,6 +118,7 @@ impl Dms {
             if !(entry.listed() && entry.derives()) {
                 continue;
             }
+            let entry = self.settle_contact(entry).await?;
             let key = SortKey {
                 at: entry.updated_at,
                 id: entry.dm_id.to_string(),

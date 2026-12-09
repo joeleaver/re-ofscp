@@ -69,8 +69,12 @@ readers as today and a DM scope as below.
     stored it, or `""`/`0`;
   - `pointer`: 1 once the owner has a conversation pointer;
   - `consent`: `accepted`, `request` or `declined` (decision 0030), and
-    `requests`, the messages delivered while it was `request` (the gate's
-    limit);
+    `consent_at` (µs), when this provider last changed it. An accepted
+    contact settles the entry when it is read (decision 0030 *Contacts
+    settle a DM's consent*): a `request` entry becomes `accepted`, and a
+    `declined` one does too only if the contact was accepted after the
+    decline (`consent_at`). Contacts are timed in whole seconds, so a
+    decline in the same second as the acceptance stands;
   - `updated_at` (µs): the newer of the last delivery and the last
     pointer write; the listing's order;
   - `rev`: a fresh id on every write, so each write is a compare-and-set
@@ -159,9 +163,14 @@ author; the single send path. Order of checks:
 
 The gate and the write run under the conversation's lock (one per
 `dmId`, in-process), so concurrent requests cannot both pass the request
-limit here; across processes the entry's compare-and-set keeps the
-count exact, but two deliveries may both pass the limit's check, which
-overshoots it by at most the number of processes. After the write, still
+limit here; across processes two deliveries may both pass the limit's
+check, which overshoots it by at most the number of processes. The
+limit counts the author's messages in the conversation's log (its
+`MessageTally`), not deliveries the entry recorded: a delivery whose
+entry write failed still counts, so a failing record cannot reopen the
+limit. The tally counts every message the author has in the log, so
+messages sent before a decline-then-reaccept are counted too; the
+conservative reading. After the write, still
 under the log's lock and before `dm.message` goes out
 (`messages::AfterWrite`): the recipient's `DmEntry` records the delivery
 and the consent the gate decided, and if that created the entry or
@@ -170,16 +179,20 @@ if the author is local too, the author's `DmEntry` records it as their
 pointer (cached `lastMessage`, consent `accepted`: writing is consent)
 and the author gets `dm.conversation`. A failure to record the delivery
 is logged; the message is stored and announced anyway, and a retry of
-the send (a duplicate) records it. Answer
+the send (a duplicate) records it, unless the entry already records
+that message or a later one (a newer position in the log), so a late
+retry never moves the entry back. Answer
 `201` with the stored `Message`, or `200` for a duplicate, each with its
 `clientMessageId`. The provider forwards nothing: §8.3 makes the client
 deliver to the recipient's provider, so DMs add **no outbound request
 path** (the Web Push of §10.3 uses the existing push sender and its
 rules).
 
-Rate limit: writes (sends, pointers, accept, decline) per actor (60 at
-once, 120 a minute), and a remote author's also per provider (600,
-1,200), `429` with `Retry-After`.
+Rate limit: writes (sends, edits, deletes, reactions, pointers, accept,
+decline) per actor (60 at once, 120 a minute), and a remote author's
+also per provider (600, 1,200), `429` with `Retry-After`. The provider's
+token is taken first and given back if the actor's check then fails, so
+one actor's flood does not drain its provider's budget.
 
 ### Replies (§7.4 *Replies*)
 
@@ -239,18 +252,37 @@ is `401`. That is the spec's own rule, not a choice here: §4.5's list of
 routes open to anonymous viewers does not include §7.4's (confirmed by
 the OFSCP oracle, 2026-12-07).
 
-## Edits, deletes, reactions (§7.4, §8.3)
+## Edits, deletes, reactions (merged spec §7.4 *Write paths*, lost-conn/ofscp#76)
 
-`PATCH|DELETE /api/federation/dms/{dmId}/messages/{messageId}` and
-`PUT|DELETE /api/federation/dms/{dmId}/messages/{messageId}/reactions/{key}`,
-user-signed, participants only (`404` otherwise). Only the author edits
-or deletes (`403`); the §7.1 tombstone and no-op rules apply as decision
-0017 has them. Edits and deletes are re-sent as `dm.message` with the new
-position's cursor; a repeated delete is `204` and emits nothing. A
-reaction add or remove emits `dm.reaction` with `messageId`
-(lost-conn/ofscp#63). Consent: an edit or reaction from a sender the
-recipient has blocked or declined is `403` `dm_refused` (a delete is
-always allowed); a reaction from a requester is `dm_request_pending`.
+Each write is served on both prefixes, `/api/dms/…` and
+`/api/federation/dms/…`, with the same handler and answers:
+`PATCH|DELETE …/dms/{dmId}/messages/{messageId}` and
+`PUT|DELETE …/dms/{dmId}/messages/{messageId}/reactions/{key}`,
+user-signed, local or remote signer. Order of checks, as the merged
+§7.4 *Write paths* gives it:
+
+1. Participant: `404` otherwise (as unknown, §7.4).
+2. The message, in this conversation's log: `404`; a tombstone is `404`
+   for `PATCH` and `PUT` (decision 0017).
+3. Author (`403`, edit and delete only), then the edit window (`403`).
+4. The body or the reaction key: `400`.
+5. A reaction add the actor already holds: `200` with the existing
+   `Reaction`, emitting nothing, whatever consent would decide (the same
+   way a delivery's duplicate lookup comes before consent).
+6. Consent, last: an edit or reaction add towards a local counterparty
+   whose `DmGate` would refuse the actor's next DM is `403` `dm_refused`,
+   one that would be a request past its limit is `dm_request_pending`.
+   A request's sender may edit and react while the request is under its
+   limit. A delete and a reaction remove are always allowed. A remote
+   counterparty's consent is its own provider's to apply.
+7. The change, under the conversation's lock; the consent check runs
+   inside the log's lock (`messages::WriteGate`) so it sees the same
+   state as the write.
+
+Edits and deletes are re-sent as `dm.message` with the new position's
+cursor; a repeated delete is `204` and emits nothing. A reaction add
+(`201`) or remove (`204`) emits `dm.reaction` with `messageId`
+(lost-conn/ofscp#63). DM writes never create notifications.
 
 ## Real-time (§7.4 *Real-time*)
 
@@ -274,13 +306,22 @@ always allowed); a reaction from a requester is `dm_request_pending`.
   `Timeline` and `TopicAuthorizer` dispatch on the topic: `dm_…` to
   `dms`, anything else to channels.
 - **Typing:** `typing.start|stop` with a `dmId` as `channelId`: a
-  non-participant gets `not_found`; a blocked or declined sender gets
-  `forbidden`; a requester's typing is dropped silently. `dm.typing` goes
-  to both participants' connections here and the subscribers, with the
-  channel typing expiry (6 s) and disconnect rules.
+  non-participant gets `not_found`. A `typing.start` is judged as the
+  typist's next DM would be: refused (`error` `dm_refused`) where it
+  would be refused, dropped silently where it would be a request, and
+  delivered where it would be accepted; towards a remote counterparty it
+  is delivered. A `typing.stop` is never answered with a consent error:
+  it is delivered where a start would be, and otherwise dropped.
+  `dm.typing` goes to the counterparty's connections here and the
+  conversation's subscribers (not back to the typist), with the channel
+  typing expiry (6 s) and disconnect rules.
 - Events are delivered under the conversation's lock, in position order.
 
 ## Read markers and push
+
+**Not done yet** (deferred from the DM work's part B): the read markers
+and Web Push below are the design; until they land, DM scopes are not
+listed in `GET /api/me/read-markers` and a DM triggers no Web Push.
 
 - `GET /api/me/read-markers` lists every listed `DmEntry` as a scope
   (`scopeId` = the `dmId`, no `groupId`), with exact unread counts from
