@@ -201,6 +201,11 @@ pub async fn env_with(opts: EnvOptions) -> Env {
     }
     let state = b.build().unwrap();
     state.restore_replay().await.unwrap();
+    // As `main` does before admitting `sfu` receivers (0028, *Monthly
+    // quota*).
+    if let Some(calls) = &state.calls {
+        calls.restore_meter().await.unwrap();
+    }
     if !opts.no_federation {
         state.load_federation().await.unwrap();
     }
@@ -227,6 +232,22 @@ pub async fn restarted_with_media(env: &Env, store: Arc<dyn ObjectStore>) -> App
         .clock(env.clock.clone())
         .build()
         .unwrap();
+    state.load_federation().await.unwrap();
+    state
+}
+
+/// A second provider process over `env`'s database hosting calls with
+/// `vars` and the forwarding unit on a fresh loopback port, its egress
+/// meter restored (as after a restart; 0028, *Monthly quota*).
+pub async fn restarted_with_sfu(env: &Env, vars: &[(&'static str, String)]) -> AppState {
+    let state = AppState::builder(config(&env.server, None, true, None, vars, false, true))
+        .clock(env.clock.clone())
+        .sfu_topology(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+        .build()
+        .unwrap();
+    if let Some(calls) = &state.calls {
+        calls.restore_meter().await.unwrap();
+    }
     state.load_federation().await.unwrap();
     state
 }

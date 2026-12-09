@@ -239,6 +239,7 @@ fn every_error_maps_to_its_registry_code_and_status() {
         (
             CallError::ServiceUnavailable {
                 retry_after_secs: 1,
+                cause: crate::calls::Unavailable::Egress,
             },
             "service_unavailable",
             503,

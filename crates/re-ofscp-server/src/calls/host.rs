@@ -7,6 +7,9 @@
 //! summary), the WebSocket hub (the `call.*` commands, disconnects) and
 //! the access follower. Otherwise nothing is built and every call
 //! surface keeps answering as a provider without `capabilities.calls`.
+//! With the forwarding unit switched on too (`CALLS_SFU_ENABLED`), it
+//! binds its media socket and channel calls are hosted in `sfu` (0028,
+//! *Delivery*, stage 4b).
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -19,8 +22,10 @@ use super::config::{CallsConfig, MESH_CAPS};
 use super::hub::CallHub;
 use super::ice::{IceProvider, IceSetupError};
 use super::live::CallBook;
-use super::sfu::SfuListen;
+use super::sfu::{Capacity, SfuListen};
+use super::sfu_capacity::MeterStore;
 use super::{Policy, PolicyError, follow};
+use crate::db::Db;
 use crate::groups::Groups;
 use crate::outbound::service::ServiceClient;
 use crate::signing::Clock;
@@ -54,9 +59,12 @@ pub struct Parts<'a> {
     /// The client Cloudflare's API is reached through, in place of one
     /// pinned to its real origin (a local stand-in, in tests).
     pub cloudflare_client: Option<ServiceClient>,
-    /// Host channel calls in `sfu`, with the media socket bound here
-    /// (`AppStateBuilder::sfu_topology`; see [`host`]).
+    /// Host channel calls in `sfu`, with the media socket bound here,
+    /// whatever the switch says (`AppStateBuilder::sfu_topology`, a test
+    /// seam; see [`host`]).
     pub sfu_bind: Option<SocketAddr>,
+    /// The database, where the month's egress meter is kept.
+    pub db: &'a Arc<Db>,
     /// Groups, channels and access.
     pub groups: &'a Arc<Groups>,
     /// The WebSocket hub.
@@ -71,14 +79,14 @@ pub struct Parts<'a> {
 /// ([`CallsConfig::capabilities`]: the switch is on and an ICE provider is
 /// named); `None` otherwise, so discovery and behaviour always agree.
 ///
-/// Discovery advertises only `mesh`, and production offers only `mesh`,
-/// even when the SFU is configured: the egress budget and the monthly
-/// ceiling are not built yet, and every merge must conform (0028,
-/// *Delivery*, stage 4). The forwarding unit runs only behind the internal
-/// switch `parts.sfu_bind` (`AppStateBuilder::sfu_topology`, which nothing
-/// in production sets): then channel calls get `sfu` with the configured
-/// caps. No ringing either: `directCalls` is not advertised, so a direct
-/// call never rings.
+/// The forwarding unit runs, and channel calls get `sfu` with the
+/// configured caps, exactly when `sfu` is advertised
+/// ([`CallsConfig::hosts_sfu`]: `CALLS_SFU_ENABLED` with the public
+/// address): its socket binds `127.0.0.1:CALLS_SFU_GUEST_PORT`
+/// ([`super::config::SfuConfig::bind_addr`]), where jkbase forwards the
+/// public port. `parts.sfu_bind`, a test seam, runs it at another address,
+/// switched on or not. No ringing: `directCalls` is not advertised, so a
+/// direct call never rings.
 pub fn host(parts: Parts<'_>) -> Result<Option<Arc<CallHub>>, SetupError> {
     if parts.config.capabilities().is_none() {
         return Ok(None);
@@ -90,9 +98,14 @@ pub fn host(parts: Parts<'_>) -> Result<Option<Arc<CallHub>>, SetupError> {
     let Some(ice) = ice else {
         return Ok(None);
     };
-    let sfu = parts
-        .sfu_bind
-        .map(|addr| listen(addr, parts.config, parts.runtime))
+    let bind = parts.sfu_bind.or_else(|| {
+        parts
+            .config
+            .hosts_sfu()
+            .then(|| parts.config.sfu.bind_addr())
+    });
+    let sfu = bind
+        .map(|addr| listen(addr, parts.config, parts.clock.clone(), parts.runtime))
         .transpose()?;
     let sfu_caps = sfu.as_ref().map(|_| TopologyCaps {
         max_participants: parts.config.sfu.max_participants,
@@ -107,6 +120,7 @@ pub fn host(parts: Parts<'_>) -> Result<Option<Arc<CallHub>>, SetupError> {
         parts.clock,
         parts.runtime.clone(),
         sfu,
+        MeterStore::new(parts.db.clone()),
     );
     parts.groups.host_calls(book);
     calls.attach(parts.ws);
@@ -123,10 +137,13 @@ pub fn host(parts: Parts<'_>) -> Result<Option<Arc<CallHub>>, SetupError> {
 /// Bind the media socket at `addr`. Its host candidate is the configured
 /// public address (`CALLS_SFU_PUBLIC_IP`, `CALLS_SFU_PUBLIC_PORT`), or,
 /// when none is configured, the address it bound (a socket clients reach
-/// directly, as in tests over loopback).
+/// directly, as in tests over loopback). Its capacity starts unrestored:
+/// no `sfu` receiver is admitted until the month's meter is read
+/// ([`CallHub::restore_meter`]).
 fn listen(
     addr: SocketAddr,
     config: &CallsConfig,
+    clock: Arc<dyn Clock>,
     runtime: &Handle,
 ) -> Result<SfuListen, SetupError> {
     let fail = |source| SetupError::SfuSocket { addr, source };
@@ -138,5 +155,6 @@ fn listen(
     Ok(SfuListen {
         socket,
         public: config.sfu.public_addr.unwrap_or(bound),
+        capacity: Arc::new(Capacity::new(&config.sfu, clock)),
     })
 }

@@ -12,13 +12,25 @@
 //! which is asked for (PLI). The estimator is told what the receiver is
 //! sent, padded up to the next step, and what it could use, so probing
 //! finds out whether the next step fits.
+//!
+//! Every receiver is also held to its share of the provider-wide egress
+//! budget ([`egress::caps`]; 0028, *Provider-wide*): its floor, and a fair
+//! share of what is left, so under pressure upper layers go first, then
+//! video, everywhere at once. Each choice measures the load the media
+//! loop publishes for admitting joins ([`Load`]).
+//!
+//! [`Ladder`]: crate::calls::sfu::layers::Ladder
 
+use std::collections::HashMap;
 use std::time::Instant;
 
+use ofscp_core::LocalId;
 use ofscp_core::wire::{SessionId, TrackSource};
 use str0m::media::{KeyframeRequestKind, MediaKind, Rid};
 
 use super::SfuCore;
+use crate::calls::sfu::capacity::Load;
+use crate::calls::sfu::egress::{self, Want};
 use crate::calls::sfu::layers::{Video, available};
 use crate::calls::sfu::peer::TrackKey;
 use crate::calls::sfu::route;
@@ -33,12 +45,71 @@ struct Plan {
     desired: u64,
 }
 
+/// What one receiver is forwarded, as of a choice.
+struct Gathered {
+    receiver: SessionId,
+    call: LocalId,
+    /// The audio it is forwarded, in bits per second.
+    audio: u64,
+    /// Its video sections with media, and each one's layers.
+    keys: Vec<TrackKey>,
+    rids: Vec<Vec<Option<Rid>>>,
+    videos: Vec<Video>,
+    /// The layer each video section carries now, as an index into its
+    /// layers; `None` once one is not known.
+    current: Option<Vec<Option<usize>>>,
+    /// Its own limit: its media budget and bandwidth estimate.
+    available: u64,
+    /// Every track it is forwarded with media, at its least: an audio
+    /// track's rate, a video track's lowest layer.
+    floors: Vec<(TrackKey, u64)>,
+}
+
+impl Gathered {
+    /// Its floor and demand within its own limit (0028, *Provider-wide*).
+    fn want(&self) -> Want {
+        let lowest: u64 = self.videos.iter().filter_map(|v| v.layers.first()).sum();
+        let top: u64 = self.videos.iter().filter_map(|v| v.layers.last()).sum();
+        let demand = self.audio.saturating_add(top).min(self.available);
+        Want {
+            floor: self.audio.saturating_add(lowest).min(demand),
+            demand,
+        }
+    }
+}
+
 impl SfuCore {
-    /// Choose every receiver's layers as of `now`, and ask for the
+    /// Share `bps` bits per second of media among every receiver, instead
+    /// of no provider-wide budget (0028, *Provider-wide*).
+    #[must_use]
+    pub fn with_egress_budget(mut self, bps: u64) -> Self {
+        self.egress_budget = bps;
+        self
+    }
+
+    /// The load measured at the last choice, once per choice: each
+    /// receiver's floor, and what a new receiver of each call would need.
+    pub fn take_load(&mut self) -> Option<Load> {
+        self.load.take()
+    }
+
+    /// Choose every receiver's layers as of `now`, within its own limit
+    /// and its share of the provider-wide budget, and ask for the
     /// keyframes the switches wait for.
     pub(super) fn choose(&mut self, now: Instant) {
         let receivers: Vec<SessionId> = self.peers.keys().cloned().collect();
-        let plans: Vec<Plan> = receivers.iter().filter_map(|r| self.plan(r, now)).collect();
+        let gathered: Vec<Gathered> = receivers
+            .iter()
+            .filter_map(|r| self.gather(r, now))
+            .collect();
+        let wants: Vec<Want> = gathered.iter().map(Gathered::want).collect();
+        let caps = egress::caps(&wants, self.egress_budget);
+        self.load = Some(load(&gathered, &wants));
+        let plans: Vec<Plan> = gathered
+            .into_iter()
+            .zip(caps)
+            .filter_map(|(g, cap)| self.plan(g, cap, now))
+            .collect();
         let mut requests = Vec::new();
         for plan in plans {
             let Some(peer) = self.peers.get_mut(&plan.receiver) else {
@@ -57,10 +128,10 @@ impl SfuCore {
         }
     }
 
-    /// `receiver`'s choice as of `now`. A video section whose sender sends
-    /// nothing on it yet is left as it is: its layer is chosen once media
-    /// arrives.
-    fn plan(&mut self, receiver: &SessionId, now: Instant) -> Option<Plan> {
+    /// What `receiver` is forwarded as of `now`. A video section whose
+    /// sender sends nothing on it yet is left out: its layer is chosen
+    /// once media arrives.
+    fn gather(&self, receiver: &SessionId, now: Instant) -> Option<Gathered> {
         let peer = self.peers.get(receiver)?;
         let mut tracks: Vec<(&TrackKey, TrackSource)> = peer.forwarded().collect();
         // One order for every choice, so a tie always goes the same way.
@@ -68,13 +139,17 @@ impl SfuCore {
             (a.0.session.as_str(), a.0.mid.to_string())
                 .cmp(&(b.0.session.as_str(), b.0.mid.to_string()))
         });
-        let mut audio: u64 = 0;
-        let mut keys = Vec::new();
-        let mut rids: Vec<Vec<Option<Rid>>> = Vec::new();
-        let mut videos = Vec::new();
-        // The layer each video section carries now, as an index into its
-        // layers; `None` once one is not known.
-        let mut current: Option<Vec<Option<usize>>> = Some(Vec::new());
+        let mut g = Gathered {
+            receiver: receiver.clone(),
+            call: peer.call.clone(),
+            audio: 0,
+            keys: Vec::new(),
+            rids: Vec::new(),
+            videos: Vec::new(),
+            current: Some(Vec::new()),
+            available: available(peer.estimate(), self.initial_estimate, self.media_budget),
+            floors: Vec::new(),
+        };
         for (key, source) in tracks {
             let Some(sender) = self.peers.get(&key.session).filter(|p| p.conn == key.conn) else {
                 continue;
@@ -83,36 +158,50 @@ impl SfuCore {
                 continue;
             }
             if route::kind_of(source) == MediaKind::Audio {
-                audio = audio.saturating_add(sender.rate(key.mid, now));
+                let rate = sender.rate(key.mid, now);
+                g.audio = g.audio.saturating_add(rate);
+                if rate > 0 {
+                    g.floors.push((key.clone(), rate));
+                }
                 continue;
             }
             let layers = sender.layers(key.mid, now);
-            if layers.is_empty() {
+            let Some(&(_, lowest)) = layers.first() else {
                 continue;
-            }
+            };
             let layer_rids: Vec<Option<Rid>> = layers.iter().map(|(rid, _)| *rid).collect();
             let now_on = match peer.picked(key) {
                 Some(Some(rid)) => layer_rids.iter().position(|r| *r == rid).map(Some),
                 Some(None) => Some(None),
                 None => None,
             };
-            match (current.as_mut(), now_on) {
+            match (g.current.as_mut(), now_on) {
                 (Some(c), Some(layer)) => c.push(layer),
-                _ => current = None,
+                _ => g.current = None,
             }
-            keys.push(key.clone());
-            rids.push(layer_rids);
-            videos.push(Video {
+            g.floors.push((key.clone(), lowest));
+            g.keys.push(key.clone());
+            g.rids.push(layer_rids);
+            g.videos.push(Video {
                 layers: layers.iter().map(|(_, rate)| *rate).collect(),
                 screen: source == TrackSource::Screen,
             });
         }
-        let available = available(peer.estimate(), self.initial_estimate, self.media_budget);
-        let peer = self.peers.get_mut(receiver)?;
-        let allocation = peer.ladder.choose(now, available, audio, &videos, current);
-        let picks = keys
+        Some(g)
+    }
+
+    /// `g`'s receiver's choice as of `now`, within its own limit and its
+    /// share of the provider-wide budget, `cap` (`None`: not held back).
+    fn plan(&mut self, g: Gathered, cap: Option<u64>, now: Instant) -> Option<Plan> {
+        let available = cap.map_or(g.available, |c| g.available.min(c));
+        let peer = self.peers.get_mut(&g.receiver)?;
+        let allocation = peer
+            .ladder
+            .choose(now, available, g.audio, &g.videos, g.current);
+        let picks = g
+            .keys
             .into_iter()
-            .zip(&rids)
+            .zip(&g.rids)
             .zip(&allocation.layers)
             .map(|((key, rids), layer)| (key, layer.and_then(|l| rids.get(l).copied())))
             .collect();
@@ -121,21 +210,58 @@ impl SfuCore {
         // estimate, so a desired rate set from the little a receiver is
         // sent at first (its audio, before video arrives) would make the
         // first probes measure that little and pull the estimate down to
-        // it, pausing video that fits.
+        // it, pausing video that fits. Its own want, not its share of the
+        // provider-wide budget: probing keeps the estimate true for when
+        // room frees up.
         let desired = allocation
             .wanted
             .max(self.initial_estimate)
             .min(self.media_budget);
-        let minimum = allocation
+        let mut minimum = allocation
             .next
             .unwrap_or(allocation.used)
             .min(allocation.wanted)
             .min(desired);
+        // Padding up to the next step is egress too: a receiver held back
+        // is padded only within its share.
+        if cap.is_some() {
+            minimum = minimum.min(available);
+        }
         Some(Plan {
-            receiver: receiver.clone(),
+            receiver: g.receiver,
             picks,
             minimum,
             desired,
         })
+    }
+}
+
+/// The load the receivers in `gathered`, with their `wants`, put on the
+/// unit: each one's floor, and for each call the floor of a new receiver
+/// in it, every track forwarded in the call at its least.
+fn load(gathered: &[Gathered], wants: &[Want]) -> Load {
+    let mut tracks: HashMap<&LocalId, HashMap<&TrackKey, u64>> = HashMap::new();
+    for g in gathered {
+        let call = tracks.entry(&g.call).or_default();
+        for (key, bps) in &g.floors {
+            let at = call.entry(key).or_default();
+            *at = (*at).max(*bps);
+        }
+    }
+    Load {
+        receivers: gathered
+            .iter()
+            .zip(wants)
+            .map(|(g, w)| (g.receiver.clone(), w.floor))
+            .collect(),
+        calls: tracks
+            .into_iter()
+            .map(|(call, t)| {
+                (
+                    call.clone(),
+                    t.values().copied().fold(0, u64::saturating_add),
+                )
+            })
+            .collect(),
     }
 }

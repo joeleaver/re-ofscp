@@ -15,7 +15,8 @@
 //!
 //! Each receiver is forwarded one layer of each sender's video track,
 //! chosen every [`CHOOSE_INTERVAL`] to fit the smaller of its media
-//! budget and its measured bandwidth (`choose`; 0028, **Simulcast**).
+//! budget and its measured bandwidth (`choose`; 0028, **Simulcast**),
+//! and within its share of the provider-wide budget (*Provider-wide*).
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -27,6 +28,7 @@ use str0m::Input;
 use str0m::media::{KeyframeRequestKind, MediaData, Rid};
 use str0m::net::{Protocol, Receive};
 
+use super::capacity::Load;
 use super::demux::{self, Demux};
 use super::layers::MEDIA_BUDGET_BPS;
 use super::peer::{ANSWER_TIMEOUT, AnswerOutcome, Forwarded, OfferKind, Peer, PeerEvent, TrackKey};
@@ -103,6 +105,11 @@ pub struct SfuCore {
     initial_estimate: u64,
     /// When the receivers' layers are next chosen.
     next_choice: Instant,
+    /// The media shared among every receiver, in bits per second (0028,
+    /// *Provider-wide*).
+    egress_budget: u64,
+    /// The load measured at the last choice, until taken.
+    load: Option<Load>,
 }
 
 impl SfuCore {
@@ -123,6 +130,8 @@ impl SfuCore {
             media_budget: MEDIA_BUDGET_BPS,
             initial_estimate: INITIAL_ESTIMATE_BPS,
             next_choice: Instant::now(),
+            egress_budget: u64::MAX,
+            load: None,
         }
     }
 

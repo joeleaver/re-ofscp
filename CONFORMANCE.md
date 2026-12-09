@@ -145,7 +145,7 @@ cargo test -p re-ofscp-server --test conformance_doc -- --exact print_summary --
 | Y11 | Support DM typing for any participant (no `post` grant), answering… | Done | `src/dms/live.rs`, `src/ws/message_commands.rs`, `src/ws/typing.rs`; `tests/dms_ws.rs::typing_goes_as_far_as_the_recipient_s_consent`; decision 0036 | `45b1b2a5d8ce` |
 | Y12 | Support DM replies: reject (`400`) a `reference` whose `type` is… | Done | `src/dms/send.rs`, `src/dms/read.rs`; `tests/dms_send.rs::replies_name_a_parent_here_or_on_a_participants_provider`; decision 0036 | `03fed5571d8c` |
 | Y13 | Keep read markers and unread counts by message id, with… | Done | `src/read_markers/`, `src/read_markers/scopes.rs`; channel scopes: `tests/read_markers.rs`, `tests/read_marker_counts.rs`; DM scopes: `tests/dms_markers.rs`; decisions 0022, 0036 | `ae977d2fb4b2` |
-| Y14 | Host calls (§9): advertise `capabilities.calls` (§9.1); bind each participation to… | In progress | Session `calls` | `3499b6d9fcdd` |
+| Y14 | Host calls (§9): advertise `capabilities.calls` (§9.1); bind each participation to… | In progress | Session `calls` (direct calls remain). Channel calls in `mesh` and, behind `CALLS_SFU_ENABLED`, `sfu` with simulcast and its egress limits: `tests/calls_sfu_egress.rs::sfu_is_advertised_only_when_switched_on`, decision 0028 | `3499b6d9fcdd` |
 | Y15 | For call signalling: deliver a `call.signal` only to the participant… | In progress | Session `calls` | `b2d93a9df701` |
 | Y16 | For call state: keep the §9.5 participant flags, refuse a… | In progress | Session `calls` | `9046974e2cc1` |
 | Y17 | For channel calls: carry the `call` summary on every `call`… | In progress | Session `calls` | `479519958238` |

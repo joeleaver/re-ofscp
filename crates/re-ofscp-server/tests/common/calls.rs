@@ -75,6 +75,35 @@ impl World {
         .await
     }
 
+    /// A world whose provider hosts calls (coturn) with `vars` set too.
+    pub async fn with_vars(vars: Vec<(&'static str, String)>) -> Self {
+        Self::build(
+            EnvOptions {
+                calls: true,
+                vars,
+                ..EnvOptions::default()
+            },
+            true,
+        )
+        .await
+    }
+
+    /// [`World::sfu`] with `vars` set too (the SFU switch, its address,
+    /// budget or ceiling). The forwarding unit binds a fresh loopback port
+    /// whatever they say.
+    pub async fn sfu_with(vars: Vec<(&'static str, String)>) -> Self {
+        Self::build(
+            EnvOptions {
+                calls: true,
+                vars,
+                sfu: Some(std::net::SocketAddr::from(([127, 0, 0, 1], 0))),
+                ..EnvOptions::default()
+            },
+            true,
+        )
+        .await
+    }
+
     /// A world whose provider has an ICE provider (coturn) but calls are
     /// not switched on (`CALLS_ENABLED` unset), so it hosts none (0028,
     /// *Capability gate*).

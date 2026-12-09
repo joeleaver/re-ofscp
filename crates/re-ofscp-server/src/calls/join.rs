@@ -108,6 +108,8 @@ pub struct JoinPlan {
     pub topology: CallTopology,
     /// What the join will do.
     pub kind: JoinKind,
+    /// The call it joins; `None` when it starts one.
+    pub call: Option<LocalId>,
 }
 
 /// What an admitted join does.
@@ -309,6 +311,17 @@ impl Calls {
                 callee: callee.clone(),
             },
         };
-        JoinPlan { topology, kind }
+        let call = match step {
+            Step::Resume(c, _)
+            | Step::Fresh(Fresh::Swap(c, _) | Fresh::Enter(c) | Fresh::Answer(c)) => {
+                Some(c.id.clone())
+            }
+            Step::Fresh(Fresh::StartChannel(_) | Fresh::Ring { .. }) => None,
+        };
+        JoinPlan {
+            topology,
+            kind,
+            call,
+        }
     }
 }

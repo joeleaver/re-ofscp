@@ -110,6 +110,7 @@ fn the_last_check_runs_after_the_machine_and_its_refusal_changes_nothing() {
     let plan = seen.unwrap();
     assert_eq!(plan.kind, JoinKind::Enter);
     assert_eq!(plan.topology, CallTopology::Mesh);
+    assert!(plan.call.is_some(), "it enters a call");
 
     // A machine refusal never reaches the last check.
     let unreadable = channel_req("bob@a.com", 2, VOICE, ChannelAccess::Unreadable);

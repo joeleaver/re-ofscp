@@ -396,9 +396,9 @@ fn problem(e: CallError) -> Problem {
         CallError::TooManyRequests { retry_after_secs } => {
             Problem::too_many_requests(retry_after_secs)
         }
-        CallError::ServiceUnavailable { retry_after_secs } => {
-            Problem::service_unavailable(retry_after_secs)
-        }
+        CallError::ServiceUnavailable {
+            retry_after_secs, ..
+        } => Problem::service_unavailable(retry_after_secs),
     };
     let detail = match e {
         CallError::NotFound => "no such call participant",

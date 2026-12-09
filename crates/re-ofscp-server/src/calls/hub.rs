@@ -37,6 +37,7 @@ use super::ice::IceProvider;
 use super::limits::{ACTOR_BURST, ACTOR_RATE, ActorBuckets};
 use super::live::CallBook;
 use super::sfu::{Sfu, SfuListen};
+use super::sfu_capacity::MeterStore;
 use super::snapshots::Snapshots;
 use super::{Audience, CallError, Effect};
 use crate::groups::Groups;
@@ -73,6 +74,9 @@ pub struct CallHub {
     snapshots: Mutex<Snapshots>,
     /// The forwarding unit, when channel calls are hosted in `sfu`.
     sfu: Option<Sfu>,
+    /// Where the forwarding unit's monthly egress meter is kept
+    /// (`sfu_capacity.rs`).
+    pub(super) meter: MeterStore,
 }
 
 impl std::fmt::Debug for CallHub {
@@ -94,6 +98,7 @@ impl CallHub {
         clock: Arc<dyn Clock>,
         runtime: Handle,
         sfu: Option<SfuListen>,
+        meter: MeterStore,
     ) -> Arc<Self> {
         Arc::new_cyclic(|me: &Weak<Self>| {
             let (fanout, jobs) = FanOutQueue::new();
@@ -101,6 +106,7 @@ impl CallHub {
             let sfu = sfu.map(|listen| Sfu::start(listen, me.clone(), &runtime));
             Self {
                 sfu,
+                meter,
                 book,
                 ice,
                 groups,
@@ -437,9 +443,9 @@ pub fn ws_error(e: CallError, message: &str) -> WsError {
     let error = WsError::new(e.code(), e.status(), message);
     match e {
         CallError::TooManyRequests { retry_after_secs }
-        | CallError::ServiceUnavailable { retry_after_secs } => {
-            error.with_retry_after(retry_after_secs)
-        }
+        | CallError::ServiceUnavailable {
+            retry_after_secs, ..
+        } => error.with_retry_after(retry_after_secs),
         _ => error,
     }
 }

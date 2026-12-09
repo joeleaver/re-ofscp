@@ -35,13 +35,35 @@ pub enum CallError {
         /// Seconds until a retry may succeed.
         retry_after_secs: u64,
     },
-    /// `service_unavailable` (503): the host has no capacity for the join
+    /// `service_unavailable` (503): the host has no capacity for the step
     /// (0028, *Egress*), decided by the caller's last check.
     #[error("service_unavailable")]
     ServiceUnavailable {
         /// Seconds until a retry may succeed.
         retry_after_secs: u64,
+        /// What is unavailable.
+        cause: Unavailable,
     },
+}
+
+/// What a `service_unavailable` refusal lacked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unavailable {
+    /// The session's `iceServers` could not be minted (the ICE provider
+    /// failed).
+    Relay,
+    /// The forwarding unit is too far behind to take a signal.
+    Busy,
+    /// The month's forwarding-unit meter is not restored yet after a
+    /// start (0028, *Monthly quota*).
+    Starting,
+    /// Even audio and the lowest layers would not fit another `sfu`
+    /// receiver within the provider-wide egress budget (0028,
+    /// *Provider-wide*).
+    Egress,
+    /// The forwarding unit's egress this month has reached its ceiling
+    /// (0028, *Monthly quota*).
+    MonthlyCeiling,
 }
 
 impl CallError {

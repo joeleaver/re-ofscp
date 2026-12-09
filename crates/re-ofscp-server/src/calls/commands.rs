@@ -21,7 +21,9 @@ use tokio::time::Instant;
 
 use super::hub::{CallHub, ICE_RETRY_AFTER_SECS, ws_error};
 use super::sfu::SfuRefused;
-use super::{Admission, CallError, ChannelAccess, FreshIds, JoinKind, JoinRequest, SignalRoute};
+use super::{
+    Admission, CallError, ChannelAccess, FreshIds, JoinKind, JoinRequest, SignalRoute, Unavailable,
+};
 use crate::db::doc::new_id;
 use crate::ws::ConnId;
 use crate::ws::protocol::{Command, WsError};
@@ -149,18 +151,21 @@ impl CallHub {
             resume,
         };
         let has_minted = minted.is_armed();
+        let (fresh_call, fresh_session) = (ids.call.clone(), ids.session.clone());
         let joined = calls.join(req, ids, now, |plan| {
             early_token
                 .unwrap_or_else(|| self.actor_limits.take(from.actor, Instant::now()))
                 .map_err(|retry_after_secs| CallError::TooManyRequests { retry_after_secs })?;
             let resumes_kept = plan.kind == JoinKind::Resume && kept.is_some();
-            if resumes_kept || has_minted {
-                Ok(())
-            } else {
-                Err(CallError::ServiceUnavailable {
+            if !(resumes_kept || has_minted) {
+                return Err(CallError::ServiceUnavailable {
                     retry_after_secs: ICE_RETRY_AFTER_SECS,
-                })
+                    cause: Unavailable::Relay,
+                });
             }
+            // Last: an admission reserves the joiner's share (0028,
+            // *Egress*, "Where these refusals sit").
+            self.admit_receiver(plan, &fresh_call, &fresh_session)
         });
         let joined = match joined {
             Ok(joined) => joined,
@@ -289,6 +294,7 @@ impl CallHub {
                             SfuRefused::Busy => ws_error(
                                 CallError::ServiceUnavailable {
                                     retry_after_secs: UNAVAILABLE_RETRY_SECS,
+                                    cause: Unavailable::Busy,
                                 },
                                 "the forwarding unit is busy; send it again",
                             ),
@@ -358,7 +364,15 @@ fn join_refusal(e: CallError) -> &'static str {
         CallError::Forbidden => "you may not join this channel's call",
         CallError::CallFull => "the call is full",
         CallError::TooManyRequests { .. } => "too many call commands; slow down",
-        CallError::ServiceUnavailable { .. } => "the call's relay servers are unavailable; retry",
+        CallError::ServiceUnavailable { cause, .. } => match cause {
+            Unavailable::Relay => "the call's relay servers are unavailable; retry",
+            Unavailable::Busy | Unavailable::Starting => "the provider is unavailable; retry",
+            Unavailable::Egress => "the provider's call capacity is in use; retry later",
+            Unavailable::MonthlyCeiling => {
+                "the provider's monthly call capacity is used up; new joins are refused until \
+                 next month (UTC)"
+            }
+        },
         CallError::VideoLimit | CallError::Conflict => "the join was refused",
     }
 }

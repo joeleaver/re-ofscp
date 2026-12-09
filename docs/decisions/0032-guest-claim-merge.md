@@ -328,7 +328,7 @@ registration and settlement records (`RegistrationInvite`,
 tables (an audit names who acted then), and tables that name no user
 (`Channel`, `GroupClaim`, federation policy, `KnownProvider` (its
 `added_by` is an admin), `TimelineEvent`, `MediaObject` and `UploadSlot` (their upload
-names the uploader)), and password resets (`PasswordReset`, 0033: a
+names the uploader), `SfuEgressMonth` (the calls egress meter, 0028)), and password resets (`PasswordReset`, 0033: a
 guest has no password, so none is ever issued for one, and confirming
 refuses a guest's handle). Mentions inside message text
 are words a person wrote and are not rewritten.
