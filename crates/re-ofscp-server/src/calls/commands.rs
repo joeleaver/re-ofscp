@@ -22,7 +22,8 @@ use tokio::time::Instant;
 use super::hub::{CallHub, ICE_RETRY_AFTER_SECS, ws_error};
 use super::sfu::SfuRefused;
 use super::{
-    Admission, CallError, ChannelAccess, FreshIds, JoinKind, JoinRequest, SignalRoute, Unavailable,
+    Admission, CallError, Calls, ChannelAccess, FreshIds, JoinKind, JoinRequest, RingCheck,
+    SignalRoute, Unavailable,
 };
 use crate::db::doc::new_id;
 use crate::ws::ConnId;
@@ -95,11 +96,11 @@ impl CallHub {
                     .await
                     .map_err(unavailable)?,
             },
-            // Direct calls are not hosted (0028, *Delivery*): the machine
-            // answers `not_found` before it reads the ring check.
-            CallTarget::Direct { dm_id, .. } => Admission::Direct {
+            // §9.7: the ring check, unless the conversation has a call
+            // here (then it does not apply).
+            CallTarget::Direct { dm_id, to } => Admission::Direct {
                 dm_id: dm_id.clone(),
-                ring_callee: None,
+                ring: self.ring_check(from.actor, dm_id, to.as_ref()).await?,
             },
         };
         let ids = fresh_ids()?;
@@ -110,6 +111,9 @@ impl CallHub {
             admission,
             Admission::Channel {
                 access: ChannelAccess::Allowed { .. },
+                ..
+            } | Admission::Direct {
+                ring: RingCheck::Unchecked | RingCheck::Callee(_),
                 ..
             }
         );
@@ -131,8 +135,20 @@ impl CallHub {
         let kept = resume
             .as_ref()
             .and_then(|s| Some((s.clone(), self.servers_of(s)?)));
+        // If the call the ring check was skipped for has ended since, check
+        // now (once: a check made is right whether or not a call has
+        // started since, which the machine then joins instead).
+        let mut calls = loop {
+            if let Some(calls) = self.lock_checked(&admission) {
+                break calls;
+            }
+            if let (CallTarget::Direct { dm_id, to }, Admission::Direct { ring, .. }) =
+                (&join.target, &mut admission)
+            {
+                *ring = self.ring_check_now(from.actor, dm_id, to.as_ref()).await?;
+            }
+        };
         let now = self.now();
-        let mut calls = self.book().lock();
         if let (
             Some(read),
             Admission::Channel {
@@ -156,6 +172,11 @@ impl CallHub {
             early_token
                 .unwrap_or_else(|| self.actor_limits.take(from.actor, Instant::now()))
                 .map_err(|retry_after_secs| CallError::TooManyRequests { retry_after_secs })?;
+            // §9.9: a join that would ring takes the caller's ring token
+            // too.
+            if let JoinKind::Ring { .. } = plan.kind {
+                self.take_ring(from.actor)?;
+            }
             let resumes_kept = plan.kind == JoinKind::Resume && kept.is_some();
             if !(resumes_kept || has_minted) {
                 return Err(CallError::ServiceUnavailable {
@@ -205,6 +226,20 @@ impl CallHub {
             self.recheck_later(group);
         }
         Ok(())
+    }
+
+    /// The book's lock for a join with `admission`, unless it is a direct
+    /// call's whose ring check was skipped for a call that has ended
+    /// since (`None`: make the check first).
+    fn lock_checked(&self, admission: &Admission) -> Option<std::sync::MutexGuard<'_, Calls>> {
+        let calls = self.book().lock();
+        match admission {
+            Admission::Direct {
+                dm_id,
+                ring: RingCheck::Unchecked,
+            } if !calls.has_direct_call(dm_id) => None,
+            _ => Some(calls),
+        }
     }
 
     /// `call.leave` (§9.3).
@@ -362,6 +397,10 @@ fn join_refusal(e: CallError) -> &'static str {
         CallError::BadRequest => "that channel is not a call channel, or the join is malformed",
         CallError::NotFound => "no such channel or conversation",
         CallError::Forbidden => "you may not join this channel's call",
+        // The same words as a refused DM, whichever rule refused it
+        // (§6.8 *What the blocked actor can observe*).
+        CallError::DmRefused => "refused by the recipient",
+        CallError::DmRequestPending => "a message request is pending",
         CallError::CallFull => "the call is full",
         CallError::TooManyRequests { .. } => "too many call commands; slow down",
         CallError::ServiceUnavailable { cause, .. } => match cause {

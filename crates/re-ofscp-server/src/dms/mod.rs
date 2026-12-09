@@ -65,6 +65,7 @@ pub mod push;
 pub mod read;
 pub mod rekey;
 pub mod relog;
+pub mod ring;
 pub mod routes;
 pub mod send;
 pub mod store;

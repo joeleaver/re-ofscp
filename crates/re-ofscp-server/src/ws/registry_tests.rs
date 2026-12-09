@@ -603,3 +603,34 @@ fn a_subject_that_is_gone_ends_its_presence_subscriptions() {
         Some(Ok(()))
     );
 }
+
+/// A direct call's events go to confirmed connections only, so one still
+/// finishing its handshake gets its `call.ring` from the replay at
+/// confirmation and never a second copy (`calls::ringing`).
+#[test]
+fn send_to_confirmed_skips_a_connection_still_confirming() {
+    let r = Registry::new(limits(), local());
+    let alice = actor("alice@a.example");
+    let Admitted {
+        id: done,
+        shared: _s1,
+        events: mut rx1,
+    } = r.admit("c").unwrap();
+    let Admitted {
+        id: pending,
+        shared: _s2,
+        events: mut rx2,
+    } = r.admit("c").unwrap();
+    r.authenticate(done, &alice, "k1").unwrap();
+    r.authenticate(pending, &alice, "k2").unwrap();
+    assert!(r.confirm(done, text("ok")));
+    drain(&mut rx1);
+    r.send_to_confirmed(&alice, &text("ring"));
+    assert_eq!(drain(&mut rx1), vec!["ring"]);
+    assert!(drain(&mut rx2).is_empty(), "not confirmed yet");
+    assert!(r.confirm(pending, text("ok")));
+    assert_eq!(drain(&mut rx2), vec!["ok"]);
+    r.send_to_confirmed(&alice, &text("ended"));
+    assert_eq!(drain(&mut rx1), vec!["ended"]);
+    assert_eq!(drain(&mut rx2), vec!["ended"]);
+}

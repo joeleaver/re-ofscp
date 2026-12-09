@@ -260,8 +260,9 @@ fn the_switch_is_a_boolean_that_defaults_off() {
 
 /// An ICE provider alone hosts nothing until the operator switches calls
 /// on (0028, *Capability gate*): §9.1 makes a call host host direct calls
-/// too, which are not built yet. Production has the Cloudflare secrets
-/// set, so this is what keeps a deploy from advertising calls early.
+/// too, whose pushes are not built yet. Production has the Cloudflare
+/// secrets set, so this is what keeps a deploy from advertising calls
+/// early.
 #[test]
 fn capabilities_need_the_switch() {
     assert_eq!(load(&CF).unwrap().capabilities(), None);
@@ -304,8 +305,8 @@ fn capabilities_follow_the_configured_infrastructure() {
         Some(CallsCapabilities {
             mesh: Some(MESH_CAPS),
             sfu: None,
-            direct_calls: None,
-            ring_seconds: None,
+            direct_calls: Some(true),
+            ring_seconds: Some(RING_SECONDS),
         })
     );
     let both: Vec<_> = COTURN.iter().chain(sfu.iter()).copied().collect();
@@ -342,8 +343,8 @@ fn the_sfu_switch_advertises_sfu_beside_mesh() {
         Some(CallsCapabilities {
             mesh: Some(MESH_CAPS),
             sfu: Some(config.sfu.caps()),
-            direct_calls: None,
-            ring_seconds: None,
+            direct_calls: Some(true),
+            ring_seconds: Some(RING_SECONDS),
         })
     );
     // Calls switched off: nothing, the SFU switch notwithstanding.

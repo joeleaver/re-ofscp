@@ -13,10 +13,10 @@
 //!   caps, its egress rate and its monthly egress ceiling.
 //! * **The switches**: `CALLS_ENABLED` (`true` or `false`, default
 //!   `false`). Calls are hosted only when the operator turns them on *and*
-//!   an ICE provider is configured (0028, *Capability gate*). §9.1 makes a
-//!   provider that hosts calls host direct calls too, which are not built
-//!   yet, so having the TURN secrets set must not by itself make a deploy
-//!   advertise calls. `CALLS_SFU_ENABLED` (default `false`) turns the
+//!   an ICE provider is configured (0028, *Capability gate*), so having
+//!   the TURN secrets set does not by itself make a deploy advertise
+//!   calls. A provider that hosts calls hosts direct calls too
+//!   (`directCalls`, ringing [`RING_SECONDS`]). `CALLS_SFU_ENABLED` (default `false`) turns the
 //!   forwarding unit on: with calls hosted, it binds
 //!   `127.0.0.1:CALLS_SFU_GUEST_PORT`, hosts channel calls in `sfu` and
 //!   advertises it. It needs the public address, so switching it on
@@ -32,6 +32,10 @@ use ofscp_core::wire::{CallsCapabilities, SfuCaps, TopologyCaps};
 
 use super::ice::coturn::TurnUrl;
 use crate::config::{ConfigError, Redacted};
+
+/// How long a direct call rings before it is missed (§9.1 `ringSeconds`,
+/// the spec's recommendation).
+pub const RING_SECONDS: u32 = 45;
 
 /// Default `CALLS_TURN_TTL`: 4 hours.
 pub const DEFAULT_TURN_TTL_SECS: u32 = 4 * 60 * 60;
@@ -200,8 +204,8 @@ impl CallsConfig {
     /// discovery, hosting and the forwarding unit (`calls::host`), so they
     /// always agree: `sfu` is advertised exactly when channel calls are
     /// hosted in it (§9.1 forbids advertising a topology no join can use).
-    /// `directCalls` and `ringSeconds` are not configuration and are left
-    /// unset.
+    /// Direct calls come with every call host: `directCalls` is `true`
+    /// and `ringSeconds` is [`RING_SECONDS`] (§9.7).
     pub fn capabilities(&self) -> Option<CallsCapabilities> {
         if !self.enabled {
             return None;
@@ -211,8 +215,8 @@ impl CallsConfig {
         Some(CallsCapabilities {
             mesh: Some(MESH_CAPS),
             sfu,
-            direct_calls: None,
-            ring_seconds: None,
+            direct_calls: Some(true),
+            ring_seconds: Some(RING_SECONDS),
         })
     }
 

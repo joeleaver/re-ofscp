@@ -135,8 +135,15 @@ impl Handshake<'_> {
                     hub.now(),
                 );
                 // Only now is the actor online (§7.5): a handshake that
-                // failed after registering never counted as live.
-                if !hub.registry.confirm(self.id, ack.into()) {
+                // failed after registering never counted as live. Where
+                // calls are hosted, the call hub confirms it, with a
+                // `call.ring` for each direct call ringing the actor
+                // (§9.7).
+                let confirmed = match hub.calls() {
+                    Some(calls) => calls.confirm_ringing(self.id, &verified.actor, ack.into()),
+                    None => hub.registry.confirm(self.id, ack.into()),
+                };
+                if !confirmed {
                     return None;
                 }
                 tracing::info!(conn = %self.id, actor = %verified.actor, key = %verified.key_id, "WebSocket authenticated");

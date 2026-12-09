@@ -39,6 +39,9 @@ pub enum PolicyError {
     /// The grace exceeds the spec's 30 seconds, or is zero.
     #[error("the suspend grace is between 1 ms and 30 s")]
     Grace,
+    /// A ring time with no direct calls, of zero, or past `ringSeconds`.
+    #[error("the ring time is above zero and within ringSeconds, with direct calls hosted")]
+    Ring,
 }
 
 impl Policy {
@@ -73,6 +76,22 @@ impl Policy {
             ring: ring_seconds.map(|s| Duration::from_secs(u64::from(s.get()))),
             grace,
         })
+    }
+
+    /// This policy with direct calls ringing for `after` instead of the
+    /// `ringSeconds` it advertises: a test seam
+    /// (`AppStateBuilder::call_ring`), so a ring can be missed without
+    /// waiting out the advertised time. Refused unless direct calls are
+    /// hosted and `after` is above zero and within `ringSeconds`, so a
+    /// ring never outlasts what clients were told (§9.1).
+    pub fn ring_after(mut self, after: Duration) -> Result<Self, PolicyError> {
+        match self.ring {
+            Some(advertised) if !after.is_zero() && after <= advertised => {
+                self.ring = Some(after);
+                Ok(self)
+            }
+            _ => Err(PolicyError::Ring),
+        }
     }
 
     /// Whether direct calls are hosted (§9.1 `directCalls`).

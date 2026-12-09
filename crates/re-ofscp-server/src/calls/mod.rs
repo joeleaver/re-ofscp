@@ -12,6 +12,11 @@
 //! the timers and owns the media plane is a separate layer (0028,
 //! *Structure*). Everything here assumes it runs under that shell's one
 //! lock, so a check and the change it guards are never split.
+//!
+//! Who may ring whom is not the machine's to decide: `ringing` asks the DM
+//! layer through [`ringing::RingGate`] before a ring reaches the machine,
+//! and the machine only acts on the answer ([`RingCheck`]; 0028, *Direct
+//! calls*).
 
 mod call_limit;
 mod commands;
@@ -30,6 +35,7 @@ pub mod limits;
 pub mod live;
 mod moderation;
 mod policy;
+pub mod ringing;
 pub mod routes;
 mod session;
 pub mod sfu;
@@ -44,7 +50,7 @@ pub use self::error::{CallError, Unavailable};
 pub use self::events::{Audience, Effect, RingOutcome};
 pub use self::hub::CallHub;
 pub use self::join::{Admission, ChannelAccess, JoinFlags, JoinRequest, Joined};
-pub use self::join::{JoinKind, JoinPlan};
+pub use self::join::{JoinKind, JoinPlan, RingCheck};
 pub use self::moderation::{MoveOutcome, MoveRequest, MoveTarget, ServerFlags};
 pub use self::policy::{DEFAULT_GRACE, FreshIds, MAX_GRACE, Policy, PolicyError};
 pub use self::session::Updated;

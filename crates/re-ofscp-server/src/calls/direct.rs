@@ -1,17 +1,40 @@
 //! Ending a direct call's ring (§9.7, *Ending a ring*): the callee's
 //! `call.decline` and the ring timeout. A caller leaving a ring
 //! (`cancelled`) is the ordinary end of a participation (`state.rs`), and
-//! answering is a join (`join_apply.rs`).
+//! answering is a join (`join_apply.rs`). Also who may read a direct
+//! call (§9.7, *Who is a participant*).
 
-use ofscp_core::wire::Timestamp;
+use ofscp_core::wire::{Call, CallScope, Timestamp};
 use ofscp_core::ws::CallEndReason;
-use ofscp_core::{Actor, LocalId};
+use ofscp_core::{Actor, DmId, LocalId};
 
 use super::error::CallError;
 use super::events::Effect;
 use super::state::Calls;
 
 impl Calls {
+    /// The snapshot of `dm_id`'s call for `actor` (§9.2 `GET
+    /// /api/dms/{dmId}/call`): only the call's caller and callee read it,
+    /// whether or not they hold any message or pointer for the
+    /// conversation (§9.7, *Who is a participant*). `None` for anyone
+    /// else, and for a conversation with no call here.
+    pub fn direct_call_for(&self, dm_id: &DmId, actor: &Actor) -> Option<Call> {
+        let scope = CallScope::Direct {
+            dm_id: dm_id.clone(),
+        };
+        let call = self.live_for(&scope)?;
+        let parties = call.direct.as_ref()?;
+        (parties.caller == *actor || parties.callee == *actor).then(|| call.snapshot())
+    }
+
+    /// Whether `dm_id` has a call here.
+    pub fn has_direct_call(&self, dm_id: &DmId) -> bool {
+        self.live_for(&CallScope::Direct {
+            dm_id: dm_id.clone(),
+        })
+        .is_some()
+    }
+
     /// `call.decline` (§9.7): the callee refuses a ringing call from any of
     /// its connections, so no connection binding is checked. The call ends
     /// `declined` with `endedBy` the callee. A decline from anyone but the

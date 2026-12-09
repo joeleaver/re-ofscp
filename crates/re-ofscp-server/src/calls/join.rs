@@ -46,13 +46,38 @@ pub enum Admission {
     Direct {
         /// The conversation.
         dm_id: DmId,
-        /// The callee the §9.7 ring check resolved: a local user other
-        /// than the caller, named by `to` (or found from the `dmId` when
-        /// `to` is absent), whom the caller may message. `None` when the
-        /// check failed. Read only when the conversation has no call here;
-        /// with a call, its caller and callee are the participants.
-        ring_callee: Option<Actor>,
+        /// What the §9.7 ring check found. Read only when the
+        /// conversation has no call here; with a call, its caller and
+        /// callee are the participants and the check does not apply.
+        ring: RingCheck,
     },
+}
+
+/// The §9.7 ring check of a direct-call join, made by the shell as for a
+/// DM delivery (§7.4 *Sending*, §6.8, §6.9) when the conversation has no
+/// call on this host. The first failure is the variant, in §9.3's order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RingCheck {
+    /// The shell found the conversation's call when it read the join, so
+    /// it made no check: the join answers that call. If the call is gone
+    /// by the time the machine runs, the shell makes the check after all
+    /// (`commands.rs`); a machine handed this with no call answers
+    /// `not_found`.
+    Unchecked,
+    /// `to` names no local user other than the caller with whom the
+    /// caller derives the `dmId`, or with `to` absent no such user is
+    /// found: `not_found` (§9.3 step 2).
+    Unknown,
+    /// The callee's block, a declined conversation or their DM settings
+    /// refuse the caller's DMs: `dm_refused` (§9.3 step 3). One answer
+    /// whichever rule refused, so a block cannot be told apart (§6.8).
+    Refused,
+    /// The caller's DMs reach the callee only as message requests, which
+    /// may not ring: `dm_request_pending` (§9.3 step 3, §9.7 *Who may
+    /// ring*).
+    Pending,
+    /// The caller may ring this local user.
+    Callee(Actor),
 }
 
 /// The channel checks of §9.3 steps 2 and 3, made by the shell in that
@@ -233,7 +258,7 @@ impl Calls {
                     call.topology.clone(),
                 ))
             }
-            Admission::Direct { dm_id, ring_callee } => {
+            Admission::Direct { dm_id, ring } => {
                 if !self.policy.direct_calls() {
                     // §9.1: no direct calls here answers as an unknown DM.
                     return Err(CallError::NotFound);
@@ -265,8 +290,8 @@ impl Calls {
                         Err(CallError::NotFound)
                     };
                 }
-                match ring_callee {
-                    Some(callee)
+                match ring {
+                    RingCheck::Callee(callee)
                         if *callee != req.actor && DmId::derive(&req.actor, callee) == *dm_id =>
                     {
                         let ring = Fresh::Ring {
@@ -275,7 +300,11 @@ impl Calls {
                         };
                         Ok((Step::Fresh(ring), self.policy.direct_topology().0))
                     }
-                    _ => Err(CallError::NotFound),
+                    RingCheck::Refused => Err(CallError::DmRefused),
+                    RingCheck::Pending => Err(CallError::DmRequestPending),
+                    RingCheck::Unchecked | RingCheck::Unknown | RingCheck::Callee(_) => {
+                        Err(CallError::NotFound)
+                    }
                 }
             }
         }

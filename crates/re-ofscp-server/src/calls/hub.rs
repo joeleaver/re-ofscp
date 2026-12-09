@@ -8,9 +8,9 @@
 //!   the channel's other subscribers through the fan-out worker
 //!   (`fanout.rs`), which reads their access afresh, delivers only to
 //!   subscriptions older than the event, and closes with `1013` those it
-//!   could not deliver to. A direct call's event
-//!   goes to every connection of both parties. A signal goes to the one
-//!   connection its addressee is bound to.
+//!   could not deliver to. A direct call's event goes to every confirmed
+//!   connection of both parties (`ringing.rs` says why confirmed). A
+//!   signal goes to the one connection its addressee is bound to.
 //! * **Ordering** (0028, *Ordering*). Because a step's events are queued
 //!   under the lock before its acknowledgement, and a connection's commands
 //!   run one at a time, every peer sees `call.participant` `joined` before
@@ -34,8 +34,9 @@ use tokio::runtime::Handle;
 
 use super::fanout::{self, FanOut, FanOutQueue};
 use super::ice::IceProvider;
-use super::limits::{ACTOR_BURST, ACTOR_RATE, ActorBuckets};
+use super::limits::{ACTOR_BURST, ACTOR_RATE, ActorBuckets, RING_BURST, RING_INTERVAL};
 use super::live::CallBook;
+use super::ringing::RingGate;
 use super::sfu::{Sfu, SfuListen};
 use super::sfu_capacity::MeterStore;
 use super::snapshots::Snapshots;
@@ -59,6 +60,10 @@ pub struct CallHub {
     sessions: Mutex<HashMap<SessionId, Vec<IceServer>>>,
     /// The per-actor bucket for joins, updates and declines.
     pub(super) actor_limits: ActorBuckets,
+    /// The per-caller ring bucket (§9.9).
+    pub(super) ring_limits: ActorBuckets,
+    /// Who may ring whom (`ringing.rs`), held weakly.
+    pub(super) ring_gate: OnceLock<Weak<dyn RingGate>>,
     fanout: FanOutQueue,
     runtime: Handle,
     me: Weak<CallHub>,
@@ -114,6 +119,8 @@ impl CallHub {
                 ws: OnceLock::new(),
                 sessions: Mutex::new(HashMap::new()),
                 actor_limits: ActorBuckets::new(ACTOR_BURST, ACTOR_RATE),
+                ring_limits: ActorBuckets::every(RING_BURST, RING_INTERVAL),
+                ring_gate: OnceLock::new(),
                 fanout,
                 runtime,
                 me: me.clone(),
@@ -285,9 +292,9 @@ impl CallHub {
                         self.send(ws, conn, &event, None);
                     }
                 }
-                // Direct calls are not hosted (§9.1 `directCalls` is not
-                // advertised, 0028 *Delivery*), so no ring ever ends and
-                // there is no missed-call notification or push to send.
+                // The ring, ring-ended and missed-call pushes and the
+                // `missedCall` entry are not sent yet (0028, *Delivery*,
+                // stage 5b).
                 Effect::RingEnded { call, outcome, .. } => {
                     tracing::debug!(call = %call, ?outcome, "a ring ended");
                 }
@@ -311,9 +318,11 @@ impl CallHub {
             return;
         };
         match audience {
+            // Confirmed connections only, so the `call.ring` a connection
+            // gets as it is confirmed is never sent twice (`ringing.rs`).
             Audience::Actors(actors) => {
                 for actor in &actors {
-                    ws.registry().send_to_actor(actor, &text);
+                    ws.registry().send_to_confirmed(actor, &text);
                 }
             }
             Audience::Channel {

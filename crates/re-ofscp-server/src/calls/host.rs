@@ -4,24 +4,27 @@
 //! (`CALLS_ENABLED`) and an ICE provider is configured: then
 //! [`host`] builds the call machine and its async shell, and plugs them
 //! into the groups layer (call channels, `callLimit`, the live `call`
-//! summary), the WebSocket hub (the `call.*` commands, disconnects) and
-//! the access follower. Otherwise nothing is built and every call
+//! summary), the WebSocket hub (the `call.*` commands, disconnects, the
+//! `call.ring` at authentication), the access follower and the DM layer
+//! (who may ring whom, §9.7). Otherwise nothing is built and every call
 //! surface keeps answering as a provider without `capabilities.calls`.
 //! With the forwarding unit switched on too (`CALLS_SFU_ENABLED`), it
 //! binds its media socket and channel calls are hosted in `sfu` (0028,
 //! *Delivery*, stage 4b).
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::num::NonZeroU32;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use ofscp_core::wire::TopologyCaps;
 use tokio::runtime::Handle;
 
-use super::config::{CallsConfig, MESH_CAPS};
+use super::config::{CallsConfig, MESH_CAPS, RING_SECONDS};
 use super::hub::CallHub;
 use super::ice::{IceProvider, IceSetupError};
 use super::live::CallBook;
+use super::ringing::RingGate;
 use super::sfu::{Capacity, SfuListen};
 use super::sfu_capacity::MeterStore;
 use super::{Policy, PolicyError, follow};
@@ -56,6 +59,11 @@ pub struct Parts<'a> {
     pub config: &'a CallsConfig,
     /// How long a dropped participant stays suspended (§9.3).
     pub grace: Duration,
+    /// How long a direct call rings, when shorter than the advertised
+    /// `ringSeconds` (`AppStateBuilder::call_ring`, a test seam).
+    pub ring: Option<Duration>,
+    /// Who may ring whom: the DM layer (§9.7 *Who may ring*).
+    pub ring_gate: Weak<dyn RingGate>,
     /// The client Cloudflare's API is reached through, in place of one
     /// pinned to its real origin (a local stand-in, in tests).
     pub cloudflare_client: Option<ServiceClient>,
@@ -85,8 +93,8 @@ pub struct Parts<'a> {
 /// address): its socket binds `127.0.0.1:CALLS_SFU_GUEST_PORT`
 /// ([`super::config::SfuConfig::bind_addr`]), where jkbase forwards the
 /// public port. `parts.sfu_bind`, a test seam, runs it at another address,
-/// switched on or not. No ringing: `directCalls` is not advertised, so a
-/// direct call never rings.
+/// switched on or not. Direct calls ring for
+/// [`super::config::RING_SECONDS`], or `parts.ring` when a test sets it.
 pub fn host(parts: Parts<'_>) -> Result<Option<Arc<CallHub>>, SetupError> {
     if parts.config.capabilities().is_none() {
         return Ok(None);
@@ -111,7 +119,15 @@ pub fn host(parts: Parts<'_>) -> Result<Option<Arc<CallHub>>, SetupError> {
         max_participants: parts.config.sfu.max_participants,
         max_video_tracks: parts.config.sfu.max_video_tracks,
     });
-    let policy = Policy::new(Some(MESH_CAPS), sfu_caps, None, parts.grace)?;
+    let mut policy = Policy::new(
+        Some(MESH_CAPS),
+        sfu_caps,
+        NonZeroU32::new(RING_SECONDS),
+        parts.grace,
+    )?;
+    if let Some(after) = parts.ring {
+        policy = policy.ring_after(after)?;
+    }
     let book = Arc::new(CallBook::new(policy));
     let calls = CallHub::new(
         book.clone(),
@@ -124,6 +140,7 @@ pub fn host(parts: Parts<'_>) -> Result<Option<Arc<CallHub>>, SetupError> {
     );
     parts.groups.host_calls(book);
     calls.attach(parts.ws);
+    calls.attach_ring_gate(parts.ring_gate);
     parts.ws.host_calls(calls.clone());
     follow::start(
         parts.runtime,

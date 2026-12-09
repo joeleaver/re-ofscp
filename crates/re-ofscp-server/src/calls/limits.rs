@@ -5,6 +5,12 @@
 //!   token bucket per actor, burst [`ACTOR_BURST`] refilled at
 //!   [`ACTOR_RATE`] a second, so opening more connections buys no more. Never keyed on the IP (§9.9:
 //!   many users can share one address).
+//! * Rings (§9.7, §9.9): a bucket per caller, burst [`RING_BURST`]
+//!   refilled one every [`RING_INTERVAL`], taken by a `call.join` that
+//!   would start a direct call ringing, after the per-actor bucket. The
+//!   per caller–callee pair limit (one ringing at a time) needs no bucket:
+//!   a pair is one conversation, which has at most one call here, so a
+//!   second ring for the pair joins the first (0028, *Limits and abuse*).
 //! * `call.signal`: a bucket per participant (`conn.rs` keeps it per
 //!   connection, which is the same thing: a participation is bound to one
 //!   connection, and an actor holds at most one participation).
@@ -14,6 +20,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
 use ofscp_core::Actor;
 use tokio::time::Instant;
@@ -22,6 +29,10 @@ use tokio::time::Instant;
 pub const ACTOR_BURST: u32 = 10;
 /// Refill of the per-actor bucket, tokens a second.
 pub const ACTOR_RATE: u32 = 1;
+/// Burst of a caller's ring bucket (0028, *Limits and abuse*).
+pub const RING_BURST: u32 = 5;
+/// Refill of a caller's ring bucket: one token this often.
+pub const RING_INTERVAL: Duration = Duration::from_secs(10);
 /// Burst of a participant's `call.signal` bucket (§9.9).
 pub const SIGNAL_BURST: u32 = 100;
 /// Refill of a participant's `call.signal` bucket, tokens a second.
@@ -63,6 +74,16 @@ impl ActorBuckets {
         }
     }
 
+    /// Buckets of `burst` tokens refilled one every `every` (at least a
+    /// millisecond).
+    pub fn every(burst: u32, every: Duration) -> Self {
+        Self {
+            burst: f64::from(burst),
+            rate: 1.0 / every.max(Duration::from_millis(1)).as_secs_f64(),
+            buckets: Mutex::new(HashMap::new()),
+        }
+    }
+
     /// Take a token for `actor` at `now`: `Ok` if there was one, else the
     /// whole seconds until there is.
     pub fn take(&self, actor: &Actor, now: Instant) -> Result<(), u64> {
@@ -84,7 +105,8 @@ impl ActorBuckets {
             // At least one second: `Retry-After` is in whole seconds.
             let wait = ((1.0 - b.tokens) / self.rate).ceil();
             Err(if wait.is_finite() && wait >= 1.0 {
-                // Bounded by 1 / rate, at most one second here.
+                // Bounded by 1 / rate: a second for the actor bucket, ten
+                // for the ring bucket.
                 wait as u64
             } else {
                 1
@@ -119,5 +141,19 @@ mod tests {
         let later = t0 + Duration::from_secs(1);
         assert_eq!(buckets.take(&alice, later), Ok(()));
         assert_eq!(buckets.take(&alice, later), Err(1));
+    }
+
+    #[test]
+    fn a_caller_gets_five_rings_then_one_every_ten_seconds() {
+        let rings = ActorBuckets::every(RING_BURST, RING_INTERVAL);
+        let jane = Actor::parse_canonical("jane@a.example").unwrap();
+        let t0 = Instant::now();
+        for _ in 0..RING_BURST {
+            assert_eq!(rings.take(&jane, t0), Ok(()));
+        }
+        assert_eq!(rings.take(&jane, t0), Err(10));
+        assert_eq!(rings.take(&jane, t0 + Duration::from_secs(4)), Err(6));
+        assert_eq!(rings.take(&jane, t0 + Duration::from_secs(10)), Ok(()));
+        assert_eq!(rings.take(&jane, t0 + Duration::from_secs(10)), Err(10));
     }
 }

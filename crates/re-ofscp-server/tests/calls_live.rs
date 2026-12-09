@@ -30,8 +30,12 @@ async fn discovery_advertises_mesh_once_switched_on_with_an_ice_provider() {
     let calls = &doc["capabilities"]["calls"];
     assert_eq!(
         calls,
-        &json!({"mesh": {"maxParticipants": 8, "maxVideoTracks": 4}}),
-        "mesh only: no sfu, no directCalls, no ringSeconds"
+        &json!({
+            "mesh": {"maxParticipants": 8, "maxVideoTracks": 4},
+            "directCalls": true,
+            "ringSeconds": 45
+        }),
+        "mesh and direct calls, no sfu"
     );
 }
 
@@ -43,8 +47,8 @@ async fn discovery_advertises_no_calls_without_an_ice_provider() {
 }
 
 /// An ICE provider alone advertises nothing: production has the TURN
-/// secrets set, and §9.1 makes a call host host direct calls too, which
-/// are not built yet (0028, *Capability gate*).
+/// secrets set, and calls are turned on only by the operator's switch
+/// (0028, *Capability gate*).
 #[tokio::test]
 async fn discovery_advertises_no_calls_until_switched_on() {
     let w = World::ice_without_switch().await;
@@ -78,7 +82,11 @@ fn a_configured_sfu_is_not_advertised() {
     assert_valid(&schema("provider-discovery.json"), &doc);
     assert_eq!(
         doc["capabilities"]["calls"],
-        json!({"mesh": {"maxParticipants": 8, "maxVideoTracks": 4}})
+        json!({
+            "mesh": {"maxParticipants": 8, "maxVideoTracks": 4},
+            "directCalls": true,
+            "ringSeconds": 45
+        })
     );
 }
 

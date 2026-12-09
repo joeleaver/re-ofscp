@@ -217,9 +217,8 @@ async fn every_call_command_is_an_unsupported_standard_command() {
 }
 
 /// An ICE provider without `CALLS_ENABLED` hosts nothing: the TURN secrets
-/// being set must not by itself turn calls on, since §9.1 makes a call host
-/// host direct calls too, which are not built yet (0028, *Capability
-/// gate*). Every surface keeps the refusals above.
+/// being set must not by itself turn calls on (0028, *Capability gate*).
+/// Every surface keeps the refusals above.
 #[tokio::test]
 async fn an_ice_provider_without_the_switch_hosts_no_calls() {
     let w = World::ice_without_switch().await;
