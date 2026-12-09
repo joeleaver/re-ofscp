@@ -248,10 +248,11 @@ impl Dms {
     }
 
     /// Record what a delivery of `message` changes (module docs), at
-    /// `consent` as the gate decided it. Returns whether this call's
-    /// write of the recipient's entry is the one that recorded `message`
-    /// there: the entry's compare-and-set lets only one of two concurrent
-    /// calls do so, so a repair that pushes only then pushes once.
+    /// `consent` as the gate decided it, and offer the push of an
+    /// accepted conversation's delivery as `push` says, once the
+    /// recipient's entry is written: the push needs only that write, so a
+    /// failure on the author's pointer after it still pushes, and a
+    /// retry's repair (which finds the delivery recorded) need not.
     async fn delivered(
         &self,
         author: &Actor,
@@ -259,7 +260,8 @@ impl Dms {
         dm_id: &DmId,
         consent: Consent,
         message: &StoredMessage,
-    ) -> Result<bool, DmError> {
+        push: PushWhen,
+    ) -> Result<(), DmError> {
         let at = self.now_micros();
         let (before, after) = self
             .update_entry(recipient, dm_id, author, consent, |e| {
@@ -280,11 +282,19 @@ impl Dms {
                 e.updated_at = e.updated_at.max(at);
             })
             .await?;
+        // Whether this write is the one that recorded `message`: the
+        // entry's compare-and-set lets only one of two concurrent writes
+        // do so.
         let names = |e: &Entry| e.received.as_ref().is_some_and(|(id, _)| *id == message.id);
         let recorded = names(&after) && !before.as_ref().is_some_and(names);
         let changed = before.is_none_or(|b| !b.listed() || b.consent != after.consent);
         if changed {
             self.announce(&after).await;
+        }
+        // Never for a message request (§10.3, §6.9); the push re-reads
+        // the conversation's state before it is sent.
+        if consent == Consent::Accepted && (push == PushWhen::Written || recorded) {
+            self.offer_push(recipient, dm_id, message);
         }
         if author.is_local_to(&self.home) {
             let sent = message.to_wire();
@@ -299,7 +309,7 @@ impl Dms {
                 .await?;
             self.announce(&mine).await;
         }
-        Ok(recorded)
+        Ok(())
     }
 
     /// A retried send found its message already stored: record the
@@ -330,16 +340,14 @@ impl Dms {
                 return;
             }
         };
-        match self.delivered(author, recipient, dm_id, consent, m).await {
-            // The first attempt recorded nothing, so it pushed nothing:
-            // push now, under the same rules as a first delivery
-            // ([`Delivery`]). Only the retry whose write recorded it
-            // pushes, so two concurrent retries push once.
-            Ok(true) if consent == Consent::Accepted => self.offer_push(recipient, dm_id, m),
-            Ok(_) => {}
-            Err(e) => {
-                tracing::warn!(dm_id = %dm_id, error = %e, "recording a DM delivery failed");
-            }
+        // The first attempt recorded nothing, so it pushed nothing: push
+        // now, under the same rules as a first delivery. Only the retry
+        // whose write records it pushes, so concurrent retries push once.
+        if let Err(e) = self
+            .delivered(author, recipient, dm_id, consent, m, PushWhen::Recorded)
+            .await
+        {
+            tracing::warn!(dm_id = %dm_id, error = %e, "recording a DM delivery failed");
         }
     }
 
@@ -379,6 +387,16 @@ impl Dms {
     }
 }
 
+/// When [`Dms::delivered`] offers the push of an accepted delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PushWhen {
+    /// Once the recipient's entry is written: a first delivery.
+    Written,
+    /// Only if this write recorded the message there: a repair, which
+    /// another retry may have beaten to it.
+    Recorded,
+}
+
 /// The [`AfterWrite`] of a DM delivery: [`Dms::delivered`].
 struct Delivery<'a> {
     dms: &'a Dms,
@@ -392,23 +410,23 @@ impl AfterWrite for Delivery<'_> {
     fn written<'a>(&'a self, message: &'a StoredMessage) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             let d = self;
-            match d
+            // The message is stored and goes out either way. If the
+            // recipient's entry could not be written, nothing was pushed,
+            // and a retry of the send records it and pushes
+            // ([`Dms::repair`]).
+            if let Err(e) = d
                 .dms
-                .delivered(d.author, d.recipient, d.dm_id, d.consent, message)
+                .delivered(
+                    d.author,
+                    d.recipient,
+                    d.dm_id,
+                    d.consent,
+                    message,
+                    PushWhen::Written,
+                )
                 .await
             {
-                // Never for a message request (§10.3, §6.9); the push
-                // re-reads the conversation's state before it is sent.
-                Ok(_) if d.consent == Consent::Accepted => {
-                    d.dms.offer_push(d.recipient, d.dm_id, message);
-                }
-                Ok(_) => {}
-                // The message is stored and goes out; a retry of the send
-                // records what this could not ([`Dms::repair`]). It is not
-                // pushed: the push needs the recorded state.
-                Err(e) => {
-                    tracing::warn!(dm_id = %d.dm_id, error = %e, "recording a DM delivery failed");
-                }
+                tracing::warn!(dm_id = %d.dm_id, error = %e, "recording a DM delivery failed");
             }
         })
     }

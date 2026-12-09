@@ -12,6 +12,8 @@ use common::harness::SIGNED_AT;
 use common::push::PushCast;
 use common::ws::{Client, serve};
 use ofscp_core::DmId;
+use re_ofscp_server::db::Ql;
+use re_ofscp_server::dms::store::entry_key;
 use re_ofscp_server::push::{DM_KIND, Job, Source};
 use serde_json::json;
 
@@ -179,6 +181,34 @@ async fn concurrent_retries_push_a_repaired_delivery_once() {
     let retry = || common::dms::send(env, alice, bob, "r1", "first");
     let ((s1, _), (s2, _), (s3, _)) = tokio::join!(retry(), retry(), retry());
     assert_eq!([s1, s2, s3], [StatusCode::OK; 3]);
+    p.flush().await;
+    assert_eq!(browser.received(&p.peer).len(), 2);
+}
+
+#[tokio::test]
+async fn a_delivery_whose_authors_pointer_failed_is_still_pushed_once() {
+    let p = PushCast::new().await;
+    let (env, alice, bob) = (&p.cast.env, &p.cast.alice, &p.cast.bob);
+    let browser = p.browser(bob, "/sub/bob").await;
+    let ab = DmId::parse(&dm(alice, bob)).unwrap();
+    sent(env, alice, bob, "w1", "first").await;
+    p.flush().await;
+    assert_eq!(browser.received(&p.peer).len(), 1);
+    // Alice's own pointer can no longer be read, so writing it fails
+    // after bob's entry recorded the delivery.
+    let q = Ql::new("DmEntry.filter(.key == ")
+        .str(&entry_key(&alice.id(), &ab))
+        .raw(").update({ consent: \"bogus\" })");
+    env.state.db.execute(&q).await.unwrap();
+    let m = sent(env, alice, bob, "w2", "second").await;
+    let store = env.state.dms.store();
+    let e = store.entry(&bob.id(), &ab).await.unwrap().unwrap();
+    assert_eq!(e.received.unwrap().0.as_str(), id(&m));
+    p.flush().await;
+    assert_eq!(browser.received(&p.peer).len(), 2);
+    // A retry finds the delivery recorded, and pushes nothing more.
+    let (s, _) = common::dms::send(env, alice, bob, "w2", "second").await;
+    assert_eq!(s, StatusCode::OK);
     p.flush().await;
     assert_eq!(browser.received(&p.peer).len(), 2);
 }
