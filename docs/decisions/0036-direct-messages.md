@@ -329,7 +329,9 @@ cursor; a repeated delete is `204` and emits nothing. A reaction add
   copy.
 - **Resume:** `since` on a `dmId` replays the log after the cursor as
   `dm.message`s carrying the message as it stands, edits and deletes at
-  their own positions, with decision 0017's truncation rules. The hub's
+  their own positions, with decision 0017's truncation rules; a cursor
+  issued before a guest upgrade rebuilt the log is truncated too
+  (*Guests*, *Cursors*). The hub's
   `Timeline` and `TopicAuthorizer` dispatch on the topic: `dm_…` to
   `dms`, anything else to channels.
 - **Typing:** `typing.start|stop` with a `dmId` as `channelId`: a
@@ -371,6 +373,15 @@ cursor; a repeated delete is `204` and emits nothing. A reaction add
   entry is still `accepted` with its author, and they have not blocked
   the author; otherwise it is not sent, so a decline or block made
   after the message was queued holds.
+- At most one push per delivery, within one process: only the write
+  that records the delivery in the recipient's entry pushes, whether a
+  first delivery's or a retry's repair (`dms::send`), and the dms lock
+  that orders those writes is held per process. Across processes a
+  first delivery and a repair can both find the delivery unrecorded and
+  both push. That is accepted: the cost is a duplicate notification
+  (with the same tag, `dm:<dmId>`, which replaces the earlier one where
+  the client honours tags), with no effect on data: the entry, the
+  pointers and the log are written the same either way.
 
 ## For the direct-calls work (§9.7)
 
@@ -402,16 +413,91 @@ names the guest, the only time a counterparty may change (§7.4). The
   `consent_at` becomes the merge's time, so a contact the target held
   from before the merge does not undo it when the entry is next settled
   (*New rows*, `consent_at`); the same holds for a guest's `declined`
-  entry that moves under a merge. A moved entry drops its record of
-  the last message received, which names a message of the old `dmId`'s
-  log.
-- In the shared channel tables, every row whose `channel_id` is the old
-  `dmId` (`Message`, `Reaction`, `TimelineEvent`, `ChannelLog`,
-  `MessageTally`): `channel_id` itself, and the keys built from it
-  (`pos`, `client_key`, `apos`, `reply_pos`, `rpos`, `foreign_parent`,
-  and the log and tally keys). **Not done yet**: until it is, a merged
-  conversation's earlier messages stay under the old `dmId`, which no
-  participant derives any more.
+  entry that moves under a merge. A moved entry keeps its record of the
+  last message received, at that message's position in the moved log;
+  where the target's entry stands, it takes the later of the two.
+- The log (`messages::relog`, `dms::relog`), moved before the row naming
+  its old `dmId` is deleted, so a crash never loses a log still to
+  move. Every row whose `channel_id` is the old `dmId` (`Message`,
+  `Reaction`, `UploadUse.scope`) moves, except its `TimelineEvent`s,
+  which are dropped (below), with the keys
+  built from it (`pos`, `client_key`, `apos`, `foreign_parent`); the old
+  tallies go and the new log is numbered afresh. `reply_pos` and `rpos`
+  are keyed by message ids, which never change.
+  - **Two logs merge** where the target already talked with the same
+    counterparty, in the order §7.4 *Cursors across a merge* fixes
+    (lost-conn/ofscp#79): a stable two-way merge of the two logs'
+    messages, each in its own timeline order, taking the target's next
+    message unless the moved log's next one has a strictly earlier
+    `createdAt` (ties to the target), given positions `1, 2, 3…` afresh.
+    Each message holds one position, standing as it now does: its row
+    already holds its edited content or its tombstone, so the edits and
+    deletes on the timeline (`TimelineEvent`) are deleted in the move
+    and take no positions. The spec requires this of the moved
+    messages; the target's events are dropped too, because the new
+    generation (below) cuts off every cursor into the target's old
+    timeline anyway, so keeping them would replay to no one, and one
+    rule for both sides keeps the walk (`relog_walk.rs`) a plain merge
+    of messages compared only by `createdAt`. Ordinals and unread
+    counts follow: the merged log is numbered afresh from its messages,
+    and read markers name message ids. A log moved with no counterpart
+    keeps its order, gaps closed (and its events dropped). A moved
+    message whose `clientMessageId` its author already used in the
+    merged log has it cleared (§4.8.1).
+  - **Cursors** (§7.4 *Cursors across a merge*, lost-conn/ofscp#78, a
+    MUST). Positions are handed out afresh, so a cursor issued before
+    the move no longer marks the same point. Each log row keeps a
+    generation (`ChannelLog.generation`, absent and so 0 until the first
+    rebuild), and every timeline cursor carries the generation it was
+    issued in (`messages::pager::Mark`): `t{seq}` for generation 0, as
+    every cursor was before this, and `t{seq}g{gen}` after. A move
+    reopens the new log in a generation above both its own and the old
+    log's (`log::next_generation`), computed while the log is still
+    `merging`, so a resumed move picks the same one. A `since` cursor of
+    another generation is one the log cannot place: the `dmId` is listed
+    in `truncated` and nothing is replayed, through decision 0017's
+    truncation path, and history (and the foreign-reply listing, in the
+    same cursor space) answers it `400` as a cursor it did not issue.
+    This covers the target's cursors after a merge (even an overlapping
+    one where no position moved: the provider does not prove which
+    points survive), a cursor of the guest's old `dmId` sent for the new
+    one (§7.4 calls it another conversation's; it is always of a lower
+    generation), and the same after a claim, which moves each log to its
+    re-derived `dmId` with no counterpart and so rebuilds it too. Live
+    events carry the generation the write's compare-and-set returned.
+    A log never rebuilt (every channel's, and every conversation no
+    guest upgrade touched) keeps generation 0, so its cursors, from
+    before this change or after, resume as before. Reply and reaction
+    cursors are keyed by message ids, which a move does not change, and
+    carry no generation.
+  - **Fencing.** Both logs leave `open` (`moving`, then `merging`) for
+    the move, so no write takes a position in either meanwhile. The old
+    log ends `rekeyed` and is never opened again: a write under the old
+    `dmId` is refused, or taken back if it raced the fence. Rows that land
+    there anyway (a reaction, or a writer that died before taking its
+    write back) are found by the upgrade's later passes (decision 0032,
+    *Writes that land late*), which move such a log again, looking under
+    the old `dmId` of each of the target's counterparties, found by the
+    target's entries and by its pairs (a conversation can leave the
+    target a pair and no entry). Such a move merges the late rows into
+    the target's log, which rebuilds it once more: it takes a new
+    generation again, and cursors issued since the first move are
+    truncated too.
+  - **Crashes.** Each step is idempotent and the log rows' states say
+    which comes next, so a move stopped anywhere is finished by running
+    it again (tests: `guest_merge_dm_relog.rs`, stopping at each state
+    with `Messages::relog_until`). A step whose compare-and-set finds
+    the log already moved on by another process fails as contended
+    rather than carrying on from a state it did not read.
+  - **Read markers** of the old `dmId` move to the new one; where an
+    owner then holds two (the target, or the counterparty), the
+    further-forward one in the merged timeline is kept (§4.8.1,
+    lost-conn/ofscp#68), and the owner is told with `read.updated`, as for
+    a merge's channel markers. Each marker's ordinal and own-message
+    count are recomputed in the merged log.
+  - **A conversation with oneself** (the guest's with its own target) is
+    dropped with its markers, notifications and upload uses, as a deleted
+    channel's log is; its log row stays `rekeyed`.
 
 The contact, block and
 DM-preference fields are listed in decision 0030 *What names an actor*.

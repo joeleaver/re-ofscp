@@ -3,8 +3,9 @@
 //! and reactions there become the target's, as in a channel's.
 //!
 //! The conversations (`DmPair`, `DmEntry`) are re-keyed under the
-//! re-derived `dmId` (`dms::rekey`); the log itself still keeps its old
-//! `dmId` here.
+//! re-derived `dmId` (`dms::rekey`). The first test's log has no
+//! conversation records naming it, so it stays where it is; a recorded
+//! conversation's log moves with it (tests/guest_merge_dm_log.rs).
 
 mod common;
 
@@ -116,9 +117,24 @@ async fn a_merge_rekeys_the_guests_conversations_and_their_consent() {
         listed(&env, &bob, &guest_bob).await.unwrap()["consent"],
         "request"
     );
+    let store = env.state.dms.store();
+    let b = Actor::parse_canonical(&bob.actor).unwrap();
+    let pair = |id: &str| DmId::parse(id).unwrap();
+    let declined_at = || async {
+        store
+            .entry(&b, &pair(&carol_bob))
+            .await
+            .unwrap()
+            .unwrap()
+            .consent_at
+    };
+    let before = declined_at().await;
 
+    env.clock.set(SIGNED_AT + time::Duration::seconds(30));
     let (s, p) = merge(&env, &guest, "carol", PASSWORD).await;
     assert_eq!(s, StatusCode::OK, "{p}");
+    // The merge did not change bob's decline, so it keeps its time.
+    assert_eq!(declined_at().await, before);
 
     // Bob holds one conversation with carol, still declined (§6.9:
     // `declined` wins), and none with the guest.
@@ -131,8 +147,6 @@ async fn a_merge_rekeys_the_guests_conversations_and_their_consent() {
     assert!(listed(&env, &carol, &carol_bob).await.is_some());
     assert_eq!(listed(&env, &carol, &dm(&guest, &carol)).await, None);
     // The pairs moved with them.
-    let store = env.state.dms.store();
-    let pair = |id: &str| DmId::parse(id).unwrap();
     assert!(store.pair(&pair(&guest_bob)).await.unwrap().is_none());
     assert!(
         store

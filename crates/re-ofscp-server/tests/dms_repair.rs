@@ -189,4 +189,20 @@ async fn a_retry_never_moves_an_entry_back_from_a_message_the_log_lost() {
         assert_eq!(after.received.unwrap().0, gone);
         assert_eq!(after.received_seq, seq);
     }
+
+    // The kept position is what decides: a lost message kept at a
+    // position before the retried one is earlier, so the retry records
+    // its delivery (were the log asked instead, the lost message would
+    // count as later and the entry stay where it is).
+    let mut e = entry(&env, &alice, &carol).await.unwrap();
+    e.received = Some((gone.clone(), held.received.as_ref().unwrap().1));
+    e.received_seq = held.received_seq - 1;
+    env.state.dms.store().write(&e).await.unwrap();
+    assert_eq!(
+        send(&env, &carol, &alice, "g2", "two").await.0,
+        StatusCode::OK
+    );
+    let after = entry(&env, &alice, &carol).await.unwrap();
+    assert_eq!(after.received.unwrap().0.as_str(), second["id"]);
+    assert_eq!(after.received_seq, held.received_seq);
 }

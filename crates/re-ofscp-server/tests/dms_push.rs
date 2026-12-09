@@ -5,11 +5,15 @@
 
 mod common;
 
+use axum::http::StatusCode;
 use common::dms::{block_of, consent, dm, sent};
 use common::groups::{id, local};
 use common::harness::SIGNED_AT;
 use common::push::PushCast;
 use common::ws::{Client, serve};
+use ofscp_core::DmId;
+use re_ofscp_server::db::Ql;
+use re_ofscp_server::dms::store::entry_key;
 use re_ofscp_server::push::{DM_KIND, Job, Source};
 use serde_json::json;
 
@@ -109,4 +113,102 @@ async fn a_queued_push_is_checked_again_before_it_is_sent() {
         ..job()
     };
     assert!(dms.payload(&alices).await.is_none());
+}
+
+#[tokio::test]
+async fn a_push_for_a_message_deleted_since_is_not_sent() {
+    let p = PushCast::new().await;
+    let (env, alice, bob) = (&p.cast.env, &p.cast.alice, &p.cast.bob);
+    let ab = dm(alice, bob);
+    let m = sent(env, alice, bob, "d1", "oops").await;
+    p.flush().await;
+    let job = Job {
+        owner: bob.id(),
+        kind: DM_KIND,
+        channel_id: ab.clone(),
+        group_id: String::new(),
+        message_id: id(&m),
+    };
+    let dms: &dyn Source = &*env.state.dms;
+    assert!(dms.payload(&job).await.is_some());
+    env.state
+        .dms
+        .delete(&alice.id(), &ab, &id(&m))
+        .await
+        .unwrap();
+    assert!(dms.payload(&job).await.is_none());
+}
+
+#[tokio::test]
+async fn a_delivery_a_retry_records_is_pushed() {
+    let p = PushCast::new().await;
+    let (env, alice, bob) = (&p.cast.env, &p.cast.alice, &p.cast.bob);
+    let browser = p.browser(bob, "/sub/bob").await;
+    let ab = DmId::parse(&dm(alice, bob)).unwrap();
+    sent(env, alice, bob, "r1", "first").await;
+    p.flush().await;
+    assert_eq!(browser.received(&p.peer).len(), 1);
+    // Recording the delivery failed, and so no push went out: the
+    // retry's repair records it and pushes it.
+    let store = env.state.dms.store();
+    let e = store.entry(&bob.id(), &ab).await.unwrap().unwrap();
+    store.delete_entry(&e).await.unwrap();
+    let (s, _) = common::dms::send(env, alice, bob, "r1", "first").await;
+    assert_eq!(s, StatusCode::OK);
+    p.flush().await;
+    assert_eq!(browser.received(&p.peer).len(), 2);
+    // A retry with the delivery recorded pushes nothing more.
+    let (s, _) = common::dms::send(env, alice, bob, "r1", "first").await;
+    assert_eq!(s, StatusCode::OK);
+    p.flush().await;
+    assert_eq!(browser.received(&p.peer).len(), 2);
+}
+
+#[tokio::test]
+async fn concurrent_retries_push_a_repaired_delivery_once() {
+    let p = PushCast::new().await;
+    let (env, alice, bob) = (&p.cast.env, &p.cast.alice, &p.cast.bob);
+    let browser = p.browser(bob, "/sub/bob").await;
+    let ab = DmId::parse(&dm(alice, bob)).unwrap();
+    sent(env, alice, bob, "r1", "first").await;
+    p.flush().await;
+    assert_eq!(browser.received(&p.peer).len(), 1);
+    let store = env.state.dms.store();
+    let e = store.entry(&bob.id(), &ab).await.unwrap().unwrap();
+    store.delete_entry(&e).await.unwrap();
+    // Both retries may find the delivery unrecorded; only the one whose
+    // write records it pushes.
+    let retry = || common::dms::send(env, alice, bob, "r1", "first");
+    let ((s1, _), (s2, _), (s3, _)) = tokio::join!(retry(), retry(), retry());
+    assert_eq!([s1, s2, s3], [StatusCode::OK; 3]);
+    p.flush().await;
+    assert_eq!(browser.received(&p.peer).len(), 2);
+}
+
+#[tokio::test]
+async fn a_delivery_whose_authors_pointer_failed_is_still_pushed_once() {
+    let p = PushCast::new().await;
+    let (env, alice, bob) = (&p.cast.env, &p.cast.alice, &p.cast.bob);
+    let browser = p.browser(bob, "/sub/bob").await;
+    let ab = DmId::parse(&dm(alice, bob)).unwrap();
+    sent(env, alice, bob, "w1", "first").await;
+    p.flush().await;
+    assert_eq!(browser.received(&p.peer).len(), 1);
+    // Alice's own pointer can no longer be read, so writing it fails
+    // after bob's entry recorded the delivery.
+    let q = Ql::new("DmEntry.filter(.key == ")
+        .str(&entry_key(&alice.id(), &ab))
+        .raw(").update({ consent: \"bogus\" })");
+    env.state.db.execute(&q).await.unwrap();
+    let m = sent(env, alice, bob, "w2", "second").await;
+    let store = env.state.dms.store();
+    let e = store.entry(&bob.id(), &ab).await.unwrap().unwrap();
+    assert_eq!(e.received.unwrap().0.as_str(), id(&m));
+    p.flush().await;
+    assert_eq!(browser.received(&p.peer).len(), 2);
+    // A retry finds the delivery recorded, and pushes nothing more.
+    let (s, _) = common::dms::send(env, alice, bob, "w2", "second").await;
+    assert_eq!(s, StatusCode::OK);
+    p.flush().await;
+    assert_eq!(browser.received(&p.peer).len(), 2);
 }

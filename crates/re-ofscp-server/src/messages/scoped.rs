@@ -171,8 +171,8 @@ impl ScopedLog<'_> {
     }
 
     /// The next position of the log's timeline: `404` once the log is
-    /// closed.
-    pub(super) async fn take_position(&self) -> Result<i64, MessageError> {
+    /// closed. It comes with the log's generation, for its cursor.
+    pub(super) async fn take_position(&self) -> Result<super::pager::Mark, MessageError> {
         self.ensure_log().await?;
         log::take(self.messages.store.db(), self.scope.log_key())
             .await?

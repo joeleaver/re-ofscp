@@ -156,6 +156,8 @@ impl Media {
                 Ok(Visit::Removed)
             }
             rows::STORING => self.remove(row, rows::STORING).await,
+            // Its window passed without its bytes (`presign.rs`).
+            rows::AWAITING => self.remove(row, rows::AWAITING).await,
             rows::LIVE if !row.local => {
                 self.rows
                     .set_sweep_at(&row.upload_id, row.claims, 0)
@@ -249,6 +251,7 @@ impl Media {
             self.store.delete(&format!("media/{id}/{role}")).await?;
         }
         self.rows.delete_uses_of(id).await?;
+        self.rows.delete_slot(id).await?;
         self.rows.delete_upload(id).await?;
         Ok(self.rows.recount(&row.uploader).await?)
     }

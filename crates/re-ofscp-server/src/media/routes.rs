@@ -5,12 +5,12 @@ use axum::extract::{DefaultBodyLimit, State};
 use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Extension, Json, Router};
 
 use super::config::SERVE_PREFIX;
 use super::upload::UploadError;
-use super::{form, serve};
+use super::{form, presign, presign_routes, serve};
 use crate::AppState;
 use crate::db::DbError;
 use crate::problem::Problem;
@@ -18,6 +18,9 @@ use crate::signing::{Authenticated, HeldBody};
 
 /// The upload path.
 pub const UPLOAD_PATH: &str = "/api/media";
+
+/// The path that starts a two-step upload (`presign.rs`).
+pub const UPLOADS_PATH: &str = "/api/media/uploads";
 
 /// Seconds a client is asked to wait when storage is unavailable.
 const RETRY_SECS: u64 = 5;
@@ -32,7 +35,13 @@ pub fn router(stores: bool) -> Router<AppState> {
         get(serve::serve),
     );
     if stores {
-        serving.route(UPLOAD_PATH, post(upload).layer(DefaultBodyLimit::disable()))
+        serving
+            .route(UPLOAD_PATH, post(upload).layer(DefaultBodyLimit::disable()))
+            .route(UPLOADS_PATH, post(presign_routes::start))
+            .route(
+                &format!("{}/{{upload_id}}/{{secret}}", presign::PUT_PREFIX),
+                put(presign_routes::complete).layer(DefaultBodyLimit::disable()),
+            )
     } else {
         serving
     }
@@ -41,10 +50,12 @@ pub fn router(stores: bool) -> Router<AppState> {
 /// Without storage, `POST /api/media` outside the signature layer: `503`
 /// before any body is read.
 pub fn unavailable_router() -> Router<AppState> {
-    Router::new().route(UPLOAD_PATH, post(unavailable))
+    Router::new()
+        .route(UPLOAD_PATH, post(unavailable))
+        .route(UPLOADS_PATH, post(unavailable))
 }
 
-async fn unavailable() -> Problem {
+pub(super) async fn unavailable() -> Problem {
     Problem::service_unavailable(RETRY_SECS).with_detail("this provider does not store uploads")
 }
 
@@ -84,7 +95,7 @@ pub async fn upload(
     Ok((StatusCode::CREATED, Json(attachment)).into_response())
 }
 
-fn problem(e: UploadError) -> Problem {
+pub(super) fn problem(e: UploadError) -> Problem {
     match e {
         UploadError::ThumbnailNotImage => Problem::bad_request()
             .with_detail("the thumbnail part must be a PNG, JPEG, GIF, WebP or AVIF image"),

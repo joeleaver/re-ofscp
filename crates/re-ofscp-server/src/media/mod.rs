@@ -25,6 +25,8 @@ pub mod form;
 pub mod holders;
 pub mod hosted;
 pub mod poster;
+pub mod presign;
+pub mod presign_routes;
 pub mod probe;
 pub mod ready;
 pub mod recount;
@@ -33,6 +35,7 @@ pub mod routes;
 pub mod rows;
 pub mod s3;
 pub mod serve;
+pub mod slots;
 pub mod sniff;
 pub mod store;
 pub mod sweep;
@@ -55,7 +58,8 @@ use self::recount::Recount;
 use self::rows::MediaRows;
 use self::store::ObjectStore;
 use crate::db::Db;
-use crate::signing::Clock;
+use crate::signing::{Clock, LargeBodyRoute};
+use axum::http::Method;
 
 /// How long a local upload nothing references stays usable (§5.8
 /// *Revocation*: at least 24 hours).
@@ -81,6 +85,10 @@ pub struct Media {
     probing: Arc<tokio::sync::Semaphore>,
     /// Makes videos' poster frames; none are made without one.
     poster: Option<Arc<dyn PosterDecoder>>,
+    /// `POST /api/media` bodies, read by the signature layer.
+    upload_bodies: LargeBodyRoute,
+    /// Two-step upload bodies (`presign.rs`), sharing that budget.
+    put_bodies: LargeBodyRoute,
 }
 
 impl std::fmt::Debug for Media {
@@ -104,6 +112,18 @@ impl Media {
         clock: Arc<dyn Clock>,
         poster: Option<Arc<dyn PosterDecoder>>,
     ) -> Self {
+        let max_body = config
+            .max_upload_bytes
+            .saturating_mul(2)
+            .saturating_add(FORM_OVERHEAD);
+        let upload_bodies = LargeBodyRoute::new(
+            Method::POST,
+            routes::UPLOAD_PATH,
+            max_body,
+            config.buffer_bytes,
+        );
+        let put_bodies =
+            upload_bodies.sharing(Method::PUT, presign::PUT_PREFIX, config.max_upload_bytes, 1);
         Self {
             home,
             base_url: config.base_url.clone(),
@@ -116,7 +136,21 @@ impl Media {
             readiness: Readiness::default(),
             probing: Arc::new(tokio::sync::Semaphore::new(probe::PROBES_AT_ONCE)),
             poster,
+            upload_bodies,
+            put_bodies,
         }
+    }
+
+    /// How `POST /api/media` bodies are read: up to [`Self::max_body_bytes`],
+    /// charged to `MEDIA_BUFFER_BYTES`.
+    pub fn upload_bodies(&self) -> &LargeBodyRoute {
+        &self.upload_bodies
+    }
+
+    /// How two-step upload bodies are read: up to
+    /// [`Self::max_upload_bytes`], from the same budget.
+    pub fn put_bodies(&self) -> &LargeBodyRoute {
+        &self.put_bodies
     }
 
     /// The largest file (and thumbnail) accepted: discovery's
@@ -128,9 +162,7 @@ impl Media {
     /// The largest `POST /api/media` body: a file and a thumbnail at the
     /// limit, plus the form around them.
     pub fn max_body_bytes(&self) -> usize {
-        self.max_upload_bytes
-            .saturating_mul(2)
-            .saturating_add(FORM_OVERHEAD)
+        self.upload_bodies.limit()
     }
 
     /// The URL serving the object with capability `token` and URL name

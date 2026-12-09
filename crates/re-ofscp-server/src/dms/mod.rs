@@ -21,6 +21,8 @@
 //!   *Real-time*).
 //! - `routes.rs`: the HTTP endpoints.
 //! - `rekey.rs`: a guest upgrade's share of the DM rows (§4.8.1).
+//! - `relog.rs`: moving a conversation's log, read markers and entries'
+//!   records to a re-derived `dmId` (§4.8.1).
 //! - `contacts.rs`: becoming contacts makes a conversation `accepted`
 //!   (§6.9).
 //! - `push.rs`: Web Push of a DM to a recipient with no live connection
@@ -62,6 +64,7 @@ pub mod pointers;
 pub mod push;
 pub mod read;
 pub mod rekey;
+pub mod relog;
 pub mod routes;
 pub mod send;
 pub mod store;
