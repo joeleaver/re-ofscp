@@ -12,6 +12,14 @@
 //! users take turns and one's slow push service holds at most one slot. A
 //! user is in at most one turn at a time.
 //!
+//! A push put off ([`Queue::later`]) waits outside its user's line, in a
+//! list of at most [`Limits::per_user`] per user whose oldest gives way to
+//! a newer one, and counts toward [`Limits::total`]. When their times come,
+//! a user's put-off pushes join the line one by one in the order they were
+//! put off, so the line's own rules decide which give way, whatever order
+//! their timers would have fired in. [`Queue::stop_delaying`] drops them
+//! all, and any put off after it.
+//!
 //! The queue is in memory: what it still holds when the process stops is
 //! lost ([`Queue::flush`]).
 
@@ -21,6 +29,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::watch;
+use tokio::time::Instant;
 
 use super::Job;
 
@@ -31,7 +40,7 @@ pub struct Limits {
     pub slots: usize,
     /// Most pushes that wait for one user.
     pub per_user: usize,
-    /// Most pushes that wait in all.
+    /// Most pushes that wait in all, put-off ones included.
     pub total: usize,
 }
 
@@ -88,6 +97,14 @@ struct State {
     held: usize,
     /// Pushes dropped for want of room.
     dropped: u64,
+    /// Pushes put off ([`Queue::later`]), by user, in the order they were
+    /// put off, with their times. A user is here exactly while their timer
+    /// task ([`wake`]) runs.
+    delayed: HashMap<String, VecDeque<(Job, Instant)>>,
+    /// Pushes in `delayed`.
+    waiting: usize,
+    /// Whether pushes are no longer put off ([`Queue::stop_delaying`]).
+    stopped: bool,
 }
 
 impl State {
@@ -109,8 +126,10 @@ struct Shared {
     limits: Limits,
     run: Run,
     state: Mutex<State>,
-    /// Pushes queued or being sent.
+    /// Pushes queued, put off or being sent.
     unfinished: watch::Sender<usize>,
+    /// Whether [`Queue::stop_delaying`] was called: ends the timers.
+    stop: watch::Sender<bool>,
 }
 
 impl Shared {
@@ -118,9 +137,18 @@ impl Shared {
     fn offer(self: &Arc<Self>, job: Job) {
         let mut s = self.lock();
         let before = s.dropped;
+        let (added, gone) = self.place(&mut s, job);
+        self.unfinished
+            .send_modify(|n| *n = (*n + added).saturating_sub(gone));
+        self.settle(s, before);
+    }
+
+    /// Put `job` in its user's line, or drop it, within the bounds: how
+    /// many pushes that added to the unfinished ones, and how many it took
+    /// from them.
+    fn place(&self, s: &mut State, job: Job) -> (usize, usize) {
         let user = job.owner.to_string();
         let here = s.lines.get(&user).map_or(0, |l| l.jobs.len());
-        let mut added = 0;
         if here >= self.limits.per_user.max(1) {
             // The new push takes the place of what gives way to it, so it
             // needs no room of its own.
@@ -133,36 +161,130 @@ impl Shared {
             });
             if gone == 0 {
                 s.dropped += 1;
-            } else {
-                // `gone` taken out, one put in.
-                let less = gone - 1;
-                s.queued -= less;
-                s.dropped += gone as u64;
-                self.unfinished.send_modify(|n| *n = n.saturating_sub(less));
+                return (0, 0);
             }
-        } else if s.queued >= self.limits.total {
-            s.dropped += 1;
-        } else {
-            let line = s.lines.entry(user.clone()).or_default();
-            line.jobs.push_back(job);
-            let ready = here == 0 && !line.running;
-            s.queued += 1;
-            if ready {
-                s.ready.push_back(user);
-            }
-            added = 1;
+            // `gone` taken out, one put in.
+            let less = gone - 1;
+            s.queued -= less;
+            s.dropped += gone as u64;
+            return (0, less);
         }
+        if s.queued + s.waiting >= self.limits.total {
+            s.dropped += 1;
+            return (0, 0);
+        }
+        let line = s.lines.entry(user.clone()).or_default();
+        line.jobs.push_back(job);
+        let ready = here == 0 && !line.running;
+        s.queued += 1;
+        if ready {
+            s.ready.push_back(user);
+        }
+        (1, 0)
+    }
+
+    /// Start the drainers `s` now wants, and report drops since `before`.
+    fn settle(self: &Arc<Self>, mut s: MutexGuard<'_, State>, before: u64) {
         // At each power of two: a flood is reported without flooding the
         // log.
         let after = s.dropped;
         let report =
             (after > before && (before == 0 || after.ilog2() > before.ilog2())).then_some(after);
-        self.unfinished.send_modify(|n| *n += added);
         let n = s.drainers_wanted(&self.limits);
         drop(s);
         self.start(n);
         if let Some(dropped) = report {
             tracing::warn!(dropped, "push queue full; pushes are being dropped");
+        }
+    }
+
+    /// [`Queue::later`].
+    fn later(self: &Arc<Self>, job: Job, at: Instant) {
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            tracing::error!("no runtime to send pushes on");
+            return;
+        };
+        let mut s = self.lock();
+        if s.stopped {
+            return;
+        }
+        let before = s.dropped;
+        let user = job.owner.to_string();
+        let mine = s.delayed.get(&user).map_or(0, VecDeque::len);
+        if mine >= self.limits.per_user.max(1) {
+            // The oldest put off gives way, and the new one takes its
+            // place.
+            if let Some(list) = s.delayed.get_mut(&user) {
+                list.pop_front();
+                list.push_back((job, at));
+            }
+            s.dropped += 1;
+        } else if s.queued + s.waiting >= self.limits.total {
+            s.dropped += 1;
+        } else {
+            let timer = !s.delayed.contains_key(&user);
+            s.delayed
+                .entry(user.clone())
+                .or_default()
+                .push_back((job, at));
+            s.waiting += 1;
+            self.unfinished.send_modify(|n| *n += 1);
+            if timer {
+                rt.spawn(wake(self.clone(), user));
+            }
+        }
+        self.settle(s, before);
+    }
+
+    /// Queue `user`'s put-off pushes whose time is `now` or before, in the
+    /// order they were put off.
+    fn due(self: &Arc<Self>, user: &str, now: Instant) {
+        let mut s = self.lock();
+        let before = s.dropped;
+        let Some(list) = s.delayed.get_mut(user) else {
+            return;
+        };
+        let (due, later): (VecDeque<_>, VecDeque<_>) = std::mem::take(list)
+            .into_iter()
+            .partition(|(_, at)| *at <= now);
+        *list = later;
+        s.waiting -= due.len();
+        // Each was counted unfinished while put off.
+        let (mut added, mut gone) = (0, due.len());
+        for (job, _) in due {
+            let (a, g) = self.place(&mut s, job);
+            added += a;
+            gone += g;
+        }
+        self.unfinished
+            .send_modify(|n| *n = (*n + added).saturating_sub(gone));
+        self.settle(s, before);
+    }
+
+    /// When `user`'s next put-off push is due; `None`, with `user` taken
+    /// out of `delayed`, when none is left (their timer then stops).
+    fn next_due(&self, user: &str) -> Option<Instant> {
+        let mut s = self.lock();
+        let next = s.delayed.get(user)?.iter().map(|(_, at)| *at).min();
+        if next.is_none() {
+            s.delayed.remove(user);
+        }
+        next
+    }
+
+    /// [`Queue::stop_delaying`].
+    fn stop_delaying(&self) {
+        let dropped = {
+            let mut s = self.lock();
+            s.stopped = true;
+            s.delayed.clear();
+            std::mem::take(&mut s.waiting)
+        };
+        self.unfinished
+            .send_modify(|n| *n = n.saturating_sub(dropped));
+        self.stop.send_replace(true);
+        if dropped > 0 {
+            tracing::info!(dropped, "put-off pushes dropped at shutdown");
         }
     }
 
@@ -277,13 +399,16 @@ async fn drain(shared: Arc<Shared>) {
     }
 }
 
-/// A push waiting to be offered ([`Queue::later`]): counted unfinished
-/// until dropped.
-struct Waited(Arc<Shared>);
-
-impl Drop for Waited {
-    fn drop(&mut self) {
-        self.0.unfinished.send_modify(|n| *n = n.saturating_sub(1));
+/// `user`'s timer: queues their put-off pushes as each comes due, until
+/// none is left or [`Queue::stop_delaying`] drops them.
+async fn wake(shared: Arc<Shared>, user: String) {
+    let mut stop = shared.stop.subscribe();
+    while let Some(at) = shared.next_due(&user) {
+        tokio::select! {
+            () = tokio::time::sleep_until(at) => shared.due(&user, Instant::now()),
+            // `Err` only once the sender is gone, which `shared` holds.
+            _ = stop.wait_for(|stopped| *stopped) => return,
+        }
     }
 }
 
@@ -325,6 +450,7 @@ impl Queue {
                 run,
                 state: Mutex::new(State::default()),
                 unfinished: watch::Sender::new(0),
+                stop: watch::Sender::new(false),
             }),
         }
     }
@@ -335,20 +461,18 @@ impl Queue {
     }
 
     /// Queue `job` at `at` (as [`Self::offer`] would then), counting it
-    /// unfinished meanwhile. Never waits.
-    pub fn later(&self, job: Job, at: tokio::time::Instant) {
-        let Ok(rt) = tokio::runtime::Handle::try_current() else {
-            tracing::error!("no runtime to send pushes on");
-            return;
-        };
-        let shared = self.shared.clone();
-        shared.unfinished.send_modify(|n| *n += 1);
-        rt.spawn(async move {
-            // Counted down however the task ends, after the offer.
-            let _waited = Waited(shared.clone());
-            tokio::time::sleep_until(at).await;
-            shared.offer(job);
-        });
+    /// unfinished meanwhile, within the bounds (module docs). Never waits.
+    /// Nothing once [`Self::stop_delaying`] was called.
+    pub fn later(&self, job: Job, at: Instant) {
+        self.shared.later(job, at);
+    }
+
+    /// Drop every push put off ([`Self::later`]) and any put off from now
+    /// on, so that [`Self::flush`] waits for none of them. For shutdown: a
+    /// ring push, the only kind put off, is worth nothing once the process
+    /// stops, since its ring ends with it.
+    pub fn stop_delaying(&self) {
+        self.shared.stop_delaying();
     }
 
     /// Its bounds.
