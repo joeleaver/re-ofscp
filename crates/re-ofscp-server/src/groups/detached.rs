@@ -196,6 +196,14 @@ impl Groups {
         }
     }
 
+    /// Take a token of `actor`'s group-change rate (`edit_rate.rs`), as of
+    /// now: for every change `actor` starts, through [`Self::edit`] or, for
+    /// an invite created or revoked, directly.
+    pub(super) fn take_edit_token(&self, actor: &Actor) -> Result<(), GroupError> {
+        let now = self.clock.now().unix_timestamp();
+        self.edit_rate.take(actor, now)
+    }
+
     /// Take a permit for `caller` (`None`: the provider's own change), then
     /// a token of its rate (`edit_rate.rs`), and run `work` (given this
     /// service) detached: the one way a group change other than a join
@@ -214,8 +222,7 @@ impl Groups {
             .begin_edit(caller)
             .and_then(|permit| {
                 if let Some(actor) = caller {
-                    let now = self.clock.now().unix_timestamp();
-                    self.edit_rate.take(actor, now)?;
+                    self.take_edit_token(actor)?;
                 }
                 Ok(permit)
             })

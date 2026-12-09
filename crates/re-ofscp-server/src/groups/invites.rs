@@ -87,6 +87,7 @@ impl Groups {
         group_id: &str,
         body: &[u8],
     ) -> Result<InviteCreateResponse, GroupError> {
+        self.take_edit_token(actor)?;
         let (group, standing) = self.managing(actor, group_id).await?;
         let req = invite_model::parse_create(body)?;
         let now = self.now();
@@ -182,6 +183,7 @@ impl Groups {
         group_id: &str,
         invite_id: &str,
     ) -> Result<(), GroupError> {
+        self.take_edit_token(actor)?;
         let (group, _) = self.managing(actor, group_id).await?;
         let invite = self
             .store
