@@ -476,3 +476,19 @@ fn the_initial_estimate_holds_until_the_first() {
         l(1_000_000, 200_000)
     );
 }
+
+/// Padding bought with a wire budget, its packets' overhead counted, never
+/// costs more than the budget on the wire.
+#[test]
+fn padding_within_a_wire_budget_stays_within_it() {
+    // A padding packet's 240 bytes of payload cost 300 on the wire.
+    assert_eq!(padding_within(300_000), 240_000);
+    assert_eq!(padding_within(0), 0);
+    for wire in [1, 299, 64_000, 200_000, 6_000_000] {
+        let payload = padding_within(wire);
+        assert!(payload * 300 <= wire * 240, "{wire}: {payload}");
+        assert!(payload < wire);
+    }
+    // No overflow at the largest budget.
+    assert!(padding_within(u64::MAX) < u64::MAX);
+}

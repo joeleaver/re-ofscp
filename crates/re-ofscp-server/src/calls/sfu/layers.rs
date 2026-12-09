@@ -56,6 +56,22 @@ pub fn wire_bytes(len: usize) -> usize {
     len + len.div_ceil(PACKET_PAYLOAD_BYTES).max(1) * PACKET_OVERHEAD_BYTES
 }
 
+/// The most payload one blank padding packet carries: str0m's
+/// `MAX_BLANK_PADDING_PAYLOAD_SIZE`.
+const PADDING_PACKET_PAYLOAD_BYTES: u64 = 240;
+
+/// The most padding payload, in bits per second, that costs no more than
+/// `wire` bits per second on the wire. Padding is sent in packets of at
+/// most [`PADDING_PACKET_PAYLOAD_BYTES`] of payload, each with
+/// [`PACKET_OVERHEAD_BYTES`] more on the wire, so a wire budget buys less
+/// payload than it holds. (Padding str0m sends as resent media carries
+/// more payload per packet, so this errs on the side of the budget.)
+pub fn padding_within(wire: u64) -> u64 {
+    let packet = PADDING_PACKET_PAYLOAD_BYTES + PACKET_OVERHEAD_BYTES as u64;
+    // u128: `wire` may be as large as a u64 budget allows.
+    (u128::from(wire) * u128::from(PADDING_PACKET_PAYLOAD_BYTES) / u128::from(packet)) as u64
+}
+
 /// A bitrate, in bits per second, in the two units it is compared in.
 /// Ordered by payload, then wire.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]

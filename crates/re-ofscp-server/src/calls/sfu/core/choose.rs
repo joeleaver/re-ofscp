@@ -35,7 +35,7 @@ use str0m::media::{KeyframeRequestKind, MediaKind, Rid};
 use super::SfuCore;
 use crate::calls::sfu::capacity::Load;
 use crate::calls::sfu::egress::{self, Want};
-use crate::calls::sfu::layers::{Limits, Rate, Video, allocate, limits};
+use crate::calls::sfu::layers::{Limits, Rate, Video, allocate, limits, padding_within};
 use crate::calls::sfu::peer::TrackKey;
 use crate::calls::sfu::roster::MediaFlags;
 use crate::calls::sfu::route;
@@ -240,11 +240,12 @@ impl SfuCore {
             .payload
             .min(desired);
         // Padding up to the next step is egress too: a receiver held back
-        // is padded only within its share, each byte of padding costing
-        // at least a byte on the wire.
+        // is padded only within its share's spare wire room, counted in
+        // the padding payload that room buys (its packets' overhead
+        // included).
         if cap.is_some() {
             let room = limits.wire.saturating_sub(allocation.used.wire);
-            minimum = minimum.min(allocation.used.payload.saturating_add(room));
+            minimum = minimum.min(allocation.used.payload.saturating_add(padding_within(room)));
         }
         Some(Plan {
             receiver: g.receiver,
