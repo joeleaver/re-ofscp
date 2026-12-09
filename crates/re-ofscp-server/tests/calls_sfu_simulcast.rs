@@ -22,7 +22,9 @@ mod sfu_rig;
 use std::time::Duration;
 
 use ofscp_core::wire::{SessionId, TrackSource};
-use re_ofscp_server::calls::sfu::{ANSWER_TIMEOUT, MediaFlags, SfuCore};
+use re_ofscp_server::calls::sfu::{
+    ANSWER_TIMEOUT, Load, MIN_RECEIVER_FLOOR_BPS, MediaFlags, SfuCore,
+};
 use sfu_peer::is_key;
 use sfu_rig::{Rig, camera_on};
 
@@ -326,4 +328,37 @@ fn a_keyframe_request_after_an_answered_one_waits_for_the_gap() {
     assert_eq!(asked_for(&r, &a, asked, "h"), 2, "at its end");
     r.run(Duration::from_millis(500));
     assert_eq!(asked_for(&r, &a, asked, "h"), 2, "once");
+}
+
+/// The load the unit publishes for admitting joins (0028, *Egress*,
+/// **As built**): a call's lone participant, forwarded to nobody, already
+/// counts toward the floor of the call's next receiver, its microphone
+/// and its camera's lowest layer; and once every connection is gone the
+/// load is published empty, though no choice runs without connections,
+/// so the receivers that left hold no egress against later joins.
+#[test]
+fn the_published_load_counts_a_lone_sender_and_empties_when_everyone_leaves() {
+    let mut r = rig(|c| c);
+    let a = r.join_simulcast("sim_a", camera_on(), &[MIC, CAM], &LAYERS);
+    r.run(Duration::from_secs(2));
+    let load = r.take_load().expect("a choice measured the load");
+    let joiner = load.calls.get(r.call()).copied().unwrap_or(0);
+    // The microphone (about 56 kbit/s) and the lowest layer (about 64).
+    assert!(
+        joiner > MIN_RECEIVER_FLOOR_BPS + 40_000,
+        "a joiner's floor of {joiner} bit/s leaves out the lone sender's camera"
+    );
+
+    let b = r.join("sim_b", MediaFlags::default(), &[MIC]);
+    r.run_until(SETTLE, |r| r.clients[&b].got(&a, CAM) > 0);
+    r.run(Duration::from_secs(1));
+    let load = r.take_load().expect("a choice measured the load");
+    assert!(load.receivers.contains_key(&b), "{load:?}");
+    assert!(load.receivers[&b] > 0, "{load:?}");
+
+    // Both leave within one choice interval.
+    r.remove(&a);
+    r.remove(&b);
+    r.run(Duration::from_secs(1));
+    assert_eq!(r.take_load(), Some(Load::default()));
 }

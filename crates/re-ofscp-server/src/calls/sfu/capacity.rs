@@ -173,9 +173,15 @@ impl Capacity {
         Ok(())
     }
 
-    /// `session`'s participation ended: its reservation goes.
+    /// `session`'s participation ended: its reservation goes, and so does
+    /// its measured floor, at once. The media loop's next measurement
+    /// leaves it out too, but makes none once no connection is left: a
+    /// leave must not wait for one, or the last measurement before every
+    /// receiver left would hold their floors against joins forever.
     pub fn release(&self, session: &SessionId) {
-        self.lock().reserved.remove(session);
+        let mut inner = self.lock();
+        inner.reserved.remove(session);
+        inner.load.receivers.remove(session);
     }
 
     /// Add what an earlier process stored for `month`, `bytes` (nothing:

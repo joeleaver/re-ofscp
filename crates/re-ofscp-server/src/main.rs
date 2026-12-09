@@ -190,8 +190,9 @@ async fn main() -> anyhow::Result<()> {
         hub.shutdown().await;
     });
     let (ended, began) = shutdown::serve(server.into_future(), began_rx).await;
-    ended?;
-    // What the forwarding unit sent since the meter's last write.
+    // What the forwarding unit sent since the meter's last write, on every
+    // way out, the server's failure included: those bytes count toward the
+    // month whatever ended the process.
     if let Some(task) = sfu_meter {
         task.abort();
     }
@@ -205,6 +206,7 @@ async fn main() -> anyhow::Result<()> {
             tracing::warn!("shutting down with the sfu egress meter not written");
         }
     }
+    ended?;
     // Joins and redemptions whose requests are gone (docs/decisions/0020):
     // each is announced or taken back.
     if !shutdown::wait(began, shutdown::JOINS, groups.flush()).await {

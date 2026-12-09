@@ -20,7 +20,8 @@ use common::groups::{Env, call};
 use common::harness::SIGNED_AT;
 use common::ws::{Client, serve};
 use common::{assert_valid, schema};
-use re_ofscp_server::calls::sfu::{Capacity, DATAGRAM_OVERHEAD_BYTES};
+use ofscp_core::wire::SessionId;
+use re_ofscp_server::calls::sfu::{Capacity, DATAGRAM_OVERHEAD_BYTES, Load};
 use re_ofscp_server::discovery::PATH;
 use re_ofscp_server::router;
 use serde_json::{Value, json};
@@ -209,6 +210,41 @@ async fn a_receiver_the_egress_budget_cannot_carry_is_refused_last() {
     assert_eq!(left["correlationId"], id, "{left}");
     joins(&w, &mut max).await;
     assert_eq!(participants(&w).await, 2);
+}
+
+/// When every receiver the media loop last measured leaves before it
+/// measures again (it measures nothing once no connection is left), their
+/// floors go with their leaves: a later join is admitted, not refused
+/// until a restart.
+#[tokio::test]
+async fn receivers_that_all_leave_hold_no_egress_against_later_joins() {
+    // 144 kbit/s of media.
+    let w = World::sfu_with(switched_on_with(&[("CALLS_SFU_EGRESS_BPS", "24000")])).await;
+    let mut alice = w.connect(&w.alice, "10.6.4.1").await;
+    let mut mia = w.connect(&w.mia, "10.6.4.2").await;
+    let mut max = w.connect(&w.max, "10.6.4.3").await;
+    let ack = w.join_call(&mut alice, json!({})).await;
+    let call_id = ack["data"]["call"]["id"].as_str().unwrap().to_owned();
+    let alice_session = ack["data"]["session"].as_str().unwrap().to_owned();
+    let ack = w.join_call(&mut mia, json!({})).await;
+    let mia_session = ack["data"]["session"].as_str().unwrap().to_owned();
+    // The loop's last measurement: 140 kbit/s of floors.
+    capacity(&w).publish(Load {
+        receivers: [(alice_session, 70_000), (mia_session, 70_000)]
+            .into_iter()
+            .map(|(s, bps)| (SessionId::new(&s).unwrap(), bps))
+            .collect(),
+        calls: Default::default(),
+    });
+    let (code, status, _) = refused_join(&w, &mut max).await;
+    assert_eq!((code.as_str(), status), ("service_unavailable", 503));
+
+    for client in [&mut alice, &mut mia] {
+        let id = client.command("call.leave", json!({"call": call_id})).await;
+        let left = client.next_of("call.left").await;
+        assert_eq!(left["correlationId"], id, "{left}");
+    }
+    joins(&w, &mut max).await;
 }
 
 /// Once the month's egress reaches `CALLS_SFU_MONTHLY_BYTES`, a new `sfu`

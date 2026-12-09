@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use ofscp_core::LocalId;
 use ofscp_core::wire::{SessionId, Signal, TrackSource};
-use re_ofscp_server::calls::sfu::{MediaFlags, Member, SfuCore, SfuOutput};
+use re_ofscp_server::calls::sfu::{Load, MediaFlags, Member, SfuCore, SfuOutput};
 use str0m::media::Direction;
 
 use super::sfu_peer::{ClientPeer, opus_frame, vp8_frame, vp8_sized};
@@ -143,6 +143,17 @@ impl Rig {
     /// The core.
     pub fn core(&self) -> &SfuCore {
         &self.core
+    }
+
+    /// The rig's call.
+    pub fn call(&self) -> &LocalId {
+        &self.call
+    }
+
+    /// The load the core measured since it was last taken, as the media
+    /// loop takes it to publish.
+    pub fn take_load(&mut self) -> Option<Load> {
+        self.core.take_load()
     }
 
     /// Set `session`'s flags in the roster (as a `call.participant`

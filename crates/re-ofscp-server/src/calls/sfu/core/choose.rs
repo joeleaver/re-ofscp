@@ -17,7 +17,8 @@
 //! budget ([`egress::caps`]; 0028, *Provider-wide*): its floor, and a fair
 //! share of what is left, so under pressure upper layers go first, then
 //! video, everywhere at once. Each choice measures the load the media
-//! loop publishes for admitting joins ([`Load`]).
+//! loop publishes for admitting joins ([`Load`]): each receiver's floor,
+//! and for each call what its participants send, at its least.
 //!
 //! [`Ladder`]: crate::calls::sfu::layers::Ladder
 
@@ -33,6 +34,7 @@ use crate::calls::sfu::capacity::Load;
 use crate::calls::sfu::egress::{self, Want};
 use crate::calls::sfu::layers::{Video, available};
 use crate::calls::sfu::peer::TrackKey;
+use crate::calls::sfu::roster::MediaFlags;
 use crate::calls::sfu::route;
 
 /// One receiver's choice, to apply.
@@ -48,7 +50,6 @@ struct Plan {
 /// What one receiver is forwarded, as of a choice.
 struct Gathered {
     receiver: SessionId,
-    call: LocalId,
     /// The audio it is forwarded, in bits per second.
     audio: u64,
     /// Its video sections with media, and each one's layers.
@@ -60,9 +61,6 @@ struct Gathered {
     current: Option<Vec<Option<usize>>>,
     /// Its own limit: its media budget and bandwidth estimate.
     available: u64,
-    /// Every track it is forwarded with media, at its least: an audio
-    /// track's rate, a video track's lowest layer.
-    floors: Vec<(TrackKey, u64)>,
 }
 
 impl Gathered {
@@ -104,7 +102,14 @@ impl SfuCore {
             .collect();
         let wants: Vec<Want> = gathered.iter().map(Gathered::want).collect();
         let caps = egress::caps(&wants, self.egress_budget);
-        self.load = Some(load(&gathered, &wants));
+        self.load = Some(Load {
+            receivers: gathered
+                .iter()
+                .zip(&wants)
+                .map(|(g, w)| (g.receiver.clone(), w.floor))
+                .collect(),
+            calls: self.joiner_floors(now),
+        });
         let plans: Vec<Plan> = gathered
             .into_iter()
             .zip(caps)
@@ -141,14 +146,12 @@ impl SfuCore {
         });
         let mut g = Gathered {
             receiver: receiver.clone(),
-            call: peer.call.clone(),
             audio: 0,
             keys: Vec::new(),
             rids: Vec::new(),
             videos: Vec::new(),
             current: Some(Vec::new()),
             available: available(peer.estimate(), self.initial_estimate, self.media_budget),
-            floors: Vec::new(),
         };
         for (key, source) in tracks {
             let Some(sender) = self.peers.get(&key.session).filter(|p| p.conn == key.conn) else {
@@ -158,17 +161,13 @@ impl SfuCore {
                 continue;
             }
             if route::kind_of(source) == MediaKind::Audio {
-                let rate = sender.rate(key.mid, now);
-                g.audio = g.audio.saturating_add(rate);
-                if rate > 0 {
-                    g.floors.push((key.clone(), rate));
-                }
+                g.audio = g.audio.saturating_add(sender.rate(key.mid, now));
                 continue;
             }
             let layers = sender.layers(key.mid, now);
-            let Some(&(_, lowest)) = layers.first() else {
+            if layers.is_empty() {
                 continue;
-            };
+            }
             let layer_rids: Vec<Option<Rid>> = layers.iter().map(|(rid, _)| *rid).collect();
             let now_on = match peer.picked(key) {
                 Some(Some(rid)) => layer_rids.iter().position(|r| *r == rid).map(Some),
@@ -179,7 +178,6 @@ impl SfuCore {
                 (Some(c), Some(layer)) => c.push(layer),
                 _ => g.current = None,
             }
-            g.floors.push((key.clone(), lowest));
             g.keys.push(key.clone());
             g.rids.push(layer_rids);
             g.videos.push(Video {
@@ -234,34 +232,32 @@ impl SfuCore {
             desired,
         })
     }
-}
 
-/// The load the receivers in `gathered`, with their `wants`, put on the
-/// unit: each one's floor, and for each call the floor of a new receiver
-/// in it, every track forwarded in the call at its least.
-fn load(gathered: &[Gathered], wants: &[Want]) -> Load {
-    let mut tracks: HashMap<&LocalId, HashMap<&TrackKey, u64>> = HashMap::new();
-    for g in gathered {
-        let call = tracks.entry(&g.call).or_default();
-        for (key, bps) in &g.floors {
-            let at = call.entry(key).or_default();
-            *at = (*at).max(*bps);
+    /// For each call, the floor a new receiver in it would have as of
+    /// `now`: every track its connections send that §9.5 lets be forwarded
+    /// to a receiver hearing audio, at its least (an audio track's rate, a
+    /// video track's lowest layer). What is sent, not what is forwarded:
+    /// a call's first participant sends to nobody yet, and its video is
+    /// still what its second would be forwarded.
+    fn joiner_floors(&self, now: Instant) -> HashMap<LocalId, u64> {
+        let joiner = MediaFlags::default();
+        let mut calls: HashMap<LocalId, u64> = HashMap::new();
+        for sender in self.peers.values() {
+            let sent = sender
+                .tracks_in
+                .iter()
+                .filter(|(_, t)| route::forwards(t.source, sender.flags, joiner))
+                .map(|(mid, t)| {
+                    if route::kind_of(t.source) == MediaKind::Audio {
+                        sender.rate(*mid, now)
+                    } else {
+                        sender.layers(*mid, now).first().map_or(0, |(_, bps)| *bps)
+                    }
+                })
+                .fold(0, u64::saturating_add);
+            let call = calls.entry(sender.call.clone()).or_default();
+            *call = call.saturating_add(sent);
         }
-    }
-    Load {
-        receivers: gathered
-            .iter()
-            .zip(wants)
-            .map(|(g, w)| (g.receiver.clone(), w.floor))
-            .collect(),
-        calls: tracks
-            .into_iter()
-            .map(|(call, t)| {
-                (
-                    call.clone(),
-                    t.values().copied().fold(0, u64::saturating_add),
-                )
-            })
-            .collect(),
+        calls
     }
 }

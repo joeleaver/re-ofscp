@@ -107,6 +107,28 @@ fn a_reservation_holds_until_it_expires_or_its_session_ends() {
     );
 }
 
+/// A leave drops the receiver's measured floor at once: when every
+/// receiver of a full unit leaves before the media loop measures again
+/// (it measures nothing once no connection is left), joins are admitted.
+#[test]
+fn a_released_receivers_measured_floor_no_longer_holds_joins_back() {
+    let c = capacity(600_000, u64::MAX, TestClock::at(DEC));
+    let now = Instant::now();
+    c.publish(load(
+        &[("cps_a", 280_000), ("cps_b", 280_000)],
+        &[("call_1", 100_000)],
+    ));
+    assert_eq!(
+        c.admit(&id("call_2"), &sid("cps_c"), now),
+        Err(Refusal::Egress),
+        "560 + 64 is over 600"
+    );
+    c.release(&sid("cps_a"));
+    c.release(&sid("cps_b"));
+    assert_eq!(c.admit(&id("call_2"), &sid("cps_c"), now), Ok(()));
+    assert_eq!(c.admit(&id("call_2"), &sid("cps_d"), now), Ok(()));
+}
+
 #[test]
 fn bytes_sent_are_metered_with_their_headers_per_utc_month() {
     let clock = TestClock::at(DEC);
