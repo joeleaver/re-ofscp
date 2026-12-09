@@ -142,7 +142,14 @@ impl HubFanout {
         let author = live.dm_actor()?;
         let dms = self.dms.get().and_then(Weak::upgrade)?;
         let pair = dms.pair(dm_id).await;
-        super::dm_recipient::recipient(hub.registry(), dm_id, author, live.kind(), pair)
+        super::dm_recipient::recipient(
+            hub.registry(),
+            hub.local(),
+            dm_id,
+            author,
+            live.kind(),
+            pair,
+        )
     }
 
     /// Deliver through `hub` from now on. A fan-out is attached once; a

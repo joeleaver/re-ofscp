@@ -87,22 +87,24 @@ impl Gathered {
     }
 }
 
-/// The estimator's minimum rate, in payload, for a receiver forwarded
-/// `allocation` within `limits` (`capped`: held to its share of the
-/// provider-wide budget): what it is sent padded up to its next step, never
-/// above `desired`. Padding is egress too: a receiver held back is padded
-/// only within its share's spare wire room, counted in the padding payload
-/// that room buys, its packets' overhead included ([`padding_within`]).
-fn padded_minimum(allocation: &Allocation, limits: Limits, capped: bool, desired: u64) -> u64 {
+/// The estimator's minimum rate, in payload, for a receiver with its own
+/// limits `own`, held to `cap` of the provider-wide budget (`None`: not
+/// held back), forwarded `allocation`: what it is sent padded up to its
+/// next step, never above `desired`. Padding is egress too: a receiver
+/// held back is padded only within its share's spare wire room, counted in
+/// the padding payload that room buys, its packets' overhead included
+/// ([`padding_within`]). [`SfuCore::plan`] passes its inputs straight
+/// through, so the choice of what is padded is all here, under test.
+fn padded_minimum(allocation: &Allocation, own: Limits, cap: Option<u64>, desired: u64) -> u64 {
     let minimum = allocation
         .next
         .unwrap_or(allocation.used)
         .payload
         .min(desired);
-    if !capped {
+    let Some(cap) = cap else {
         return minimum;
-    }
-    let room = limits.wire.saturating_sub(allocation.used.wire);
+    };
+    let room = own.capped(cap).wire.saturating_sub(allocation.used.wire);
     minimum.min(allocation.used.payload.saturating_add(padding_within(room)))
 }
 
@@ -255,7 +257,7 @@ impl SfuCore {
             .used
             .payload
             .max(self.initial_estimate.min(self.media_budget));
-        let minimum = padded_minimum(&allocation, limits, cap.is_some(), desired);
+        let minimum = padded_minimum(&allocation, g.limits, cap, desired);
         Some(Plan {
             receiver: g.receiver,
             picks,
@@ -322,28 +324,24 @@ mod tests {
         }
     }
 
-    fn limits(wire: u64) -> Limits {
+    /// A receiver's own limits: room enough for anything here, so that
+    /// only its share of the provider-wide budget holds it back.
+    fn own() -> Limits {
         Limits {
             estimate: u64::MAX,
-            wire,
+            wire: u64::MAX,
         }
     }
 
     #[test]
     fn a_receiver_not_held_back_is_padded_up_to_its_next_step() {
         let a = allocation(Some(NEXT));
-        assert_eq!(
-            padded_minimum(&a, limits(300_000), false, u64::MAX),
-            NEXT.payload
-        );
+        assert_eq!(padded_minimum(&a, own(), None, u64::MAX), NEXT.payload);
         // Never above what it could use.
-        assert_eq!(padded_minimum(&a, limits(300_000), false, 400_000), 400_000);
+        assert_eq!(padded_minimum(&a, own(), None, 400_000), 400_000);
         // With no step up, what it is sent.
         let top = allocation(None);
-        assert_eq!(
-            padded_minimum(&top, limits(300_000), false, u64::MAX),
-            USED.payload
-        );
+        assert_eq!(padded_minimum(&top, own(), None, u64::MAX), USED.payload);
     }
 
     #[test]
@@ -351,21 +349,31 @@ mod tests {
         // 60 kbit/s of wire room buys 48 of padding payload (240-byte
         // packets, 60 bytes of overhead each), not 60.
         let a = allocation(Some(NEXT));
-        let minimum = padded_minimum(&a, limits(300_000), true, u64::MAX);
+        let minimum = padded_minimum(&a, own(), Some(300_000), u64::MAX);
         assert_eq!(minimum, USED.payload + 48_000);
         assert_eq!(minimum, USED.payload + padding_within(60_000));
         // Room enough for the whole step: the step binds.
         assert_eq!(
-            padded_minimum(&a, limits(10_000_000), true, u64::MAX),
+            padded_minimum(&a, own(), Some(10_000_000), u64::MAX),
             NEXT.payload
         );
         // Over its share already (a choice keeps audio whatever it costs):
         // no padding at all.
         assert_eq!(
-            padded_minimum(&a, limits(200_000), true, u64::MAX),
+            padded_minimum(&a, own(), Some(200_000), u64::MAX),
             USED.payload
         );
         // And never above what it could use.
-        assert_eq!(padded_minimum(&a, limits(300_000), true, 200_000), 200_000);
+        assert_eq!(padded_minimum(&a, own(), Some(300_000), 200_000), 200_000);
+        // Its own limit, where tighter than its share, binds the room
+        // too: 40 kbit/s of wire room, 32 of padding payload.
+        let tight = Limits {
+            estimate: u64::MAX,
+            wire: 280_000,
+        };
+        assert_eq!(
+            padded_minimum(&a, tight, Some(300_000), u64::MAX),
+            USED.payload + 32_000
+        );
     }
 }

@@ -3,13 +3,14 @@
 //! *Real-time*; `ws/dm_recipient.rs`). The pair lookup is replaced by one
 //! that fails or finds nothing; the recipient is then found among the
 //! connected actors by deriving the `dmId`, so a connection subscribed to
-//! nothing still gets the event, and nobody else does.
+//! nothing still gets the event, and nobody else does. A remote recipient
+//! is its own provider's to deliver to, connected here or not.
 
 mod common;
 
 use std::sync::Arc;
 
-use common::groups::{Env, Party, env_with_remotes, local};
+use common::groups::{Env, Party, env_with_remotes, local, remote};
 use futures_util::future::BoxFuture;
 use ofscp_core::DmId;
 use ofscp_core::ws::TypingState;
@@ -79,7 +80,12 @@ impl Scene {
 
     /// Alice starts typing to Bob: a `dm.typing` for Bob's inbox.
     async fn alice_types(&self) {
-        let dm_id = ofscp_core::dm_id(&self.alice.id(), &self.bob.id());
+        self.alice_types_to(&self.bob).await;
+    }
+
+    /// Alice starts typing to `to`.
+    async fn alice_types_to(&self, to: &Party) {
+        let dm_id = ofscp_core::dm_id(&self.alice.id(), &to.id());
         let live = Live::dm_typing(&dm_id, &self.alice.id(), TypingState::Start);
         self.fanout.deliver(&Scope::dm(dm_id), live, None).await;
     }
@@ -130,4 +136,17 @@ async fn with_the_recipient_offline_no_one_else_is_sent_it() {
 
     assert!(kinds(&mut carol).is_empty());
     assert!(kinds(&mut alice).is_empty());
+}
+
+#[tokio::test]
+async fn a_remote_recipient_connected_here_is_left_to_its_provider() {
+    let s = Scene::new(Lookup::Fails).await;
+    let rob = remote("rob", "providerb.example");
+    let mut rob_here = s.connect(&rob, "c5");
+    let mut bob = s.connect(&s.bob, "c1");
+
+    s.alice_types_to(&rob).await;
+
+    assert!(kinds(&mut rob_here).is_empty());
+    assert!(kinds(&mut bob).is_empty());
 }

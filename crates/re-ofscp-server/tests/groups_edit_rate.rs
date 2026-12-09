@@ -41,6 +41,8 @@ async fn an_actor_past_its_edit_burst_is_refused_until_it_refills() {
     assert!(retry >= 1, "{retry}");
     // A channel change is counted in the same bucket.
     let channels = format!("/api/groups/{gid}/channels");
+    let (s, before) = call(&env, Some(&alice), "GET", &channels, None).await;
+    assert_eq!(s, StatusCode::OK, "{before}");
     let (s, c) = call(
         &env,
         Some(&alice),
@@ -52,6 +54,9 @@ async fn an_actor_past_its_edit_burst_is_refused_until_it_refills() {
     assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{c}");
 
     // Nothing was written.
+    let (s, after) = call(&env, Some(&alice), "GET", &channels, None).await;
+    assert_eq!(s, StatusCode::OK, "{after}");
+    assert_eq!(after, before, "the refused channel was not created");
     let (s, g) = call(&env, Some(&alice), "GET", &path, None).await;
     assert_eq!(s, StatusCode::OK, "{g}");
     assert_eq!(g["name"], format!("G{}", PER_ACTOR_BURST - 1), "{g}");

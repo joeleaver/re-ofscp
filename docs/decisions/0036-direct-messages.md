@@ -313,10 +313,11 @@ cursor; a repeated delete is `204` and emits nothing. A reaction add
   connections, no subscription needed (`ws::live::HubFanout`, which asks
   `dms` for the pair through the `DmPairs` seam and publishes with
   `publish_to_and_actor`). When that read fails or finds no pair, the
-  recipient is the connected actor that derives the `dmId` with the
-  event's author (`ws/dm_recipient.rs`; a SHA-256 per connected actor):
-  only a connected recipient can be reached anyway, so delivery never
-  depends on the read. A failed read is logged. Only the recipient's inbox holds a message,
+  recipient is the connected local actor that derives the `dmId` with
+  the event's author (`ws/dm_recipient.rs`; a SHA-256 per connected local
+  actor, under the registry's lock): only a connected recipient can be
+  reached anyway, so delivery never depends on the read. A failed read is
+  logged. Only the recipient's inbox holds a message,
   so only the recipient is reached this way: a local author learns of
   what they sent through `dm.conversation`, and follows the
   counterparty's provider by subscribing there (§7.4). This holds when

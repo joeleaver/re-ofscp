@@ -8,22 +8,26 @@
 //! recipient's other connections would miss it unaware. But a `dmId` is a
 //! hash of its two participants (`DmId::derive`), and an event can only be
 //! delivered to an actor connected here; so the recipient is the connected
-//! actor that derives `dm_id` with the event's author, if any. That needs
-//! no database, costs one SHA-256 per connected actor, and runs only when
-//! the read did not answer. A failed read is logged; delivery is complete
-//! either way.
+//! actor that derives `dm_id` with the event's author, if any. Only local
+//! actors are tried: a remote recipient is sent the event by its own
+//! provider, never by implicit delivery here. That needs no database,
+//! costs one SHA-256 per connected local actor (under the registry's lock,
+//! copying nothing), and runs only when the read did not answer. A failed
+//! read is logged; delivery is complete either way.
 
 use ofscp_core::DmId;
-use re_ofscp_types::Actor;
+use re_ofscp_types::{Actor, Authority};
 
 use super::registry::Registry;
 use crate::db::DbError;
 
 /// The participant other than `author` of `dm_id`, from `pair` (the
 /// recorded pair as read) or, when that failed or found none, from the
-/// actors connected to `registry`. `kind` is the event's, for the log.
+/// local actors (of `home`) connected to `registry`. `kind` is the
+/// event's, for the log.
 pub(super) fn recipient(
     registry: &Registry,
+    home: &Authority,
     dm_id: &DmId,
     author: &Actor,
     kind: &str,
@@ -33,10 +37,10 @@ pub(super) fn recipient(
         Ok(Some([a, b])) => other(a, b, author),
         Ok(None) => {
             tracing::debug!(dm_id = %dm_id, kind, "no DM pair recorded; finding the recipient among connected actors");
-            among_connected(registry, dm_id, author)
+            among_connected(registry, home, dm_id, author)
         }
         Err(e) => {
-            let found = among_connected(registry, dm_id, author);
+            let found = among_connected(registry, home, dm_id, author);
             tracing::warn!(
                 dm_id = %dm_id,
                 kind,
@@ -60,11 +64,14 @@ fn other(a: Actor, b: Actor, author: &Actor) -> Option<Actor> {
     }
 }
 
-/// The actor connected to `registry`, other than `author`, that derives
-/// `dm_id` with `author`.
-fn among_connected(registry: &Registry, dm_id: &DmId, author: &Actor) -> Option<Actor> {
+/// The local actor (of `home`) connected to `registry`, other than
+/// `author`, that derives `dm_id` with `author`.
+fn among_connected(
+    registry: &Registry,
+    home: &Authority,
+    dm_id: &DmId,
+    author: &Actor,
+) -> Option<Actor> {
     registry
-        .connected_actors()
-        .into_iter()
-        .find(|x| x != author && DmId::derive(author, x) == *dm_id)
+        .find_connected(|x| x.is_local_to(home) && x != author && DmId::derive(author, x) == *dm_id)
 }
