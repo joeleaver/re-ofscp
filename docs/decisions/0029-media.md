@@ -552,6 +552,59 @@ after the upload is read and before anything is stored.
   a video decoder, which `symphonia` is not. The uploader's `thumbnail`
   part covers it until then.
 
+## Two-step uploads
+
+§5.8 lets a provider offer `POST /api/media/uploads` (OPTIONAL), answered
+with `{ uploadUrl, attachment }`; the client `PUT`s the bytes to
+`uploadUrl`. We offer it (`src/media/presign.rs`), with the bytes sent to
+our own server rather than straight to the object store, so the §5.8
+`mime` guard runs on the `PUT` itself and a refused `PUT` fails.
+
+- **The request** is a signed JSON object from a local user (`403` for
+  others, as for `POST /api/media`). `target` is §5.8's field; the rest
+  are ours: `size` and `hash` (required), `mime`, `filename`, `width`,
+  `height`, `durationMs`. Any other field is `400`. `size` and `hash` are
+  required because the returned `Attachment` must already hold the values
+  a message is checked against (`size` is required in it, and `hash` is
+  compared when present), and the client places it unchanged. `size` over
+  `MEDIA_MAX_UPLOAD_BYTES` is `413`; `hash` must be as we write it
+  (`sha-256:` and padded standard base64 of 32 bytes). `mime` is recorded
+  as its essence, or `application/octet-stream` when absent.
+- **Records.** The `Upload` row is created in state `awaiting`, charged
+  for `size` at once, with `sweep_at` an hour on. Its `UploadSlot`
+  (schema) holds the SHA-256 of the 192-bit secret in `uploadUrl`, so a
+  reader of the database cannot send the bytes. `uploadUrl` is
+  `{MEDIA_BASE_URL}/media/uploads/{id}/{secret}`, on the attachment host.
+- **The `PUT`** is unsigned: the URL is the capability. The upload is
+  found before any of the body is read (`404` for a wrong secret, an
+  unknown id, a passed window or bytes already sent), and the body is
+  read like a `POST /api/media` body: from the same `MEDIA_BUFFER_BYTES`
+  budget (charged once, as nothing parses it into parts), under the
+  uploader's name for the per-account limit, up to the declared `size`
+  (`413` past it, the upload still awaiting). Then:
+  - bytes of another size or hash: `400`, and the upload still awaits
+    them;
+  - a type clients show inline that the bytes' signature does not
+    confirm: `400`, and the upload is discarded with its charge (§5.8
+    MUST; recording `application/octet-stream` instead is not an option,
+    since the client already holds the attachment);
+  - otherwise the bytes are probed as above, and the row moves from
+    `awaiting` to `storing` by compare-and-set, so one `PUT`, or the
+    sweeper, wins (the loser gets `409` if the bytes were taken, `404` if
+    the upload was swept). The row counts a generated thumbnail before it
+    is charged, as a single-step upload's row does; one the quota cannot
+    hold, or whose charge fails, is left out of the row again. The record
+    gains what the bytes showed, and the upload
+    is stored and made live as a single-step one is. Its 24-hour pending
+    period starts then (§5.8: "for a pre-signed upload, after it
+    completed"). The answer is `204`.
+- **Not completed** within the hour, the sweeper removes the row and its
+  slot and gives the charge back. Until it is `live`, a message naming
+  it is refused like an unknown upload.
+- **CORS.** `uploadUrl` paths have their own scope (`src/cors.rs`):
+  `Access-Control-Allow-Origin: *`, no credentials, and a preflight
+  allowing `PUT` and `content-type` (§3.4).
+
 ## Discovery
 
 `capabilities.limits.maxUploadBytes` is `MEDIA_MAX_UPLOAD_BYTES` when media
@@ -564,7 +617,6 @@ attachments, avatars, reaction images, references and the sweeper.
 
 - Poster frames for video: a decoder in a separate process, so a hostile
   file cannot take the server down.
-- Pre-signed two-step uploads (`POST /api/media/uploads`, OPTIONAL).
 - A provider icon: the provider has no such field yet.
 - Fetching and caching a remote manager's group avatar that we do not
   host (§5.5 MAY), so viewers are not sent to its home provider. The

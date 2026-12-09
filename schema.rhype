@@ -887,6 +887,16 @@ type Upload {
     removal_failures: i64
 }
 
+// A pre-signed upload's slot (media/slots.rs; docs/decisions/0029
+// *Two-step uploads*): `secret` is the SHA-256 of the secret in its
+// `uploadUrl`, so a reader of the database cannot send the bytes. Created
+// with its `awaiting` `Upload`, deleted when the bytes arrive or the
+// upload is removed.
+type UploadSlot {
+    upload_id: String @unique
+    secret: String
+}
+
 // A use of an upload (§5.8 *Revocation*; docs/decisions/0029): `key` is
 // "{upload_id} {holder}", where `holder` is "m {messageId}" (a message's
 // attachments), "a {handle}" (a local user's avatar), "g {groupId}" (a
