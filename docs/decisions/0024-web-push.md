@@ -199,9 +199,9 @@ DMs are not built, so nothing pushes them. A push's contents come from a
   done. A revoked key's rows are removed the same way: read as the
   revocation is announced, each deleted on its own, and the read itself
   tried again if it fails. When every key of an account stopped verifying
-  (`key_id` none), a read tried again takes only the rows last subscribed
-  no later than the revocation, since the user may have signed in and
-  subscribed again since.
+  (`key_id` none), every read, the first included, takes only the rows
+  last subscribed no later than the revocation, since the user may have
+  signed in and subscribed again before it.
 - At most 4096 removals are kept. One more, one given up on, and those kept
   at shutdown (after the push queue's drain) are dropped, and logged.
 - **The database stays the truth.** What is kept is per process and lost
@@ -210,8 +210,9 @@ DMs are not built, so nothing pushes them. A push's contents come from a
   starts again; a revoked key's row is never sent to, since every attempt
   looks the key up, and is deleted by the next push to its user. A row
   last subscribed in the same millisecond as others of its user can have a
-  later time than the revocation, and a retried every-key read then leaves
-  it; it is not sent to while its keys do not verify.
+  later time than the revocation, and an every-key read then leaves it; it
+  is not sent to while its keys do not verify, and the next push to its
+  user deletes it.
 
 ### What a push says (`src/push/preview.rs`, `src/notifications/push.rs`)
 

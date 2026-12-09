@@ -80,15 +80,14 @@ fn a_revoked_key_skips_its_rows_and_no_others() {
 }
 
 #[test]
-fn every_key_revoked_covers_later_rows_only_on_the_first_try() {
+fn every_key_revoked_covers_only_rows_subscribed_before_it() {
     let all = Target::Revoked {
         owner: bob(),
         key_id: None,
         at_ms: 10,
     };
     let (old, new) = (row("k1", "r", "dk_1", 10), row("k2", "r", "dk_9", 11));
-    assert!(all.covers(&old, true) && all.covers(&new, true));
-    assert!(all.covers(&old, false) && !all.covers(&new, false));
+    assert!(all.covers(&old) && !all.covers(&new));
     let mut p = Pending::new(bounds());
     p.add(all, 0, Instant::now());
     assert!(p.skips(&old));
@@ -105,7 +104,6 @@ fn a_failed_try_waits_longer_and_is_given_up_after_its_attempts() {
     let at = now + Duration::from_secs(1);
     let tries = p.take_due(at);
     assert_eq!(tries.len(), 1);
-    assert!(!tries[0].first);
     // Still skipped while it is tried.
     assert!(p.skips(&dead));
     assert!(p.take_due(at).is_empty(), "not tried twice at once");
@@ -124,7 +122,6 @@ fn a_successful_try_ends_the_removal() {
     let now = Instant::now();
     p.add(Target::Row(row("k1", "rev_1", "dk_1", 5)), 0, now);
     let tries = p.take_due(now);
-    assert!(tries[0].first);
     assert_eq!(p.settle(&tries[0], true, now), Settled::Done);
     assert!(p.is_empty());
 }

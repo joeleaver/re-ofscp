@@ -58,11 +58,11 @@ impl Target {
 
     /// Whether `sub` is one of the rows this removes. A row of a revoked
     /// key is dead whenever it is read. Once every key of an account
-    /// stopped verifying, a row read by the `first` try is one of those
-    /// keys' (the try comes as the revocation is announced); a later try
-    /// takes only rows last subscribed no later than the revocation, as
-    /// the user may have signed in and subscribed again since.
-    pub fn covers(&self, sub: &StoredSubscription, first: bool) -> bool {
+    /// stopped verifying, only rows last subscribed no later than the
+    /// revocation are taken, by every try, the first included: the user
+    /// may have signed in and subscribed again before a try's read (one
+    /// that waited behind other work), and that row must stay.
+    pub fn covers(&self, sub: &StoredSubscription) -> bool {
         match self {
             Self::Row(s) => s.key == sub.key && s.rev == sub.rev,
             Self::Revoked {
@@ -73,7 +73,7 @@ impl Target {
                 sub.owner == owner.to_string()
                     && match key_id {
                         Some(k) => *k == sub.key_id,
-                        None => first || sub.updated_at() <= *at_ms,
+                        None => sub.updated_at() <= *at_ms,
                     }
             }
         }
@@ -126,8 +126,6 @@ pub enum Added {
 #[derive(Debug, Clone)]
 pub struct Try {
     pub target: Target,
-    /// Whether no try at it was made before.
-    pub first: bool,
     id: Id,
     generation: u64,
 }
@@ -199,7 +197,7 @@ impl Pending {
         ]
         .iter()
         .filter_map(|id| self.entries.get(id))
-        .any(|e| e.target.covers(sub, false))
+        .any(|e| e.target.covers(sub))
     }
 
     /// The removals due at `now`. They stay kept, and skipped, until
@@ -213,7 +211,6 @@ impl Pending {
                 e.due = now + self.bounds.max_wait;
                 Try {
                     target: e.target.clone(),
-                    first: e.failures == 0,
                     id: id.clone(),
                     generation: e.generation,
                 }

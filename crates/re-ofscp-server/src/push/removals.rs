@@ -201,7 +201,7 @@ impl Removals {
         owner: &Actor,
     ) -> Result<(), crate::db::DbError> {
         for sub in self.store.all_of(owner).await? {
-            if t.target.covers(&sub, t.first) {
+            if t.target.covers(&sub) {
                 self.delete(&sub).await;
             }
         }
