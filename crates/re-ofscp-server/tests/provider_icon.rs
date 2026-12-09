@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
-use common::accounts::{Env, EnvOptions, env, env_with};
+use common::accounts::{Env, EnvOptions, env, env_with, restarted_with_media};
 use common::admin::{Admin, Res, admin_with_role, audit, call, owner, request, send};
 use common::media::{PNG_2X3, fetch, get};
 use common::media_refs::{HOUR, holders, row, sweep_at, usage};
@@ -18,6 +18,7 @@ use re_ofscp_server::db::Ql;
 use re_ofscp_server::media::PROVIDER_OWNER;
 use re_ofscp_server::media::store::MemoryStore;
 use serde_json::Value;
+use tower::ServiceExt as _;
 
 const ICON: &str = "/api/admin/provider/icon";
 
@@ -140,6 +141,37 @@ async fn an_icon_set_is_served_in_discovery_as_a_stable_provider_upload() {
     sweep_at(&env, 25 * HOUR).await;
     assert_eq!(status_of(&env, &url).await, StatusCode::OK);
     assert_eq!(discovery_icon(&env).await, url.as_str());
+}
+
+#[tokio::test]
+async fn the_icon_survives_a_restart() {
+    let store = Arc::new(MemoryStore::new());
+    let env = env_with(EnvOptions {
+        media_store: Some(store.clone()),
+        ..Default::default()
+    })
+    .await;
+    let root = owner(&env).await;
+    let url = set(&env, &root, png(40)).await;
+    // A second process over the same database and store, as after a
+    // restart: its first discovery fetch reads the stored icon.
+    let after = restarted_with_media(&env, store).await;
+    let req = Request::get("/.well-known/ofscp-provider")
+        .header("host", "providera.com")
+        .body(Body::empty())
+        .unwrap();
+    let res = re_ofscp_server::router(after).oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let cache = res.headers()[header::CACHE_CONTROL]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let doc: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(doc["provider"]["icon"], url.as_str());
+    assert!(!cache.contains("no-cache"), "{cache}");
 }
 
 #[tokio::test]

@@ -220,6 +220,17 @@ pub async fn restarted(env: &Env) -> AppState {
     restarted_with(env, None, None, Vec::new()).await
 }
 
+/// [`restarted`], storing media in `store` (the first process's).
+pub async fn restarted_with_media(env: &Env, store: Arc<dyn ObjectStore>) -> AppState {
+    let state = AppState::builder(config(&env.server, None, true, None, &[], false, false))
+        .media_store(store)
+        .clock(env.clock.clone())
+        .build()
+        .unwrap();
+    state.load_federation().await.unwrap();
+    state
+}
+
 /// [`restarted`] with these `VAPID_PRIVATE_KEY` and outbound client, which
 /// Web Push may reach `push_hosts` with.
 pub async fn restarted_with(

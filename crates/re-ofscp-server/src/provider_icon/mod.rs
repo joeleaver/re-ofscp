@@ -132,9 +132,10 @@ impl ProviderIcon {
     }
 
     /// Whether discovery serves `url` as the icon: only while media is
-    /// stored, and only an `https` URL.
+    /// stored, only an `https` URL, and only one the media still serves
+    /// (an icon stored before `MEDIA_BASE_URL` changed is not).
     pub fn served(&self, url: &str) -> bool {
-        self.media.is_some() && is_https(url)
+        self.media.as_ref().is_some_and(|m| m.serves(url)) && is_https(url)
     }
 
     /// The stored icon, if any (whether or not discovery serves it).
@@ -159,9 +160,17 @@ impl ProviderIcon {
 
     /// For the first discovery fetches: read the stored icon unless it has
     /// been read, or a read failed less than [`LOAD_RETRY`] ago. A failure
-    /// is logged, and discovery is served without an icon meanwhile.
+    /// is logged, and discovery is served without an icon meanwhile. It
+    /// never waits: while a change (or another first read) holds the lock,
+    /// discovery is served as it is, still `no-cache` until the icon is
+    /// known, so a slow database cannot queue discovery behind it.
     pub async fn load_for_discovery(&self) {
-        let mut failed_at = self.lock.lock().await;
+        if self.discovery.icon_known() {
+            return;
+        }
+        let Ok(mut failed_at) = self.lock.try_lock() else {
+            return;
+        };
         if self.discovery.icon_known() {
             return;
         }
