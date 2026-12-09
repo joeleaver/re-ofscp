@@ -350,7 +350,8 @@ request is never authenticated or read):
 
 - **A reference is a row.** `UploadUse { key: "{uploadId} {holder}",
   claimed_at }` where `holder` is `m {messageId}`, `a {handle}`,
-  `g {groupId}` (a group's avatar) or `r {reactionId}`, and `scope` is the
+  `g {groupId}` (a group's avatar), `r {reactionId}` or `p icon` (the
+  provider icon, *Provider icon* below), and `scope` is the
   channel log of a message or reaction (empty for an avatar). It is created (or its `claimed_at`
   refreshed) *before* the message, profile or reaction that holds it is
   written. It is deleted only by the sweeper, once its holder no longer
@@ -557,6 +558,62 @@ after the upload is read and before anything is stored.
 `capabilities.limits.maxUploadBytes` is `MEDIA_MAX_UPLOAD_BYTES` when media
 is on.
 
+## Provider icon
+
+§3.1's `provider.icon` is OPTIONAL and set by the operator out of band: it
+MUST be `https`, SHOULD be the provider's own upload with an `image/*`
+`mime`, MUST be stable (no `expiresAt`), and references its upload until
+it is changed or removed (§5.8 *Revocation*). Here (`provider_icon/`,
+`admin/routes/provider.rs`):
+
+- **Set by uploading the image to the admin API.** `PUT
+  /api/admin/provider/icon` with the image's bytes as the body (any
+  declared type; the bytes decide), `DELETE` to remove, `GET` to read
+  (`ProviderIconState` in `crates/re-ofscp-types/src/provider.rs`). Setting
+  and removing need the **owner** role, like the federation mode: the icon
+  is how the whole provider presents itself. Reading needs read-only. Each
+  goes through the admin session, its CSRF token, and the audit log
+  (`provider.icon_set`, `provider.icon_remove`, target `icon`; the detail
+  names the upload). Admins can't name an existing upload: users' uploads
+  are theirs, and a URL field would invite a remote one.
+- **The same checks as every upload.** The body is bounded by
+  `MEDIA_MAX_UPLOAD_BYTES` (`413` over it, read with the same cap with or
+  without `Content-Length`), stored by the upload path itself, and must be
+  a raster image the bytes confirm, of the thumbnail types every client
+  draws (`ICON_TYPES`: PNG, JPEG, GIF, WebP, AVIF; `400` otherwise, SVG
+  included, since it can carry script). Without media there is nothing to
+  host it: `PUT` is `409`; `DELETE` still clears a leftover row.
+- **Owned by the provider, charged to nobody.** The upload's `uploader` is
+  `provider` (`media::PROVIDER_OWNER`), which has no `@` and so is never
+  an actor. Its `MediaUsage` row counts it, with no quota: no user pays for
+  the operator's icon. No user can use it either: an upload whose owner is
+  `provider` is no one's attachment, avatar or reaction image
+  (`hosted_from` ignores it).
+- **Holder `p icon`.** The upload is claimed for `p icon` before the
+  `ProviderIcon` row (one row, `name = "icon"`, with the upload id, URL,
+  and who set it when) names it; the sweeper keeps it while the row's URL
+  is the upload's. The steps are a group avatar's: store, claim, ask for a
+  recheck of every other upload the icon has held a little later (in case
+  the process stops before the next step), write the row while the claim
+  is fresh (`503` otherwise), publish, then recheck now. So a replaced or
+  removed icon's upload is deleted at the next sweep.
+- **Discovery, and caching.** The discovery document is serialized once
+  and again on every change, in this process (the provider runs as one,
+  decision 0005 *Single instance*), so the next fetch here has the new
+  icon. It is served with `Cache-Control: public, max-age=300,
+  must-revalidate` as before, so a client or provider holding the old
+  document may show the old icon for up to five minutes; its upload can
+  be gone by then, which only costs that client a missing icon. Until the
+  stored icon has been read after a start, discovery is served without
+  one and with `no-cache`, so nothing caches the gap; the first fetch
+  reads it (retried at most every two seconds while the database is
+  down). Discovery carries the icon only while media is on and its URL is
+  `https`; a development provider with a plain-`http` media origin keeps
+  the setting and publishes none.
+- **The console's *Provider* screen** shows the icon and whether discovery
+  carries it, and lets owners upload a new one or remove it
+  (`admin-web/src/ui/provider.rs`).
+
 ## Later PRs in this series
 
 The first PR stores, serves and advertises uploads; the second adds
@@ -565,7 +622,6 @@ attachments, avatars, reaction images, references and the sweeper.
 - Poster frames for video: a decoder in a separate process, so a hostile
   file cannot take the server down.
 - Pre-signed two-step uploads (`POST /api/media/uploads`, OPTIONAL).
-- A provider icon: the provider has no such field yet.
 - Fetching and caching a remote manager's group avatar that we do not
   host (§5.5 MAY), so viewers are not sent to its home provider. The
   fetch must go through `outbound` (§8); until then it is stored as given

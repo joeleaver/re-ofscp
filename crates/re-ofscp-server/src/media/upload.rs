@@ -25,7 +25,7 @@ use sha2::{Digest as _, Sha256};
 use super::Media;
 use super::form::{FilePart, UploadForm};
 use super::rows::{self, Charge, MediaObject, NewUpload};
-use super::{PENDING_SECS, sniff, token};
+use super::{PENDING_SECS, PROVIDER_OWNER, sniff, token};
 use crate::db::{DbError, doc};
 use crate::media::store::StoreError;
 
@@ -97,6 +97,34 @@ impl Media {
         uploader: &Actor,
         form: UploadForm,
     ) -> Result<Attachment, UploadError> {
+        let quota = self.user_quota_bytes as u64;
+        self.store_upload(&uploader.to_string(), quota, form).await
+    }
+
+    /// Store `file` as an upload the provider owns itself
+    /// ([`PROVIDER_OWNER`]), local to this provider: its icon
+    /// (docs/decisions/0029 *Provider icon*). It is charged to no account,
+    /// and no quota limits it; the caller has bounded its size.
+    pub async fn upload_as_provider(&self, file: FilePart) -> Result<Attachment, UploadError> {
+        let form = UploadForm {
+            file,
+            thumbnail: None,
+            target: None,
+            width: None,
+            height: None,
+            duration_ms: None,
+        };
+        self.store_upload(PROVIDER_OWNER, u64::MAX, form).await
+    }
+
+    /// Store `form` for `owner` (an `Upload.uploader`), charging its bytes
+    /// to `owner`'s usage within `quota`.
+    async fn store_upload(
+        &self,
+        owner: &str,
+        quota: u64,
+        form: UploadForm,
+    ) -> Result<Attachment, UploadError> {
         let upload_id = doc::new_id("att_")?;
         let file = self.prepare(rows::ROLE_FILE, &upload_id, form.file, None)?;
         // What the bytes show wins over what the uploader supplied (§5.8
@@ -140,12 +168,11 @@ impl Media {
         };
         let objects: Vec<Prepared> = [Some(file), thumb].into_iter().flatten().collect();
         let total: u64 = objects.iter().map(|o| o.bytes.len() as u64).sum();
-        let owner = uploader.to_string();
         let now = self.now();
         let doc = doc::json(&attachment)?;
         let row = NewUpload {
             upload_id: &upload_id,
-            uploader: &owner,
+            uploader: owner,
             target: target.as_str(),
             local,
             doc: &doc,
@@ -157,20 +184,19 @@ impl Media {
             created_at: now,
         };
         self.rows.create_upload(&row).await?;
-        let quota = self.user_quota_bytes as u64;
-        let charged = match self.rows.charge(&owner, total, quota).await {
+        let charged = match self.rows.charge(owner, total, quota).await {
             Ok(c) => c,
             Err(e) => {
-                self.abandon(&upload_id, &owner, &[]).await;
+                self.abandon(&upload_id, owner, &[]).await;
                 return Err(e.into());
             }
         };
         if charged == Charge::OverQuota {
-            self.abandon(&upload_id, &owner, &[]).await;
+            self.abandon(&upload_id, owner, &[]).await;
             return Err(UploadError::OverQuota);
         }
         if let Err(e) = self.finish(&upload_id, local, &objects).await {
-            self.abandon(&upload_id, &owner, &objects).await;
+            self.abandon(&upload_id, owner, &objects).await;
             return Err(e);
         }
         Ok(attachment)

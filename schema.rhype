@@ -854,7 +854,9 @@ type UpgradedGuest {
 
 // An upload (§5.8, docs/decisions/0029). `doc` is the hosted `Attachment`
 // JSON. `target` is the canonical authority the upload is for; `local` is
-// whether that is this provider. `state` is "storing" (bytes being
+// whether that is this provider. `uploader` is the uploading account's
+// canonical actor, or "provider" for an upload the provider owns itself
+// (its icon, `ProviderIcon`). `state` is "storing" (bytes being
 // written), "live" or "removing". `bytes` is what it charges to its
 // uploader's `MediaUsage`. The sweeper visits it once `sweep_at` (unix
 // seconds; 0 never) has passed: a row still storing 24 hours after it was
@@ -890,8 +892,9 @@ type Upload {
 // A use of an upload (§5.8 *Revocation*; docs/decisions/0029): `key` is
 // "{upload_id} {holder}", where `holder` is "m {messageId}" (a message's
 // attachments), "a {handle}" (a local user's avatar), "g {groupId}" (a
-// group's avatar) or "r {reactionId}" (a reaction's image its author
-// uploaded). `scope` is the channel log
+// group's avatar), "r {reactionId}" (a reaction's image its author
+// uploaded) or "p icon" (the provider's discovery icon, `ProviderIcon`).
+// `scope` is the channel log
 // (channel id or dmId) a message or reaction is in, "" for an avatar, so
 // a deleted channel's purge can find its uses. Created before the holder
 // is written, and refreshed (`claimed_at`, unix seconds) by every claim;
@@ -920,12 +923,28 @@ type MediaObject {
     hash: String
 }
 
+// The provider's icon (spec §3.1 `provider.icon`; docs/decisions/0029
+// *Provider icon*), set by an admin. One row, "icon"; absent means no
+// icon. `upload_id` and `url` name an upload this provider hosts, owned
+// by the provider itself ("provider", no account's) and held by the use
+// "p icon" while this row names it.
+type ProviderIcon {
+    name: String @unique
+    upload_id: String
+    url: String
+    // The admin who set it.
+    set_by: String
+    set_at: DateTime
+}
+
 // Bytes an account's uploads hold (docs/decisions/0029), updated
 // compare-and-set on `bytes`. Charged before an upload's bytes are written
 // and credited after they are deleted, so drift is towards over-counting.
 // The recount (media/recount.rs) corrects lasting drift either way from the
 // `Upload` rows (a step stalled past its grace can leave it briefly low);
-// `recounted_at` (unix seconds; 0 never) is when it last looked.
+// `recounted_at` (unix seconds; 0 never) is when it last looked. `owner`
+// is an uploader as `Upload.uploader` has it: an account's canonical actor,
+// or "provider" for the provider's own uploads, which no quota limits.
 type MediaUsage {
     owner: String @unique
     bytes: i64

@@ -47,6 +47,8 @@ pub enum Holder<'a> {
     Avatar { handle: &'a str },
     /// The avatar of group `group_id`, hosted here (§5.5).
     GroupAvatar { group_id: &'a str },
+    /// The provider's own discovery `icon` (§3.1; `ProviderIcon`).
+    ProviderIcon,
 }
 
 impl Holder<'_> {
@@ -57,6 +59,7 @@ impl Holder<'_> {
             Holder::Reaction { id, .. } => format!("r {id}"),
             Holder::Avatar { handle } => format!("a {handle}"),
             Holder::GroupAvatar { group_id } => format!("g {group_id}"),
+            Holder::ProviderIcon => "p icon".to_owned(),
         }
     }
 
@@ -64,7 +67,7 @@ impl Holder<'_> {
     pub fn scope(&self) -> &str {
         match self {
             Holder::Message { scope, .. } | Holder::Reaction { scope, .. } => scope,
-            Holder::Avatar { .. } | Holder::GroupAvatar { .. } => "",
+            Holder::Avatar { .. } | Holder::GroupAvatar { .. } | Holder::ProviderIcon => "",
         }
     }
 
@@ -73,7 +76,10 @@ impl Holder<'_> {
     pub fn names(&self) -> Option<&str> {
         match self {
             Holder::Avatar { handle } => Some(handle),
-            Holder::Message { .. } | Holder::Reaction { .. } | Holder::GroupAvatar { .. } => None,
+            Holder::Message { .. }
+            | Holder::Reaction { .. }
+            | Holder::GroupAvatar { .. }
+            | Holder::ProviderIcon => None,
         }
     }
 }
@@ -415,6 +421,11 @@ mod tests {
         assert_eq!(
             (g.key().as_str(), g.scope(), g.names()),
             ("g grp_1", "", None)
+        );
+        let p = Holder::ProviderIcon;
+        assert_eq!(
+            (p.key().as_str(), p.scope(), p.names()),
+            ("p icon", "", None)
         );
         assert_eq!(use_key("att_1", "m msg_1"), "att_1 m msg_1");
     }

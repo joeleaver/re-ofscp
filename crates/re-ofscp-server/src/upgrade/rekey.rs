@@ -234,6 +234,8 @@ mod tests {
         "GroupClaim",
         "FederationSetting",
         "FederationRule",
+        // The provider's icon; `set_by` names an admin, not an actor.
+        "ProviderIcon",
         // A peer provider; `added_by` names an admin, not an actor.
         "KnownProvider",
         "TimelineEvent",

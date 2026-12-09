@@ -12,6 +12,7 @@ use super::federation::FederationScreen;
 use super::invites::InvitesScreen;
 use super::password::PasswordForm;
 use super::peers::KnownProvidersScreen;
+use super::provider::ProviderScreen;
 use crate::logic::roles::{SECTIONS, Section, role_label, unavailable_reason};
 use crate::session::Session;
 
@@ -99,6 +100,7 @@ pub fn Console() -> NodeHandle {
                         Section::Admins => AdminsScreen {},
                         Section::Federation => FederationScreen {},
                         Section::KnownProviders => KnownProvidersScreen {},
+                        Section::Provider => ProviderScreen {},
                         Section::Audit => AuditScreen {},
                         Section::Profile => div { class: "panel",
                             Title { order: 3, "Change your password" }
