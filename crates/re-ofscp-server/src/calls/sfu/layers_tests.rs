@@ -174,16 +174,137 @@ fn check(available: u64, audio: u64, videos: &[Video]) {
 fn a_meter_measures_over_its_window_and_goes_stale() {
     let t0 = Instant::now();
     let ms = |n| t0 + Duration::from_millis(n);
+    // Frames of 1000 bytes of media: one packet each, 1060 on the wire.
     let mut m = Meter::new(t0, 1_000);
     // Before its first window ends: over at least MIN_SPAN.
-    assert_eq!(m.rate(t0), Some(80_000));
-    assert_eq!(m.rate(ms(200)), Some(40_000));
+    assert_eq!(m.rate(t0), Some(84_800));
+    assert_eq!(m.rate(ms(200)), Some(42_400));
     for i in 1..=50 {
         m.record(ms(i * 20), 1_000);
     }
-    // The first window closed at 1 s with 50 records of 1000 bytes (the
-    // first included, the one at 1000 ms not): 50 kB in 1 s.
-    assert_eq!(m.rate(ms(1_000)), Some(400_000));
-    assert_eq!(m.rate(ms(1_000) + STALE), Some(400_000));
+    // The first window closed at 1 s with 50 frames (the first included,
+    // the one at 1000 ms not): 53 kB on the wire in 1 s.
+    assert_eq!(m.rate(ms(1_000)), Some(424_000));
+    assert_eq!(m.rate(ms(1_000) + STALE), Some(424_000));
     assert_eq!(m.rate(ms(1_001) + STALE), None, "silent: no longer sent");
+}
+
+/// A frame costs its media and each of its packets' overhead.
+#[test]
+fn a_frame_on_the_wire_costs_its_packets_overhead() {
+    assert_eq!(wire_bytes(0), PACKET_OVERHEAD_BYTES);
+    assert_eq!(wire_bytes(80), 80 + PACKET_OVERHEAD_BYTES);
+    assert_eq!(
+        wire_bytes(PACKET_PAYLOAD_BYTES),
+        PACKET_PAYLOAD_BYTES + PACKET_OVERHEAD_BYTES
+    );
+    assert_eq!(
+        wire_bytes(PACKET_PAYLOAD_BYTES + 1),
+        PACKET_PAYLOAD_BYTES + 1 + 2 * PACKET_OVERHEAD_BYTES
+    );
+}
+
+/// The cost of `layer` of `THREE` beside 100 kbit/s of audio.
+fn need(layer: usize) -> u64 {
+    100_000 + THREE[layer]
+}
+
+/// An estimate hovering at the boundary between two layers does not
+/// switch between them: the current layer is kept while it fits, and the
+/// next is taken only with the margin, held for a while.
+#[test]
+fn a_hovering_estimate_does_not_flip_layers() {
+    let t0 = Instant::now();
+    let videos = [cam(&THREE)];
+    let mut ladder = Ladder::default();
+    let mut current = Some(vec![Some(0)]);
+    // Around the middle layer's need, ±5 %, every half second.
+    for i in 0..40_u64 {
+        let available = if i % 2 == 0 {
+            need(1) * 105 / 100
+        } else {
+            need(1) * 95 / 100
+        };
+        let a = ladder.choose(
+            t0 + Duration::from_millis(500 * i),
+            available,
+            100_000,
+            &videos,
+            current,
+        );
+        assert_eq!(a.layers, vec![Some(0)], "round {i}");
+        current = Some(a.layers);
+    }
+}
+
+/// Over the margin, the step up waits for the hold; below the current
+/// choice's need, the step down is at once.
+#[test]
+fn steps_up_after_the_hold_and_down_at_once() {
+    let t0 = Instant::now();
+    let at = |ms: u64| t0 + Duration::from_millis(ms);
+    let videos = [cam(&THREE)];
+    let mut ladder = Ladder::default();
+    let roomy = need(1) * (100 + STEP_UP_MARGIN_PERCENT) / 100;
+    let hold = u64::try_from(STEP_UP_HOLD.as_millis()).unwrap();
+    let a = ladder.choose(at(0), roomy, 100_000, &videos, Some(vec![Some(0)]));
+    assert_eq!(a.layers, vec![Some(0)], "not before the hold");
+    let a = ladder.choose(at(hold - 1), roomy, 100_000, &videos, Some(vec![Some(0)]));
+    assert_eq!(a.layers, vec![Some(0)], "not before the hold");
+    let a = ladder.choose(at(hold), roomy, 100_000, &videos, Some(vec![Some(0)]));
+    assert_eq!(a.layers, vec![Some(1)], "after it");
+    // A dip below the margin restarts the hold.
+    let mut ladder = Ladder::default();
+    ladder.choose(at(0), roomy, 100_000, &videos, Some(vec![Some(0)]));
+    ladder.choose(
+        at(hold / 2),
+        roomy - 1,
+        100_000,
+        &videos,
+        Some(vec![Some(0)]),
+    );
+    let a = ladder.choose(at(hold), roomy, 100_000, &videos, Some(vec![Some(0)]));
+    assert_eq!(a.layers, vec![Some(0)], "the hold started again");
+    // Down: as soon as the current layer does not fit, to what does.
+    let a = ladder.choose(
+        at(hold + 1),
+        need(1) - 1,
+        100_000,
+        &videos,
+        Some(vec![Some(1)]),
+    );
+    assert_eq!(a.layers, vec![Some(0)]);
+    let a = ladder.choose(at(hold + 2), 100_000, 100_000, &videos, Some(vec![Some(0)]));
+    assert_eq!(a.layers, vec![None], "then paused, the audio kept");
+    assert_eq!(a.used, 100_000);
+}
+
+/// A track new to the receiver, or a layer gone, is chosen for afresh,
+/// as everything fits now.
+#[test]
+fn an_unknown_choice_is_made_afresh() {
+    let t0 = Instant::now();
+    let videos = [cam(&THREE), cam(&THREE)];
+    let mut ladder = Ladder::default();
+    let a = ladder.choose(t0, MEDIA_BUDGET_BPS, 0, &videos, None);
+    assert_eq!(a.layers, vec![Some(2), Some(2)]);
+    // One known, one not: the lengths differ.
+    let a = ladder.choose(t0, MEDIA_BUDGET_BPS, 0, &videos, Some(vec![Some(0)]));
+    assert_eq!(a.layers, vec![Some(2), Some(2)]);
+}
+
+/// Before its first estimate, a receiver's layers are chosen within the
+/// initial estimate, not its whole budget.
+#[test]
+fn the_initial_estimate_holds_until_the_first() {
+    assert_eq!(available(None, 1_000_000, MEDIA_BUDGET_BPS), 1_000_000);
+    assert_eq!(
+        available(Some(3_000_000), 1_000_000, MEDIA_BUDGET_BPS),
+        3_000_000
+    );
+    assert_eq!(
+        available(Some(9_000_000), 1_000_000, MEDIA_BUDGET_BPS),
+        MEDIA_BUDGET_BPS
+    );
+    assert_eq!(available(None, 1_000_000, 300_000), 300_000);
 }

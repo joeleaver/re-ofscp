@@ -1,13 +1,16 @@
 //! Simulcast in the forwarding unit (§9.4 *SFU*: "the host chooses which
 //! layer to forward to whom"; decision 0028, **Simulcast**, *Egress*):
 //! real str0m client peers send their camera as three RTP layers (RFC
-//! 8853 `rid`s) over loopback UDP, and each receiver is forwarded one of
-//! them, chosen within its media budget and its TWCC bandwidth estimate,
-//! and switched only at a keyframe the host asks for.
+//! 8853 `rid`s) over the rig's simulated network and clock, and each
+//! receiver is forwarded one of them, chosen within its media budget and
+//! its TWCC bandwidth estimate, and switched only at a keyframe the host
+//! asks for. The choice itself, against given estimates and times, is
+//! `layers`' unit tests (`allocate`, `Ladder`).
 //!
 //! The layers' frames carry their number (`l` 1, `m` 2, `h` 3) so a
 //! receiver's frames show which layer it got. At 50 frames a second they
-//! run at about 40, 160 and 480 kbit/s; the microphone at about 32.
+//! cost about 64, 184 and 528 kbit/s on the wire; the microphone about
+//! 56.
 
 #[path = "common/sfu_peer.rs"]
 #[allow(dead_code)]
@@ -31,18 +34,8 @@ const CAM: TrackSource = TrackSource::Camera;
 /// The sender's layers: `rid` and frame size in bytes.
 const LAYERS: [(&str, usize); 3] = [("l", 100), ("m", 400), ("h", 1_200)];
 
-/// A rig choosing layers by the media budget alone.
+/// A rig whose core `configure` sets up.
 fn rig(configure: impl FnOnce(SfuCore) -> SfuCore) -> Rig {
-    Rig::build(|core| {
-        configure(
-            core.with_answer_timeout(ANSWER_TIMEOUT)
-                .without_bandwidth_estimate(),
-        )
-    })
-}
-
-/// A rig whose layers follow the receivers' TWCC estimates too.
-fn measuring(configure: impl FnOnce(SfuCore) -> SfuCore) -> Rig {
     Rig::build(|core| configure(core.with_answer_timeout(ANSWER_TIMEOUT)))
 }
 
@@ -98,7 +91,7 @@ fn a_simulcast_senders_layers_are_forwarded_one_at_a_time() {
 /// audio kept.
 #[test]
 fn layer_choice_follows_the_receivers_budget() {
-    for (budget, layer) in [(1_000_000, 3), (300_000, 2), (120_000, 1)] {
+    for (budget, layer) in [(1_000_000, 3), (300_000, 2), (150_000, 1)] {
         let mut r = rig(|c| c.with_media_budget(budget));
         let (a, b) = pair(&mut r);
         settle_on(&mut r, &a, &b, layer);
@@ -153,20 +146,71 @@ fn a_switch_waits_for_a_keyframe_and_asks_for_one() {
 }
 
 /// The receiver's TWCC estimate, not only its budget, limits its layers:
-/// starting from a low estimate (room for the audio and the low layer
-/// only) it gets the low layer, and as probing raises the estimate it is
-/// moved up.
+/// its layers are chosen within the initial estimate until the first
+/// estimate comes (here room for the audio and the low layer only), so
+/// it starts on the low layer, and is moved up once probing has found
+/// room, held for the step-up hold.
 #[test]
 fn a_bandwidth_estimate_moves_the_layer() {
-    let mut r = measuring(|c| c.with_initial_estimate(100_000));
+    let mut r = rig(|c| c.with_initial_estimate(150_000));
     let (a, b) = pair(&mut r);
-    // By the budget alone it would be on the top layer within about a
-    // second (the first switch's keyframe request holds the next one back
-    // for a second).
-    r.run(Duration::from_millis(2_000));
+    r.run_until(SETTLE, |r| r.clients[&b].tags(&a, CAM).len() >= 20);
     let tags = r.clients[&b].tags(&a, CAM);
-    assert!(tags.len() >= 5 && tags.iter().all(|t| *t == 1), "{tags:?}");
+    assert!(tags[..20].iter().all(|t| *t == 1), "{tags:?}");
     settle_within(&mut r, &a, &b, &[2, 3], ESTIMATE_SETTLE);
+}
+
+/// A switch rebases the section's RTP time: the layers have their own
+/// RTP clocks, and the receiver's time runs on from its last frame by the
+/// time that passed, at least one tick. Stepping up, the old layer is
+/// forwarded until the new one's keyframe, which here comes at the same
+/// moment as the old layer's last frame: one tick.
+#[test]
+fn a_switch_keeps_the_receivers_rtp_time_running_on() {
+    let mut r = rig(|c| c.with_initial_estimate(150_000));
+    let (a, b) = pair(&mut r);
+    settle_within(&mut r, &a, &b, &[2, 3], ESTIMATE_SETTLE);
+    let tags = r.clients[&b].tags(&a, CAM);
+    let times = r.clients[&b].times_of(&a, CAM);
+    let switch = tags.iter().position(|t| *t != 1).unwrap();
+    assert!(switch >= 5, "{tags:?}");
+    // 20 ms at 90 kHz between frames on either side; a tick across.
+    for i in (switch - 5)..(switch + 5) {
+        let step = times[i + 1].numer().wrapping_sub(times[i].numer());
+        let want = if i + 1 == switch { 1 } else { 1_800 };
+        assert_eq!(
+            step,
+            want,
+            "frame {i} to {} ({switch} is the switch)",
+            i + 1
+        );
+    }
+}
+
+/// A keyframe the receiver asks for while its section waits to switch
+/// layers is asked of the layer switched to, so the switch is not held
+/// back by the receiver's own request (which shares its section's limit
+/// of one a second).
+#[test]
+fn a_receivers_keyframe_request_during_a_switch_asks_for_the_new_layer() {
+    let mut r = rig(|c| c);
+    let (a, b) = pair(&mut r);
+    settle_on(&mut r, &a, &b, 3);
+    // The sender ignores keyframe requests, so the switch stays pending.
+    r.hold_keyframes.insert(a.clone());
+    let asked = r.clients[&a].keyframe_rids.len();
+    r.drop_layer(&a, "h");
+    r.run_until(SETTLE, |r| {
+        r.clients[&a].keyframe_rids[asked..].contains(&Some("m".to_owned()))
+    });
+    let asked = r.clients[&a].keyframe_rids.len();
+    r.run(Duration::from_millis(300));
+    let mid = r.clients[&b].forwarded_mid(&a, CAM).unwrap();
+    assert!(r.clients.get_mut(&b).unwrap().request_keyframe(mid));
+    // Well within the switch's own second.
+    r.run(Duration::from_millis(300));
+    let rids = &r.clients[&a].keyframe_rids[asked..];
+    assert_eq!(rids, [Some("m".to_owned())], "{rids:?}");
 }
 
 /// The shared-NAT case (0028, *Measured bandwidth decides*): the link to
@@ -176,7 +220,7 @@ fn a_bandwidth_estimate_moves_the_layer() {
 /// (That video is paused next, before audio, is `layers`' unit tests.)
 #[test]
 fn a_receiver_whose_bandwidth_collapses_steps_down_and_keeps_audio() {
-    let mut r = measuring(|c| c);
+    let mut r = rig(|c| c);
     let (a, b) = pair(&mut r);
     settle_within(&mut r, &a, &b, &[2, 3], ESTIMATE_SETTLE);
     let addr = r.clients[&b].addr();

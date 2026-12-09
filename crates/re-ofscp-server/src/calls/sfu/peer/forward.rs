@@ -7,7 +7,9 @@
 //! [`Peer::pick`]. The section keeps carrying the layer it had until a
 //! keyframe of the chosen one arrives, so the client's decoder never gets
 //! a frame it cannot decode; the switch asks the sender for that keyframe
-//! (PLI) within the section's keyframe-request limit. The layers of one
+//! (PLI), at most once per [`KEYFRAME_INTERVAL`], and a keyframe the
+//! client asks for while a switch waits is asked of the layer switched
+//! to, so the client's own requests never hold a switch back. The layers of one
 //! track have their own RTP clocks, so the section's media time is
 //! rebased at each switch to run on from the last frame written.
 
@@ -32,6 +34,9 @@ pub(super) struct Pick {
     target: Option<Option<Rid>>,
     /// The layer being forwarded: the target, once a keyframe of it came.
     current: Option<Option<Rid>>,
+    /// When a keyframe of the target was last asked for, while it
+    /// differed from the current layer.
+    switch_requested: Option<Instant>,
     /// Added to a received frame's RTP time to make the section's.
     offset: i128,
     /// The section's last frame: its RTP time, clock rate, and arrival.
@@ -117,11 +122,21 @@ impl Peer {
         })
     }
 
+    /// The layer of `key`'s track chosen for this client, once one was
+    /// (`Some(None)`: paused; `Some(Some(None))`: the track's one stream).
+    pub fn picked(&self, key: &TrackKey) -> Option<Option<Option<Rid>>> {
+        self.tracks_out
+            .iter()
+            .find(|t| &t.from == key && matches!(t.state, OutState::Open(_) | OutState::ToStop(_)))
+            .filter(|t| t.pick.chosen)
+            .map(|t| t.pick.target)
+    }
+
     /// Forward layer `target` of `key`'s track to this client from its
     /// next keyframe (`Some(None)`: the track's one stream), or pause it
     /// (`None`). The layer to ask the sender a keyframe of, if the client
-    /// now waits for one and its section's limit allows a request
-    /// ([`KEYFRAME_INTERVAL`]); otherwise the next choice asks again.
+    /// now waits for one and none was asked for the switch within
+    /// [`KEYFRAME_INTERVAL`]; otherwise the next choice asks again.
     pub fn pick(
         &mut self,
         key: &TrackKey,
@@ -139,13 +154,13 @@ impl Peer {
             return None;
         };
         if pick.current == target
-            || track
-                .last_keyframe_request
+            || pick
+                .switch_requested
                 .is_some_and(|t| now.saturating_duration_since(t) < KEYFRAME_INTERVAL)
         {
             return None;
         }
-        track.last_keyframe_request = Some(now);
+        pick.switch_requested = Some(now);
         Some(layer)
     }
 
@@ -153,17 +168,18 @@ impl Peer {
     /// whose track, and which layer of it, to ask, unless this client
     /// already had one passed on for the section within
     /// [`KEYFRAME_INTERVAL`] (a receiver cannot make a sender produce
-    /// keyframe after keyframe), or the section's video is paused.
+    /// keyframe after keyframe), or the section's video is paused. While
+    /// the section waits to switch layers, the keyframe is asked of the
+    /// layer switched to: the client gets its keyframe at the switch, and
+    /// its request does not delay the switch's.
     pub fn keyframe_wanted(&mut self, mid: Mid, now: Instant) -> Option<(TrackKey, Option<Rid>)> {
         let track = self
             .tracks_out
             .iter_mut()
             .find(|t| t.state.sending_mid() == Some(mid))?;
-        let layer = if route::kind_of(track.source) == MediaKind::Video {
-            track.pick.current.or(track.pick.target)?
-        } else {
-            None
-        };
+        let video = route::kind_of(track.source) == MediaKind::Video;
+        // The target is the layer forwarded, or the one switched to.
+        let layer = if video { track.pick.target? } else { None };
         if track
             .last_keyframe_request
             .is_some_and(|t| now.saturating_duration_since(t) < KEYFRAME_INTERVAL)
@@ -171,6 +187,9 @@ impl Peer {
             return None;
         }
         track.last_keyframe_request = Some(now);
+        if video && track.pick.current != track.pick.target {
+            track.pick.switch_requested = Some(now);
+        }
         Some((track.from.clone(), layer))
     }
 

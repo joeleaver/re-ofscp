@@ -18,6 +18,7 @@ use str0m::net::Protocol;
 use str0m::{Candidate, IceCreds, Input, Output, Rtc, RtcError};
 
 use self::negotiation::{OutTrack, Pending};
+use super::layers::Ladder;
 use super::roster::MediaFlags;
 
 mod forward;
@@ -91,6 +92,8 @@ pub struct Peer {
     estimate: Option<u64>,
     /// The minimum and desired bitrates the estimator was last given.
     bitrate: Option<(u64, u64)>,
+    /// How the layers forwarded to it step up and down.
+    pub(crate) ladder: Ladder,
 }
 
 impl Peer {
@@ -120,6 +123,12 @@ impl Peer {
             // TWCC bandwidth estimation, which picks the layers a
             // receiver can take (0028, *Measured bandwidth decides*).
             .enable_bwe(Some(Bitrate::bps(initial_estimate)))
+            // The estimate as it is: str0m's smoothing reports the plain
+            // mean of the distinct values of the last 3 s, so a few probe
+            // results from the start of a connection would hold it far
+            // under the link for seconds. The layers' own hysteresis
+            // (`layers::Ladder`) keeps a noisy estimate from flapping them.
+            .set_bwe_smoothing(false)
             .build(now);
         let candidate = Candidate::host(public, "udp")?;
         rtc.add_local_candidate(candidate);
@@ -142,6 +151,7 @@ impl Peer {
             answer_timeout,
             estimate: None,
             bitrate: None,
+            ladder: Ladder::default(),
         })
     }
 

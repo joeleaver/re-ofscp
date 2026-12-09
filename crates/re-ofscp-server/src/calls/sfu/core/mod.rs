@@ -40,8 +40,9 @@ mod choose;
 pub const CHOOSE_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Where a connection's bandwidth estimate starts, in bits per second,
-/// before TWCC feedback moves it: a receiver starts on low layers and
-/// steps up as probing finds room.
+/// before TWCC feedback moves it: a receiver's layers are chosen within
+/// it until str0m gives its first estimate, so a receiver starts on low
+/// layers and steps up as probing finds room.
 pub const INITIAL_ESTIMATE_BPS: u64 = 1_000_000;
 
 /// What the core asks its shell to do.
@@ -100,9 +101,6 @@ pub struct SfuCore {
     media_budget: u64,
     /// Where each connection's bandwidth estimate starts.
     initial_estimate: u64,
-    /// Whether a receiver's layers follow its bandwidth estimate as well
-    /// as its budget.
-    follow_estimate: bool,
     /// When the receivers' layers are next chosen.
     next_choice: Instant,
 }
@@ -124,7 +122,6 @@ impl SfuCore {
             answer_timeout: ANSWER_TIMEOUT,
             media_budget: MEDIA_BUDGET_BPS,
             initial_estimate: INITIAL_ESTIMATE_BPS,
-            follow_estimate: true,
             next_choice: Instant::now(),
         }
     }
@@ -142,15 +139,6 @@ impl SfuCore {
     #[must_use]
     pub fn with_initial_estimate(mut self, bps: u64) -> Self {
         self.initial_estimate = bps;
-        self
-    }
-
-    /// Choose layers by the media budget alone, not the receivers'
-    /// bandwidth estimates (tests whose loopback timing would make the
-    /// estimate wander, and which are not about it).
-    #[must_use]
-    pub fn without_bandwidth_estimate(mut self) -> Self {
-        self.follow_estimate = false;
         self
     }
 

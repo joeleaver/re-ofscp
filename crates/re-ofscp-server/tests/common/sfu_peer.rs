@@ -3,8 +3,13 @@
 //! offers its sections with `tracks` labels, answers the host's offers,
 //! sends real RTP, and records what it receives.
 //!
-//! It runs on the test's own thread: [`ClientPeer::pump`] reads its socket,
-//! advances its clock and drains its output.
+//! It runs on the test's own thread. Against a real server,
+//! [`ClientPeer::pump`] reads its socket, advances its clock to the wall
+//! clock and drains its output. In the forwarding unit's rig it runs on
+//! the rig's simulated clock instead ([`ClientPeer::at`]): the rig hands
+//! it datagrams ([`ClientPeer::receive_at`]) and takes what it sends
+//! ([`ClientPeer::poll_at`]), so its timing does not depend on how fast
+//! the test runs.
 
 use std::collections::{HashMap, HashSet};
 use std::net::{SocketAddr, UdpSocket};
@@ -43,7 +48,16 @@ pub struct ClientPeer {
     pub connected: bool,
     /// The host's `sess-id`, from the remote description.
     pub remote_session: Option<u64>,
-    rtp_time: u64,
+    /// The RTP times of the payloads received, by section, beside
+    /// [`Self::received`].
+    pub times: HashMap<Mid, Vec<MediaTime>>,
+    /// Each sending section's RTP clock.
+    rtp_time: HashMap<Mid, u64>,
+    /// The simulated time, for a client on the rig's clock; `None` on the
+    /// wall clock.
+    clock: Option<Instant>,
+    /// When its connection next wants to be run.
+    deadline: Option<Instant>,
 }
 
 impl Default for ClientPeer {
@@ -53,12 +67,23 @@ impl Default for ClientPeer {
 }
 
 impl ClientPeer {
-    /// A client on a fresh loopback socket.
+    /// A client on a fresh loopback socket, on the wall clock.
     pub fn new() -> Self {
+        Self::make(None)
+    }
+
+    /// A client on a simulated clock that starts at `now`: it runs only
+    /// as [`Self::receive_at`] and [`Self::poll_at`] move it. Its socket
+    /// only reserves its address.
+    pub fn at(now: Instant) -> Self {
+        Self::make(Some(now))
+    }
+
+    fn make(clock: Option<Instant>) -> Self {
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         socket.set_nonblocking(true).unwrap();
         let addr = socket.local_addr().unwrap();
-        let mut rtc = Rtc::builder().build(Instant::now());
+        let mut rtc = Rtc::builder().build(clock.unwrap_or_else(Instant::now));
         rtc.add_local_candidate(Candidate::host(addr, "udp").unwrap());
         Self {
             rtc,
@@ -73,14 +98,27 @@ impl ClientPeer {
             wants_keyframe: HashSet::new(),
             connected: false,
             remote_session: None,
-            rtp_time: 0,
+            times: HashMap::new(),
+            rtp_time: HashMap::new(),
+            clock,
+            deadline: None,
         }
+    }
+
+    /// Its time: the simulated clock's, or the wall clock's.
+    fn now(&self) -> Instant {
+        self.clock.unwrap_or_else(Instant::now)
+    }
+
+    /// When its connection next wants [`Self::poll_at`], if it said.
+    pub fn deadline(&self) -> Option<Instant> {
+        self.deadline
     }
 
     /// Close its peer connection and start a new one, on the same socket,
     /// that sends nothing yet.
     pub fn reset(&mut self) {
-        let mut rtc = Rtc::builder().build(Instant::now());
+        let mut rtc = Rtc::builder().build(self.now());
         rtc.add_local_candidate(Candidate::host(self.addr, "udp").unwrap());
         self.rtc = rtc;
         self.pending = None;
@@ -200,7 +238,8 @@ impl ClientPeer {
 
     /// Send one frame on its `source` section, on each of `layers` (a
     /// `rid`, or `None` when not simulcast, with its payload), all at one
-    /// RTP time; `false` if the section cannot send yet.
+    /// moment, each layer on its own RTP clock; `false` if the section
+    /// cannot send yet.
     pub fn send_layers(&mut self, source: TrackSource, layers: &[(Option<&str>, Vec<u8>)]) -> bool {
         let Some(mid) = self.mid_of(source) else {
             return false;
@@ -212,23 +251,29 @@ impl ClientPeer {
             return false;
         };
         drop(writer);
+        // One 20 ms frame.
         let (step, hz) = match source {
-            TrackSource::Camera | TrackSource::Screen => (3_000, Frequency::NINETY_KHZ),
+            TrackSource::Camera | TrackSource::Screen => (1_800, Frequency::NINETY_KHZ),
             _ => (960, Frequency::FORTY_EIGHT_KHZ),
         };
-        self.rtp_time += step;
-        let time = MediaTime::new(self.rtp_time, hz);
+        let clock = self.rtp_time.entry(mid).or_insert(0);
+        *clock += step;
+        let base = *clock;
         let mut sent = true;
-        for (rid, payload) in layers {
+        let now = self.now();
+        for (i, (rid, payload)) in layers.iter().enumerate() {
+            // Each layer on its own RTP clock, as an encoder's simulcast
+            // streams are: far apart, so a forwarded section that did not
+            // rebase its time at a switch would jump.
+            let offset = u64::try_from(i).unwrap() * 50_000_000;
+            let time = MediaTime::new(base + offset, hz);
             let Some(mut writer) = self.rtc.writer(mid) else {
                 return false;
             };
             if let Some(rid) = rid {
                 writer = writer.rid(Rid::from(*rid));
             }
-            sent &= writer
-                .write(pt, Instant::now(), time, payload.clone())
-                .is_ok();
+            sent &= writer.write(pt, now, time, payload.clone()).is_ok();
         }
         sent
     }
@@ -274,35 +319,61 @@ impl ClientPeer {
             })
     }
 
+    /// The RTP times of the frames received from `session`'s `source`, in
+    /// order.
+    pub fn times_of(&self, session: &SessionId, source: TrackSource) -> Vec<MediaTime> {
+        self.forwarded_mid(session, source)
+            .and_then(|m| self.times.get(&m))
+            .cloned()
+            .unwrap_or_default()
+    }
+
     /// Everything received, across every section.
     pub fn got_total(&self) -> usize {
         self.received.values().map(Vec::len).sum()
     }
 
-    /// Read its socket, run its clock, and send what it has to.
+    /// Read its socket, run its clock, and send what it has to, on the
+    /// wall clock.
     pub fn pump(&mut self) {
         let mut buf = vec![0_u8; 2048];
         while let Ok((n, source)) = self.socket.recv_from(&mut buf) {
-            let Ok(receive) = Receive::new(Protocol::Udp, source, self.addr, &buf[..n]) else {
-                continue;
-            };
-            let input = Input::Receive(Instant::now(), receive);
-            if self.rtc.accepts(&input) {
-                self.rtc.handle_input(input).unwrap();
-            }
+            self.receive_at(Instant::now(), source, &buf[..n]);
         }
-        self.rtc
-            .handle_input(Input::Timeout(Instant::now()))
-            .unwrap();
+        for (destination, contents) in self.poll_at(Instant::now()) {
+            let _ = self.socket.send_to(&contents, destination);
+        }
+    }
+
+    /// Take a datagram from `source`, received `now`.
+    pub fn receive_at(&mut self, now: Instant, source: SocketAddr, contents: &[u8]) {
+        self.tick_clock(now);
+        let Ok(receive) = Receive::new(Protocol::Udp, source, self.addr, contents) else {
+            return;
+        };
+        let input = Input::Receive(now, receive);
+        if self.rtc.accepts(&input) {
+            self.rtc.handle_input(input).unwrap();
+        }
+    }
+
+    /// Run its clock to `now`, record what it received, and return the
+    /// datagrams it sends, with their destinations.
+    pub fn poll_at(&mut self, now: Instant) -> Vec<(SocketAddr, Vec<u8>)> {
+        self.tick_clock(now);
+        self.rtc.handle_input(Input::Timeout(now)).unwrap();
+        let mut out = Vec::new();
         loop {
             match self.rtc.poll_output().unwrap() {
-                Output::Timeout(_) => break,
-                Output::Transmit(t) => {
-                    let _ = self.socket.send_to(&t.contents, t.destination);
+                Output::Timeout(t) => {
+                    self.deadline = Some(t);
+                    return out;
                 }
+                Output::Transmit(t) => out.push((t.destination, t.contents.to_vec())),
                 Output::Event(e) => match e {
                     Event::Connected => self.connected = true,
                     Event::MediaData(data) => {
+                        self.times.entry(data.mid).or_default().push(data.time);
                         self.received
                             .entry(data.mid)
                             .or_default()
@@ -317,6 +388,13 @@ impl ClientPeer {
                     _ => {}
                 },
             }
+        }
+    }
+
+    /// Move a simulated clock to `now`.
+    fn tick_clock(&mut self, now: Instant) {
+        if let Some(clock) = &mut self.clock {
+            *clock = (*clock).max(now);
         }
     }
 
