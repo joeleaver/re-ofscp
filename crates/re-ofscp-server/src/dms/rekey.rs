@@ -104,6 +104,7 @@ async fn move_entry(r: &Rekey<'_>, old: &Entry) -> Result<(), DbError> {
                 Written::Done(Box::new(kept))
             } else {
                 kept.consent = consent;
+                kept.consent_at = kept.consent_at.max(old.consent_at);
                 store.write(&kept).await?
             }
         }

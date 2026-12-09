@@ -85,8 +85,12 @@ pub struct Entry {
     pub pointer: bool,
     /// The consent state.
     pub consent: Consent,
-    /// Messages delivered while the state is `request` (§6.9 rule 5).
-    pub requests: i64,
+    /// When the consent state was last set (unix microseconds; `0` for an
+    /// entry not yet written): by the delivery that created the entry, an
+    /// accept or decline, a pointer, a DM sent, or becoming contacts. A
+    /// contact accepted after a decline overrides it, and any accepted
+    /// contact a stored `request` (`Dms::settle_contact`).
+    pub consent_at: i64,
     /// The conversation's last activity (unix microseconds).
     pub updated_at: i64,
     /// The compare-and-set version, `""` for an entry not yet written.
@@ -104,9 +108,18 @@ impl Entry {
             sent: None,
             pointer: false,
             consent,
-            requests: 0,
+            consent_at: 0,
             updated_at: 0,
             rev: String::new(),
+        }
+    }
+
+    /// Set the consent state to `consent` at `at` (unix microseconds),
+    /// recording when only if it changes.
+    pub fn set_consent(&mut self, consent: Consent, at: i64) {
+        if self.consent != consent {
+            self.consent = consent;
+            self.consent_at = at;
         }
     }
 
@@ -152,7 +165,7 @@ struct EntryRow {
     pointer: i64,
     consent: String,
     #[serde(default)]
-    requests: i64,
+    consent_at: i64,
     #[serde(default)]
     updated_at: i64,
     rev: String,
@@ -189,7 +202,7 @@ impl EntryRow {
             sent,
             pointer: self.pointer != 0,
             consent: Consent::parse(&self.consent).ok_or_else(|| bad("consent"))?,
-            requests: self.requests,
+            consent_at: self.consent_at,
             updated_at: self.updated_at,
             rev: self.rev.clone(),
         })
@@ -398,8 +411,8 @@ impl DmStore {
             .int(i64::from(entry.pointer))
             .raw(", consent: ")
             .str(entry.consent.as_str())
-            .raw(", requests: ")
-            .int(entry.requests)
+            .raw(", consent_at: ")
+            .int(entry.consent_at)
             .raw(", updated_at: ")
             .int(entry.updated_at)
             .raw(", rev: ")

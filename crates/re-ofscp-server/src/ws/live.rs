@@ -4,9 +4,9 @@
 //!
 //! [`HubFanout`] takes a log's [`LogScope`]: a channel's events go through
 //! the checks below; a direct conversation's (docs/decisions/0036) go to
-//! the subscribers of its `dmId` topic and, a `dm.message`, to every
-//! connection of its recipient besides (§7.4 *Real-time*), found through
-//! [`DmPairs`].
+//! the subscribers of its `dmId` topic and to every connection of the
+//! participant whose inbox the event is for besides (§7.4 *Real-time*),
+//! found through [`DmPairs`]; a connection that is both gets one copy.
 //!
 //! A subscription that a just-committed change revoked stays registered
 //! until the group follower holds and re-checks it. Publishing through
@@ -130,15 +130,14 @@ impl HubFanout {
         }
     }
 
-    /// The recipient of `live` in conversation `dm_id`: the participant
-    /// who is not the message's author, for a `dm.message`.
+    /// Whose inbox `live`, an event of conversation `dm_id`, is for: the
+    /// participant who is not the message's author (`dm.message`), not the
+    /// reacted message's author (`dm.reaction`), not the typist
+    /// (`dm.typing`).
     async fn recipient(&self, dm_id: &DmId, live: &Live) -> Option<Actor> {
-        let Live::DmMessage(d) = live else {
-            return None;
-        };
+        let author = live.dm_actor()?;
         let dms = self.dms.get().and_then(Weak::upgrade)?;
         let [a, b] = dms.pair(dm_id).await?;
-        let author = &d.message.author;
         if a == *author {
             Some(b)
         } else if b == *author {
@@ -183,15 +182,16 @@ impl HubFanout {
                 .await;
             }
             // A DM log's events go to the subscribers of its `dmId` topic,
-            // whose subscribe was access-checked, and a `dm.message` to
-            // every connection of its recipient (§7.4: implicit delivery
-            // reaches only the recipient, whose inbox holds the message).
+            // whose subscribe was participant-checked, and to every
+            // connection of the participant whose inbox the event is for
+            // (§7.4: implicit delivery), when that inbox is here. One copy
+            // per connection.
             LogScope::Dm { dm_id } => match self.recipient(dm_id, &live).await {
-                Some(to) => {
+                Some(to) if to.is_local_to(hub.local()) => {
                     hub.registry()
                         .publish_to_and_actor(dm_id.as_str(), kind, &text, &to, own);
                 }
-                None => {
+                _ => {
                     hub.registry()
                         .publish_to(dm_id.as_str(), kind, &text, |_| true, own);
                 }

@@ -117,3 +117,45 @@ pub fn problem(got: &(StatusCode, Value), status: StatusCode, code: &str) {
     assert_eq!(got.0, status, "{}", got.1);
     assert_eq!(got.1["errorCode"], code, "{}", got.1);
 }
+
+/// `owner` blocks `who`; panics unless it succeeds.
+pub async fn block_of(env: &Env, owner: &Party, who: &Party) {
+    let (s, b) = super::contacts::block(env, owner, &who.actor).await;
+    assert!(s.is_success(), "{b}");
+}
+
+/// The two prefixes every DM write is served under (§7.4 *Write paths*).
+pub const WRITE_PREFIXES: [&str; 2] = ["/api/dms", "/api/federation/dms"];
+
+/// Where a DM write goes: `{prefix}/{dmId}/messages/{message}{rest}`.
+pub struct Target<'a> {
+    /// One of [`WRITE_PREFIXES`].
+    pub prefix: &'a str,
+    /// The conversation.
+    pub dm_id: &'a str,
+    /// The message.
+    pub message: &'a str,
+}
+
+impl Target<'_> {
+    /// `method` on the message's path plus `rest` as `by`, with `body`.
+    pub async fn call(
+        &self,
+        env: &Env,
+        by: &Party,
+        method: &str,
+        rest: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let path = format!(
+            "{}/{}/messages/{}{rest}",
+            self.prefix, self.dm_id, self.message
+        );
+        call(env, Some(by), method, &path, body).await
+    }
+}
+
+/// A `MessageUpdate` setting the text to `text`.
+pub fn edit_text(text: &str) -> Value {
+    json!({"content": {"mime": "text/plain", "text": text}})
+}

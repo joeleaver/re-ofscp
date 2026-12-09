@@ -268,8 +268,7 @@ impl Session {
 
     /// Decide one topic of a `subscribe`, resuming after `cursor` if given.
     async fn decide(&self, topic: &str, cursor: Option<&str>) -> Verdict {
-        let seams = &self.hub.seams;
-        match seams.topics.check(&self.actor, topic).await {
+        match self.hub.topic_access(&self.actor, topic).await {
             Ok(TopicAccess::Readable) => {}
             Ok(TopicAccess::Unreadable) => return Verdict::Refused,
             Err(e) => {
@@ -283,7 +282,7 @@ impl Session {
                 truncated: false,
             };
         };
-        match seams.timeline.replay(&self.actor, topic, cursor).await {
+        match self.hub.topic_replay(&self.actor, topic, cursor).await {
             Ok(r) => Verdict::Granted {
                 replay: r.events,
                 truncated: r.truncated,
