@@ -9,7 +9,7 @@
 //!
 //! - [`two_stalls`] (CI): no whole operation besides; a fixed sample of
 //!   [`SAMPLE`] layouts drawn by splitmix64 from [`SEED`].
-//! - [`two_stalls_and_one_whole_sample`] (by name): one whole operation
+//! - [`two_stalls_and_one_whole_sample`] (by name; nightly): one whole operation
 //!   (or the sweeper) before Y is held, while both are held, or between
 //!   the two ends; [`WIDE_SAMPLE`] layouts of that table.
 //!
