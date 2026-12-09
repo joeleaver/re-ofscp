@@ -96,8 +96,9 @@ impl CallHub {
                     .await
                     .map_err(unavailable)?,
             },
-            // §9.7: the ring check, unless the conversation has a call
-            // here (then it does not apply).
+            // §9.7: the ring check, unless the joiner is a party of the
+            // conversation's call here (then it does not apply). Anyone
+            // else is checked whether or not there is a call.
             CallTarget::Direct { dm_id, to } => Admission::Direct {
                 dm_id: dm_id.clone(),
                 ring: self.ring_check(from.actor, dm_id, to.as_ref()).await?,
@@ -123,8 +124,19 @@ impl CallHub {
         // reported in the last check, in the spec's order (0028, *Rate
         // limits*).
         let early_token = admissible.then(|| self.actor_limits.take(from.actor, Instant::now()));
+        // A join that would ring needs a ring token too (§9.9). It is
+        // looked at, not taken, before the mint, so a caller out of rings
+        // mints nothing; it is taken in the last check, once the join is
+        // known to ring (0028, *Rate limits*).
+        let ring_peek = match &admission {
+            Admission::Direct {
+                ring: RingCheck::Callee(_),
+                ..
+            } => Some(self.peek_ring(from.actor)),
+            _ => None,
+        };
         let mut minted = Unkept::new(self);
-        if let Some(Ok(())) = early_token {
+        if let (Some(Ok(())), None | Some(Ok(()))) = (&early_token, &ring_peek) {
             match self.mint(&ids.session).await {
                 Ok(servers) => minted.arm(servers),
                 Err(e) => tracing::warn!(error = %e, "minting a call session's iceServers failed"),
@@ -139,7 +151,7 @@ impl CallHub {
         // now (once: a check made is right whether or not a call has
         // started since, which the machine then joins instead).
         let mut calls = loop {
-            if let Some(calls) = self.lock_checked(&admission) {
+            if let Some(calls) = self.lock_checked(from.actor, &admission) {
                 break calls;
             }
             if let (CallTarget::Direct { dm_id, to }, Admission::Direct { ring, .. }) =
@@ -173,8 +185,11 @@ impl CallHub {
                 .unwrap_or_else(|| self.actor_limits.take(from.actor, Instant::now()))
                 .map_err(|retry_after_secs| CallError::TooManyRequests { retry_after_secs })?;
             // §9.9: a join that would ring takes the caller's ring token
-            // too.
+            // too; one found missing before the mint is refused as such.
             if let JoinKind::Ring { .. } = plan.kind {
+                if let Some(Err(e)) = ring_peek {
+                    return Err(e);
+                }
                 self.take_ring(from.actor)?;
             }
             let resumes_kept = plan.kind == JoinKind::Resume && kept.is_some();
@@ -228,16 +243,20 @@ impl CallHub {
         Ok(())
     }
 
-    /// The book's lock for a join with `admission`, unless it is a direct
-    /// call's whose ring check was skipped for a call that has ended
-    /// since (`None`: make the check first).
-    fn lock_checked(&self, admission: &Admission) -> Option<std::sync::MutexGuard<'_, Calls>> {
+    /// The book's lock for `actor`'s join with `admission`, unless it is a
+    /// direct call's whose ring check was skipped for a call `actor` is no
+    /// longer a party of, since it ended (`None`: make the check first).
+    fn lock_checked(
+        &self,
+        actor: &Actor,
+        admission: &Admission,
+    ) -> Option<std::sync::MutexGuard<'_, Calls>> {
         let calls = self.book().lock();
         match admission {
             Admission::Direct {
                 dm_id,
                 ring: RingCheck::Unchecked,
-            } if !calls.has_direct_call(dm_id) => None,
+            } if !calls.is_direct_party(dm_id, actor) => None,
             _ => Some(calls),
         }
     }

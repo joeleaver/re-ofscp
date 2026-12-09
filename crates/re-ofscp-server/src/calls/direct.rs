@@ -27,12 +27,16 @@ impl Calls {
         (parties.caller == *actor || parties.callee == *actor).then(|| call.snapshot())
     }
 
-    /// Whether `dm_id` has a call here.
-    pub fn has_direct_call(&self, dm_id: &DmId) -> bool {
-        self.live_for(&CallScope::Direct {
+    /// Whether `dm_id` has a call here and `actor` is its caller or
+    /// callee (§9.7 *Who is a participant*). Anyone else is told nothing:
+    /// for them the answer is `false` whether or not there is a call.
+    pub fn is_direct_party(&self, dm_id: &DmId, actor: &Actor) -> bool {
+        let scope = CallScope::Direct {
             dm_id: dm_id.clone(),
-        })
-        .is_some()
+        };
+        self.live_for(&scope)
+            .and_then(|call| call.direct.as_ref())
+            .is_some_and(|d| d.caller == *actor || d.callee == *actor)
     }
 
     /// `call.decline` (§9.7): the callee refuses a ringing call from any of

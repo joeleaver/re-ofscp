@@ -66,17 +66,21 @@ impl CallHub {
     }
 
     /// The ring check of `caller`'s join of `dm_id` (§9.7, *Ringing*):
-    /// [`RingCheck::Unchecked`] when the conversation has a call here
-    /// (the check does not apply to it), else the gate's answer. A
-    /// provider with no gate attached, or shutting down, cannot check:
-    /// `service_unavailable`.
+    /// [`RingCheck::Unchecked`] when the conversation has a call here and
+    /// `caller` is one of its two parties (the check does not apply to
+    /// them), else the gate's answer. Anyone else is checked whether or
+    /// not there is a call, so their join takes the same path, spends the
+    /// same tokens and gets the same answer either way: a call's existence
+    /// is no one's business but its parties' (§7.4, security requirement
+    /// 9). A provider with no gate attached, or shutting down, cannot
+    /// check: `service_unavailable`.
     pub(super) async fn ring_check(
         &self,
         caller: &Actor,
         dm_id: &DmId,
         to: Option<&Actor>,
     ) -> Result<RingCheck, WsError> {
-        if self.has_direct_call(dm_id) {
+        if self.book().lock().is_direct_party(dm_id, caller) {
             return Ok(RingCheck::Unchecked);
         }
         self.ring_check_now(caller, dm_id, to).await
@@ -106,16 +110,19 @@ impl CallHub {
         }
     }
 
-    /// Whether `dm_id` has a call on this host.
-    pub(super) fn has_direct_call(&self, dm_id: &DmId) -> bool {
-        self.book().lock().has_direct_call(dm_id)
-    }
-
     /// Take a ring token for `caller` (§9.9; 0028, *Limits and abuse*):
     /// `Err` with the seconds until there is one.
     pub(super) fn take_ring(&self, caller: &Actor) -> Result<(), CallError> {
         self.ring_limits
             .take(caller, Instant::now())
+            .map_err(|retry_after_secs| CallError::TooManyRequests { retry_after_secs })
+    }
+
+    /// Whether `caller` has a ring token, without taking it: `Err` with
+    /// the seconds until there is one.
+    pub(super) fn peek_ring(&self, caller: &Actor) -> Result<(), CallError> {
+        self.ring_limits
+            .peek(caller, Instant::now())
             .map_err(|retry_after_secs| CallError::TooManyRequests { retry_after_secs })
     }
 

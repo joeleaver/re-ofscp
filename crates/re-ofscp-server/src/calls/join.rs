@@ -58,8 +58,9 @@ pub enum Admission {
 /// call on this host. The first failure is the variant, in §9.3's order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RingCheck {
-    /// The shell found the conversation's call when it read the join, so
-    /// it made no check: the join answers that call. If the call is gone
+    /// The shell found the conversation's call when it read the join, with
+    /// the joiner one of its two parties, so it made no check: the join
+    /// answers that call. Anyone else is always checked. If the call is gone
     /// by the time the machine runs, the shell makes the check after all
     /// (`commands.rs`); a machine handed this with no call answers
     /// `not_found`.

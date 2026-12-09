@@ -9,11 +9,13 @@ use serde_json::{Value, json};
 
 use super::accounts::{EnvOptions, env_with};
 use super::calls::GRACE;
+use super::cloudflare::{KEY_ID, TOKEN};
 use super::dms::{dm, settings};
 use super::groups::{Env, Party, call, local, remote};
 use super::harness::SIGNED_AT;
 use super::ws::{Client, fast_config, serve};
 use super::{assert_valid, schema};
+use re_ofscp_server::outbound::service::ServiceClient;
 use re_ofscp_server::signing::StaticKeys;
 
 /// How long a direct call rings here (`AppStateBuilder::call_ring`): long
@@ -40,17 +42,40 @@ pub struct Direct {
 impl Direct {
     /// The provider, with alice taking DMs from everyone authenticated.
     pub async fn new() -> Self {
+        Self::build(EnvOptions {
+            calls: true,
+            ..EnvOptions::default()
+        })
+        .await
+    }
+
+    /// The provider, minting `iceServers` through `client`, a stand-in for
+    /// Cloudflare's API (`common::cloudflare`), so a test can count mints.
+    pub async fn minting(client: ServiceClient) -> Self {
+        let vars = vec![
+            ("CALLS_ENABLED", "true".to_owned()),
+            ("CALLS_TURN_CLOUDFLARE_KEY_ID", KEY_ID.to_owned()),
+            ("CALLS_TURN_CLOUDFLARE_API_TOKEN", TOKEN.to_owned()),
+        ];
+        Self::build(EnvOptions {
+            vars,
+            cloudflare_client: Some(client),
+            ..EnvOptions::default()
+        })
+        .await
+    }
+
+    async fn build(opts: EnvOptions) -> Self {
         let carol = remote("carol", "b.example");
         let keys = StaticKeys::default().with(carol.id(), &carol.key_id, carol.key.verifying_key());
         let mut ws: WsConfig = fast_config();
         ws.limits.outbound_queue = WsConfig::default().limits.outbound_queue;
         let env = env_with(EnvOptions {
-            calls: true,
             remote: Some(keys),
             call_grace: Some(GRACE),
             call_ring: Some(RING),
             ws_config: Some(ws),
-            ..EnvOptions::default()
+            ..opts
         })
         .await;
         let alice = local(&env, "alice").await;

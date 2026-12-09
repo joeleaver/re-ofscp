@@ -102,15 +102,34 @@ impl ActorBuckets {
             b.tokens -= 1.0;
             Ok(())
         } else {
-            // At least one second: `Retry-After` is in whole seconds.
-            let wait = ((1.0 - b.tokens) / self.rate).ceil();
-            Err(if wait.is_finite() && wait >= 1.0 {
-                // Bounded by 1 / rate: a second for the actor bucket, ten
-                // for the ring bucket.
-                wait as u64
-            } else {
-                1
-            })
+            Err(self.wait(b.tokens))
+        }
+    }
+
+    /// Whether `actor` has a token at `now`, as [`Self::take`] would
+    /// answer, without taking it or changing anything.
+    pub fn peek(&self, actor: &Actor, now: Instant) -> Result<(), u64> {
+        let buckets = self.buckets.lock().unwrap_or_else(PoisonError::into_inner);
+        let tokens = buckets
+            .get(actor)
+            .map_or(self.burst, |b| level(b, now, self.burst, self.rate));
+        if tokens >= 1.0 {
+            Ok(())
+        } else {
+            Err(self.wait(tokens))
+        }
+    }
+
+    /// Whole seconds until a bucket holding `tokens` (under one) has one.
+    fn wait(&self, tokens: f64) -> u64 {
+        // At least one second: `Retry-After` is in whole seconds.
+        let wait = ((1.0 - tokens) / self.rate).ceil();
+        if wait.is_finite() && wait >= 1.0 {
+            // Bounded by 1 / rate: a second for the actor bucket, ten for
+            // the ring bucket.
+            wait as u64
+        } else {
+            1
         }
     }
 }
@@ -126,6 +145,24 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn a_peek_answers_as_a_take_would_and_takes_nothing() {
+        let buckets = ActorBuckets::every(RING_BURST, RING_INTERVAL);
+        let alice = Actor::parse_canonical("alice@a.example").unwrap();
+        let t0 = Instant::now();
+        for _ in 0..RING_BURST {
+            assert_eq!(buckets.peek(&alice, t0), Ok(()));
+            assert_eq!(buckets.take(&alice, t0), Ok(()));
+        }
+        assert_eq!(buckets.peek(&alice, t0), Err(10));
+        assert_eq!(buckets.peek(&alice, t0), Err(10), "a peek spends nothing");
+        let t1 = t0 + RING_INTERVAL;
+        assert_eq!(buckets.peek(&alice, t1), Ok(()));
+        assert_eq!(buckets.peek(&alice, t1), Ok(()), "a peek spends nothing");
+        assert_eq!(buckets.take(&alice, t1), Ok(()));
+        assert_eq!(buckets.take(&alice, t1), Err(10));
+    }
 
     #[test]
     fn an_actor_gets_its_burst_then_one_a_second() {
