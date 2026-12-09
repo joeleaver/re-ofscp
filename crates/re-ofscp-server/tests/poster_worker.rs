@@ -193,3 +193,31 @@ async fn a_worker_that_misbehaves_gives_no_frame() {
     let missing = ProcessPoster::new(script("no-such-worker"));
     assert_eq!(frame_of(&missing, "video/mp4", H264).await, None);
 }
+
+/// After a worker could not start, none is started until the hold-off
+/// is over; then one is tried again, and a worker that starts ends the
+/// outage.
+#[tokio::test]
+async fn a_worker_that_could_not_start_is_tried_again_after_the_hold_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let worker = dir.path().join("worker");
+    let poster = ProcessPoster::new(&worker).with_retry_after(Duration::from_millis(500));
+    assert_eq!(frame_of(&poster, "video/mp4", H264).await, None);
+    let ran = dir.path().join("ran");
+    std::fs::write(
+        &worker,
+        format!("#!/bin/sh\n: > '{}'\nexit 1\n", ran.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&worker, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    assert_eq!(frame_of(&poster, "video/mp4", H264).await, None);
+    assert!(!ran.exists(), "started during the hold-off");
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(frame_of(&poster, "video/mp4", H264).await, None);
+    assert!(ran.exists(), "not tried again after the hold-off");
+    // That worker started (and failed), which ends the outage: the real
+    // one, put in its place, is started at once.
+    std::fs::remove_file(&worker).unwrap();
+    std::os::unix::fs::symlink(BIN, &worker).unwrap();
+    assert_eq!(frame_of(&poster, "video/mp4", H264).await, Some((480, 270)));
+}

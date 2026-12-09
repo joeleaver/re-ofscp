@@ -129,6 +129,30 @@ then exactly width × height × 3 bytes of RGB. Anything else (a short or
 long reply, a frame over 480, a bad tag) is refused, as is any reply
 from a child that exits unsuccessfully.
 
+### When the worker cannot start
+
+The server may run where it cannot start a copy of itself: no `/proc`,
+a sandbox or seccomp filter that forbids `exec`, a process limit, or a
+hard `RLIMIT_AS` below the worker's. Then every worker fails the same
+way, so failing per upload would only repeat it (`media/poster/outage.rs`):
+
+- Uploads go on, with no poster frame: the uploader's `thumbnail` part,
+  or none.
+- The first such failure (the worker could not be spawned, or exited
+  with `EXIT_LIMITS`) begins an *outage*. It is logged once: at warn for
+  a spawn failure, at error for refused limits.
+- During an outage no worker is started. After `RETRY_AFTER` (five
+  minutes) the next video tries one; if it fails again, that is logged at
+  debug and the hold-off starts over. So a host that never allows it
+  costs one failed spawn per five minutes, not one per upload.
+- A worker that starts and takes its limits ends the outage (logged at
+  info), whatever it then decodes.
+
+Tests: `uploads_go_on_without_poster_frames_while_no_worker_can_start`
+(`tests/media_poster.rs`) and
+`a_worker_that_could_not_start_is_tried_again_after_the_hold_off`
+(`tests/poster_worker.rs`).
+
 ### Decoding
 
 In the child (`src/media/poster/h264.rs`, `annexb.rs`):

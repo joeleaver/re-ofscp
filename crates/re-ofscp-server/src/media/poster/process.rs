@@ -8,17 +8,21 @@
 //! ([`worker::Limits`]); here, the server refuses a video over the input
 //! cap without starting one, reads no more than [`wire::MAX_REPLY`]
 //! bytes back, and kills the child when it overruns its wall-clock
-//! timeout. Whatever goes wrong, the answer is "no frame".
+//! timeout. Whatever goes wrong, the answer is "no frame". A worker
+//! that cannot start at all holds the others off for a while
+//! ([`super::outage`]), logged once rather than for every upload.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::{ExitStatus, Stdio};
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::process::{Child, Command};
 
+use super::outage::{Outage, RETRY_AFTER};
 use super::worker::{self, Limits};
 use super::{Frame, ISO_MEDIA_TYPES, PosterDecoder, PosterFuture, wire};
 
@@ -68,6 +72,8 @@ pub struct ProcessPoster {
     program: PathBuf,
     limits: Limits,
     timeout: Duration,
+    /// Shared by clones, which start the same worker.
+    outage: Arc<Outage>,
 }
 
 impl ProcessPoster {
@@ -79,6 +85,7 @@ impl ProcessPoster {
             program: program.into(),
             limits: LIMITS,
             timeout: TIMEOUT,
+            outage: Arc::new(Outage::new(RETRY_AFTER)),
         }
     }
 
@@ -117,6 +124,15 @@ impl ProcessPoster {
     #[must_use]
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// The same, waiting `retry_after` after a worker could not start
+    /// before starting another ([`super::outage::RETRY_AFTER`] by
+    /// default).
+    #[must_use]
+    pub fn with_retry_after(mut self, retry_after: Duration) -> Self {
+        self.outage = Arc::new(Outage::new(retry_after));
         self
     }
 
@@ -205,6 +221,15 @@ async fn end(child: &mut Child) {
     }
 }
 
+impl ProcessPoster {
+    /// A worker started and took its limits, whatever it then made.
+    fn worked(&self) {
+        if self.outage.worked() {
+            tracing::info!("poster frames: a worker started again");
+        }
+    }
+}
+
 impl PosterDecoder for ProcessPoster {
     fn covers(&self, mime: &str) -> bool {
         ISO_MEDIA_TYPES.contains(&mime)
@@ -215,15 +240,39 @@ impl PosterDecoder for ProcessPoster {
             if !self.covers(mime) {
                 return None;
             }
+            if !self.outage.may_start() {
+                return None;
+            }
             match self.run(video).await {
-                Ok(frame) => frame,
-                Err(e @ WorkerError::Limits) => {
-                    // The host refuses the limits: no video will get a
-                    // poster frame until an operator looks.
-                    tracing::error!(error = %e, mime, "no poster frame: could not set resource limits");
+                Ok(frame) => {
+                    self.worked();
+                    frame
+                }
+                // Before any worker started: no outage begins or ends.
+                Err(e @ WorkerError::TooLarge) => {
+                    tracing::debug!(error = %e, mime, "no poster frame");
+                    None
+                }
+                // The host will refuse the next worker the same way.
+                Err(e @ (WorkerError::Spawn(_) | WorkerError::Limits)) => {
+                    let retry_in = self.outage.retry_after();
+                    match (self.outage.failed(), &e) {
+                        (true, WorkerError::Limits) => tracing::error!(
+                            error = %e, ?retry_in,
+                            "no poster frames: the worker could not set its resource limits"
+                        ),
+                        (true, _) => tracing::warn!(
+                            error = %e, ?retry_in,
+                            "no poster frames: the worker could not start"
+                        ),
+                        (false, _) => {
+                            tracing::debug!(error = %e, "a poster worker still cannot start")
+                        }
+                    }
                     None
                 }
                 Err(e) => {
+                    self.worked();
                     tracing::warn!(error = %e, mime, "no poster frame");
                     None
                 }

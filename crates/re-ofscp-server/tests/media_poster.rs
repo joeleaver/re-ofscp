@@ -1,12 +1,20 @@
 //! `POST /api/media` (§5.8 *Thumbnail*): poster frames for H.264 video,
 //! made by the worker process (docs/decisions/0039), and the uploader's
-//! own `thumbnail` part wherever none is made.
+//! own `thumbnail` part wherever none is made, including while no worker
+//! can start.
 
 mod common;
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use axum::http::StatusCode;
+use common::accounts::{EnvOptions, env_with};
 use common::groups::local;
 use common::media::{PNG_2X3, file, media_env, upload};
+use common::web::capture_logs;
+use re_ofscp_server::media::poster::ProcessPoster;
+use re_ofscp_server::media::store::MemoryStore;
 
 const H264: &[u8] = include_bytes!("fixtures/media/clip-h264.mp4");
 const WEBM: &[u8] = include_bytes!("fixtures/media/clip.webm");
@@ -111,4 +119,54 @@ async fn a_damaged_h264_video_is_stored_without_a_poster_frame() {
         assert_eq!(body["mime"], "video/mp4", "{name}");
         assert!(body.get("thumbnail").is_none(), "{name}: {body}");
     }
+}
+
+/// A worker that cannot start (as where the host forbids `exec`, or has
+/// no `/proc`) leaves uploads working with no poster frame. It is logged
+/// once, at warn, not for every upload, and no other worker is started
+/// until the hold-off is over (docs/decisions/0039 *When the worker
+/// cannot start*).
+#[tokio::test]
+async fn uploads_go_on_without_poster_frames_while_no_worker_can_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let worker = dir.path().join("worker");
+    let env = env_with(EnvOptions {
+        media_store: Some(Arc::new(MemoryStore::new())),
+        poster: Some(ProcessPoster::new(&worker).with_retry_after(Duration::from_secs(3600))),
+        ..Default::default()
+    })
+    .await;
+    let alice = local(&env, "alice").await;
+    let (logs, _guard) = capture_logs();
+    let upload_h264 = async || {
+        let (status, body) = upload(
+            &env,
+            Some(&alice),
+            &[file("file", "clip.mp4", "video/mp4", H264)],
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert!(body.get("thumbnail").is_none(), "{body}");
+    };
+    // `worker` does not exist: the first upload's worker cannot start.
+    upload_h264().await;
+    upload_h264().await;
+    // A worker that would leave a mark is there now, but the hold-off
+    // keeps it from being started.
+    let ran = dir.path().join("ran");
+    std::fs::write(
+        &worker,
+        format!("#!/bin/sh\n: > '{}'\nexit 1\n", ran.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&worker, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    upload_h264().await;
+    assert!(!ran.exists(), "a worker was started during the hold-off");
+    let text = logs.text();
+    let warned = text
+        .lines()
+        .filter(|l| l.contains("no poster frames: the worker could not start"))
+        .collect::<Vec<_>>();
+    assert_eq!(warned.len(), 1, "{text}");
+    assert!(warned[0].contains(r#""level":"WARN""#), "{}", warned[0]);
 }

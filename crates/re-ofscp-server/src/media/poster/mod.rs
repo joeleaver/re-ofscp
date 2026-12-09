@@ -9,6 +9,7 @@
 //!
 //! * [`process`]: [`ProcessPoster`], the decoder the server uses. It runs
 //!   this binary again as a worker, under limits, and reads its reply.
+//! * [`outage`]: holding off workers while none can start.
 //! * [`worker`]: that worker's side.
 //! * [`h264`] and [`annexb`]: what the worker does: demux an MP4, find
 //!   the first keyframe, decode it with OpenH264.
@@ -16,6 +17,7 @@
 
 pub mod annexb;
 pub mod h264;
+mod outage;
 pub mod process;
 pub mod wire;
 pub mod worker;
