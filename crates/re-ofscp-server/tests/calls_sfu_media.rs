@@ -1,6 +1,7 @@
 //! The forwarding unit's media plane (§9.4 `sfu`, §9.5; decision 0028,
 //! *How it forwards*, *Testing*): real str0m client peers exchange real
-//! RTP with the sans-IO core over loopback UDP. Forwarding between three
+//! RTP with the sans-IO core over the rig's simulated network and clock,
+//! the receivers' TWCC bandwidth estimates included. Forwarding between three
 //! participants, the §9.5 enforcement of every flag, the host's
 //! renegotiation and its `tracks` labels on joins and leaves, the release
 //! of a session's media when its participation ends, and the host's
@@ -13,7 +14,7 @@ mod sfu_peer;
 #[allow(dead_code)]
 mod sfu_rig;
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ofscp_core::wire::{Signal, TrackSource};
 use re_ofscp_server::calls::sfu::{ANSWER_TIMEOUT, MAX_SENDING_SECTIONS, MediaFlags};
@@ -453,9 +454,9 @@ fn a_receivers_keyframe_requests_are_rate_limited() {
     r.run(Duration::from_millis(1200));
     let before = r.clients[&a].keyframe_requests;
     let mid = r.clients[&b].forwarded_mid(&a, CAM).unwrap();
-    let end = Instant::now() + Duration::from_millis(600);
+    let end = r.now() + Duration::from_millis(600);
     let mut asked = 0;
-    while Instant::now() < end {
+    while r.now() < end {
         if r.clients.get_mut(&b).unwrap().request_keyframe(mid) {
             asked += 1;
         }
@@ -468,4 +469,25 @@ fn a_receivers_keyframe_requests_are_rate_limited() {
         (1..=2).contains(&passed),
         "{passed} of {asked} requests reached the sender"
     );
+}
+
+/// A camera not sent as simulcast, above the 1 Mbps a receiver's
+/// bandwidth estimate starts at, is paused at first (it does not fit),
+/// and forwarded once probing finds room for it; then it stays forwarded
+/// (0028, *Measured bandwidth decides*).
+#[test]
+fn a_camera_above_the_starting_estimate_is_forwarded_once_probing_finds_room() {
+    let mut r = rig();
+    let a = r.join("big_a", camera_on(), &[MIC, CAM]);
+    // 3600 bytes at 50 frames a second: about 1.5 Mbit/s on the wire.
+    r.camera_size(&a, 3_600);
+    let b = r.join("big_b", MediaFlags::default(), &[MIC]);
+    r.run_until(SETTLE, |r| r.clients[&b].got(&a, MIC) > 0);
+    assert_eq!(r.clients[&b].got(&a, CAM), 0, "it does not fit 1 Mbps");
+    r.run_until(SETTLE, |r| r.clients[&b].got(&a, CAM) > 0);
+    let before = r.clients[&b].got(&a, CAM);
+    r.run(Duration::from_secs(3));
+    let got = r.clients[&b].got(&a, CAM) - before;
+    // 50 frames a second, none paused.
+    assert!((145..=155).contains(&got), "{got} frames in 3 s");
 }

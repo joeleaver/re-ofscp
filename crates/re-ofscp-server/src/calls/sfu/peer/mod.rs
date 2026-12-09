@@ -11,23 +11,23 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use ofscp_core::LocalId;
-use ofscp_core::wire::{IceCandidate, SessionId, TrackLabel, TrackSource};
+use ofscp_core::wire::{IceCandidate, SessionId, TrackLabel};
+use str0m::bwe::Bitrate;
 use str0m::media::{KeyframeRequestKind, MediaData, Mid};
 use str0m::net::Protocol;
 use str0m::{Candidate, IceCreds, Input, Output, Rtc, RtcError};
 
-use self::negotiation::{OutState, OutTrack, Pending};
+use self::negotiation::{OutTrack, Pending};
+use super::layers::Ladder;
 use super::roster::MediaFlags;
-use super::route;
 
+mod forward;
 mod negotiation;
+mod received;
 
+pub use self::forward::Forwarded;
 pub use self::negotiation::{ANSWER_TIMEOUT, AnswerOutcome, OfferKind};
-
-/// The fewest time between two keyframe requests for one received track,
-/// and between two a receiver may have passed on for one forwarded
-/// section.
-const KEYFRAME_INTERVAL: Duration = Duration::from_secs(1);
+pub use self::received::InTrack;
 
 /// A received track: one section of one sender's connection.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -40,15 +40,6 @@ pub struct TrackKey {
     pub conn: u64,
     /// The section's `mid` on the sender's connection.
     pub mid: Mid,
-}
-
-/// A section the client sends, as its `tracks` labelled it.
-#[derive(Debug)]
-pub struct InTrack {
-    /// What it carries.
-    pub source: TrackSource,
-    /// When a keyframe was last asked of it.
-    last_keyframe_request: Option<Instant>,
 }
 
 /// Something the peer's connection produced.
@@ -97,19 +88,27 @@ pub struct Peer {
     pub resumes: u64,
     deadline: Option<Instant>,
     answer_timeout: Duration,
+    /// The bandwidth to the client, as str0m's TWCC estimate last gave it.
+    estimate: Option<u64>,
+    /// The minimum and desired bitrates the estimator was last given.
+    bitrate: Option<(u64, u64)>,
+    /// How the layers forwarded to it step up and down.
+    pub(crate) ladder: Ladder,
 }
 
 impl Peer {
     /// Connection `conn`, for a participant of `call` with `flags`,
     /// whose one host candidate is `public` (0028, *How it forwards*),
     /// and whose host offers are rolled back after `answer_timeout`
-    /// unanswered.
+    /// unanswered. Its bandwidth estimate starts at `initial_estimate`
+    /// bits per second.
     pub fn new(
         conn: u64,
         call: LocalId,
         flags: MediaFlags,
         public: SocketAddr,
         answer_timeout: Duration,
+        initial_estimate: u64,
         now: Instant,
     ) -> Result<Self, RtcError> {
         // The codecs §9.4 has every client support: Opus, VP8 and H.264,
@@ -121,6 +120,15 @@ impl Peer {
             .enable_opus(true, false)
             .enable_vp8(true)
             .enable_h264(true)
+            // TWCC bandwidth estimation, which picks the layers a
+            // receiver can take (0028, *Measured bandwidth decides*).
+            .enable_bwe(Some(Bitrate::bps(initial_estimate)))
+            // The estimate as it is: str0m's smoothing reports the plain
+            // mean of the distinct values of the last 3 s, so a few probe
+            // results from the start of a connection would hold it far
+            // under the link for seconds. The layers' own hysteresis
+            // (`layers::Ladder`) keeps a noisy estimate from flapping them.
+            .set_bwe_smoothing(false)
             .build(now);
         let candidate = Candidate::host(public, "udp")?;
         rtc.add_local_candidate(candidate);
@@ -141,6 +149,9 @@ impl Peer {
             resumes: 0,
             deadline: None,
             answer_timeout,
+            estimate: None,
+            bitrate: None,
+            ladder: Ladder::default(),
         })
     }
 
@@ -205,6 +216,7 @@ impl Peer {
                     str0m::Event::KeyframeRequest(req) => {
                         events.push(PeerEvent::Keyframe(req.mid, req.kind));
                     }
+                    str0m::Event::EgressBitrateEstimate(kind) => self.estimated(&kind),
                     _ => {}
                 },
                 Err(e) => {
@@ -238,113 +250,6 @@ impl Peer {
             Ok(_) => {}
             Err(e) => tracing::debug!(error = %e, "an sfu client's candidate was refused"),
         }
-    }
-
-    /// The `mid` the host forwards `key` on, once negotiated.
-    pub fn open_mid(&self, key: &TrackKey) -> Option<Mid> {
-        self.tracks_out.iter().find_map(|t| match t.state {
-            OutState::Open(m) | OutState::ToStop(m) if &t.from == key => Some(m),
-            _ => None,
-        })
-    }
-
-    /// The client asked for a keyframe on the forwarded section `mid`:
-    /// whose track to ask, unless this client already had one passed on
-    /// for it within [`KEYFRAME_INTERVAL`] (a receiver cannot make a
-    /// sender produce keyframe after keyframe).
-    pub fn keyframe_wanted(&mut self, mid: Mid, now: Instant) -> Option<TrackKey> {
-        let track = self
-            .tracks_out
-            .iter_mut()
-            .find(|t| t.state.sending_mid() == Some(mid))?;
-        if track
-            .last_keyframe_request
-            .is_some_and(|t| now.saturating_duration_since(t) < KEYFRAME_INTERVAL)
-        {
-            return None;
-        }
-        track.last_keyframe_request = Some(now);
-        Some(track.from.clone())
-    }
-
-    /// Write `data`, from another participant, on the forwarded section
-    /// `mid`. Media the section cannot carry is dropped.
-    pub fn write(&mut self, mid: Mid, data: &MediaData) {
-        let Some(writer) = self.rtc.writer(mid) else {
-            return;
-        };
-        let Some(pt) = writer.match_params(data.params) else {
-            return;
-        };
-        if let Err(e) = writer.write(pt, data.network_time, data.time, data.data.clone()) {
-            tracing::debug!(error = %e, "forwarding to an sfu peer failed");
-        }
-    }
-
-    /// Ask the client for a keyframe on its section `mid`, at most once a
-    /// second (`force` skips that wait: a receiver asked, or one was just
-    /// added).
-    pub fn request_keyframe(
-        &mut self,
-        mid: Mid,
-        kind: KeyframeRequestKind,
-        now: Instant,
-        force: bool,
-    ) {
-        let Some(track) = self.tracks_in.get_mut(&mid) else {
-            return;
-        };
-        if !force
-            && track
-                .last_keyframe_request
-                .is_some_and(|t| now.saturating_duration_since(t) < KEYFRAME_INTERVAL)
-        {
-            return;
-        }
-        track.last_keyframe_request = Some(now);
-        if let Some(mut writer) = self.rtc.writer(mid)
-            && let Err(e) = writer.request_keyframe(None, kind)
-        {
-            tracing::debug!(error = %e, "asking an sfu peer for a keyframe failed");
-        }
-    }
-
-    /// Re-read the client's `tracks`: the sections it sends, by `mid`. A
-    /// label the description does not bear out (no such section, one the
-    /// host does not receive on, or a source of the other kind) is
-    /// ignored, and a section with no label is not forwarded: whose and
-    /// what it is would be unknown (§9.4). Only the first section labelled
-    /// with each `source` is taken: a participant sends one microphone,
-    /// one camera, one screen and one `screenAudio` (§9.5), and
-    /// `maxVideoTracks` counts them so (§9.1). The others are not
-    /// forwarded.
-    fn relabel(&mut self, labels: &[TrackLabel]) {
-        let mut tracks: HashMap<Mid, InTrack> = HashMap::new();
-        for label in labels {
-            if tracks.values().any(|t| t.source == label.source) {
-                continue;
-            }
-            let mid = Mid::from(label.mid.as_str());
-            let Some(media) = self.rtc.media(mid) else {
-                continue;
-            };
-            if !media.direction().is_receiving() || media.kind() != route::kind_of(label.source) {
-                continue;
-            }
-            let last_keyframe_request = self
-                .tracks_in
-                .get(&mid)
-                .filter(|t| t.source == label.source)
-                .and_then(|t| t.last_keyframe_request);
-            tracks.insert(
-                mid,
-                InTrack {
-                    source: label.source,
-                    last_keyframe_request,
-                },
-            );
-        }
-        self.tracks_in = tracks;
     }
 
     /// The `tracks` of the host's description: every section it sends on,

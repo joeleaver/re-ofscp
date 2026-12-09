@@ -5,6 +5,8 @@
 //!   count, written by the hub under the call lock in step with the
 //!   machine.
 //! * `route`: what is forwarded, and to whom (§9.4, §9.5).
+//! * `layers`: which simulcast layer of each sender's video a receiver
+//!   gets, within its media budget and measured bandwidth (§9.4).
 //! * `sdp`: what is read from a client's descriptions before they are
 //!   applied: which peer connection sent one, how many sections an offer
 //!   sends, and whether an answer fits the host's offer.
@@ -25,14 +27,16 @@
 mod core;
 mod demux;
 mod io;
+mod layers;
 mod peer;
 mod roster;
 mod route;
 mod sched;
 mod sdp;
 
-pub use self::core::{SfuCore, SfuOutput, Ticket};
+pub use self::core::{CHOOSE_INTERVAL, INITIAL_ESTIMATE_BPS, SfuCore, SfuOutput, Ticket};
 pub use self::io::{Sfu, SfuListen, SfuRefused};
+pub use self::layers::MEDIA_BUDGET_BPS;
 pub use self::peer::ANSWER_TIMEOUT;
 pub use self::roster::{MediaFlags, Member, Roster};
 pub use self::sdp::MAX_SENDING_SECTIONS;
