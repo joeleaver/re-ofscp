@@ -146,6 +146,9 @@ async fn rings_are_rate_limited_per_caller() {
         rung(&mut alice).await;
         bob.command("call.leave", json!({"call": call_id})).await;
         ended(&mut alice).await;
+        // Each cancelled ring is a missed call (§10.1).
+        let n = alice.next_of("notification.created").await;
+        assert_eq!(n["data"]["notification"]["type"], "missedCall", "{n}");
     }
     let e = refused_ring(&d, &mut bob, &d.bob, &d.alice, true).await;
     assert_eq!(e["data"]["code"], "too_many_requests", "{e}");

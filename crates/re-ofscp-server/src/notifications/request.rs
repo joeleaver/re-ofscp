@@ -70,6 +70,7 @@ pub fn list_query(q: &HashMap<String, String>) -> Result<ListQuery, Invalid> {
         Some(kind::MENTION) => Some(kind::MENTION),
         Some(kind::REPLY) => Some(kind::REPLY),
         Some(kind::MESSAGE) => Some(kind::MESSAGE),
+        Some(kind::MISSED_CALL) => Some(kind::MISSED_CALL),
         _ => None,
     };
     let before = match q.get("cursor") {
@@ -199,6 +200,8 @@ mod tests {
         assert_eq!((q.kind, q.limit), (None, MAX_LIMIT));
         let q = list_query(&query(&[("type", "reply"), ("cursor", "n42")])).unwrap();
         assert_eq!((q.kind, q.before), (Some(kind::REPLY), Some(42)));
+        let q = list_query(&query(&[("type", "missedCall")])).unwrap();
+        assert_eq!(q.kind, Some(kind::MISSED_CALL));
         for bad in ["", "n", "t42", "n-1", "n1x"] {
             assert!(list_query(&query(&[("cursor", bad)])).is_err(), "{bad}");
         }

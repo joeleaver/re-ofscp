@@ -107,6 +107,22 @@ pub enum Effect {
         /// Its new session.
         session: SessionId,
     },
+    /// A direct call started ringing (§9.7). The shell sends the ring
+    /// push to the callee's devices with no live connection.
+    RingStarted {
+        /// The call.
+        call: LocalId,
+        /// Its conversation.
+        dm_id: DmId,
+        /// Who rang.
+        caller: Actor,
+        /// Who is rung.
+        callee: Actor,
+        /// Whether it is a video call.
+        video: bool,
+        /// How long it rings.
+        rings_for: Duration,
+    },
     /// A direct call stopped ringing (§9.7). The shell sends the ring-ended
     /// push, and for a missed or cancelled ring the callee's `missedCall`
     /// notification and missed-call push.

@@ -33,7 +33,7 @@ use ofscp_core::Actor;
 use ofscp_core::ws::NotificationCreated;
 
 use super::settings::mode;
-use super::store::{NewEntry, StoredEntry, kind};
+use super::store::{NewEntry, NewSubject, StoredEntry, kind};
 use super::{NOTIFICATION_CREATED, Notifications, mentions, to_wire};
 use crate::accounts::store::StoreError;
 use crate::db::DbError;
@@ -208,9 +208,11 @@ impl Notifications {
         let new = NewEntry {
             owner: &owner,
             kind,
-            message_id: m.id.as_str(),
-            channel_id: m.scope.log_key(),
-            group_id: m.scope.group_key(),
+            subject: NewSubject::Message {
+                message_id: m.id.as_str(),
+                channel_id: m.scope.log_key(),
+                group_id: m.scope.group_key(),
+            },
             author: &author,
             now: m.created_at.as_second(),
         };
@@ -248,7 +250,7 @@ impl Notifications {
                 continue;
             }
             self.offer_push(&hub, &actor, &stored);
-            let notification = match to_wire(&stored) {
+            let notification = match to_wire(&actor, &stored) {
                 Ok(n) => n,
                 Err(e) => {
                     tracing::error!(error = %e, "a stored notification has no wire form");

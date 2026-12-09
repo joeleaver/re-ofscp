@@ -743,10 +743,14 @@ type NotificationFeed {
     last_n: i64
 }
 
-// One feed entry. `source_key` is "{owner} {message_id}": at most one
-// entry per user per message. `kind` is "mention", "reply" or "message";
-// `seen_at` and `read_at` are unix seconds, 0 while unset. Purged with the
-// channel's messages when the channel is deleted.
+// One feed entry. `source_key` is "{owner} {message_id}" (or "{owner}
+// {call_id}"): at most one entry per user per message or call. `kind` is
+// "mention", "reply", "message" or "missedCall"; `seen_at` and `read_at`
+// are unix seconds, 0 while unset. A channel entry is purged with the
+// channel's messages when the channel is deleted. A `missedCall` entry
+// (§9.7, docs/decisions/0028) has empty message fields and sets `call_id`
+// and `video` (rows written before it lack both); its `dmId` is derived
+// from `owner` (the callee) and `author` (the caller), never stored.
 type Notification {
     id: String @unique
     source_key: String @unique
@@ -756,6 +760,8 @@ type Notification {
     message_id: String
     channel_id: String @indexed
     group_id: String
+    call_id: String
+    video: Bool
     author: String
     created_at: i64
     seen_at: i64

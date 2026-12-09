@@ -7,6 +7,7 @@ pub mod calls;
 pub mod cloudflare;
 pub mod contacts;
 pub mod direct;
+pub mod direct_push;
 pub mod dms;
 pub mod follows;
 pub mod gated;

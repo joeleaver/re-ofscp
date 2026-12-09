@@ -11,8 +11,10 @@
 //! A [`Job`] names a message and holds nothing of it. What a push says is
 //! made just before each send by [`Source::payload`], from what may be read
 //! then (security requirements 5 and 7). The notification feed is the
-//! source of channel activity (`notifications/push.rs`), and direct
-//! messages of a DM's push (`dms/push.rs`, kind [`DM_KIND`]).
+//! source of channel activity (`notifications/push.rs`), direct
+//! messages of a DM's push (`dms/push.rs`, kind [`DM_KIND`]), and direct
+//! calls of the ring, ring-ended and missed-call pushes (`calls/notices`,
+//! kinds [`CALL_KIND`], [`CALL_ENDED_KIND`], [`MISSED_CALL_KIND`]).
 //!
 //! Endpoints are capability URLs: neither they nor subscriptions' keys
 //! appear in any log, error or `Debug` output.
@@ -68,19 +70,33 @@ const RATE_KEYS: usize = 10_000;
 /// The [`Job::kind`] of a DM's push (§10.3 `data.type`).
 pub const DM_KIND: &str = "dm";
 
+/// The [`Job::kind`] of a ring push (§10.3 `data.type` `call`).
+pub const CALL_KIND: &str = "call";
+/// The [`Job::kind`] of a ring-ended push (§10.3 `callEnded`).
+pub const CALL_ENDED_KIND: &str = "callEnded";
+/// The [`Job::kind`] of a missed-call push (§10.3 `missedCall`).
+pub const MISSED_CALL_KIND: &str = "missedCall";
+
+/// Whether `kind` is one of a direct call's pushes.
+pub fn is_call_kind(kind: &str) -> bool {
+    [CALL_KIND, CALL_ENDED_KIND, MISSED_CALL_KIND].contains(&kind)
+}
+
 /// One push to make: that `owner` has a new entry of `kind` about a
-/// message, or (kind [`DM_KIND`]) a new DM in their inbox.
+/// message, (kind [`DM_KIND`]) a new DM in their inbox, or (the
+/// [`is_call_kind`] kinds) a direct call ringing them, its ring ending, or
+/// a missed call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Job {
     /// Whose subscriptions it goes to.
     pub owner: Actor,
-    /// The entry's type (§10.1), or [`DM_KIND`].
+    /// The entry's type (§10.1), [`DM_KIND`], or a call push's kind.
     pub kind: &'static str,
-    /// The message's log: its channel, or a DM's `dmId`.
+    /// The message's log: its channel, or a DM's (or a call's) `dmId`.
     pub channel_id: String,
-    /// The channel's group; `""` for a DM (`messages::DM_GROUP`).
+    /// The channel's group; `""` for a DM or a call (`messages::DM_GROUP`).
     pub group_id: String,
-    /// The message.
+    /// The message, or for a call push the call's id.
     pub message_id: String,
 }
 
@@ -93,6 +109,24 @@ pub trait Source: Send + Sync {
     /// message exists, what it says, and that its user may be told. `None`
     /// (a reason to send nothing) also when that cannot be read.
     fn payload<'a>(&'a self, job: &'a Job) -> PayloadFuture<'a>;
+
+    /// Whether `job` may go to the subscription `subscription`, which
+    /// belongs to the device key `key_id`: read just before each attempt,
+    /// after every other check, with nothing awaited from it to the
+    /// request. Every subscription of the user by default; a ring push
+    /// goes only to those whose device key has no live connection, and a
+    /// ring-ended push only to those that were sent the ring (§10.3).
+    fn admits(&self, _job: &Job, _subscription: &str, _key_id: &str) -> bool {
+        true
+    }
+
+    /// The push service took `job` for `subscription`.
+    fn sent(&self, _job: &Job, _subscription: &str) {}
+
+    /// The `TTL` to send `job` with, in seconds, when not the default.
+    fn ttl(&self, _job: &Job) -> Option<u64> {
+        None
+    }
 }
 
 /// How often pushes are sent and tried.
@@ -194,6 +228,9 @@ pub struct Push {
     source: OnceLock<Weak<dyn Source>>,
     /// The source of DM pushes ([`DM_KIND`]), attached as `source` is.
     dm_source: OnceLock<Weak<dyn Source>>,
+    /// The source of direct calls' pushes ([`is_call_kind`]), attached as
+    /// `source` is.
+    call_source: OnceLock<Weak<dyn Source>>,
     lanes: Lanes,
     nobody: Nobody,
     subscribes: RateLimiter,
@@ -242,6 +279,7 @@ impl Push {
                 pace: parts.pace,
                 source: OnceLock::new(),
                 dm_source: OnceLock::new(),
+                call_source: OnceLock::new(),
                 lanes: Lanes::new(&run, parts.limits, &parts.pace),
                 nobody: Nobody::default(),
                 subscribes: RateLimiter::new(20, 20, RATE_KEYS),
@@ -265,10 +303,20 @@ impl Push {
         }
     }
 
+    /// Make direct calls' pushes' contents ([`is_call_kind`]) with
+    /// `source` from now on. Attached once; a later call changes nothing.
+    pub fn attach_calls(&self, source: Weak<dyn Source>) {
+        if self.call_source.set(source).is_err() {
+            tracing::warn!("web push already has a call source; ignoring another");
+        }
+    }
+
     /// The source of `job`'s contents.
     fn source_of(&self, job: &Job) -> Option<Arc<dyn Source>> {
         let slot = if job.kind == DM_KIND {
             &self.dm_source
+        } else if is_call_kind(job.kind) {
+            &self.call_source
         } else {
             &self.source
         };
@@ -294,7 +342,7 @@ impl Push {
     }
 
     /// Start no push until the returned [`Hold`]s are dropped (tests).
-    pub fn hold(&self) -> [Hold; 2] {
+    pub fn hold(&self) -> [Hold; 3] {
         self.lanes.hold()
     }
 

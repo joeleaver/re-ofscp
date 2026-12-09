@@ -36,6 +36,7 @@ use super::fanout::{self, FanOut, FanOutQueue};
 use super::ice::IceProvider;
 use super::limits::{ACTOR_BURST, ACTOR_RATE, ActorBuckets, RING_BURST, RING_INTERVAL};
 use super::live::CallBook;
+use super::notices::{RingNotices, StartedRing};
 use super::ringing::RingGate;
 use super::sfu::{Sfu, SfuListen};
 use super::sfu_capacity::MeterStore;
@@ -64,6 +65,9 @@ pub struct CallHub {
     pub(super) ring_limits: ActorBuckets,
     /// Who may ring whom (`ringing.rs`), held weakly.
     pub(super) ring_gate: OnceLock<Weak<dyn RingGate>>,
+    /// The ring, ring-ended and missed-call pushes and `missedCall`
+    /// entries (`notices.rs`).
+    notices: OnceLock<Arc<RingNotices>>,
     fanout: FanOutQueue,
     runtime: Handle,
     me: Weak<CallHub>,
@@ -121,6 +125,7 @@ impl CallHub {
                 actor_limits: ActorBuckets::new(ACTOR_BURST, ACTOR_RATE),
                 ring_limits: ActorBuckets::every(RING_BURST, RING_INTERVAL),
                 ring_gate: OnceLock::new(),
+                notices: OnceLock::new(),
                 fanout,
                 runtime,
                 me: me.clone(),
@@ -154,6 +159,23 @@ impl CallHub {
     pub fn attach(&self, ws: &Arc<Hub>) {
         if self.ws.set(Arc::downgrade(ws)).is_err() {
             tracing::error!("the call hub was attached twice; the first attachment stands");
+        }
+    }
+
+    /// Tell callees of rings through `notices` from now on (pushes and
+    /// `missedCall` entries). Called once, where the state is built.
+    pub fn attach_notices(&self, notices: Arc<RingNotices>) {
+        if self.notices.set(notices).is_err() {
+            tracing::error!("ring notices were attached twice; the first attachment stands");
+        }
+    }
+
+    /// Wait until every `missedCall` entry owed so far has been made or
+    /// given up on (tests, and graceful shutdown). The pushes they offer
+    /// are Web Push's to flush.
+    pub async fn flush_notices(&self) {
+        if let Some(notices) = self.notices.get() {
+            notices.flush().await;
         }
     }
 
@@ -292,11 +314,32 @@ impl CallHub {
                         self.send(ws, conn, &event, None);
                     }
                 }
-                // The ring, ring-ended and missed-call pushes and the
-                // `missedCall` entry are not sent yet (0028, *Delivery*,
-                // stage 5b).
+                // Neither waits: the pushes are queued, and the entry is
+                // made off this thread (`notices.rs`).
+                Effect::RingStarted {
+                    call,
+                    dm_id,
+                    caller,
+                    callee,
+                    video,
+                    rings_for,
+                } => {
+                    if let Some(notices) = self.notices.get() {
+                        let ring = StartedRing {
+                            dm_id,
+                            caller,
+                            callee,
+                            video,
+                            rings_for,
+                        };
+                        notices.started(call, ring);
+                    }
+                }
                 Effect::RingEnded { call, outcome, .. } => {
                     tracing::debug!(call = %call, ?outcome, "a ring ended");
+                    if let Some(notices) = self.notices.get() {
+                        notices.ended(call, outcome);
+                    }
                 }
             }
         }

@@ -119,5 +119,5 @@ pub async fn prefs(env: &Env, by: &Party) -> Vec<Value> {
 
 /// The `counts` object a feed or mark answer carries.
 pub fn counts(mention: u64, reply: u64, message: u64) -> Value {
-    json!({"mention": mention, "reply": reply, "message": message})
+    json!({"mention": mention, "reply": reply, "message": message, "missedCall": 0})
 }

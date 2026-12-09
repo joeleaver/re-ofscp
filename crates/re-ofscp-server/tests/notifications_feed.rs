@@ -14,7 +14,7 @@ use common::notifications::{
 };
 use re_ofscp_server::notifications::routes::MARK_BODY_LIMIT;
 use re_ofscp_server::notifications::settings::SettingStore;
-use re_ofscp_server::notifications::store::{FEED_CAP, FeedStore, NewEntry, kind};
+use re_ofscp_server::notifications::store::{FEED_CAP, FeedStore, NewEntry, NewSubject, kind};
 use re_ofscp_server::timefmt;
 use serde_json::{Value, json};
 
@@ -318,9 +318,7 @@ async fn a_feed_keeps_only_its_newest_entries() {
     let entry = |message: &'static str, kind: &'static str| NewEntry {
         owner: &cast.bob.actor,
         kind,
-        message_id: message,
-        channel_id: &cast.chan.c,
-        group_id: &cast.chan.g,
+        subject: message_subject(message, &cast),
         author: &cast.alice.actor,
         now: SIGNED_AT.unix_timestamp(),
     };
@@ -343,7 +341,7 @@ async fn a_feed_keeps_only_its_newest_entries() {
     let names: Vec<String> = (0..FEED_CAP).map(|i| format!("msg_{i}")).collect();
     for name in &names {
         let mut e = entry("msg_first", kind::MENTION);
-        e.message_id = name;
+        e.subject = message_subject(name, &cast);
         assert!(store.insert(&e).await.unwrap().is_some());
     }
     // Positions 1..=502 were taken; the newest 500 (3..=502) are kept, and
@@ -380,9 +378,7 @@ async fn at_most_500_ids_are_marked_at_once() {
         let new = NewEntry {
             owner: &cast.bob.actor,
             kind: kind::MENTION,
-            message_id: &message_id,
-            channel_id: &cast.chan.c,
-            group_id: &cast.chan.g,
+            subject: message_subject(&message_id, &cast),
             author: &cast.alice.actor,
             now: SIGNED_AT.unix_timestamp(),
         };
@@ -414,5 +410,14 @@ async fn at_most_500_ids_are_marked_at_once() {
         // All 500 were still to be marked.
         let out = mark(env, &cast.bob, which, Some(json!({ "ids": all }))).await;
         assert_eq!(out["affected"], 500, "{which}");
+    }
+}
+
+/// An entry's subject: `message` in the cast's channel.
+fn message_subject<'a>(message: &'a str, cast: &'a Cast) -> NewSubject<'a> {
+    NewSubject::Message {
+        message_id: message,
+        channel_id: &cast.chan.c,
+        group_id: &cast.chan.g,
     }
 }

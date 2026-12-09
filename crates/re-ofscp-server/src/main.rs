@@ -206,7 +206,7 @@ async fn serve() -> anyhow::Result<()> {
     if let Some(task) = sfu_meter {
         task.abort();
     }
-    if let Some(calls) = calls {
+    if let Some(calls) = &calls {
         let flush = async {
             if let Err(e) = calls.flush_meter().await {
                 tracing::warn!(error = %e, "writing the sfu egress meter at shutdown failed");
@@ -233,6 +233,14 @@ async fn serve() -> anyhow::Result<()> {
             messages = notifications.background().unfinished(),
             "shutting down with messages whose `message` notification entries were not made"
         );
+    }
+    // The `missedCall` entries of rings that ended as the server stopped
+    // (docs/decisions/0028), within the same bound; their pushes are
+    // flushed with the others below.
+    if let Some(calls) = &calls
+        && !shutdown::wait(began, shutdown::NOTIFICATIONS, calls.flush_notices()).await
+    {
+        tracing::warn!("shutting down with missedCall entries not made");
     }
     // Recovery mail for requests already answered `202` (docs/decisions/0033),
     // given a bounded time; what is not sent is counted here.

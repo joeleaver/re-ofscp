@@ -17,6 +17,10 @@
 //! layer through [`ringing::RingGate`] before a ring reaches the machine,
 //! and the machine only acts on the answer ([`RingCheck`]; 0028, *Direct
 //! calls*).
+//!
+//! What a ring tells the callee outside their connections (the ring,
+//! ring-ended and missed-call pushes and the `missedCall` feed entry) is
+//! `notices`, which the shell hands each ring's start and end.
 
 mod call_limit;
 mod commands;
@@ -34,6 +38,8 @@ mod join_apply;
 pub mod limits;
 pub mod live;
 mod moderation;
+pub mod notices;
+mod notices_push;
 mod policy;
 pub mod ringing;
 pub mod routes;
