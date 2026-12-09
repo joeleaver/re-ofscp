@@ -189,9 +189,8 @@ async fn ending_the_call_needs_its_permission() {
     refused(s, &p, StatusCode::NOT_FOUND);
 }
 
-/// The snapshot routes: a text channel has no call, and direct calls are
-/// not hosted (`directCalls` is not advertised), so a DM's call is `404`
-/// for a signed caller and `401` unsigned.
+/// The snapshot routes: a text channel has no call, and a conversation
+/// with no call here is `404` for a signed caller and `401` unsigned.
 #[tokio::test]
 async fn the_snapshot_routes_answer_what_is_hosted() {
     let w = World::new().await;

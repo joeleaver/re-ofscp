@@ -5,7 +5,10 @@ use ofscp_core::wire::{CallRole, CallScope, CallState, CallTopology, TopologyCap
 use ofscp_core::ws::Event;
 
 use super::test_support::*;
-use super::{Audience, CallError, Calls, DEFAULT_GRACE, Effect, JoinKind, Policy, RingOutcome};
+use super::{
+    Admission, Audience, CallError, Calls, DEFAULT_GRACE, Effect, JoinKind, JoinRequest, Policy,
+    RingCheck, RingOutcome,
+};
 
 const CALLER: &str = "jane@a.com";
 const CALLEE: &str = "bob@b.com";
@@ -86,6 +89,56 @@ fn a_failed_ring_check_is_not_found_and_changes_nothing() {
         assert_eq!(h.join(req, t(0)).unwrap_err(), CallError::NotFound);
         assert_eq!(h.fingerprint(), before);
     }
+}
+
+#[test]
+fn a_refused_ring_is_answered_by_the_check_and_changes_nothing() {
+    let mut h = Harness::new();
+    let before = h.fingerprint();
+    let with = |ring| JoinRequest {
+        admission: Admission::Direct {
+            dm_id: dm(CALLER, CALLEE),
+            ring,
+        },
+        ..direct_req(CALLER, 1, dm(CALLER, CALLEE), None)
+    };
+    let cases = [
+        (RingCheck::Refused, CallError::DmRefused),
+        (RingCheck::Pending, CallError::DmRequestPending),
+        (RingCheck::Unknown, CallError::NotFound),
+        // A shell that skipped the check must not ring by default.
+        (RingCheck::Unchecked, CallError::NotFound),
+    ];
+    for (ring, refusal) in cases {
+        assert_eq!(h.join(with(ring), t(0)).unwrap_err(), refusal);
+        assert_eq!(
+            refusal.status(),
+            if refusal == CallError::NotFound {
+                404
+            } else {
+                403
+            }
+        );
+        assert_eq!(h.fingerprint(), before);
+    }
+}
+
+#[test]
+fn the_ring_check_does_not_apply_to_a_conversation_with_a_call() {
+    // §9.7: with a call under the `dmId`, its caller and callee join it
+    // whatever a fresh ring check would say (a block after the ring does
+    // not end it).
+    let mut h = Harness::new();
+    let (rung, _) = ring(&mut h);
+    let answer = JoinRequest {
+        admission: Admission::Direct {
+            dm_id: dm(CALLER, CALLEE),
+            ring: RingCheck::Refused,
+        },
+        ..direct_req(CALLEE, 2, dm(CALLER, CALLEE), None)
+    };
+    let joined = h.join(answer, t(1)).unwrap();
+    assert_eq!(joined.call.id, rung.call.id);
 }
 
 #[test]

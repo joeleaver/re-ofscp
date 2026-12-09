@@ -194,7 +194,7 @@ impl Dms {
 
     /// Whether `user` is an active local account that `author` may DM:
     /// a guest only from a local author (§4.8).
-    async fn takes_dms(&self, user: &Actor, author: &Actor) -> Result<bool, DmError> {
+    pub(super) async fn takes_dms(&self, user: &Actor, author: &Actor) -> Result<bool, DmError> {
         if !user.is_local_to(&self.home) {
             return Ok(false);
         }

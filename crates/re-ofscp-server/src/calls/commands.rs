@@ -22,7 +22,8 @@ use tokio::time::Instant;
 use super::hub::{CallHub, ICE_RETRY_AFTER_SECS, ws_error};
 use super::sfu::SfuRefused;
 use super::{
-    Admission, CallError, ChannelAccess, FreshIds, JoinKind, JoinRequest, SignalRoute, Unavailable,
+    Admission, CallError, Calls, ChannelAccess, FreshIds, JoinKind, JoinRequest, RingCheck,
+    SignalRoute, Unavailable,
 };
 use crate::db::doc::new_id;
 use crate::ws::ConnId;
@@ -95,11 +96,12 @@ impl CallHub {
                     .await
                     .map_err(unavailable)?,
             },
-            // Direct calls are not hosted (0028, *Delivery*): the machine
-            // answers `not_found` before it reads the ring check.
-            CallTarget::Direct { dm_id, .. } => Admission::Direct {
+            // §9.7: the ring check, unless the joiner is a party of the
+            // conversation's call here (then it does not apply). Anyone
+            // else is checked whether or not there is a call.
+            CallTarget::Direct { dm_id, to } => Admission::Direct {
                 dm_id: dm_id.clone(),
-                ring_callee: None,
+                ring: self.ring_check(from.actor, dm_id, to.as_ref()).await?,
             },
         };
         let ids = fresh_ids()?;
@@ -111,6 +113,9 @@ impl CallHub {
             Admission::Channel {
                 access: ChannelAccess::Allowed { .. },
                 ..
+            } | Admission::Direct {
+                ring: RingCheck::Unchecked | RingCheck::Callee(_),
+                ..
             }
         );
         // A mint costs the ICE provider a request, so the actor's token is
@@ -119,8 +124,19 @@ impl CallHub {
         // reported in the last check, in the spec's order (0028, *Rate
         // limits*).
         let early_token = admissible.then(|| self.actor_limits.take(from.actor, Instant::now()));
+        // A join that would ring needs a ring token too (§9.9). It is
+        // looked at, not taken, before the mint, so a caller out of rings
+        // mints nothing; it is taken in the last check, once the join is
+        // known to ring (0028, *Rate limits*).
+        let ring_peek = match &admission {
+            Admission::Direct {
+                ring: RingCheck::Callee(_),
+                ..
+            } => Some(self.peek_ring(from.actor)),
+            _ => None,
+        };
         let mut minted = Unkept::new(self);
-        if let Some(Ok(())) = early_token {
+        if let (Some(Ok(())), None | Some(Ok(()))) = (&early_token, &ring_peek) {
             match self.mint(&ids.session).await {
                 Ok(servers) => minted.arm(servers),
                 Err(e) => tracing::warn!(error = %e, "minting a call session's iceServers failed"),
@@ -131,8 +147,20 @@ impl CallHub {
         let kept = resume
             .as_ref()
             .and_then(|s| Some((s.clone(), self.servers_of(s)?)));
+        // If the call the ring check was skipped for has ended since, check
+        // now (once: a check made is right whether or not a call has
+        // started since, which the machine then joins instead).
+        let mut calls = loop {
+            if let Some(calls) = self.lock_checked(from.actor, &admission) {
+                break calls;
+            }
+            if let (CallTarget::Direct { dm_id, to }, Admission::Direct { ring, .. }) =
+                (&join.target, &mut admission)
+            {
+                *ring = self.ring_check_now(from.actor, dm_id, to.as_ref()).await?;
+            }
+        };
         let now = self.now();
-        let mut calls = self.book().lock();
         if let (
             Some(read),
             Admission::Channel {
@@ -156,6 +184,14 @@ impl CallHub {
             early_token
                 .unwrap_or_else(|| self.actor_limits.take(from.actor, Instant::now()))
                 .map_err(|retry_after_secs| CallError::TooManyRequests { retry_after_secs })?;
+            // §9.9: a join that would ring takes the caller's ring token
+            // too; one found missing before the mint is refused as such.
+            if let JoinKind::Ring { .. } = plan.kind {
+                if let Some(Err(e)) = ring_peek {
+                    return Err(e);
+                }
+                self.take_ring(from.actor)?;
+            }
             let resumes_kept = plan.kind == JoinKind::Resume && kept.is_some();
             if !(resumes_kept || has_minted) {
                 return Err(CallError::ServiceUnavailable {
@@ -205,6 +241,24 @@ impl CallHub {
             self.recheck_later(group);
         }
         Ok(())
+    }
+
+    /// The book's lock for `actor`'s join with `admission`, unless it is a
+    /// direct call's whose ring check was skipped for a call `actor` is no
+    /// longer a party of, since it ended (`None`: make the check first).
+    fn lock_checked(
+        &self,
+        actor: &Actor,
+        admission: &Admission,
+    ) -> Option<std::sync::MutexGuard<'_, Calls>> {
+        let calls = self.book().lock();
+        match admission {
+            Admission::Direct {
+                dm_id,
+                ring: RingCheck::Unchecked,
+            } if !calls.is_direct_party(dm_id, actor) => None,
+            _ => Some(calls),
+        }
     }
 
     /// `call.leave` (§9.3).
@@ -362,6 +416,10 @@ fn join_refusal(e: CallError) -> &'static str {
         CallError::BadRequest => "that channel is not a call channel, or the join is malformed",
         CallError::NotFound => "no such channel or conversation",
         CallError::Forbidden => "you may not join this channel's call",
+        // The same words as a refused DM, whichever rule refused it
+        // (§6.8 *What the blocked actor can observe*).
+        CallError::DmRefused => "refused by the recipient",
+        CallError::DmRequestPending => "a message request is pending",
         CallError::CallFull => "the call is full",
         CallError::TooManyRequests { .. } => "too many call commands; slow down",
         CallError::ServiceUnavailable { cause, .. } => match cause {

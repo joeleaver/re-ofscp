@@ -4,9 +4,10 @@
 //! * `GET …/channels/{channelId}/call`: the snapshot, `{ "state":
 //!   "inactive" }` with no call. Anonymous readers welcome; a channel the
 //!   caller cannot read, or not of type `call`, is `404`.
-//! * `GET /api/dms/{dmId}/call`: direct calls are not hosted (0028,
-//!   *Delivery*), so no conversation has a call here: `404` for every
-//!   signed caller.
+//! * `GET /api/dms/{dmId}/call`: signed, remote signers included; the
+//!   conversation's call to its caller and callee only (§9.7 *Who is a
+//!   participant*), `404` to anyone else, for a conversation with no call
+//!   here, and for a malformed `dmId` alike (§7.4).
 //! * The moderation routes (`PATCH`/`DELETE …/call/participants/{userRef}`,
 //!   `POST …/move`, `POST …/call/end`): signed. Each answers `404` for a
 //!   channel the caller cannot read, a channel with no call, and a
@@ -20,13 +21,12 @@ use std::collections::HashMap;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::Response;
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use ofscp_core::wire::{
     CallMoveRequest, CallParticipant, CallParticipantUpdate, CallScope, CallSnapshot,
 };
-use ofscp_core::{Actor, LocalId};
+use ofscp_core::{Actor, DmId, LocalId};
 use serde::de::DeserializeOwned;
 use tokio::time::Instant;
 
@@ -107,15 +107,19 @@ async fn snapshot(
     }))
 }
 
-/// `GET /api/dms/{dmId}/call` (§9.2): no conversation has a call on a
-/// provider that hosts no direct calls (§7.4: unknown answers `404`).
+/// `GET /api/dms/{dmId}/call` (§9.2): the snapshot, to the call's caller
+/// and callee only; `404` for anyone else and for a conversation with no
+/// call here (§7.4: non-participants answer as unknown).
 async fn direct_snapshot(
     State(state): State<AppState>,
-    _auth: Authenticated,
-    Path(_dm): Path<String>,
-) -> Result<Response, Problem> {
-    hub(&state)?;
-    Err(Problem::not_found().with_detail("no call in that conversation on this provider"))
+    Authenticated(verified): Authenticated,
+    Path(dm): Path<String>,
+) -> Result<Json<CallSnapshot>, Problem> {
+    let hub = hub(&state)?;
+    let none = || Problem::not_found().with_detail("no call in that conversation on this provider");
+    let dm_id = DmId::parse(&dm).map_err(|_| none())?;
+    let call = hub.direct_call(&dm_id, &verified.actor).ok_or_else(none)?;
+    Ok(Json(CallSnapshot::Call(Box::new(call))))
 }
 
 /// What every participant route finds first, in §9.6's order: the channel
@@ -390,6 +394,8 @@ fn problem(e: CallError) -> Problem {
         CallError::BadRequest => Problem::bad_request(),
         CallError::NotFound => Problem::not_found(),
         CallError::Forbidden => Problem::forbidden(),
+        CallError::DmRefused => Problem::dm_refused(),
+        CallError::DmRequestPending => Problem::dm_request_pending(),
         CallError::Conflict => Problem::conflict(),
         CallError::CallFull => Problem::call_full(),
         CallError::VideoLimit => Problem::video_limit(),

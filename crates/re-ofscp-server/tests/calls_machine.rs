@@ -16,7 +16,7 @@ use ofscp_core::ws::{CallUpdate, CallUpdated, Envelope, Event};
 use ofscp_core::{Actor, DmId, LocalId};
 use re_ofscp_server::calls::{
     Admission, CallLimitAt, Calls, ChannelAccess, DEFAULT_GRACE, Effect, FreshIds, JoinFlags,
-    JoinRequest, MoveRequest, MoveTarget, Policy, ServerFlags,
+    JoinRequest, MoveRequest, MoveTarget, Policy, RingCheck, ServerFlags,
 };
 use re_ofscp_server::ws::ConnId;
 use serde_json::{Value, json};
@@ -149,7 +149,7 @@ impl Run {
                 conn: ConnId(conn),
                 admission: Admission::Direct {
                     dm_id,
-                    ring_callee: callee.map(actor),
+                    ring: callee.map_or(RingCheck::Unknown, |c| RingCheck::Callee(actor(c))),
                 },
                 flags,
                 resume: None,

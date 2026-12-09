@@ -75,6 +75,7 @@ pub struct AppStateBuilder {
     push_limits: push::queue::Limits,
     push_allow_hosts: Vec<re_ofscp_types::Authority>,
     call_grace: Duration,
+    call_ring: Option<Duration>,
     sfu_bind: Option<std::net::SocketAddr>,
     cloudflare_client: Option<outbound::service::ServiceClient>,
     mail_sender: Option<Arc<dyn mail::MailSender>>,
@@ -221,6 +222,15 @@ impl AppStateBuilder {
     #[must_use]
     pub fn call_grace(mut self, grace: Duration) -> Self {
         self.call_grace = grace;
+        self
+    }
+
+    /// Ring direct calls for `after` instead of the advertised
+    /// `ringSeconds` (§9.7; tests). Building fails unless `after` is above
+    /// zero and within `ringSeconds`.
+    #[must_use]
+    pub fn call_ring(mut self, after: Duration) -> Self {
+        self.call_ring = Some(after);
         self
     }
 
@@ -503,6 +513,11 @@ impl AppStateBuilder {
         let calls = calls::host::host(calls::host::Parts {
             config: &config.calls,
             grace: self.call_grace,
+            ring: self.call_ring,
+            ring_gate: {
+                let gate: Arc<dyn calls::ringing::RingGate> = dms.clone();
+                Arc::downgrade(&gate)
+            },
             sfu_bind: self.sfu_bind,
             db: &db,
             cloudflare_client: self.cloudflare_client,
@@ -611,6 +626,7 @@ impl AppState {
             push_limits: push::queue::Limits::default(),
             push_allow_hosts: Vec::new(),
             call_grace: calls::DEFAULT_GRACE,
+            call_ring: None,
             sfu_bind: None,
             cloudflare_client: None,
             mail_sender: None,

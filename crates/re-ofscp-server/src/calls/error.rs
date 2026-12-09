@@ -16,6 +16,15 @@ pub enum CallError {
     /// `forbidden` (403): the actor lacks `call:join` (§9.3 step 3).
     #[error("forbidden")]
     Forbidden,
+    /// `dm_refused` (403): the callee's block, a declined conversation or
+    /// their DM settings refuse the caller's ring (§9.3 step 3, §9.7, §6.8,
+    /// §6.9).
+    #[error("dm_refused")]
+    DmRefused,
+    /// `dm_request_pending` (403): the caller's DMs reach the callee only
+    /// as message requests, which may not ring (§9.3 step 3, §9.7).
+    #[error("dm_request_pending")]
+    DmRequestPending,
     /// `call_full` (409): the call is at its participant limit (§9.3 step
     /// 4, §9.6 move).
     #[error("call_full")]
@@ -73,6 +82,8 @@ impl CallError {
             Self::BadRequest => "bad_request",
             Self::NotFound => "not_found",
             Self::Forbidden => "forbidden",
+            Self::DmRefused => "dm_refused",
+            Self::DmRequestPending => "dm_request_pending",
             Self::CallFull => "call_full",
             Self::VideoLimit => "video_limit",
             Self::Conflict => "conflict",
@@ -86,7 +97,7 @@ impl CallError {
         match self {
             Self::BadRequest => 400,
             Self::NotFound => 404,
-            Self::Forbidden => 403,
+            Self::Forbidden | Self::DmRefused | Self::DmRequestPending => 403,
             Self::CallFull | Self::VideoLimit | Self::Conflict => 409,
             Self::TooManyRequests { .. } => 429,
             Self::ServiceUnavailable { .. } => 503,

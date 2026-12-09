@@ -11,7 +11,7 @@ use ofscp_core::{Actor, DmId, LocalId};
 
 use super::call_limit::CallLimitAt;
 use super::events::{Audience, Effect};
-use super::join::{Admission, ChannelAccess, JoinFlags, JoinRequest, Joined};
+use super::join::{Admission, ChannelAccess, JoinFlags, JoinRequest, Joined, RingCheck};
 use super::policy::{DEFAULT_GRACE, FreshIds, Policy};
 use super::state::Calls;
 use crate::ws::ConnId;
@@ -143,7 +143,7 @@ pub fn direct_req(who: &str, c: u64, dm_id: DmId, callee: Option<&str>) -> JoinR
         conn: conn(c),
         admission: Admission::Direct {
             dm_id,
-            ring_callee: callee.map(actor),
+            ring: callee.map_or(RingCheck::Unknown, |c| RingCheck::Callee(actor(c))),
         },
         flags: JoinFlags::default(),
         resume: None,

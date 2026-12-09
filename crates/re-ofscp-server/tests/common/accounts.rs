@@ -88,6 +88,8 @@ pub struct EnvOptions {
     pub cloudflare_client: Option<ServiceClient>,
     /// The call suspend grace (`AppStateBuilder::call_grace`).
     pub call_grace: Option<Duration>,
+    /// How long a direct call rings (`AppStateBuilder::call_ring`).
+    pub call_ring: Option<Duration>,
     /// The recovery mail sender (recovery is off without one).
     pub mail: Option<Arc<dyn MailSender>>,
     /// Resolves every signing key (`AppStateBuilder::keys`).
@@ -194,6 +196,9 @@ pub async fn env_with(opts: EnvOptions) -> Env {
     }
     if let Some(grace) = opts.call_grace {
         b = b.call_grace(grace);
+    }
+    if let Some(ring) = opts.call_ring {
+        b = b.call_ring(ring);
     }
     if let Some(client) = opts.cloudflare_client {
         b = b.cloudflare_client(client);

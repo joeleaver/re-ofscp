@@ -465,6 +465,19 @@ impl Registry {
         }
     }
 
+    /// Queue `text` for every confirmed connection of `actor`: those that
+    /// were sent `authenticated` ([`Registry::confirm`]).
+    pub fn send_to_confirmed(&self, actor: &Actor, text: &Arc<str>) {
+        let s = self.lock();
+        for id in s.by_actor.get(actor).into_iter().flatten() {
+            if let Some(conn) = s.conns.get(id)
+                && conn.confirmed
+            {
+                conn.shared.deliver(text.clone());
+            }
+        }
+    }
+
     /// Close the connections of `actor`: those authenticated with `key_id`,
     /// or all of them. Returns how many.
     pub fn close_actor(&self, actor: &Actor, key_id: Option<&str>, close: Close) -> usize {
