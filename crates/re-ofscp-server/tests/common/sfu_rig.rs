@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 use ofscp_core::LocalId;
 use ofscp_core::wire::{SessionId, Signal, TrackSource};
 use re_ofscp_server::calls::sfu::{MediaFlags, Member, SfuCore, SfuOutput};
+use str0m::media::Direction;
 
-use super::sfu_peer::{ClientPeer, opus_frame, vp8_frame};
+use super::sfu_peer::{ClientPeer, opus_frame, vp8_frame, vp8_sized};
 
 /// How often the rig steps.
 const TICK: Duration = Duration::from_millis(2);
@@ -44,6 +45,16 @@ pub struct Rig {
     pub client_sent: Vec<(SessionId, Signal)>,
     /// Sections each client streams on.
     streaming: HashMap<SessionId, Vec<TrackSource>>,
+    /// Sessions whose camera is simulcast: its layers' `rid`s and frame
+    /// sizes. Each layer sends a keyframe first and when the host asks
+    /// for one, interframes otherwise.
+    simulcast: HashMap<SessionId, Vec<(String, usize)>>,
+    /// Simulcast senders that ignore the host's keyframe requests.
+    pub hold_keyframes: HashSet<SessionId>,
+    /// The simulcast layers that have sent their first frame.
+    started: HashSet<(SessionId, String)>,
+    /// Datagrams to these addresses are dropped, all but one in `n`.
+    pub lossy: HashMap<std::net::SocketAddr, (u32, u32)>,
     last_frame: Instant,
 }
 
@@ -61,13 +72,24 @@ pub fn camera_on() -> MediaFlags {
 }
 
 impl Rig {
-    /// A rig whose host offers are rolled back after `answer_timeout`.
+    /// A rig whose host offers are rolled back after `answer_timeout`,
+    /// and whose layers follow the media budget alone: the rig's
+    /// step-by-step timing makes a bandwidth estimate wander, which only
+    /// the tests about it should see.
     pub fn new(answer_timeout: Duration) -> Self {
+        Self::build(|core| {
+            core.with_answer_timeout(answer_timeout)
+                .without_bandwidth_estimate()
+        })
+    }
+
+    /// A rig whose core `configure` sets up.
+    pub fn build(configure: impl FnOnce(SfuCore) -> SfuCore) -> Self {
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         socket.set_nonblocking(true).unwrap();
         let public = socket.local_addr().unwrap();
         Self {
-            core: SfuCore::new(public).with_answer_timeout(answer_timeout),
+            core: configure(SfuCore::new(public)),
             socket,
             call: LocalId::new("call_1").unwrap(),
             roster: HashMap::new(),
@@ -80,6 +102,10 @@ impl Rig {
             held: Vec::new(),
             client_sent: Vec::new(),
             streaming: HashMap::new(),
+            simulcast: HashMap::new(),
+            hold_keyframes: HashSet::new(),
+            started: HashSet::new(),
+            lossy: HashMap::new(),
             last_frame: Instant::now(),
         }
     }
@@ -155,6 +181,30 @@ impl Rig {
         session
     }
 
+    /// `name` joins with `flags` and offers `sources`, its camera sent as
+    /// simulcast on `layers` (`rid`, frame size), lowest first.
+    pub fn join_simulcast(
+        &mut self,
+        name: &str,
+        flags: MediaFlags,
+        sources: &[TrackSource],
+        layers: &[(&str, usize)],
+    ) -> SessionId {
+        let session = sid(name);
+        self.set(&session, flags);
+        let mut client = ClientPeer::new();
+        let rids: Vec<&str> = layers.iter().map(|(r, _)| *r).collect();
+        let offer = client.offer_with(sources, Direction::SendOnly, &rids);
+        self.clients.insert(session.clone(), client);
+        self.signal(&session, offer);
+        self.streaming.insert(session.clone(), sources.to_vec());
+        self.simulcast.insert(
+            session.clone(),
+            layers.iter().map(|(r, n)| ((*r).to_owned(), *n)).collect(),
+        );
+        session
+    }
+
     /// Hand `signal` from `session` to the core, as the hub takes it now.
     pub fn signal(&mut self, session: &SessionId, signal: Signal) {
         let resumes = self.roster.get(session).map_or(0, |m| m.resumes);
@@ -196,6 +246,14 @@ impl Rig {
     /// Stream `sources` from `session` (in place of what it streamed).
     pub fn stream(&mut self, session: &SessionId, sources: &[TrackSource]) {
         self.streaming.insert(session.clone(), sources.to_vec());
+    }
+
+    /// `session`'s simulcast camera stops sending layer `rid` (as an
+    /// encoder drops its top layer on a weak uplink).
+    pub fn drop_layer(&mut self, session: &SessionId, rid: &str) {
+        if let Some(layers) = self.simulcast.get_mut(session) {
+            layers.retain(|(r, _)| r != rid);
+        }
     }
 
     /// Stop `session` streaming.
@@ -256,6 +314,24 @@ impl Rig {
                     continue;
                 };
                 for source in sources {
+                    if *source == TrackSource::Camera
+                        && let Some(layers) = self.simulcast.get(session)
+                    {
+                        if !client.connected {
+                            continue;
+                        }
+                        let mut frames = Vec::new();
+                        for (i, (rid, size)) in layers.iter().enumerate() {
+                            let asked = !self.hold_keyframes.contains(session)
+                                && client.wants_keyframe.remove(&Some(rid.clone()));
+                            let first = self.started.insert((session.clone(), rid.clone()));
+                            let tag = u8::try_from(i + 1).unwrap();
+                            frames
+                                .push((Some(rid.as_str()), vp8_sized(tag, *size, asked || first)));
+                        }
+                        client.send_layers(*source, &frames);
+                        continue;
+                    }
                     let frame = match source {
                         TrackSource::Camera | TrackSource::Screen => vp8_frame(1),
                         _ => opus_frame(1),
@@ -277,6 +353,12 @@ impl Rig {
                     destination,
                     contents,
                 } => {
+                    if let Some((count, n)) = self.lossy.get_mut(&destination) {
+                        *count += 1;
+                        if *count % *n != 0 {
+                            continue;
+                        }
+                    }
                     let _ = self.socket.send_to(&contents, destination);
                 }
                 SfuOutput::Signal {

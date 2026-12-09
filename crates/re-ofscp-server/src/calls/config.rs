@@ -22,7 +22,7 @@
 
 use std::net::{IpAddr, SocketAddr};
 
-use ofscp_core::wire::{CallsCapabilities, TopologyCaps};
+use ofscp_core::wire::{CallsCapabilities, SfuCaps, TopologyCaps};
 
 use super::ice::coturn::TurnUrl;
 use crate::config::{ConfigError, Redacted};
@@ -121,6 +121,21 @@ pub struct SfuConfig {
     pub monthly_bytes: u64,
 }
 
+impl SfuConfig {
+    /// What `capabilities.calls.sfu` says when `sfu` is advertised (§9.1):
+    /// the caps, and `simulcast: true`, since the forwarding unit accepts
+    /// simulcast and chooses which layer to forward to whom (§9.4; 0028,
+    /// **Simulcast**). `simulcast` lives only inside `sfu`, so it is
+    /// advertised exactly when `sfu` is.
+    pub fn caps(&self) -> SfuCaps {
+        SfuCaps {
+            max_participants: self.max_participants,
+            max_video_tracks: self.max_video_tracks,
+            simulcast: Some(true),
+        }
+    }
+}
+
 impl CallsConfig {
     /// Read the calls configuration through `get`.
     pub fn from_lookup(get: &impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
@@ -158,9 +173,10 @@ impl CallsConfig {
     /// discovery and hosting (`calls::host`), so the two always agree.
     ///
     /// Never `sfu`, even with the SFU configured: the forwarding unit is
-    /// not built yet, and §9.1 forbids advertising a topology no join can
-    /// use (0028, *Delivery*). [`SfuConfig`] is still read and validated,
-    /// so a deployment's settings are checked before the SFU ships.
+    /// not switched on yet, and §9.1 forbids advertising a topology no
+    /// join can use (0028, *Delivery*). [`SfuConfig`] is still read and
+    /// validated, so a deployment's settings are checked before the SFU
+    /// ships; once `sfu` is advertised, it is with [`SfuConfig::caps`].
     /// `directCalls` and `ringSeconds` are not configuration and are left
     /// unset.
     pub fn capabilities(&self) -> Option<CallsCapabilities> {

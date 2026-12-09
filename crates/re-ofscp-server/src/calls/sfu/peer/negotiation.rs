@@ -35,6 +35,7 @@ use ofscp_core::wire::{Signal, TrackLabel, TrackSource};
 use str0m::change::{SdpAnswer, SdpApi, SdpOffer, SdpPendingOffer};
 use str0m::media::{Direction, MediaKind, Mid};
 
+use super::forward::Pick;
 use super::{Peer, TrackKey};
 use crate::calls::sfu::{route, sdp};
 
@@ -47,8 +48,11 @@ pub(super) struct OutTrack {
     pub(super) from: TrackKey,
     pub(super) source: TrackSource,
     pub(super) state: OutState,
-    /// When the client's last keyframe request on it was passed on.
+    /// When a keyframe was last asked for it: a request of the client's
+    /// passed on, or a layer switch.
     pub(super) last_keyframe_request: Option<Instant>,
+    /// Which layer of its sender's track it carries.
+    pub(super) pick: Pick,
 }
 
 /// The host's offer in flight.
@@ -290,6 +294,7 @@ impl Peer {
                     source: *source,
                     state: OutState::ToOpen,
                     last_keyframe_request: None,
+                    pick: Pick::default(),
                 });
             }
         }

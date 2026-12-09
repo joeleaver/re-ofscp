@@ -72,8 +72,8 @@ pub struct Parts<'a> {
 /// named); `None` otherwise, so discovery and behaviour always agree.
 ///
 /// Discovery advertises only `mesh`, and production offers only `mesh`,
-/// even when the SFU is configured: simulcast, the egress budget and the
-/// monthly ceiling are not built yet, and every merge must conform (0028,
+/// even when the SFU is configured: the egress budget and the monthly
+/// ceiling are not built yet, and every merge must conform (0028,
 /// *Delivery*, stage 4). The forwarding unit runs only behind the internal
 /// switch `parts.sfu_bind` (`AppStateBuilder::sfu_topology`, which nothing
 /// in production sets): then channel calls get `sfu` with the configured

@@ -317,3 +317,35 @@ fn capabilities_follow_the_configured_infrastructure() {
     // Nor does an SFU without an ICE provider advertise anything.
     assert_eq!(load(&sfu).unwrap().capabilities(), None);
 }
+
+/// `sfu` is advertised with the forwarding unit's caps and `simulcast`
+/// (§9.1: "`true` when the forwarding unit accepts simulcast"), which
+/// lives inside `sfu`, so it is never advertised without it.
+#[test]
+fn sfu_caps_carry_simulcast() {
+    let pairs: Vec<_> = COTURN
+        .iter()
+        .copied()
+        .chain([
+            ("CALLS_ENABLED", "true"),
+            ("CALLS_SFU_PUBLIC_IP", "54.39.17.150"),
+            ("CALLS_SFU_PUBLIC_PORT", "24000"),
+            ("CALLS_SFU_MAX_PARTICIPANTS", "20"),
+            ("CALLS_SFU_MAX_VIDEO_TRACKS", "12"),
+        ])
+        .collect();
+    let config = load(&pairs).unwrap();
+    let caps = config.sfu.caps();
+    assert_eq!(
+        caps,
+        ofscp_core::wire::SfuCaps {
+            max_participants: 20,
+            max_video_tracks: 12,
+            simulcast: Some(true),
+        }
+    );
+    let wire = serde_json::to_value(caps).unwrap();
+    assert_eq!(wire["simulcast"], true);
+    // Not switched on yet: no `sfu`, so no `simulcast` either.
+    assert_eq!(config.capabilities().and_then(|c| c.sfu), None);
+}

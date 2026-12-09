@@ -12,6 +12,10 @@
 //! routed by [`Demux`], and a poll runs only the connections that got
 //! input, were written to, or whose timer is due ([`Timers`]), so a
 //! datagram costs one connection's work, not every connection's.
+//!
+//! Each receiver is forwarded one layer of each sender's video track,
+//! chosen every [`CHOOSE_INTERVAL`] to fit the smaller of its media
+//! budget and its measured bandwidth (`choose`; 0028, **Simulcast**).
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -20,14 +24,25 @@ use std::time::{Duration, Instant};
 use ofscp_core::LocalId;
 use ofscp_core::wire::{IceCandidate, SessionId, Signal};
 use str0m::Input;
-use str0m::media::{KeyframeRequestKind, MediaData};
+use str0m::media::{KeyframeRequestKind, MediaData, Rid};
 use str0m::net::{Protocol, Receive};
 
 use super::demux::{self, Demux};
-use super::peer::{ANSWER_TIMEOUT, AnswerOutcome, OfferKind, Peer, PeerEvent, TrackKey};
+use super::layers::MEDIA_BUDGET_BPS;
+use super::peer::{ANSWER_TIMEOUT, AnswerOutcome, Forwarded, OfferKind, Peer, PeerEvent, TrackKey};
 use super::roster::Member;
 use super::sched::Timers;
 use super::{route, sdp};
+
+mod choose;
+
+/// How often each receiver's layers are chosen again.
+pub const CHOOSE_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Where a connection's bandwidth estimate starts, in bits per second,
+/// before TWCC feedback moves it: a receiver starts on low layers and
+/// steps up as probing finds room.
+pub const INITIAL_ESTIMATE_BPS: u64 = 1_000_000;
 
 /// What the core asks its shell to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,6 +96,15 @@ pub struct SfuCore {
     /// negotiation.
     dirty: bool,
     answer_timeout: Duration,
+    /// The most media forwarded to one receiver, in bits per second.
+    media_budget: u64,
+    /// Where each connection's bandwidth estimate starts.
+    initial_estimate: u64,
+    /// Whether a receiver's layers follow its bandwidth estimate as well
+    /// as its budget.
+    follow_estimate: bool,
+    /// When the receivers' layers are next chosen.
+    next_choice: Instant,
 }
 
 impl SfuCore {
@@ -98,7 +122,36 @@ impl SfuCore {
             ready: HashSet::new(),
             dirty: false,
             answer_timeout: ANSWER_TIMEOUT,
+            media_budget: MEDIA_BUDGET_BPS,
+            initial_estimate: INITIAL_ESTIMATE_BPS,
+            follow_estimate: true,
+            next_choice: Instant::now(),
         }
+    }
+
+    /// Keep each receiver's media under `bps` bits per second, instead of
+    /// [`MEDIA_BUDGET_BPS`] (tests).
+    #[must_use]
+    pub fn with_media_budget(mut self, bps: u64) -> Self {
+        self.media_budget = bps;
+        self
+    }
+
+    /// Start each connection's bandwidth estimate at `bps` bits per
+    /// second, instead of [`INITIAL_ESTIMATE_BPS`] (tests).
+    #[must_use]
+    pub fn with_initial_estimate(mut self, bps: u64) -> Self {
+        self.initial_estimate = bps;
+        self
+    }
+
+    /// Choose layers by the media budget alone, not the receivers'
+    /// bandwidth estimates (tests whose loopback timing would make the
+    /// estimate wander, and which are not about it).
+    #[must_use]
+    pub fn without_bandwidth_estimate(mut self) -> Self {
+        self.follow_estimate = false;
+        self
     }
 
     /// Roll a host offer back after `timeout` unanswered, instead of
@@ -190,8 +243,10 @@ impl SfuCore {
                 };
                 match peer.accept_answer(&sdp, &tracks, now) {
                     AnswerOutcome::Applied(opened) => {
-                        for key in opened {
-                            self.keyframe(&key, KeyframeRequestKind::Pli, now, true);
+                        // A section just opened gets its layer, and a
+                        // keyframe asked for it, at once.
+                        if !opened.is_empty() {
+                            self.next_choice = now;
                         }
                         self.dirty = true;
                     }
@@ -256,6 +311,10 @@ impl SfuCore {
                 self.ready.insert(session);
             }
         }
+        if now >= self.next_choice && !self.peers.is_empty() {
+            self.next_choice = now + CHOOSE_INTERVAL;
+            self.choose(now);
+        }
         // Forwarding writes into other connections, which then have more
         // to send: run until everything is drained.
         let mut touched = HashSet::new();
@@ -281,8 +340,8 @@ impl SfuCore {
                             .peers
                             .get_mut(&session)
                             .and_then(|p| p.keyframe_wanted(mid, now));
-                        if let Some(key) = key {
-                            self.keyframe(&key, kind, now, true);
+                        if let Some((key, rid)) = key {
+                            self.keyframe(&key, rid, kind, now, true);
                         }
                     }
                 }
@@ -306,11 +365,14 @@ impl SfuCore {
 
     /// When [`Self::poll`] should next run, if nothing arrives first.
     pub fn deadline(&mut self) -> Option<Instant> {
-        if self.ready.is_empty() {
-            self.timers.next()
-        } else {
-            Some(Instant::now())
+        if !self.ready.is_empty() {
+            return Some(Instant::now());
         }
+        let timer = self.timers.next();
+        if self.peers.is_empty() {
+            return timer;
+        }
+        Some(timer.map_or(self.next_choice, |t| t.min(self.next_choice)))
     }
 
     /// Drop `session`'s connection, if any: what it sent is forwarded no
@@ -442,6 +504,7 @@ impl SfuCore {
             member.flags,
             self.public,
             self.answer_timeout,
+            self.initial_estimate,
             now,
         ) {
             Ok(mut peer) => {
@@ -458,19 +521,18 @@ impl SfuCore {
     }
 
     /// Forward `data`, received from `from`, to everyone in its call that
-    /// §9.5 lets have it.
+    /// §9.5 lets have it: its audio, and its video to each receiver the
+    /// layer chosen for it carries.
     fn forward(&mut self, from: &SessionId, data: &MediaData, now: Instant) {
-        let Some(sender) = self.peers.get(from) else {
+        let Some(sender) = self.peers.get_mut(from) else {
             return;
         };
+        if !sender.received(data, now) {
+            return;
+        }
         let Some(track) = sender.tracks_in.get(&data.mid) else {
             return;
         };
-        // Simulcast layers are chosen in a later stage; until `sfu`
-        // advertises `simulcast` (§9.1) a client sends none (§9.4).
-        if data.rid.is_some() {
-            return;
-        }
         let source = track.source;
         let (call, flags) = (sender.call.clone(), sender.flags);
         let key = TrackKey {
@@ -478,30 +540,43 @@ impl SfuCore {
             conn: sender.conn,
             mid: data.mid,
         };
-        let targets: Vec<(SessionId, str0m::media::Mid)> = self
+        let targets: Vec<SessionId> = self
             .peers
             .iter()
             .filter(|(s, p)| *s != from && p.call == call)
             .filter(|(_, p)| route::forwards(source, flags, p.flags))
-            .filter_map(|(s, p)| p.open_mid(&key).map(|m| (s.clone(), m)))
+            .map(|(s, _)| s.clone())
             .collect();
-        for (session, mid) in targets {
-            if let Some(peer) = self.peers.get_mut(&session) {
-                peer.write(mid, data);
-                self.ready.insert(session);
+        for session in targets {
+            let Some(peer) = self.peers.get_mut(&session) else {
+                continue;
+            };
+            match peer.forward(&key, data) {
+                Forwarded::Written => {
+                    self.ready.insert(session);
+                }
+                Forwarded::Unchosen => self.next_choice = now,
+                Forwarded::Dropped => {}
             }
         }
         if !data.contiguous {
-            self.keyframe(&key, KeyframeRequestKind::Fir, now, false);
+            self.keyframe(&key, data.rid, KeyframeRequestKind::Fir, now, false);
         }
     }
 
-    /// Ask the sender of `key` for a keyframe.
-    fn keyframe(&mut self, key: &TrackKey, kind: KeyframeRequestKind, now: Instant, force: bool) {
+    /// Ask the sender of `key` for a keyframe on its layer `rid`.
+    fn keyframe(
+        &mut self,
+        key: &TrackKey,
+        rid: Option<Rid>,
+        kind: KeyframeRequestKind,
+        now: Instant,
+        force: bool,
+    ) {
         if let Some(peer) = self.peers.get_mut(&key.session)
             && peer.conn == key.conn
         {
-            peer.request_keyframe(key.mid, kind, now, force);
+            peer.request_keyframe(key.mid, rid, kind, now, force);
             self.ready.insert(key.session.clone());
         }
     }

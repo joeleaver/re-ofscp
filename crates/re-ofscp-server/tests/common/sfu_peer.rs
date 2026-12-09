@@ -6,13 +6,16 @@
 //! It runs on the test's own thread: [`ClientPeer::pump`] reads its socket,
 //! advances its clock and drains its output.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{SocketAddr, UdpSocket};
 use std::time::Instant;
 
 use ofscp_core::wire::{SessionId, Signal, TrackLabel, TrackSource};
 use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
-use str0m::media::{Direction, Frequency, KeyframeRequestKind, MediaKind, MediaTime, Mid};
+use str0m::media::{
+    Direction, Frequency, KeyframeRequestKind, MediaKind, MediaTime, Mid, Rid, Simulcast,
+    SimulcastLayer,
+};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, Input, Output, Rtc};
 
@@ -31,6 +34,11 @@ pub struct ClientPeer {
     pub received: HashMap<Mid, Vec<Vec<u8>>>,
     /// Keyframe requests the host sent it.
     pub keyframe_requests: usize,
+    /// The layers (`rid`s; `None` for a section not sent as simulcast)
+    /// the host asked a keyframe of, in order.
+    pub keyframe_rids: Vec<Option<String>>,
+    /// Layers asked a keyframe of and not yet sent one.
+    pub wants_keyframe: HashSet<Option<String>>,
     /// ICE and DTLS are up.
     pub connected: bool,
     /// The host's `sess-id`, from the remote description.
@@ -61,6 +69,8 @@ impl ClientPeer {
             forwarded: HashMap::new(),
             received: HashMap::new(),
             keyframe_requests: 0,
+            keyframe_rids: Vec::new(),
+            wants_keyframe: HashSet::new(),
             connected: false,
             remote_session: None,
             rtp_time: 0,
@@ -106,6 +116,17 @@ impl ClientPeer {
     /// [`ClientPeer::offer`], its sections offered `direction` (a browser
     /// offers `sendrecv` for a track it adds by default).
     pub fn offer_as(&mut self, sources: &[TrackSource], direction: Direction) -> Signal {
+        self.offer_with(sources, direction, &[])
+    }
+
+    /// [`ClientPeer::offer_as`], its video sections sent as simulcast on
+    /// `rids` (RFC 8853) when there are any.
+    pub fn offer_with(
+        &mut self,
+        sources: &[TrackSource],
+        direction: Direction,
+        rids: &[&str],
+    ) -> Signal {
         let mut change = self.rtc.sdp_api();
         let mut added = Vec::new();
         for source in sources {
@@ -113,7 +134,14 @@ impl ClientPeer {
                 TrackSource::Camera | TrackSource::Screen => MediaKind::Video,
                 TrackSource::Microphone | TrackSource::ScreenAudio => MediaKind::Audio,
             };
-            let mid = change.add_media(kind, direction, None, None, None);
+            let simulcast = (kind == MediaKind::Video && !rids.is_empty()).then(|| {
+                let mut s = Simulcast::new();
+                for rid in rids {
+                    s.add_send_layer(SimulcastLayer::new(rid));
+                }
+                s
+            });
+            let mid = change.add_media(kind, direction, None, None, simulcast);
             added.push((mid, *source));
         }
         let (offer, pending) = change.apply().unwrap();
@@ -167,6 +195,13 @@ impl ClientPeer {
     /// Send `payload` as one frame on its `source` section; `false` if the
     /// section cannot send yet.
     pub fn send(&mut self, source: TrackSource, payload: &[u8]) -> bool {
+        self.send_layers(source, &[(None, payload.to_vec())])
+    }
+
+    /// Send one frame on its `source` section, on each of `layers` (a
+    /// `rid`, or `None` when not simulcast, with its payload), all at one
+    /// RTP time; `false` if the section cannot send yet.
+    pub fn send_layers(&mut self, source: TrackSource, layers: &[(Option<&str>, Vec<u8>)]) -> bool {
         let Some(mid) = self.mid_of(source) else {
             return false;
         };
@@ -176,15 +211,26 @@ impl ClientPeer {
         let Some(pt) = writer.payload_params().next().map(|p| p.pt()) else {
             return false;
         };
+        drop(writer);
         let (step, hz) = match source {
             TrackSource::Camera | TrackSource::Screen => (3_000, Frequency::NINETY_KHZ),
             _ => (960, Frequency::FORTY_EIGHT_KHZ),
         };
         self.rtp_time += step;
         let time = MediaTime::new(self.rtp_time, hz);
-        writer
-            .write(pt, Instant::now(), time, payload.to_vec())
-            .is_ok()
+        let mut sent = true;
+        for (rid, payload) in layers {
+            let Some(mut writer) = self.rtc.writer(mid) else {
+                return false;
+            };
+            if let Some(rid) = rid {
+                writer = writer.rid(Rid::from(*rid));
+            }
+            sent &= writer
+                .write(pt, Instant::now(), time, payload.clone())
+                .is_ok();
+        }
+        sent
     }
 
     /// Ask the host for a keyframe on the forwarded section `mid` (a PLI);
@@ -216,6 +262,16 @@ impl ClientPeer {
         self.forwarded_mid(session, source)
             .and_then(|m| self.received.get(&m))
             .map_or(0, Vec::len)
+    }
+
+    /// The tags of the frames received from `session`'s `source`, in
+    /// order ([`tag_of`]: a simulcast layer's number, from 1).
+    pub fn tags(&self, session: &SessionId, source: TrackSource) -> Vec<u8> {
+        self.forwarded_mid(session, source)
+            .and_then(|m| self.received.get(&m))
+            .map_or_else(Vec::new, |frames| {
+                frames.iter().filter_map(|f| tag_of(f)).collect()
+            })
     }
 
     /// Everything received, across every section.
@@ -252,7 +308,12 @@ impl ClientPeer {
                             .or_default()
                             .push(data.data.to_vec());
                     }
-                    Event::KeyframeRequest(_) => self.keyframe_requests += 1,
+                    Event::KeyframeRequest(req) => {
+                        self.keyframe_requests += 1;
+                        let rid = req.rid.map(|r| r.to_string());
+                        self.keyframe_rids.push(rid.clone());
+                        self.wants_keyframe.insert(rid);
+                    }
                     _ => {}
                 },
             }
@@ -286,6 +347,29 @@ pub fn vp8_frame(tag: u8) -> Vec<u8> {
     let mut frame = vec![0x10, 0x02, 0x00, 0x9d, 0x01, 0x2a, 0x40, 0x01, 0xf0, 0x00];
     frame.extend(std::iter::repeat_n(tag, 200));
     frame
+}
+
+/// A VP8 frame of `len` bytes tagged with `tag` (its 11th byte): a
+/// keyframe when `key`, otherwise an interframe, which a receiver cannot
+/// decode without what came before it.
+pub fn vp8_sized(tag: u8, len: usize, key: bool) -> Vec<u8> {
+    let mut frame = vp8_frame(tag);
+    if !key {
+        // The P bit of the VP8 payload header: an interframe.
+        frame[0] |= 1;
+    }
+    frame.resize(len.max(11), tag);
+    frame
+}
+
+/// The tag of a frame made by [`vp8_frame`] or [`vp8_sized`].
+pub fn tag_of(frame: &[u8]) -> Option<u8> {
+    frame.get(10).copied()
+}
+
+/// Whether a frame made by [`vp8_sized`] is a keyframe.
+pub fn is_key(frame: &[u8]) -> bool {
+    frame.first().is_some_and(|b| b & 1 == 0)
 }
 
 /// An Opus-sized audio payload tagged with `tag`.
