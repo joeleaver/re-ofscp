@@ -1,7 +1,7 @@
-//! Reading a [`ScopedLog`] (§7.2): history, replies and reaction listings,
-//! paged, and the timeline after a resume cursor (§7.1 "Resuming after a
-//! disconnect"), once the caller has decided the reader may read the log
-//! (`scoped.rs`).
+//! Reading a [`ScopedLog`] (§7.2): history and reaction listings, paged
+//! (replies: `scoped_replies.rs`), and the timeline after a resume cursor
+//! (§7.1 "Resuming after a disconnect"), once the caller has decided the
+//! reader may read the log (`scoped.rs`).
 
 use std::collections::HashMap;
 
@@ -93,28 +93,6 @@ impl ScopedLog<'_> {
             store.at_positions(key, &positions).await
         })
         .await?)
-    }
-
-    /// One page of message `message_id`'s replies, in the order they were
-    /// written: `404` if the log holds no such message.
-    pub async fn replies(
-        &self,
-        message_id: &str,
-        query: &QueryParams,
-    ) -> Result<MessagesPage, MessageError> {
-        let parent = self.message(message_id).await?;
-        // The parameters are checked after any `404` (§2.5).
-        let req = PageRequest::from_query(CursorKind::Replies, query)?;
-        let store = &self.messages.store;
-        let id = &parent.id;
-        let walked = pager::walk(
-            CursorKind::Replies,
-            req,
-            parent.reply_seq,
-            |ns| async move { store.replies_at(id, &ns).await },
-        )
-        .await?;
-        Ok(page(walked))
     }
 
     /// One page of the log's replies to message `id` held by another

@@ -4,14 +4,14 @@
 //! issued before it, the target's or the guest's old `dmId`'s, is
 //! truncated rather than replayed from a point it no longer marks, and
 //! history refuses it. A log the upgrade never touched resumes as
-//! before.
+//! before. A reply listing pages in the same cursors.
 
 mod common;
 
 use std::time::Duration;
 
 use axum::http::StatusCode;
-use common::dms::{dm, read, sent};
+use common::dms::{body, dm, post, read, sent};
 use common::groups::{Env, Party};
 use common::harness::SIGNED_AT;
 use common::upgrade::{PASSWORD, account, account_invite, claim, merge, setup, signing_as};
@@ -144,9 +144,13 @@ async fn a_claim_truncates_the_guests_old_cursors() {
     let bob = account(&env, "bob").await;
     let old = dm(&guest, &bob);
     at(&env, 1);
-    sent(&env, &guest, &bob, "g1", "g1").await;
+    let g1 = id(&sent(&env, &guest, &bob, "g1", "g1").await);
     at(&env, 2);
-    sent(&env, &bob, &guest, "b1", "b1").await;
+    // b1 replies to g1.
+    let mut b = body("b1", Some(&guest), "b1");
+    b["reference"] = json!({"type": "reply", "id": g1});
+    let (s, b1) = post(&env, Some(&bob), &old, b).await;
+    assert_eq!(s, StatusCode::CREATED, "{b1}");
     let before = newest(&env, &bob, &old).await;
     assert_eq!(before, "t2");
 
@@ -165,6 +169,28 @@ async fn a_claim_truncates_the_guests_old_cursors() {
     let fresh = newest(&env, &bob, &new).await;
     assert_eq!(fresh, "t2g1");
     assert_eq!(resume(&env, &bob, &new, &fresh).await, (false, vec![]));
+
+    // The reply listing shares the timeline's cursors, generation and
+    // all (§7.2): it issues them, takes the history's, and refuses the
+    // old generation's.
+    let replies = |q: String| {
+        let (env, bob, new) = (&env, &bob, &new);
+        let path = format!("/{g1}/replies{q}");
+        async move { read(env, Some(bob), new, &path).await }
+    };
+    let (s, page) = replies(String::new()).await;
+    assert_eq!(s, StatusCode::OK, "{page}");
+    assert_eq!(common::dms::ids(&page), [id(&b1)]);
+    assert_eq!(page["page"]["prevCursor"], json!(fresh));
+    let (s, page) = replies("?direction=forward&cursor=t1g1".into()).await;
+    assert_eq!(
+        (s, common::dms::ids(&page)),
+        (StatusCode::OK, vec![id(&b1)])
+    );
+    let (s, page) = replies(format!("?cursor={fresh}")).await;
+    assert_eq!((s, page["items"].clone()), (StatusCode::OK, json!([])));
+    let (s, page) = replies(format!("?cursor={before}")).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{page}");
 }
 
 #[tokio::test]

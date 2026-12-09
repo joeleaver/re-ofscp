@@ -45,7 +45,9 @@ pub enum CursorKind {
     /// A log's timeline (`…/messages`, and live events' `cursor`), in the
     /// given generation of the log ([`Mark`]).
     Timeline(i64),
-    /// A message's replies (`…/replies`).
+    /// A message's replies by their position among the parent's (`r{n}`):
+    /// the reply listing issued these before it paged in the timeline's
+    /// cursors, and still takes them (`scoped_replies.rs`).
     Replies,
     /// A message's reactions (`…/reactions`).
     Reactions,

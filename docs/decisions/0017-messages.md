@@ -52,13 +52,27 @@ half in `ws/message_commands.rs`, `ws/typing.rs` and `ws/live.rs`.
 
 ### Cursors
 
-- A cursor is a one-letter tag plus a position: `t{n}` for channel
-  history and timeline events, `r{n}` for replies, `x{n}` for reactions.
-  A cursor with another endpoint's tag is `400`, since cursors are valid
-  only on the endpoint that issued them (§7.2). A direct conversation's
-  log rebuilt by a guest upgrade stamps its timeline cursors with a
-  generation (`t{n}g{gen}`); one of another generation is `400` in
-  history and truncated on resume (decision 0036, *Guests*).
+- A cursor is a one-letter tag plus a position: `t{n}` for the timeline
+  (history, timeline events and the reply listing), `x{n}` for
+  reactions. A cursor with another endpoint's tag is `400`, since cursors
+  are valid only on the endpoint that issued them (§7.2). A direct
+  conversation's log rebuilt by a guest upgrade stamps its timeline
+  cursors with a generation (`t{n}g{gen}`); one of another generation is
+  `400` in history and the reply listing, and truncated on resume
+  (decision 0036, *Guests*).
+- **Replies page in the timeline's cursors** (§7.2: a channel's, or on
+  this provider a DM conversation's, timeline cursors are one space, the
+  reply listing's included). The listing issues the `t` cursor of each
+  reply's timeline position and takes any timeline cursor of the log's
+  current generation. It still reads replies by their position among the
+  parent's replies (`reply_pos`), which follows timeline order because a
+  log's creates take turns through its one pending slot, each taking its
+  timeline position and then its reply position, and a guest merge keeps
+  each side's order. A timeline cursor is turned into a reply position by
+  a binary search over point lookups (`messages/scoped_replies.rs`). The
+  `r{n}` reply cursors issued before this are still taken: a reply's
+  position never changes, so one still marks the same point. History
+  never took them and still refuses them.
 - Live timeline events carry the `t` cursor of their position, in the
   same space as REST history, so either one works as `since` or `cursor`
   (Q3, confirmed).

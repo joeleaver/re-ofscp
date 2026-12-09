@@ -52,6 +52,7 @@ pub mod scope;
 mod scoped;
 mod scoped_reactions;
 mod scoped_read;
+mod scoped_replies;
 mod scoped_write;
 pub mod store;
 mod store_reactions;
