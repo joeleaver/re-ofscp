@@ -53,11 +53,15 @@ use crate::outbound::{OutboundClient, OutboundError};
 use crate::ratelimit::{Limited, RateLimiter};
 use crate::signing::Clock;
 
-/// Pushes handled at once, each for a different user of its lane.
+/// Pushes handled at once by the direct and `message` lanes, each for a
+/// different user of its lane ([`Limits::slots`]).
 pub const DRAINERS: usize = 16;
+/// Pushes handled at once by the call lane, on top of [`DRAINERS`]
+/// (`lane.rs`).
+pub const CALL_DRAINERS: usize = DRAINERS / 4;
 /// Requests to push services at once: a slot for every subscription of
 /// every push being handled, so none waits for one after its checks.
-const MAX_IN_FLIGHT: usize = DRAINERS * MAX_PER_USER;
+const MAX_IN_FLIGHT: usize = (DRAINERS + CALL_DRAINERS) * MAX_PER_USER;
 /// Requests at once to one push service (registrable domain). Most browsers
 /// share a few services, so this is far above the federation's cap.
 const MAX_IN_FLIGHT_PER_SERVICE: usize = 64;
@@ -98,6 +102,25 @@ pub struct Job {
     pub group_id: String,
     /// The message, or for a call push the call's id.
     pub message_id: String,
+}
+
+impl Job {
+    /// Whether no other kind of push may take this one's place in its
+    /// user's full line (`queue.rs`): a ring-ended push, without which a
+    /// phone that rings goes on ringing.
+    pub fn keeps_its_place(&self) -> bool {
+        self.kind == CALL_ENDED_KIND
+    }
+
+    /// Whether this is the ring-ended push of `ring`'s ring push, and so
+    /// worth nothing once that one is dropped.
+    pub fn ends(&self, ring: &Job) -> bool {
+        self.kind == CALL_ENDED_KIND
+            && ring.kind == CALL_KIND
+            && self.owner == ring.owner
+            && self.channel_id == ring.channel_id
+            && self.message_id == ring.message_id
+    }
 }
 
 /// What [`Source::payload`] returns.

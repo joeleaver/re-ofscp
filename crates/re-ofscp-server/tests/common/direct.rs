@@ -65,6 +65,8 @@ impl Direct {
         .await
     }
 
+    /// The provider built with `opts`, ringing for `opts.call_ring` or
+    /// [`RING`].
     pub async fn build(opts: EnvOptions) -> Self {
         let carol = remote("carol", "b.example");
         let keys = StaticKeys::default().with(carol.id(), &carol.key_id, carol.key.verifying_key());
@@ -73,7 +75,7 @@ impl Direct {
         let env = env_with(EnvOptions {
             remote: Some(keys),
             call_grace: Some(GRACE),
-            call_ring: Some(RING),
+            call_ring: opts.call_ring.or(Some(RING)),
             ws_config: Some(ws),
             ..opts
         })

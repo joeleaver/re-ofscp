@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
+use re_ofscp_server::push::Pace;
 use re_ofscp_server::push::queue::Limits;
 use serde_json::{Value, json};
 
@@ -27,13 +28,20 @@ pub struct DirectPush {
 
 impl DirectPush {
     pub async fn new() -> Self {
+        Self::with(quick(), None).await
+    }
+
+    /// Pushes paced by `pace`, and direct calls ringing for `ring` (or
+    /// [`super::direct::RING`]).
+    pub async fn with(pace: Pace, ring: Option<Duration>) -> Self {
         let peer = RemotePeer::start().await;
         let d = Direct::build(EnvOptions {
             calls: true,
             vapid: Some(VAPID_PRIVATE_KEY),
             outbound: Some(Arc::new(peer.allowed_client())),
             push_allow_hosts: peer.authorities(),
-            push_bounds: Some((quick(), Limits::default())),
+            push_bounds: Some((pace, Limits::default())),
+            call_ring: ring,
             ..EnvOptions::default()
         })
         .await;

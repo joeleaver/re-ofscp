@@ -3,7 +3,10 @@
 //! [`Queue::offer`] never waits and never fails its caller: past a bound,
 //! pushes are dropped instead and counted. Each user's pushes wait in their
 //! own line of at most [`Limits::per_user`], whose oldest gives way to a
-//! newer one; past [`Limits::total`] in all, a new push is dropped. At most
+//! newer one, except that a ring-ended push gives way to no other kind
+//! ([`Job::keeps_its_place`]), and a ring push that gives way takes its
+//! ring-ended push with it ([`Job::ends`]); past [`Limits::total`] in all,
+//! a new push is dropped. At most
 //! [`Limits::slots`] drainer tasks run, each taking one push of the user at
 //! the front of the ready list; that user then goes to the back of it, so
 //! users take turns and one's slow push service holds at most one slot. A
@@ -53,6 +56,26 @@ struct Line {
     running: bool,
 }
 
+impl Line {
+    /// Make room in this full line for `new`: take out its oldest push
+    /// that is not a ring-ended push, or else, for a new ring-ended push,
+    /// its oldest one; with a ring push, its ring-ended push. How many
+    /// were taken out; none if `new` gives way instead.
+    fn give_way(&mut self, new: &Job) -> usize {
+        let oldest = self
+            .jobs
+            .iter()
+            .position(|j| !j.keeps_its_place())
+            .or_else(|| new.keeps_its_place().then_some(0));
+        let Some(gone) = oldest.and_then(|i| self.jobs.remove(i)) else {
+            return 0;
+        };
+        let before = self.jobs.len();
+        self.jobs.retain(|j| !j.ends(&gone));
+        1 + before - self.jobs.len()
+    }
+}
+
 #[derive(Debug, Default)]
 struct State {
     lines: HashMap<String, Line>,
@@ -91,6 +114,58 @@ struct Shared {
 }
 
 impl Shared {
+    /// [`Queue::offer`].
+    fn offer(self: &Arc<Self>, job: Job) {
+        let mut s = self.lock();
+        let before = s.dropped;
+        let user = job.owner.to_string();
+        let here = s.lines.get(&user).map_or(0, |l| l.jobs.len());
+        let mut added = 0;
+        if here >= self.limits.per_user.max(1) {
+            // The new push takes the place of what gives way to it, so it
+            // needs no room of its own.
+            let gone = s.lines.get_mut(&user).map_or(0, |line| {
+                let gone = line.give_way(&job);
+                if gone > 0 {
+                    line.jobs.push_back(job);
+                }
+                gone
+            });
+            if gone == 0 {
+                s.dropped += 1;
+            } else {
+                // `gone` taken out, one put in.
+                let less = gone - 1;
+                s.queued -= less;
+                s.dropped += gone as u64;
+                self.unfinished.send_modify(|n| *n = n.saturating_sub(less));
+            }
+        } else if s.queued >= self.limits.total {
+            s.dropped += 1;
+        } else {
+            let line = s.lines.entry(user.clone()).or_default();
+            line.jobs.push_back(job);
+            let ready = here == 0 && !line.running;
+            s.queued += 1;
+            if ready {
+                s.ready.push_back(user);
+            }
+            added = 1;
+        }
+        // At each power of two: a flood is reported without flooding the
+        // log.
+        let after = s.dropped;
+        let report =
+            (after > before && (before == 0 || after.ilog2() > before.ilog2())).then_some(after);
+        self.unfinished.send_modify(|n| *n += added);
+        let n = s.drainers_wanted(&self.limits);
+        drop(s);
+        self.start(n);
+        if let Some(dropped) = report {
+            tracing::warn!(dropped, "push queue full; pushes are being dropped");
+        }
+    }
+
     /// The state. Nothing panics while holding it, so a poisoned lock
     /// still holds consistent state.
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -202,6 +277,16 @@ async fn drain(shared: Arc<Shared>) {
     }
 }
 
+/// A push waiting to be offered ([`Queue::later`]): counted unfinished
+/// until dropped.
+struct Waited(Arc<Shared>);
+
+impl Drop for Waited {
+    fn drop(&mut self) {
+        self.0.unfinished.send_modify(|n| *n = n.saturating_sub(1));
+    }
+}
+
 /// While one lives, no new turn starts; turns already running finish.
 /// For tests that need pushes to stay queued.
 pub struct Hold(Arc<Shared>);
@@ -246,40 +331,24 @@ impl Queue {
 
     /// Queue `job`, dropping a push if a bound is reached. Never waits.
     pub fn offer(&self, job: Job) {
-        let shared = &self.shared;
-        let mut s = shared.lock();
-        let user = job.owner.to_string();
-        let here = s.lines.get(&user).map_or(0, |l| l.jobs.len());
-        // Over the user's bound, the new push replaces their oldest, so it
-        // needs no room of its own.
-        let replaces = here >= shared.limits.per_user.max(1);
-        let mut added = 0;
-        if !replaces && s.queued >= shared.limits.total {
-            s.dropped += 1;
-        } else {
-            let line = s.lines.entry(user.clone()).or_default();
-            line.jobs.push_back(job);
-            if replaces {
-                line.jobs.pop_front();
-                s.dropped += 1;
-            } else {
-                let ready = here == 0 && !line.running;
-                s.queued += 1;
-                if ready {
-                    s.ready.push_back(user);
-                }
-                added = 1;
-            }
-        }
-        // Powers of two: a flood is reported without flooding the log.
-        let report = (added == 0 && s.dropped.is_power_of_two()).then_some(s.dropped);
-        shared.unfinished.send_modify(|n| *n += added);
-        let n = s.drainers_wanted(&shared.limits);
-        drop(s);
-        shared.start(n);
-        if let Some(dropped) = report {
-            tracing::warn!(dropped, "push queue full; pushes are being dropped");
-        }
+        self.shared.offer(job);
+    }
+
+    /// Queue `job` at `at` (as [`Self::offer`] would then), counting it
+    /// unfinished meanwhile. Never waits.
+    pub fn later(&self, job: Job, at: tokio::time::Instant) {
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            tracing::error!("no runtime to send pushes on");
+            return;
+        };
+        let shared = self.shared.clone();
+        shared.unfinished.send_modify(|n| *n += 1);
+        rt.spawn(async move {
+            // Counted down however the task ends, after the offer.
+            let _waited = Waited(shared.clone());
+            tokio::time::sleep_until(at).await;
+            shared.offer(job);
+        });
     }
 
     /// Its bounds.
