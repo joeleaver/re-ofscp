@@ -9,7 +9,8 @@ use std::sync::Arc;
 use re_ofscp_types::Actor;
 
 use super::{
-    AccessChange, ConnId, ConnShared, Ended, Held, Hold, OverCap, Registry, Sub, SubMark, unindex,
+    AccessChange, ConnId, ConnShared, Ended, Held, Hold, OverCap, Registry, Sub, SubMark, Topics,
+    unindex,
 };
 use crate::ws::protocol::{Close, close};
 
@@ -285,21 +286,45 @@ impl Registry {
         spare: impl Fn(ConnId) -> bool,
         close: Close,
     ) {
+        let topics = [topic.to_owned()];
+        self.close_missed(Topics::These(&topics), kind, mark, |id, _| spare(id), close);
+    }
+
+    /// [`Registry::close_subscribers`] over `topics`, sparing those
+    /// `spare` keeps by connection and actor.
+    pub fn close_missed(
+        &self,
+        topics: Topics<'_>,
+        kind: &str,
+        mark: SubMark,
+        spare: impl Fn(ConnId, Option<&Actor>) -> bool,
+        close: Close,
+    ) {
         let s = self.lock();
-        let Some(ids) = s.by_topic.get(topic) else {
-            return;
+        let ids: HashSet<ConnId> = match topics {
+            Topics::These(topics) => topics
+                .iter()
+                .filter_map(|t| s.by_topic.get(t))
+                .flatten()
+                .copied()
+                .collect(),
+            Topics::Every => s.conns.keys().copied().collect(),
         };
         for id in ids {
-            if spare(*id) {
+            let Some(conn) = s.conns.get(&id) else {
+                continue;
+            };
+            if spare(id, conn.actor.as_ref()) {
                 continue;
             }
-            let Some(conn) = s.conns.get(id) else {
-                continue;
-            };
-            let Some(sub) = conn.subs.get(topic) else {
-                continue;
-            };
-            if sub.before(mark) && sub.admits(kind) {
+            let missed = conn.subs.iter().any(|(t, sub)| {
+                let named = match topics {
+                    Topics::These(topics) => topics.contains(t),
+                    Topics::Every => true,
+                };
+                named && sub.before(mark) && sub.admits(kind)
+            });
+            if missed {
                 conn.shared.close(close);
             }
         }
@@ -318,7 +343,25 @@ impl Registry {
         admit: impl Fn(ConnId) -> bool,
         origin: Option<(ConnId, &Arc<str>)>,
     ) {
-        self.publish_where(topic, kind, text, |id, _| admit(id), origin);
+        self.publish_where(topic, kind, text, |id, _| admit(id), origin, None);
+    }
+
+    /// [`Registry::publish_to`] every subscriber of `topic`, and to every
+    /// authenticated connection of `actor` besides, subscribed or not: a
+    /// direct conversation's implicit delivery to its recipient (§7.4
+    /// *Real-time*). A connection of `actor` that the topic reached gets
+    /// that one copy, held with its subscription's other events when the
+    /// subscription is held; the rest get theirs at once, all under one
+    /// lock, so none is missed or reached twice.
+    pub fn publish_to_and_actor(
+        &self,
+        topic: &str,
+        kind: &str,
+        text: &Arc<str>,
+        actor: &Actor,
+        origin: Option<(ConnId, &Arc<str>)>,
+    ) {
+        self.publish_where(topic, kind, text, |_, _| true, origin, Some(actor));
     }
 
     /// [`Registry::publish_to`], with no origin, of an event that happened
@@ -340,6 +383,7 @@ impl Registry {
             text,
             |id, sub| sub.before(mark) && admit(id),
             None,
+            None,
         );
     }
 
@@ -350,10 +394,13 @@ impl Registry {
         text: &Arc<str>,
         admit: impl Fn(ConnId, &Sub) -> bool,
         origin: Option<(ConnId, &Arc<str>)>,
+        also: Option<&Actor>,
     ) {
         let mut s = self.lock();
         let s = &mut *s;
         let mut origin_sent = false;
+        // The connections the topic reached, when `also`'s others follow.
+        let mut reached = HashSet::new();
         if let Some(ids) = s.by_topic.get(topic) {
             for id in ids {
                 let own = origin.filter(|(o, _)| o == id).map(|(_, t)| t);
@@ -367,6 +414,9 @@ impl Registry {
                     continue;
                 }
                 origin_sent |= own.is_some();
+                if also.is_some() {
+                    reached.insert(*id);
+                }
                 let text = own.unwrap_or(text);
                 if sub.holds == 0 {
                     conn.shared.deliver(text.clone());
@@ -383,6 +433,15 @@ impl Registry {
             && let Some(conn) = s.conns.get(&id)
         {
             conn.shared.deliver(own.clone());
+            reached.insert(id);
+        }
+        let others = also.and_then(|a| s.by_actor.get(a)).into_iter().flatten();
+        for id in others {
+            if !reached.contains(id)
+                && let Some(conn) = s.conns.get(id)
+            {
+                conn.shared.deliver(text.clone());
+            }
         }
     }
 }

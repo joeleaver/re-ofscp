@@ -5,13 +5,14 @@
 
 use std::collections::HashMap;
 
+use ofscp_core::Authority;
 use ofscp_core::wire::{MessagesPage, Paged, Reaction, TimelineItem};
 
 use super::error::MessageError;
 use super::fanout::Live;
 use super::model::StoredMessage;
 use super::pager::{self, CursorKind, PageRequest};
-use super::scoped::ScopedLog;
+use super::scoped::{ScopedLog, foreign_parent_key};
 use super::store::{StoredEvent, event_kind};
 use super::{MAX_REPLAY, log};
 use crate::query::QueryParams;
@@ -39,9 +40,8 @@ pub struct Replayed {
 }
 
 impl Replayed {
-    /// Its live event, with its own cursor: `None` where the scope has no
-    /// events (`fanout.rs`).
-    pub fn live(&self) -> Option<Live> {
+    /// Its live event, with its own cursor (`fanout.rs`).
+    pub fn live(&self) -> Live {
         let (m, pos) = (&self.message, Some(self.pos));
         match self.kind {
             ReplayKind::Created => Live::created(m, pos),
@@ -86,6 +86,33 @@ impl ScopedLog<'_> {
             |ns| async move { store.replies_at(id, &ns).await },
         )
         .await?;
+        Ok(page(walked))
+    }
+
+    /// One page of the log's replies to message `id` held by another
+    /// provider, `provider` (a DM reply's foreign parent, §7.4 *Replies*;
+    /// docs/decisions/0036), in the log's timeline order: the parent is
+    /// not looked up, so no parent is no error, only an empty page.
+    /// Such replies are top-level rows, so they page in the timeline's
+    /// cursor space, as §7.4 has them ordered.
+    pub async fn foreign_replies(
+        &self,
+        provider: &Authority,
+        id: &str,
+        query: &QueryParams,
+    ) -> Result<MessagesPage, MessageError> {
+        let req = PageRequest::from_query(CursorKind::Timeline, query)?;
+        let key = foreign_parent_key(self.scope.log_key(), provider, id);
+        let found: Vec<(i64, StoredMessage)> = self
+            .messages
+            .store
+            .foreign_replies(&key)
+            .await?
+            .into_iter()
+            .filter(|m| m.scope == *self.scope)
+            .map(|m| (m.seq, m))
+            .collect();
+        let walked = pager::page_of(CursorKind::Timeline, req, found);
         Ok(page(walked))
     }
 

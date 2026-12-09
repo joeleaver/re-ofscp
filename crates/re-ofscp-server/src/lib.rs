@@ -14,6 +14,7 @@ pub mod cors;
 pub mod db;
 pub mod discover;
 pub mod discovery;
+pub mod dms;
 pub mod etag;
 pub mod federation;
 pub mod follows;
@@ -126,6 +127,8 @@ pub struct AppState {
     pub follows: Arc<follows::Follows>,
     /// Contacts (§6.7).
     pub contacts: Arc<contacts::ContactBook>,
+    /// Direct messages (§7.4, §6.9).
+    pub dms: Arc<dms::Dms>,
     /// Blocks (docs/decisions/0030).
     pub blocks: Arc<blocks::BlockList>,
     /// DM preferences (docs/decisions/0030).

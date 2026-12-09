@@ -257,6 +257,22 @@ impl LiveCall {
             reason,
             moved_to,
             by,
+            resumed: false,
+        }))
+    }
+
+    /// The `call.participant` `updated` a resume emits, with `resumed:
+    /// true` (§9.3, *Reconnecting*; lost-conn/ofscp#74).
+    pub fn resumed_event(&self, participant: CallParticipant) -> Box<Event> {
+        Box::new(Event::CallParticipant(CallParticipantEvent {
+            call_id: self.id.clone(),
+            scope: self.scope_ids(),
+            state: ParticipantChange::Updated,
+            participant,
+            reason: None,
+            moved_to: None,
+            by: None,
+            resumed: true,
         }))
     }
 

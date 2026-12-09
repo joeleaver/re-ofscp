@@ -457,7 +457,7 @@ pub async fn mark_uncounted(db: &Db, channel_id: &str, last_seq: i64) -> Result<
 /// Close the log of `channel_id`, creating it closed if the channel never
 /// had one, so that nothing can be written to it from now on. Only a
 /// channel's log closes: a call naming [`DM_GROUP`] changes nothing, since
-/// a DM log is never closed (docs/decisions/0029).
+/// a DM log is never closed (docs/decisions/0036).
 pub async fn close_channel(db: &Db, group_id: &str, channel_id: &str) -> Result<(), DbError> {
     if group_id == DM_GROUP {
         return Ok(());

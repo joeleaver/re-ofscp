@@ -46,6 +46,13 @@ pub struct MessageDoc {
     /// Metadata objects (§5.4).
     #[serde(default, skip_serializing_if = "StoredList::is_absent")]
     pub metadata: StoredList<MetadataObject>,
+    /// A DM reply's reference to a parent another provider holds (§7.4
+    /// *Replies*), kept with its `provider`: such a reply is a top-level
+    /// row (`parent_id` empty), listed through `Message.foreign_parent`
+    /// (docs/decisions/0036). `None` on every other message, whose
+    /// reference, if any, is its `parent_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<MessageReference>,
     /// Whether what is stored could not be read, and this stands in for it:
     /// the message keeps its place in every listing, with an empty body, and
     /// cannot be edited (docs/decisions/0025).
@@ -75,7 +82,7 @@ pub struct StoredMessage {
     /// Its id (`msg_…`).
     pub id: LocalId,
     /// Its log: a channel's timeline or a direct conversation's
-    /// (docs/decisions/0029).
+    /// (docs/decisions/0036).
     pub scope: Scope,
     /// Its creation position in the log's timeline.
     pub seq: i64,
@@ -134,13 +141,17 @@ impl StoredMessage {
             // its cleared body is empty plain text, as Forumall's is.
             content: Some(doc.content.clone().unwrap_or_else(cleared_content)),
             attachments: doc.attachments.clone(),
-            reference: self.parent_id.clone().map(|id| MessageReference {
-                kind: ReferenceKind::Reply,
-                id,
-                // Absent: the parent is in the same channel, on this
-                // provider (lost-conn/ofscp#34).
-                provider: None,
-            }),
+            reference: match &self.parent_id {
+                Some(id) => Some(MessageReference {
+                    kind: ReferenceKind::Reply,
+                    id: id.clone(),
+                    // Absent: the parent is in the same log, on this
+                    // provider (lost-conn/ofscp#34).
+                    provider: None,
+                }),
+                // A DM reply to a parent another provider holds.
+                None => doc.reference.clone(),
+            },
             tags: doc.tags.clone(),
             mentions: doc.mentions.clone(),
             title: doc.title.clone(),

@@ -89,6 +89,9 @@ pub struct EnvOptions {
     pub mail: Option<Arc<dyn MailSender>>,
     /// Resolves every signing key (`AppStateBuilder::keys`).
     pub keys: Option<Arc<dyn KeyResolver>>,
+    /// Run the forwarding unit on this UDP address, so channel calls are
+    /// `sfu` (`AppStateBuilder::sfu_topology`).
+    pub sfu: Option<std::net::SocketAddr>,
 }
 
 /// `CALLS_TURN_COTURN_SECRET` when [`EnvOptions::calls`] is set.
@@ -192,6 +195,9 @@ pub async fn env_with(opts: EnvOptions) -> Env {
     }
     if let Some(c) = opts.ws_config {
         b = b.ws_config(c);
+    }
+    if let Some(bind) = opts.sfu {
+        b = b.sfu_topology(bind);
     }
     let state = b.build().unwrap();
     state.restore_replay().await.unwrap();

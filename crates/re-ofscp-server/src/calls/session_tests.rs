@@ -419,10 +419,28 @@ fn an_sfu_signal_goes_only_to_the_forwarding_unit() {
     let route = h
         .calls
         .route_signal(&jane_a, conn(1), &jane.call.id, &SignalPeer::Sfu);
-    assert_eq!(route.unwrap(), SignalRoute::Sfu { from: jane.session });
-    let to_bob = SignalPeer::Session(bob.session);
+    match route.unwrap() {
+        SignalRoute::Sfu { from } => assert_eq!(from.session, jane.session),
+        other => panic!("routed to {other:?}"),
+    }
+    let to_bob = SignalPeer::Session(bob.session.clone());
     let err = h
         .calls
         .route_signal(&jane_a, conn(1), &jane.call.id, &to_bob);
     assert_eq!(err.unwrap_err(), CallError::NotFound);
+    // The host's own signals reach a participant's bound connection, and
+    // none reach a suspended one (§9.4).
+    let call = &jane.call.id;
+    assert_eq!(h.calls.sfu_addressee(call, &bob.session), Some(conn(2)));
+    h.calls.disconnect(conn(2));
+    assert_eq!(h.calls.sfu_addressee(call, &bob.session), None);
+    assert_eq!(h.calls.sfu_addressee(call, &jane.session), Some(conn(1)));
+}
+
+#[test]
+fn the_host_signals_no_one_in_a_mesh_call() {
+    let mut h = Harness::new();
+    let jane = h.enter("jane@a.com", 1, VOICE, t(0));
+    assert_eq!(jane.call.topology, CallTopology::Mesh);
+    assert_eq!(h.calls.sfu_addressee(&jane.call.id, &jane.session), None);
 }

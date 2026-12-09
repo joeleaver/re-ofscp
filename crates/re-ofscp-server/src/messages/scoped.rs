@@ -1,6 +1,6 @@
 //! The message log of one [`Scope`], with no access checks: the core that
 //! channel messages (`ops.rs`, `reactions.rs`, `timeline.rs`) and direct
-//! messages (docs/decisions/0029) share.
+//! messages (docs/decisions/0036) share.
 //!
 //! A [`ScopedLog`] takes parameters its caller has already authorized:
 //! the caller decides who may read the log, post in it, reply in it, and
@@ -15,8 +15,8 @@
 //! * `scoped_reactions.rs`: adding and removing reactions.
 //! * `scoped_read.rs`: history, replies, reaction listings and replay.
 
-use ofscp_core::Actor;
 use ofscp_core::wire::MessageType;
+use ofscp_core::{Actor, Authority, LocalId};
 
 use super::error::MessageError;
 use super::model::{MessageDoc, StoredMessage};
@@ -46,21 +46,37 @@ pub struct Draft<'a> {
 /// A channel reply's parent is always a message of the same channel
 /// (§7.2; lost-conn/ofscp#34), and so is a DM reply to a message this
 /// provider holds. A DM reply may also name a parent only the
-/// counterparty's provider holds (§7.4); that case comes with the DM
-/// endpoints (docs/decisions/0029) as a variant of its own.
+/// counterparty's provider holds (§7.4 *Replies*; docs/decisions/0036).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Parent {
     /// A message of the same log: the reply takes its next reply position.
-    InLog(StoredMessage),
+    InLog(Box<StoredMessage>),
+    /// A DM message another provider holds, `id` there: never looked up.
+    /// The reply is a top-level row of the log, its reference kept in its
+    /// body ([`MessageDoc::reference`](super::model::MessageDoc)) and
+    /// indexed by [`foreign_parent_key`].
+    Foreign {
+        /// The provider holding the parent.
+        provider: Authority,
+        /// The parent's id there.
+        id: LocalId,
+    },
 }
 
 impl Parent {
-    /// Its author.
-    pub fn author(&self) -> &Actor {
+    /// Its author, when the parent is held here.
+    pub fn author(&self) -> Option<&Actor> {
         match self {
-            Parent::InLog(m) => &m.author,
+            Parent::InLog(m) => Some(&m.author),
+            Parent::Foreign { .. } => None,
         }
     }
+}
+
+/// The `Message.foreign_parent` of a reply in log `log_key` to message
+/// `id` held by `provider` (docs/decisions/0036).
+pub fn foreign_parent_key(log_key: &str, provider: &Authority, id: &str) -> String {
+    format!("{log_key} {provider} {id}")
 }
 
 /// The message log of one scope. See the module documentation: nothing
@@ -121,7 +137,7 @@ impl ScopedLog<'_> {
     /// belong to a channel that still exists: a channel deleted before its
     /// first message never had a log to close (`log.rs`). A DM log just
     /// opens: a conversation consults no group, and its log is never
-    /// closed (docs/decisions/0029).
+    /// closed (docs/decisions/0036).
     pub(super) async fn ensure_log(&self) -> Result<(), MessageError> {
         let db = self.messages.store.db();
         let key = self.scope.log_key();
