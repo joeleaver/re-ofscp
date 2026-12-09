@@ -25,6 +25,7 @@ use str0m::media::Direction;
 
 const SETTLE: Duration = Duration::from_secs(10);
 const MIC: TrackSource = TrackSource::Microphone;
+const SCREEN_AUDIO: TrackSource = TrackSource::ScreenAudio;
 const QUIET: MediaFlags = MediaFlags {
     muted: false,
     camera: false,
@@ -170,6 +171,40 @@ fn a_section_the_host_rolled_back_is_answered_inactive() {
     let offer = r.sent_to(&a)[before + 1];
     assert!(matches!(offer, Signal::Offer { .. }));
     assert!(senders(offer).contains(&c.to_string()));
+}
+
+/// RFC 9429 §5.3.1: a section the client offers `sendrecv` that the host
+/// forwards nothing on is answered `recvonly`. The host still receives on
+/// it, so what the client sends there is forwarded.
+#[test]
+fn a_sendrecv_section_the_host_sends_nothing_on_is_answered_recvonly() {
+    let mut r = rig();
+    let a = r.join("cps_a", QUIET, &[MIC]);
+    let b = r.join("cps_b", QUIET, &[MIC]);
+    r.run_until(SETTLE, |r| {
+        r.clients[&a].got(&b, MIC) > 0 && r.clients[&b].got(&a, MIC) > 0
+    });
+    let before = r.sent_to(&a).len();
+    let offer = r
+        .clients
+        .get_mut(&a)
+        .unwrap()
+        .offer_as(&[SCREEN_AUDIO], Direction::SendRecv);
+    r.signal(&a, offer);
+    let Some(Signal::Answer { sdp, .. }) = r.sent_to(&a).get(before).copied() else {
+        panic!("a's offer is answered");
+    };
+    let mid = r.clients[&a].mid_of(SCREEN_AUDIO).unwrap();
+    let answered = SdpAnswer::from_sdp_string(sdp).unwrap();
+    let section = answered.media_lines.iter().find(|m| m.mid() == mid);
+    assert_eq!(section.map(|m| m.direction()), Some(Direction::RecvOnly));
+    let presenting = MediaFlags {
+        screen: true,
+        ..QUIET
+    };
+    r.set(&a, presenting);
+    r.stream(&a, &[MIC, SCREEN_AUDIO]);
+    r.run_until(SETTLE, |r| r.clients[&b].got(&a, SCREEN_AUDIO) > 0);
 }
 
 /// §9.3: a resume closes a connection with no remote description (the
