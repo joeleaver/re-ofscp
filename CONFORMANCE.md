@@ -2,7 +2,7 @@
 
 This is re-ofscp's map of the [OFSCP spec](https://github.com/lost-conn/ofscp/blob/main/docs/ofscp_spec.md)'s §12 compliance checklist: every item, with its status here and the code, tests and decision records that back it. It is checked against the spec `main` that CI clones. Last re-checked against spec `main` d0dab74.
 
-`crates/re-ofscp-server/tests/conformance_doc.rs` keeps this file honest. It fails if a §12 item has no row here, if any word of an item changed since its row was last checked, if a status is not one of the five below, if a Done row names a session that still has work on it, if the summary counts drift from the rows, or if a cited file, test or decision record does not exist. When the spec adds, removes or rewords an item, that test goes red until the row has been re-checked.
+`crates/re-ofscp-server/tests/conformance_doc.rs` keeps this file honest. It fails if a §12 item has no row here, if any word of an item changed since its row was last checked, if a status is not one of the five below, if a Done row names a session that still has work on it, if any table but the checklist's is stored here (counts are printed, not stored: see *Summary*), or if a cited file, test or decision record does not exist. When the spec adds, removes or rewords an item, that test goes red until the row has been re-checked.
 
 **Every PR keeps this file true.** If your change finishes, starts or breaks a §12 item, update its row in the same PR.
 
@@ -29,13 +29,11 @@ re-ofscp means to implement the whole spec, optional parts included, so no item 
 
 ## Summary
 
-| Section | Items | Done | In progress | Partial | Missing | N/A |
-|---|---|---|---|---|---|---|
-| Provider MUST | 77 | 65 | 12 | 0 | 0 | 0 |
-| Provider SHOULD | 4 | 4 | 0 | 0 | 0 | 0 |
-| Provider MAY (optional) | 20 | 7 | 13 | 0 | 0 | 0 |
-| Client MUST | 21 | 0 | 0 | 0 | 0 | 21 |
-| Client SHOULD | 12 | 0 | 0 | 0 | 0 | 12 |
+The counts per section and status are not stored here. A count kept in this file goes wrong whenever two PRs each change a row's status: each merges cleanly, and their sum leaves the line wrong, while every PR also conflicts on it. Print them, computed from the rows below:
+
+```bash
+cargo test -p re-ofscp-server --test conformance_doc -- --exact print_summary --nocapture
+```
 
 ## Checklist
 
