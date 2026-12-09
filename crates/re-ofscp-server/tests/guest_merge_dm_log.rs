@@ -299,3 +299,57 @@ async fn a_late_row_is_found_where_the_target_holds_no_entry() {
     assert_eq!(rows_under(&env, &old).await, 0);
     assert_eq!(history(&env, &bob, &new).await, [g1, b1]);
 }
+
+/// §7.4 *Cursors across a merge* (lost-conn/ofscp#79): the merge drops
+/// the edit and delete events of both sides, so a target's message
+/// deleted, or edited, before the merge still stands as it did, a
+/// tombstone or its edited content, and holds one position.
+#[tokio::test]
+async fn a_targets_deleted_or_edited_message_keeps_its_standing() {
+    let (env, _alice, _chan, guest) = setup().await;
+    let bob = account(&env, "bob").await;
+    let carol = account(&env, "carol").await;
+    let new = dm(&carol, &bob);
+    let scope = Scope::dm(ofscp_core::DmId::parse(&new).unwrap());
+    let target = env.state.messages.in_scope(&scope);
+
+    at(&env, 1);
+    let c1 = id(&sent(&env, &carol, &bob, "c1", "c1").await);
+    at(&env, 2);
+    let c2 = id(&sent(&env, &carol, &bob, "c2", "c2").await);
+    at(&env, 3);
+    let g1 = id(&sent(&env, &guest, &bob, "g1", "g1").await);
+    at(&env, 4);
+    let edit = json!({"content": {"mime": "text/plain", "text": "c1, edited"}});
+    target.edit(&carol.id(), &c1, edit, None).await.unwrap();
+    at(&env, 5);
+    target.delete(&carol.id(), &c2, false, None).await.unwrap();
+    at(&env, 6);
+    let b1 = id(&sent(&env, &bob, &carol, "b1", "b1").await);
+
+    at(&env, 10);
+    let (s, p) = merge(&env, &guest, "carol", PASSWORD).await;
+    assert_eq!(s, StatusCode::OK, "{p}");
+
+    // Each message holds one position, in time order, and the edit and
+    // the delete hold none.
+    let merged = [c1.clone(), c2.clone(), g1, b1];
+    for (want, m) in merged.iter().enumerate() {
+        let got = target.message(m).await.unwrap();
+        let want = i64::try_from(want).unwrap() + 1;
+        assert_eq!((got.seq, got.n), (want, Some(want)), "{m}");
+    }
+    let q = Ql::new("TimelineEvent.filter(.channel_id == ")
+        .str(&new)
+        .raw(")");
+    assert!(env.state.db.fetch::<Any>(&q).await.unwrap().is_empty());
+    // The deleted one is still a tombstone, the edited one still edited.
+    assert!(target.message(&c2).await.unwrap().is_deleted());
+    let (s, m) = read(&env, Some(&bob), &new, &format!("/{c1}")).await;
+    assert_eq!(s, StatusCode::OK, "{m}");
+    assert_eq!(m["content"]["text"], "c1, edited", "{m}");
+    let (s, m) = read(&env, Some(&bob), &new, &format!("/{c2}")).await;
+    assert_eq!(s, StatusCode::OK, "{m}");
+    assert_eq!(m["deletedAt"], "2026-01-01T12:00:05Z", "{m}");
+    assert_eq!(m["content"]["text"], "", "{m}");
+}
