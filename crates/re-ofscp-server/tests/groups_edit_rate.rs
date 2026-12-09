@@ -105,6 +105,7 @@ async fn invites_created_and_revoked_share_the_edit_rate() {
     let revoke = format!("/api/groups/{gid}/invites/{}", id(&kept));
     let (s, c) = call(&env, Some(&alice), "DELETE", &revoke, None).await;
     assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{c}");
+    assert_eq!(c["errorCode"], "too_many_requests", "{c}");
 
     let (s, after) = call(&env, Some(&alice), "GET", &invites, None).await;
     assert_eq!(s, StatusCode::OK, "{after}");

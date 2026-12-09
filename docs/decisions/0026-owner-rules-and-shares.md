@@ -147,7 +147,9 @@ created or revoked) also takes a token from a bucket, as DM writes do
 - **Answer:** `429` `too_many_requests`, with the bucket's own
   `Retry-After`.
 - **Not counted:** joins and redemptions, which have their own pool and
-  shares, and the provider's own changes (the seams).
+  shares; a manager's approval or denial of a join request, which spends
+  one pending request, itself bounded per group and made by a join; and
+  the provider's own changes (the seams).
 
 Limits that a group holds (`MAX_CHANNELS_PER_GROUP`, `MAX_GROUPS_PER_OWNER`
 and the rest) are still reached, only over minutes rather than at once.
