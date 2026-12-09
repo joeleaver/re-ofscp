@@ -61,7 +61,11 @@
 //! A step whose compare-and-set finds the log moved on by someone else
 //! (another process running the same move) fails with
 //! [`DbError::Contended`] rather than carrying on from a state it did not
-//! read; running the move again resumes from wherever that left it.
+//! read; running the move again resumes from wherever that left it. The
+//! one exception is a step whose end state is `rekeyed`
+//! ([`Messages::relogged`], [`Messages::drop_log`]): if the re-read finds
+//! the log already there, the other process did this step, and it
+//! succeeds.
 //!
 //! A conversation that becomes one with oneself (the guest's with its
 //! own target) is dropped instead ([`Messages::drop_log`]): its old log
@@ -294,17 +298,46 @@ impl Messages {
     }
 
     /// Step 4's end: the old log of a settled move is `rekeyed` for good.
-    /// [`DbError::Contended`] if the old log is no longer `settling`:
-    /// someone else moved it on, and running the move again resumes.
+    /// Already `rekeyed` (another process ran the same upgrade and got
+    /// there first) is done too; [`DbError::Contended`] if the old log is
+    /// in any other state: someone else moved it on, and running the move
+    /// again resumes.
     pub async fn relogged(&self, old: &str) -> Result<(), DbError> {
         let set = log::set_state(self.store.db(), old, state::SETTLING, 0, state::REKEYED).await?;
-        moved_on(set, old, state::SETTLING)
+        self.reached(set, old, state::SETTLING, state::REKEYED)
+            .await
+    }
+
+    /// `Ok` if a compare-and-set from `from` to `to` on the log
+    /// `channel_id` applied, or failed only because the log is already
+    /// `to` (another process running the same step got there first: its
+    /// outcome is the one this call was after). `to` is always `rekeyed`,
+    /// the end state of both a move and a drop, so "already there" is
+    /// "there or later". Otherwise [`DbError::Contended`].
+    async fn reached(
+        &self,
+        applied: bool,
+        channel_id: &str,
+        from: &str,
+        to: &str,
+    ) -> Result<(), DbError> {
+        if applied {
+            return Ok(());
+        }
+        if let Some((s, _)) = log::raw_state(self.store.db(), channel_id).await?
+            && s == to
+        {
+            return Ok(());
+        }
+        moved_on(false, channel_id, from)
     }
 
     /// Drop the conversation `old` (module docs): its log goes `rekeyed`
     /// and its rows are purged, as a deleted channel's are. The rows go
     /// only once this call's compare-and-set took the log `rekeyed`, or
-    /// found it so; otherwise [`DbError::Contended`].
+    /// found it so (before, or on a re-read after the compare-and-set
+    /// failed: another process dropped it first); otherwise
+    /// [`DbError::Contended`].
     pub async fn drop_log(&self, old: &str) -> Result<(), DbError> {
         let _write = self.locks.lock(old).await;
         let _turn = self.numbering.lock(old).await;
@@ -332,7 +365,8 @@ impl Messages {
             None => return Ok(()),
             Some((s, _)) if s == state::OPEN => {
                 let fenced = self.fence(old, state::REKEYED).await?;
-                moved_on(fenced, old, state::OPEN)?;
+                self.reached(fenced, old, state::OPEN, state::REKEYED)
+                    .await?;
             }
             Some((s, _)) if s == state::REKEYED => {
                 if !self.has_rows(old, true).await? {
@@ -341,7 +375,7 @@ impl Messages {
             }
             Some((s, last)) => {
                 let set = log::set_state(db, old, &s, last, state::REKEYED).await?;
-                moved_on(set, old, &s)?;
+                self.reached(set, old, &s, state::REKEYED).await?;
             }
         }
         // Markers first: a crash after them leaves the messages, which the

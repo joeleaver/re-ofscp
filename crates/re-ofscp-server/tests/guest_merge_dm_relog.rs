@@ -349,6 +349,48 @@ async fn a_drop_whose_compare_and_set_fails_purges_nothing() {
     assert_eq!(l.rows_under(&l.old).await, rows);
 }
 
+/// Two processes running the same upgrade: the one whose step 4 finds the
+/// old log already `rekeyed` has nothing left to do, and succeeds.
+#[tokio::test]
+async fn a_step_four_that_finds_the_log_rekeyed_succeeds() {
+    let l = Logs::new().await;
+    l.fill().await;
+    let messages = &l.env.state.messages;
+    let (old, new) = (Logs::key(&l.old), Logs::key(&l.new));
+    assert_eq!(messages.relog(old, new).await.unwrap(), Relogged::Settling);
+    messages.relogged(old).await.unwrap();
+    // The loser's compare-and-set from `settling` fails.
+    messages.relogged(old).await.unwrap();
+    assert_eq!(l.state(&l.old).await.as_deref(), Some("rekeyed"));
+}
+
+/// Two processes dropping the same log: the one whose compare-and-set
+/// finds the log already `rekeyed` (the other's took it there and has not
+/// purged yet) succeeds, and purges.
+#[tokio::test]
+async fn a_drop_that_finds_the_log_rekeyed_purges() {
+    let l = Logs::new().await;
+    l.fill().await;
+    let messages = &l.env.state.messages;
+    let (old, new) = (Logs::key(&l.old), Logs::key(&l.new));
+    messages
+        .relog_until(old, new, RelogStop::Fenced)
+        .await
+        .unwrap();
+    assert!(l.rows_under(&l.old).await > 0);
+    // Read as `moving`; the other process has since taken it `rekeyed`.
+    let db = &l.env.state.db;
+    assert!(
+        log::set_state(db, old, "moving", 0, "rekeyed")
+            .await
+            .unwrap()
+    );
+    let stale = Some(("moving".to_owned(), 0));
+    messages.drop_log_seen(old, stale).await.unwrap();
+    assert_eq!(l.state(&l.old).await.as_deref(), Some("rekeyed"));
+    assert_eq!(l.rows_under(&l.old).await, 0);
+}
+
 /// §7.4 *Cursors across a merge* (lost-conn/ofscp#79): a moved message
 /// takes one position, as it now stands, whatever edits and deletes it
 /// had; the merge compares messages' `createdAt` only, ties to the
