@@ -1,0 +1,66 @@
+name: Nightly
+
+# The release tier's long runs (CLAUDE.md, "CI"; ~/.claude/rules/batched-ci.md
+# item 2): the ownership-transfer protocol's model-check tables that are too
+# long for a landing run (docs/decisions/0020-membership.md; transfer design
+# section 13, "Tests"), each `#[ignore = "long: run by name"]` in its file.
+# The landing run covers fixed samples of the same tables
+# (scripts/ci-test.sh); these are the exhaustive table of one operation in
+# the gap and the wide samples of the larger tables.
+#
+# Scheduled runs test the tip of the default branch (`develop`). Run one by
+# hand on any branch from the Actions tab or with
+# `gh workflow run nightly.yml --ref <branch>`. A release (a deploy) waits
+# for the latest nightly on the commit it ships, or an older one with no
+# change to the server since, to have passed.
+#
+# No job here may be named `landing` (scripts/check-landing-status.sh).
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+# One nightly per ref at a time; a second waits rather than cancelling.
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # As ci.yml's server job: line tables keep backtraces, at a fraction of
+  # the disk full debug info needs.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+jobs:
+  stall-tables:
+    runs-on: ubuntu-latest
+    # The landing run's samples (17,000 runs of these tables) take about
+    # 9 minutes on a hosted runner, so the 100,000-run tables should take
+    # about an hour each. The limit leaves room for that estimate to be
+    # well off, under GitHub's 6-hour job limit.
+    timeout-minutes: 330
+    strategy:
+      # Every table reports, even when another fails.
+      fail-fast: false
+      matrix:
+        include:
+          - suite: protocol_one_stall
+            test: one_stall_one_in_the_gap_exhaustive
+          - suite: protocol_one_stall
+            test: one_stall_two_in_the_gap_wide_sample
+          - suite: protocol_one_stall
+            test: one_stall_three_in_the_gap_sample
+          - suite: protocol_two_stalls
+            test: two_stalls_and_one_whole_sample
+    steps:
+      - uses: actions/checkout@v4
+      # Disk room, toolchain, build cache, ../ofscp and rhypedb-server.
+      - uses: ./.github/actions/server-env
+      - run: cargo fetch --locked
+      # --exact: run this one test, not every test whose name contains it.
+      - run: >-
+          cargo test -p re-ofscp-server --test ${{ matrix.suite }}
+          -- --ignored --exact ${{ matrix.test }} --nocapture
