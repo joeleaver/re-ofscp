@@ -42,10 +42,11 @@ mod negotiate;
 /// How often each receiver's layers are chosen again.
 pub const CHOOSE_INTERVAL: Duration = Duration::from_millis(500);
 
-/// Where a connection's bandwidth estimate starts, in bits per second,
-/// before TWCC feedback moves it: a receiver's layers are chosen within
-/// it until str0m gives its first estimate, so a receiver starts on low
-/// layers and steps up as probing finds room.
+/// Where a connection's bandwidth estimate starts, in bits per second of
+/// payload (as str0m's estimate counts), before TWCC feedback moves it:
+/// a receiver's layers are chosen within it until str0m gives its first
+/// estimate, so a receiver starts on low layers and steps up as probing
+/// finds room.
 pub const INITIAL_ESTIMATE_BPS: u64 = 1_000_000;
 
 /// What the core asks its shell to do.
@@ -136,7 +137,8 @@ impl SfuCore {
         }
     }
 
-    /// Keep each receiver's media under `bps` bits per second, instead of
+    /// Keep each receiver's media under `bps` bits per second on the
+    /// wire, instead of
     /// [`MEDIA_BUDGET_BPS`] (tests).
     #[must_use]
     pub fn with_media_budget(mut self, bps: u64) -> Self {

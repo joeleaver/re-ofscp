@@ -8,9 +8,10 @@
 //! rig's time, then moves it to the next thing due (a connection's timer,
 //! a frame, the core's next choice). Datagrams are delivered at once, at
 //! the time they were sent, over a network with no queue: a zero-delay
-//! link of unbounded capacity, unless a test makes one lossy. So what a
-//! test sees, bandwidth estimates included, does not depend on how fast
-//! or how loaded the machine running it is.
+//! link of unbounded capacity, unless a test makes one lossy or narrows
+//! it ([`Rig::narrow`]). So what a test sees, bandwidth estimates
+//! included, does not depend on how fast or how loaded the machine
+//! running it is.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
@@ -38,6 +39,42 @@ const MAX_ROUNDS: usize = 1_000;
 
 /// How often a streaming client sends a frame on each section.
 const FRAME: Duration = Duration::from_millis(20);
+
+/// What a datagram costs a narrowed link beyond its contents, in bytes:
+/// its IPv4 and UDP headers.
+const DATAGRAM_HEADERS: usize = 28;
+
+/// Where in a frame the rig stamps when it was sent ([`Rig::sent_at`]):
+/// past [`super::sfu_peer::tag_of`]'s byte, as a big-endian count of
+/// frame times since the rig started.
+const STAMP: std::ops::Range<usize> = 11..19;
+
+/// A narrowed link from the core to one client: a bottleneck of `bps`
+/// bits per second with a drop-tail queue holding at most `queue` of
+/// sending, as a home uplink or a NAT's shared bucket at the edge.
+struct Narrow {
+    bps: u64,
+    queue: Duration,
+    /// When the bottleneck is done sending what it holds.
+    free_at: Instant,
+}
+
+impl Narrow {
+    /// When a datagram of `len` bytes handed to the link `now` arrives:
+    /// once everything queued before it and it itself are sent; `None`
+    /// when the queue is full and it is dropped.
+    fn admit(&mut self, now: Instant, len: usize) -> Option<Instant> {
+        let start = self.free_at.max(now);
+        if start.saturating_duration_since(now) > self.queue {
+            return None;
+        }
+        let bits = u128::try_from(len + DATAGRAM_HEADERS).unwrap_or(u128::MAX) * 8;
+        let micros = bits * 1_000_000 / u128::from(self.bps.max(1));
+        let arrives = start + Duration::from_micros(u64::try_from(micros).unwrap_or(u64::MAX));
+        self.free_at = arrives;
+        Some(arrives)
+    }
+}
 
 /// The core, the roster, the clients and the network between them.
 pub struct Rig {
@@ -73,13 +110,23 @@ pub struct Rig {
     /// Sessions whose camera (not simulcast) sends frames of this many
     /// bytes, all keyframes, instead of [`vp8_frame`]'s.
     camera_sizes: HashMap<SessionId, usize>,
+    /// Sessions whose screen sends keyframes of this many bytes instead
+    /// of [`vp8_frame`]'s.
+    screen_sizes: HashMap<SessionId, usize>,
     /// Simulcast senders that ignore the host's keyframe requests.
     pub hold_keyframes: HashSet<SessionId>,
     /// The simulcast layers that have sent their first frame.
     started: HashSet<(SessionId, String)>,
     /// Datagrams to these addresses are dropped, all but one in `n`.
     pub lossy: HashMap<SocketAddr, (u32, u32)>,
+    /// Links from the core narrowed to a bottleneck, by client address.
+    narrowed: HashMap<SocketAddr, Narrow>,
+    /// Datagrams queued on narrowed links: when each arrives, source,
+    /// destination, contents; in the order they were sent.
+    queued: Vec<(Instant, SocketAddr, SocketAddr, Vec<u8>)>,
     last_frame: Instant,
+    /// When the rig started: frame times are counted from it.
+    epoch: Instant,
     /// Datagrams sent and not yet delivered: source, destination,
     /// contents.
     wire: Vec<(SocketAddr, SocketAddr, Vec<u8>)>,
@@ -127,10 +174,14 @@ impl Rig {
             streaming: HashMap::new(),
             simulcast: HashMap::new(),
             camera_sizes: HashMap::new(),
+            screen_sizes: HashMap::new(),
             hold_keyframes: HashSet::new(),
             started: HashSet::new(),
             lossy: HashMap::new(),
+            narrowed: HashMap::new(),
+            queued: Vec::new(),
             last_frame: now,
+            epoch: now,
             wire: Vec::new(),
         }
     }
@@ -302,6 +353,37 @@ impl Rig {
         self.camera_sizes.insert(session.clone(), bytes);
     }
 
+    /// `session`'s screen sends keyframes of `bytes` bytes.
+    pub fn screen_size(&mut self, session: &SessionId, bytes: usize) {
+        self.screen_sizes.insert(session.clone(), bytes);
+    }
+
+    /// Narrow the link from the core to `session`'s client to `bps` bits
+    /// per second, through a queue holding at most `queue` of sending
+    /// (datagrams beyond it are dropped), from the rig's time on. Its
+    /// bandwidth estimate then follows: the delay the queue adds and the
+    /// datagrams it drops are what TWCC measures.
+    pub fn narrow(&mut self, session: &SessionId, bps: u64, queue: Duration) {
+        let addr = self.clients[session].addr();
+        let free_at = self.narrowed.get(&addr).map_or(self.now, |n| n.free_at);
+        self.narrowed.insert(
+            addr,
+            Narrow {
+                bps,
+                queue,
+                free_at,
+            },
+        );
+    }
+
+    /// Restore the link to `session`'s client to unbounded capacity:
+    /// what its queue holds still arrives when it would have, and what
+    /// is sent from now on arrives at once.
+    pub fn widen(&mut self, session: &SessionId) {
+        let addr = self.clients[session].addr();
+        self.narrowed.remove(&addr);
+    }
+
     /// Stop `session` streaming.
     pub fn mute_client(&mut self, session: &SessionId) {
         self.streaming.remove(session);
@@ -369,11 +451,36 @@ impl Rig {
                 next = next.min(t);
             }
         }
+        if let Some(t) = self.queued.iter().map(|(t, ..)| *t).min() {
+            next = next.min(t);
+        }
         next
     }
 
-    /// Each streaming client sends a frame on each of its sections.
+    /// When the frame `frame` was sent by its client, as the rig stamps
+    /// every frame it sends: so what a receiver got can be told apart by
+    /// when it left its sender, however late it arrived. `None` for a
+    /// frame too short to carry the stamp.
+    pub fn sent_at(&self, frame: &[u8]) -> Option<Instant> {
+        let stamp = u64::from_be_bytes(frame.get(STAMP)?.try_into().ok()?);
+        Some(self.epoch + FRAME * u32::try_from(stamp).ok()?)
+    }
+
+    /// Each streaming client sends a frame on each of its sections, each
+    /// stamped with the time ([`Rig::sent_at`]).
     fn send_frames(&mut self) {
+        let tick = self
+            .last_frame
+            .saturating_duration_since(self.epoch)
+            .as_micros()
+            / FRAME.as_micros();
+        let stamp = u64::try_from(tick).unwrap().to_be_bytes();
+        let stamped = |mut frame: Vec<u8>| {
+            if let Some(at) = frame.get_mut(STAMP) {
+                at.copy_from_slice(&stamp);
+            }
+            frame
+        };
         for (session, sources) in &self.streaming {
             let Some(client) = self.clients.get_mut(session) else {
                 continue;
@@ -391,7 +498,8 @@ impl Rig {
                             && client.wants_keyframe.remove(&Some(rid.clone()));
                         let first = self.started.insert((session.clone(), rid.clone()));
                         let tag = u8::try_from(i + 1).unwrap();
-                        frames.push((Some(rid.as_str()), vp8_sized(tag, *size, asked || first)));
+                        let frame = vp8_sized(tag, *size, asked || first);
+                        frames.push((Some(rid.as_str()), stamped(frame)));
                     }
                     client.send_layers(*source, &frames);
                     continue;
@@ -401,10 +509,13 @@ impl Rig {
                         .camera_sizes
                         .get(session)
                         .map_or_else(|| vp8_frame(1), |n| vp8_sized(1, *n, true)),
-                    TrackSource::Screen => vp8_frame(1),
+                    TrackSource::Screen => self
+                        .screen_sizes
+                        .get(session)
+                        .map_or_else(|| vp8_frame(1), |n| vp8_sized(1, *n, true)),
                     _ => opus_frame(1),
                 };
-                client.send(*source, &frame);
+                client.send(*source, &stamped(frame));
             }
         }
     }
@@ -413,6 +524,14 @@ impl Rig {
     /// each sends the others, until nobody has anything more to send.
     fn exchange(&mut self) {
         let now = self.now;
+        let (due, queued): (Vec<_>, Vec<_>) = std::mem::take(&mut self.queued)
+            .into_iter()
+            .partition(|(t, ..)| *t <= now);
+        self.queued = queued;
+        self.wire.extend(
+            due.into_iter()
+                .map(|(_, from, to, contents)| (from, to, contents)),
+        );
         for round in 0.. {
             assert!(round < MAX_ROUNDS, "the datagrams never settle");
             for client in self.clients.values_mut() {
@@ -450,6 +569,12 @@ impl Rig {
                         if *count % *n != 0 {
                             continue;
                         }
+                    }
+                    if let Some(link) = self.narrowed.get_mut(&destination) {
+                        if let Some(at) = link.admit(self.now, contents.len()) {
+                            self.queued.push((at, self.public, destination, contents));
+                        }
+                        continue;
                     }
                     self.wire.push((self.public, destination, contents));
                 }

@@ -5,22 +5,25 @@
 //! For every receiver: the audio it is forwarded (always kept), and for
 //! each video section it is forwarded, the layers its sender is sending
 //! now with their measured bitrates. The receiver's [`Ladder`] picks a
-//! layer per section within the smaller of the media budget and the
-//! receiver's TWCC estimate (the initial estimate until str0m gives one),
-//! stepping down and up with hysteresis; each section switches at
-//! the chosen layer's next keyframe,
-//! which is asked for (PLI). The estimator is told what the receiver is
-//! sent, padded up to the next step, and what it could use, so probing
-//! finds out whether the next step fits.
+//! layer per section within the receiver's TWCC estimate (the initial
+//! estimate until str0m gives one), compared with the media's payload,
+//! and the media budget, compared with its cost on the wire ([`Rate`]),
+//! stepping down and up with hysteresis; each section switches at the
+//! chosen layer's next keyframe, which is asked for (PLI). The estimator
+//! is told, in payload as it measures, what the receiver is sent, padded
+//! up to the next step, and what it could use, so probing finds out
+//! whether the next step fits.
 //!
 //! Every receiver is also held to its share of the provider-wide egress
-//! budget ([`egress::caps`]; 0028, *Provider-wide*): its floor, and a fair
-//! share of what is left, so under pressure upper layers go first, then
-//! video, everywhere at once. Each choice measures the load the media
-//! loop publishes for admitting joins ([`Load`]): each receiver's floor,
-//! and for each call what its participants send, at its least.
+//! budget ([`egress::caps`]; 0028, *Provider-wide*), on the wire: its
+//! floor, and a fair share of what is left, so under pressure upper
+//! layers go first, then video, everywhere at once. Each choice measures
+//! the load the media loop publishes for admitting joins ([`Load`]), on
+//! the wire: each receiver's floor, and for each call what its
+//! participants send, at its least.
 //!
 //! [`Ladder`]: crate::calls::sfu::layers::Ladder
+//! [`Rate`]: crate::calls::sfu::layers::Rate
 
 use std::collections::HashMap;
 use std::time::Instant;
@@ -32,7 +35,7 @@ use str0m::media::{KeyframeRequestKind, MediaKind, Rid};
 use super::SfuCore;
 use crate::calls::sfu::capacity::Load;
 use crate::calls::sfu::egress::{self, Want};
-use crate::calls::sfu::layers::{Video, available};
+use crate::calls::sfu::layers::{Limits, Rate, Video, allocate, limits, padding_within};
 use crate::calls::sfu::peer::TrackKey;
 use crate::calls::sfu::roster::MediaFlags;
 use crate::calls::sfu::route;
@@ -43,6 +46,7 @@ struct Plan {
     /// Each video section's track, and the layer it is to carry (`None`:
     /// paused).
     picks: Vec<(TrackKey, Option<Option<Rid>>)>,
+    /// The estimator's minimum and desired rates, in payload.
     minimum: u64,
     desired: u64,
 }
@@ -50,8 +54,8 @@ struct Plan {
 /// What one receiver is forwarded, as of a choice.
 struct Gathered {
     receiver: SessionId,
-    /// The audio it is forwarded, in bits per second.
-    audio: u64,
+    /// The audio it is forwarded.
+    audio: Rate,
     /// Its video sections with media, and each one's layers.
     keys: Vec<TrackKey>,
     rids: Vec<Vec<Option<Rid>>>,
@@ -59,18 +63,23 @@ struct Gathered {
     /// The layer each video section carries now, as an index into its
     /// layers; `None` once one is not known.
     current: Option<Vec<Option<usize>>>,
-    /// Its own limit: its media budget and bandwidth estimate.
-    available: u64,
+    /// Its own limits: its bandwidth estimate and media budget.
+    limits: Limits,
 }
 
 impl Gathered {
-    /// Its floor and demand within its own limit (0028, *Provider-wide*).
+    /// Its floor and demand within its own limits, on the wire (0028,
+    /// *Provider-wide*): the demand is what it would be forwarded were it
+    /// held to nothing else.
     fn want(&self) -> Want {
-        let lowest: u64 = self.videos.iter().filter_map(|v| v.layers.first()).sum();
-        let top: u64 = self.videos.iter().filter_map(|v| v.layers.last()).sum();
-        let demand = self.audio.saturating_add(top).min(self.available);
+        let lowest: Rate = self
+            .videos
+            .iter()
+            .filter_map(|v| v.layers.first().copied())
+            .sum();
+        let demand = allocate(self.limits, self.audio, &self.videos).used.wire;
         Want {
-            floor: self.audio.saturating_add(lowest).min(demand),
+            floor: self.audio.saturating_add(lowest).wire.min(demand),
             demand,
         }
     }
@@ -146,12 +155,12 @@ impl SfuCore {
         });
         let mut g = Gathered {
             receiver: receiver.clone(),
-            audio: 0,
+            audio: Rate::ZERO,
             keys: Vec::new(),
             rids: Vec::new(),
             videos: Vec::new(),
             current: Some(Vec::new()),
-            available: available(peer.estimate(), self.initial_estimate, self.media_budget),
+            limits: limits(peer.estimate(), self.initial_estimate, self.media_budget),
         };
         for (key, source) in tracks {
             let Some(sender) = self.peers.get(&key.session).filter(|p| p.conn == key.conn) else {
@@ -191,11 +200,11 @@ impl SfuCore {
     /// `g`'s receiver's choice as of `now`, within its own limit and its
     /// share of the provider-wide budget, `cap` (`None`: not held back).
     fn plan(&mut self, g: Gathered, cap: Option<u64>, now: Instant) -> Option<Plan> {
-        let available = cap.map_or(g.available, |c| g.available.min(c));
+        let limits = cap.map_or(g.limits, |c| g.limits.capped(c));
         let peer = self.peers.get_mut(&g.receiver)?;
         let allocation = peer
             .ladder
-            .choose(now, available, g.audio, &g.videos, g.current);
+            .choose(now, limits, g.audio, &g.videos, g.current);
         let picks = g
             .keys
             .into_iter()
@@ -203,27 +212,40 @@ impl SfuCore {
             .zip(&allocation.layers)
             .map(|((key, rids), layer)| (key, layer.and_then(|l| rids.get(l).copied())))
             .collect();
-        // Never below the initial estimate: str0m caps its probes at
+        // Both rates are payload, as str0m's estimate is: it pads up to
+        // the minimum and probes toward the desired rate, each capped by
+        // the estimate.
+        //
+        // The desired rate is the most the receiver could use within its
+        // media budget (on the wire), whatever its estimate: its own
+        // want, not its share of the provider-wide budget, since probing
+        // keeps the estimate true for when room frees up. Never below the
+        // initial estimate (within the budget): str0m caps its probes at
         // twice the desired rate and takes a probe's result as the
         // estimate, so a desired rate set from the little a receiver is
         // sent at first (its audio, before video arrives) would make the
         // first probes measure that little and pull the estimate down to
-        // it, pausing video that fits. Its own want, not its share of the
-        // provider-wide budget: probing keeps the estimate true for when
-        // room frees up.
-        let desired = allocation
-            .wanted
-            .max(self.initial_estimate)
-            .min(self.media_budget);
+        // it, pausing video that fits.
+        let budget = Limits {
+            estimate: u64::MAX,
+            wire: self.media_budget,
+        };
+        let desired = allocate(budget, g.audio, &g.videos)
+            .used
+            .payload
+            .max(self.initial_estimate.min(self.media_budget));
         let mut minimum = allocation
             .next
             .unwrap_or(allocation.used)
-            .min(allocation.wanted)
+            .payload
             .min(desired);
         // Padding up to the next step is egress too: a receiver held back
-        // is padded only within its share.
+        // is padded only within its share's spare wire room, counted in
+        // the padding payload that room buys (its packets' overhead
+        // included).
         if cap.is_some() {
-            minimum = minimum.min(available);
+            let room = limits.wire.saturating_sub(allocation.used.wire);
+            minimum = minimum.min(allocation.used.payload.saturating_add(padding_within(room)));
         }
         Some(Plan {
             receiver: g.receiver,
@@ -238,7 +260,8 @@ impl SfuCore {
     /// to a receiver hearing audio, at its least (an audio track's rate, a
     /// video track's lowest layer). What is sent, not what is forwarded:
     /// a call's first participant sends to nobody yet, and its video is
-    /// still what its second would be forwarded.
+    /// still what its second would be forwarded. On the wire, as the
+    /// egress budget it is admitted against.
     fn joiner_floors(&self, now: Instant) -> HashMap<LocalId, u64> {
         let joiner = MediaFlags::default();
         let mut calls: HashMap<LocalId, u64> = HashMap::new();
@@ -249,9 +272,12 @@ impl SfuCore {
                 .filter(|(_, t)| route::forwards(t.source, sender.flags, joiner))
                 .map(|(mid, t)| {
                     if route::kind_of(t.source) == MediaKind::Audio {
-                        sender.rate(*mid, now)
+                        sender.rate(*mid, now).wire
                     } else {
-                        sender.layers(*mid, now).first().map_or(0, |(_, bps)| *bps)
+                        sender
+                            .layers(*mid, now)
+                            .first()
+                            .map_or(0, |(_, rate)| rate.wire)
                     }
                 })
                 .fold(0, u64::saturating_add);
