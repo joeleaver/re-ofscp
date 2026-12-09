@@ -8,7 +8,7 @@ mod common;
 use std::time::Duration;
 
 use axum::http::StatusCode;
-use common::dms::{Target, WRITE_PREFIXES, block_of, consent, dm, problem, sent};
+use common::dms::{Target, WRITE_PREFIXES, block_of, consent, dm, problem, read, sent};
 use common::groups::{Env, Party, env_with_remotes, local, remote};
 use common::harness::SIGNED_AT;
 use common::schema;
@@ -221,4 +221,52 @@ async fn a_sender_s_reactions_follow_the_recipient_s_consent() {
     let got = events(&mut alices).await;
     assert_eq!(got.len(), 1, "{got:?}");
     assert_eq!(got[0]["data"]["state"], "removed");
+}
+
+#[tokio::test]
+async fn history_carries_each_message_s_reactions_by_time() {
+    let env = env_with_remotes(&[]).await;
+    let alice = local(&env, "alice").await;
+    let bob = local(&env, "bob").await;
+    let ab = dm(&alice, &bob);
+    let m1 = sent(&env, &bob, &alice, "h1", "one").await;
+    let m2 = sent(&env, &bob, &alice, "h2", "two").await;
+    assert_eq!(consent(&env, &alice, &ab, "accept").await.0, StatusCode::OK);
+    let at = Target {
+        prefix: "/api/dms",
+        dm_id: &ab,
+        message: id(&m1),
+    };
+    // Added later, timed earlier: the order is `createdAt`'s.
+    let react = |by: &'static str, secs: i64| {
+        let (env, at) = (&env, &at);
+        let who = if by == "alice" { &alice } else { &bob };
+        async move {
+            env.clock.set(SIGNED_AT + time::Duration::seconds(secs));
+            let body = json!({"unicode": "\u{1f44d}"});
+            let (s, r) = at
+                .call(env, who, "PUT", "/reactions/like", Some(body))
+                .await;
+            assert_eq!(s, StatusCode::CREATED, "{r}");
+            r
+        }
+    };
+    let alices = react("alice", 2).await;
+    let bobs = react("bob", 1).await;
+
+    let (s, page) = read(&env, Some(&alice), &ab, "").await;
+    assert_eq!(s, StatusCode::OK, "{page}");
+    common::assert_valid(&schema("messages-page.json"), &page);
+    let item = |m: &Value| {
+        page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == m["id"])
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(item(&m1)["reactions"], json!([bobs, alices]));
+    // None: omitted.
+    assert!(item(&m2).get("reactions").is_none(), "{page}");
 }

@@ -18,7 +18,9 @@
 //! with the log's lock still held, before `dm.message` goes out, the
 //! recipient's entry is recorded and, when it is new or its consent
 //! changed, `dm.conversation` sent to them (§6.9); a local author's own
-//! pointer is recorded and `dm.conversation` sent to them too.
+//! pointer is recorded and `dm.conversation` sent to them too. A DM
+//! delivered as an accepted conversation's is offered to Web Push
+//! (`push.rs`, §10.3); a message request never is.
 
 use futures_util::future::BoxFuture;
 use ofscp_core::wire::{DmMessageCreate, MessageCreate, MessageType, ReferenceKind};
@@ -258,7 +260,12 @@ impl Dms {
         let at = self.now_micros();
         let (before, after) = self
             .update_entry(recipient, dm_id, author, consent, |e| {
-                e.received = Some((message.id.clone(), at));
+                // Never back to an older message: a repaired record of a
+                // message the entry already passed leaves it where it is.
+                if e.received.is_none() || e.received_seq < message.seq {
+                    e.received = Some((message.id.clone(), at));
+                    e.received_seq = message.seq;
+                }
                 // A change committed since the gate decided stands: a
                 // decline is never reversed here, an acceptance never
                 // undone.
@@ -324,24 +331,29 @@ impl Dms {
 
     /// Whether `recipient`'s entry for `dm_id` records `m`'s delivery: it
     /// names `m`, or a message after it in the log (whose delivery
-    /// recorded the conversation since). An entry naming a message the
-    /// log no longer holds records nothing later.
+    /// recorded the conversation since). The entry keeps the log position
+    /// of the message it names, so this holds even when the log no longer
+    /// has that message. An entry written before positions were kept is
+    /// compared through the log; if the message it names is gone there,
+    /// it counts as recorded: what it names may be later than `m`, and a
+    /// repair must never move the entry back.
     async fn recorded(
         &self,
         recipient: &Actor,
         dm_id: &DmId,
         m: &StoredMessage,
     ) -> Result<bool, DmError> {
-        let Some((id, _)) = self
-            .store
-            .entry(recipient, dm_id)
-            .await?
-            .and_then(|e| e.received)
-        else {
+        let Some(entry) = self.store.entry(recipient, dm_id).await? else {
             return Ok(false);
         };
-        if id == m.id {
+        let Some((id, _)) = &entry.received else {
+            return Ok(false);
+        };
+        if *id == m.id {
             return Ok(true);
+        }
+        if entry.received_seq > 0 {
+            return Ok(entry.received_seq >= m.seq);
         }
         let scope = Scope::dm(dm_id.clone());
         let held = self
@@ -349,7 +361,7 @@ impl Dms {
             .store()
             .message(scope.log_key(), id.as_str())
             .await?;
-        Ok(held.is_some_and(|r| r.seq > m.seq))
+        Ok(held.is_none_or(|r| r.seq > m.seq))
     }
 }
 
@@ -366,14 +378,23 @@ impl AfterWrite for Delivery<'_> {
     fn written<'a>(&'a self, message: &'a StoredMessage) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             let d = self;
-            if let Err(e) = d
+            match d
                 .dms
                 .delivered(d.author, d.recipient, d.dm_id, d.consent, message)
                 .await
             {
+                // Never for a message request (§10.3, §6.9); the push
+                // re-reads the conversation's state before it is sent.
+                Ok(()) if d.consent == Consent::Accepted => {
+                    d.dms.offer_push(d.recipient, d.dm_id, message);
+                }
+                Ok(()) => {}
                 // The message is stored and goes out; a retry of the send
-                // records what this could not ([`Dms::repair`]).
-                tracing::warn!(dm_id = %d.dm_id, error = %e, "recording a DM delivery failed");
+                // records what this could not ([`Dms::repair`]). It is not
+                // pushed: the push needs the recorded state.
+                Err(e) => {
+                    tracing::warn!(dm_id = %d.dm_id, error = %e, "recording a DM delivery failed");
+                }
             }
         })
     }

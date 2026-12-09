@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 
 use ofscp_core::Authority;
-use ofscp_core::wire::{MessagesPage, Paged, Reaction, TimelineItem};
+use ofscp_core::wire::{MessagesPage, Page, Paged, Reaction, TimelineItem};
 
 use super::error::MessageError;
 use super::fanout::Live;
@@ -56,15 +56,36 @@ impl ScopedLog<'_> {
     /// order. `query` is checked here, so a caller answers any `404`
     /// first (§2.5).
     pub async fn history(&self, query: &QueryParams) -> Result<MessagesPage, MessageError> {
+        Ok(page(self.history_walk(query).await?))
+    }
+
+    /// [`Self::history`]'s page as stored messages, in the same order,
+    /// for a caller that adds to each (a DM's inline reactions, §7.4).
+    pub async fn history_messages(
+        &self,
+        query: &QueryParams,
+    ) -> Result<(Vec<StoredMessage>, Page), MessageError> {
+        let walked = self.history_walk(query).await?;
+        Ok((
+            walked.items.into_iter().map(|(_, m)| m).collect(),
+            walked.page,
+        ))
+    }
+
+    async fn history_walk(
+        &self,
+        query: &QueryParams,
+    ) -> Result<pager::Walked<StoredMessage>, MessageError> {
         let req = PageRequest::from_query(CursorKind::Timeline, query)?;
         let key = self.scope.log_key();
         let store = &self.messages.store;
         let last = log::read(store.db(), key).await?.last();
-        let walked = pager::walk(CursorKind::Timeline, req, last, |positions| async move {
-            store.at_positions(key, &positions).await
-        })
-        .await?;
-        Ok(page(walked))
+        Ok(
+            pager::walk(CursorKind::Timeline, req, last, |positions| async move {
+                store.at_positions(key, &positions).await
+            })
+            .await?,
+        )
     }
 
     /// One page of message `message_id`'s replies, in the order they were

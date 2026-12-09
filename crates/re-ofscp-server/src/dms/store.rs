@@ -78,6 +78,10 @@ pub struct Entry {
     /// The last message the owner received, and when this provider stored
     /// it (unix microseconds).
     pub received: Option<(LocalId, i64)>,
+    /// The log position (`seq`) of that message, so a late record of an
+    /// older one never moves the entry back; `0` when unknown (none
+    /// received, or an entry written before it was kept).
+    pub received_seq: i64,
     /// The pointer's cached `lastMessage` (§7.4), and when it was stored.
     pub sent: Option<(Message, i64)>,
     /// Whether the owner recorded a conversation pointer (or sent a DM
@@ -105,6 +109,7 @@ impl Entry {
             dm_id,
             peer,
             received: None,
+            received_seq: 0,
             sent: None,
             pointer: false,
             consent,
@@ -158,6 +163,8 @@ struct EntryRow {
     #[serde(default)]
     received_at: i64,
     #[serde(default)]
+    received_seq: i64,
+    #[serde(default)]
     sent_doc: String,
     #[serde(default)]
     sent_at: i64,
@@ -199,6 +206,7 @@ impl EntryRow {
             dm_id: DmId::parse(&self.dm_id).map_err(|_| bad("dm_id"))?,
             peer: actor(&self.peer, "peer")?,
             received,
+            received_seq: self.received_seq,
             sent,
             pointer: self.pointer != 0,
             consent: Consent::parse(&self.consent).ok_or_else(|| bad("consent"))?,
@@ -402,6 +410,12 @@ impl DmStore {
             .str(received_id)
             .raw(", received_at: ")
             .int(received_at)
+            .raw(", received_seq: ")
+            .int(if entry.received.is_some() {
+                entry.received_seq
+            } else {
+                0
+            })
             .raw(", sent_doc: ")
             .names(&owner)
             .str(&sent_doc)

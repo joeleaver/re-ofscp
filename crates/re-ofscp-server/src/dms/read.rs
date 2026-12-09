@@ -1,6 +1,7 @@
 //! Reading a conversation (§7.4 *Listing & reading*, *Reactions, replies
 //! & typing*): its history, one message, a message's replies and its
-//! reactions, as this provider holds them. Each answers `404` first for a
+//! reactions, as this provider holds them (the history, with its inline
+//! reactions, is `inline.rs`). Each answers `404` first for a
 //! caller who is not a participant, exactly as for a `dmId` it does not
 //! know (§7.4 *Non-participants answer as unknown*), then checks the
 //! query (§2.5).
@@ -16,18 +17,6 @@ use crate::query::QueryParams;
 const NO_MESSAGE: &str = "no such message in this conversation";
 
 impl Dms {
-    /// `GET /api/dms/{raw}/messages`.
-    pub async fn history(
-        &self,
-        caller: &Actor,
-        raw: &str,
-        query: &QueryParams,
-    ) -> Result<MessagesPage, DmError> {
-        let (dm_id, _) = self.conversation(caller, raw).await?;
-        let scope = Scope::dm(dm_id);
-        Ok(self.messages.in_scope(&scope).history(query).await?)
-    }
-
     /// `GET /api/dms/{raw}/messages/{message_id}`: tombstones too.
     pub async fn message(
         &self,

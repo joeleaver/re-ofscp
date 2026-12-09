@@ -9,7 +9,7 @@ use axum::http::StatusCode;
 use common::contacts::{accept, ask};
 use common::dms::{dm, listed, problem, send, sent, settings};
 use common::groups::{Env, Party, env_with_remotes, local, remote};
-use ofscp_core::DmId;
+use ofscp_core::{DmId, LocalId};
 use re_ofscp_server::dms::store::{Consent, Entry};
 
 const FORBIDDEN: StatusCode = StatusCode::FORBIDDEN;
@@ -75,6 +75,7 @@ async fn a_retry_records_a_delivery_an_older_message_left_unrecorded() {
     let second = sent(&env, &carol, &alice, "o2", "two").await;
     let mut e = entry(&env, &alice, &carol).await.unwrap();
     e.received = kept.received.clone();
+    e.received_seq = kept.received_seq;
     env.state.dms.store().write(&e).await.unwrap();
     assert_eq!(
         listed(&env, &alice, &dm(&carol, &alice)).await.unwrap()["lastMessage"]["id"],
@@ -145,4 +146,47 @@ async fn a_contact_s_conversation_is_accepted_even_when_the_hook_lost_its_write(
         listed(&env, &alice, &ab).await.unwrap()["consent"],
         "declined"
     );
+    // So does one whose time is unknown (written before it was kept).
+    rewrite(&env, &alice, &bob, Consent::Declined, 0).await;
+    assert_eq!(
+        listed(&env, &alice, &ab).await.unwrap()["consent"],
+        "declined"
+    );
+    problem(
+        &send(&env, &bob, &alice, "h4", "?").await,
+        FORBIDDEN,
+        "dm_refused",
+    );
+}
+
+#[tokio::test]
+async fn a_retry_never_moves_an_entry_back_from_a_message_the_log_lost() {
+    let carol = remote("carol", "b.example");
+    let env = env_with_remotes(&[&carol]).await;
+    let alice = local(&env, "alice").await;
+    sent(&env, &carol, &alice, "g1", "one").await;
+    let second = sent(&env, &carol, &alice, "g2", "two").await;
+    let held = entry(&env, &alice, &carol).await.unwrap();
+    assert_eq!(held.received.as_ref().unwrap().0.as_str(), second["id"]);
+    assert!(held.received_seq > 0);
+    let gone = LocalId::new("msg_gone").unwrap();
+
+    // The entry names a later message the log no longer has: with its
+    // position kept, and as an entry written before positions were
+    // (`received_seq` 0), where a message the log lost counts as later.
+    for seq in [held.received_seq + 1, 0] {
+        let mut e = entry(&env, &alice, &carol).await.unwrap();
+        e.received = Some((gone.clone(), held.received.as_ref().unwrap().1));
+        e.received_seq = seq;
+        env.state.dms.store().write(&e).await.unwrap();
+        for (cid, text) in [("g1", "one"), ("g2", "two")] {
+            assert_eq!(
+                send(&env, &carol, &alice, cid, text).await.0,
+                StatusCode::OK
+            );
+        }
+        let after = entry(&env, &alice, &carol).await.unwrap();
+        assert_eq!(after.received.unwrap().0, gone);
+        assert_eq!(after.received_seq, seq);
+    }
 }

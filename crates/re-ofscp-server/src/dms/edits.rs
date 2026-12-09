@@ -18,7 +18,11 @@
 //!    a reaction add only, and only when the other participant is a user
 //!    of this provider (a remote participant's consent is their
 //!    provider's to apply, to what it holds);
-//! 7. the change, emitting `dm.message` or `dm.reaction`.
+//! 7. the change, emitting `dm.message` or `dm.reaction`;
+//! 8. when consent allowed it as an accepted conversation's (the actor is
+//!    inside the other participant's `allow` now, §6.9 rule 3), a stored
+//!    `request` becomes `accepted`, as a delivery would make it, with
+//!    `dm.conversation` to its owner. A decline is never reversed.
 //!
 //! Steps 2 to 7 run under the log's lock (`messages::ScopedLog`), and the
 //! whole under the conversation's lock, so a consent change cannot land
@@ -26,13 +30,15 @@
 //! remove are never refused by consent (§6.9: a sender can always
 //! retract).
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use futures_util::future::BoxFuture;
 use ofscp_core::wire::ReactionPut;
 use ofscp_core::{Actor, DmId};
 use serde_json::Value;
 
 use super::gate::Verdict;
-use super::store::Consent;
+use super::store::{Consent, Entry};
 use super::{DmError, Dms};
 use crate::messages::model::StoredMessage;
 use crate::messages::validate::Invalid;
@@ -62,6 +68,47 @@ struct ConsentGate<'a> {
     dm_id: &'a DmId,
     other: &'a Actor,
     write: Write,
+    /// Set when the gate allowed the write as an accepted conversation's
+    /// (step 8).
+    accepted: AtomicBool,
+}
+
+impl<'a> ConsentGate<'a> {
+    fn new(
+        dms: &'a Dms,
+        actor: &'a Actor,
+        dm_id: &'a DmId,
+        other: &'a Actor,
+        write: Write,
+    ) -> Self {
+        Self {
+            dms,
+            actor,
+            dm_id,
+            other,
+            write,
+            accepted: AtomicBool::new(false),
+        }
+    }
+
+    /// Step 8, once the write it allowed is done: the other participant's
+    /// stored `request` becomes `accepted` if the gate found the actor
+    /// inside their `allow`. A failure is logged; the write stands, and
+    /// the next delivery makes the same change.
+    async fn settle(&self) {
+        if !self.accepted.load(Ordering::Acquire) {
+            return;
+        }
+        let request = |e: &Entry| e.consent == Consent::Request;
+        if let Err(e) = self
+            .dms
+            .make_accepted(self.other, self.dm_id, self.actor, request)
+            .await
+        {
+            tracing::warn!(dm_id = %self.dm_id, error = %e,
+                "making a conversation accepted after an allowed write failed");
+        }
+    }
 }
 
 impl WriteGate for ConsentGate<'_> {
@@ -77,7 +124,11 @@ impl WriteGate for ConsentGate<'_> {
                 .map_err(gate_fault)?;
             match (verdict, self.write) {
                 (Verdict::Refused, _) => Err(MessageError::Refused(Refusal::Refused)),
-                (Verdict::Deliver(Consent::Accepted), _) | (_, Write::Edit) => Ok(()),
+                (Verdict::Deliver(Consent::Accepted), _) => {
+                    self.accepted.store(true, Ordering::Release);
+                    Ok(())
+                }
+                (_, Write::Edit) => Ok(()),
                 (_, Write::React) => Err(MessageError::Refused(Refusal::Pending)),
             }
         })
@@ -114,18 +165,15 @@ impl Dms {
         let (dm_id, other) = self.conversation(actor, raw).await?;
         let _turn = self.locks.lock(dm_id.as_str()).await;
         let scope = Scope::dm(dm_id.clone());
-        let gate = ConsentGate {
-            dms: self,
-            actor,
-            dm_id: &dm_id,
-            other: &other,
-            write: Write::Edit,
-        };
-        self.messages
+        let gate = ConsentGate::new(self, actor, &dm_id, &other, Write::Edit);
+        let edited = self
+            .messages
             .in_scope(&scope)
             .edit_gated(actor, message_id, body, None, &gate)
             .await
-            .map_err(in_conversation)
+            .map_err(in_conversation)?;
+        gate.settle().await;
+        Ok(edited)
     }
 
     /// `DELETE …/dms/{raw}/messages/{message_id}` by `actor`: `204`
@@ -157,18 +205,17 @@ impl Dms {
         let (dm_id, other) = self.conversation(actor, raw).await?;
         let _turn = self.locks.lock(dm_id.as_str()).await;
         let scope = Scope::dm(dm_id.clone());
-        let gate = ConsentGate {
-            dms: self,
-            actor,
-            dm_id: &dm_id,
-            other: &other,
-            write: Write::React,
-        };
-        self.messages
+        let gate = ConsentGate::new(self, actor, &dm_id, &other, Write::React);
+        let added = self
+            .messages
             .in_scope(&scope)
             .add_reaction_gated(actor, message_id, key, put, None, &gate)
             .await
-            .map_err(in_conversation)
+            .map_err(in_conversation)?;
+        if let Added::New(_) = &added {
+            gate.settle().await;
+        }
+        Ok(added)
     }
 
     /// `DELETE …/dms/{raw}/messages/{message_id}/reactions/{key}` by

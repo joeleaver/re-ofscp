@@ -461,6 +461,7 @@ impl AppStateBuilder {
         });
         if let Some(push) = &push {
             notifications.attach_push(push);
+            dms.attach_push(push);
             accounts.on_revocation(push.clone());
         }
         accounts.on_revocation(ws.clone());
@@ -497,6 +498,7 @@ impl AppStateBuilder {
         let read_markers = Arc::new(read_markers::ReadMarkers::new(
             read_markers::store::MarkerStore::new(db.clone()),
             groups.clone(),
+            dms.clone(),
             messages.clone(),
             ws.clone(),
         ));

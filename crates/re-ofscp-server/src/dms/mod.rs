@@ -23,8 +23,15 @@
 //! - `rekey.rs`: a guest upgrade's share of the DM rows (§4.8.1).
 //! - `contacts.rs`: becoming contacts makes a conversation `accepted`
 //!   (§6.9).
+//! - `push.rs`: Web Push of a DM to a recipient with no live connection
+//!   (§10.3).
+//! - `inline.rs`: reactions embedded in a history page (§7.4).
+//!
+//! A conversation in a user's list is also a read-marker scope (§7.7,
+//! `read_markers/scopes.rs`), through [`Dms::listed`] and
+//! [`Dms::is_listed`].
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use futures_util::future::BoxFuture;
 use ofscp_core::wire::DmConversation;
@@ -38,6 +45,7 @@ use crate::messages::locks::ChannelLocks;
 use crate::messages::{Messages, tally};
 use crate::privacy::RelError;
 use crate::privacy::seams::Relationships;
+use crate::push::Push;
 use crate::ratelimit::{Limited, RateLimiter};
 use crate::signing::verify::Clock;
 use crate::timefmt;
@@ -47,9 +55,11 @@ use crate::ws::live::DmPairs;
 pub mod contacts;
 pub mod edits;
 pub mod gate;
+pub mod inline;
 pub mod live;
 pub mod participants;
 pub mod pointers;
+pub mod push;
 pub mod read;
 pub mod rekey;
 pub mod routes;
@@ -133,6 +143,8 @@ pub struct Dms {
     rel: Relationships,
     policy: Arc<FederationPolicy>,
     hub: Arc<Hub>,
+    /// Web Push, when this provider offers it (`push.rs`).
+    push: OnceLock<Arc<Push>>,
     clock: Arc<dyn Clock>,
     /// One send, pointer or consent change at a time per conversation, so
     /// the gate's request count holds within this process (the entries'
@@ -187,6 +199,7 @@ impl Dms {
             rel: parts.rel,
             policy: parts.policy,
             hub: parts.hub,
+            push: OnceLock::new(),
             clock: parts.clock,
             locks: ChannelLocks::default(),
             per_actor: RateLimiter::new(PER_ACTOR_BURST, PER_ACTOR_PER_MINUTE, LIMITER_CAPACITY),

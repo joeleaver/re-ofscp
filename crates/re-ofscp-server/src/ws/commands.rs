@@ -49,10 +49,13 @@ pub struct Session {
 /// Run `commands` in order until the connection ends, expiring typing
 /// indicators ([`super::typing`]) as their deadlines pass.
 pub async fn run(session: Session, mut commands: mpsc::Receiver<Command>) {
-    let mut typing = session
-        .hub
-        .messages()
-        .map(|m| Typing::new(m.clone(), session.actor.clone()));
+    let mut typing = session.hub.messages().map(|m| {
+        Typing::new(
+            m.clone(),
+            Arc::downgrade(&session.hub),
+            session.actor.clone(),
+        )
+    });
     loop {
         let deadline = typing.as_ref().and_then(Typing::next_deadline);
         let cmd = tokio::select! {

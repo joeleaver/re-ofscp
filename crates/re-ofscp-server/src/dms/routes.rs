@@ -39,6 +39,7 @@ use ofscp_core::wire::{DmConversation, Message, MessagesPage, Paged, Reaction};
 use serde_json::Value;
 
 use super::DmError;
+use super::inline::DmHistoryPage;
 use super::store::Consent;
 use crate::AppState;
 use crate::groups::paging::PageQuery;
@@ -195,7 +196,7 @@ async fn history(
     auth: Authenticated,
     Path(dm_id): Path<String>,
     q: QueryParams,
-) -> Result<Json<MessagesPage>, Problem> {
+) -> Result<Json<DmHistoryPage>, Problem> {
     Ok(Json(state.dms.history(auth.actor(), &dm_id, &q).await?))
 }
 

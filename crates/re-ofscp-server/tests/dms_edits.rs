@@ -8,7 +8,9 @@ mod common;
 use std::time::Duration;
 
 use axum::http::StatusCode;
-use common::dms::{Target, WRITE_PREFIXES, block_of, consent, dm, edit_text, problem, sent};
+use common::dms::{
+    Target, WRITE_PREFIXES, block_of, consent, dm, edit_text, listed, problem, sent, settings,
+};
 use common::groups::{Env, Party, env_with_remotes, local, remote};
 use common::harness::SIGNED_AT;
 use common::schema;
@@ -262,4 +264,86 @@ async fn a_request_s_sender_may_edit_past_the_limit() {
 async fn consent_ok(env: &Env, who: &Party, with: &Party, action: &str) {
     let (s, c) = consent(env, who, &dm(who, with), action).await;
     assert_eq!(s, StatusCode::OK, "{c}");
+}
+
+#[tokio::test]
+async fn an_edit_or_a_reaction_inside_allow_accepts_a_stored_request() {
+    let env = env_with_remotes(&[]).await;
+    let alice = local(&env, "alice").await;
+    let dave = local(&env, "dave").await;
+    let erin = local(&env, "erin").await;
+    let (ad, ae) = (dm(&alice, &dave), dm(&alice, &erin));
+    // Strangers under the defaults: their messages are requests.
+    let m = sent(&env, &dave, &alice, "p1", "hi").await;
+    let n = sent(&env, &erin, &alice, "p2", "hi").await;
+    // Alice widens `allow`; the stored requests stand until a write.
+    settings(&env, &alice, "authenticated", "requests").await;
+    for c in [&ad, &ae] {
+        assert_eq!(listed(&env, &alice, c).await.unwrap()["consent"], "request");
+    }
+    let mut alices = connect(&env, &alice).await;
+    events(&mut alices).await;
+    let conversation = |got: &[Value], dm_id: &str| {
+        got.iter()
+            .map(|e| (&e["type"], &e["data"]["conversation"]))
+            .find(|(t, c)| *t == "dm.conversation" && c["id"] == dm_id)
+            .map(|(_, c)| c["consent"].clone())
+    };
+
+    // Dave's edit goes through as an accepted conversation's (§6.9 rule
+    // 3), and makes alice's entry so, as a delivery would.
+    let at = Target {
+        prefix: "/api/dms",
+        dm_id: &ad,
+        message: id(&m),
+    };
+    let (s, b) = at
+        .call(&env, &dave, "PATCH", "", Some(edit_text("hi!")))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let got = events(&mut alices).await;
+    assert_eq!(conversation(&got, &ad), Some(json!("accepted")), "{got:?}");
+    assert_eq!(
+        listed(&env, &alice, &ad).await.unwrap()["consent"],
+        "accepted"
+    );
+
+    // So does erin's reaction.
+    let at = Target {
+        prefix: "/api/federation/dms",
+        dm_id: &ae,
+        message: id(&n),
+    };
+    let like = json!({"unicode": "\u{1f44d}"});
+    let (s, b) = at
+        .call(&env, &erin, "PUT", "/reactions/like", Some(like))
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let got = events(&mut alices).await;
+    assert_eq!(conversation(&got, &ae), Some(json!("accepted")), "{got:?}");
+    assert_eq!(
+        listed(&env, &alice, &ae).await.unwrap()["consent"],
+        "accepted"
+    );
+
+    // A decline is never reversed: the edit is refused, the entry stays.
+    assert_eq!(
+        consent(&env, &alice, &ad, "decline").await.0,
+        StatusCode::OK
+    );
+    let at = Target {
+        prefix: "/api/dms",
+        dm_id: &ad,
+        message: id(&m),
+    };
+    problem(
+        &at.call(&env, &dave, "PATCH", "", Some(edit_text("hi?")))
+            .await,
+        FORBIDDEN,
+        "dm_refused",
+    );
+    assert_eq!(
+        listed(&env, &alice, &ad).await.unwrap()["consent"],
+        "declined"
+    );
 }

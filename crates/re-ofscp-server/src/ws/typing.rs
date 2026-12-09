@@ -9,15 +9,24 @@
 //! every indicator still active, so a dropped connection never leaves one
 //! stuck. Channels and conversations share these rules; only the event
 //! differs (`channel.typing`, `dm.typing`).
+//!
+//! In a conversation, consent can change while an indicator is active
+//! (§6.9). A `stop` the provider sends by itself, on expiry or when the
+//! connection ends, is therefore judged as a `typing.start` from the
+//! typist would be at that moment ([`super::Hub::dm_typing`]): delivered
+//! only where a start would be, and otherwise dropped, as an explicit
+//! `typing.stop` is (`message_commands.rs`).
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use ofscp_core::ws::TypingState;
 use ofscp_core::{Actor, DmId, LocalId};
 use tokio::time::Instant;
 
+use super::Hub;
+use super::dm_topics::DmTypingVerdict;
 use crate::messages::Messages;
 
 /// How long a `typing.start` holds without a refresh (§7.1: RECOMMENDED
@@ -59,19 +68,47 @@ async fn emit(messages: &Messages, target: &Target, actor: &Actor, state: Typing
     }
 }
 
+/// Announce the end of `actor`'s indicator at `target` that nobody asked
+/// to stop (expiry, disconnect): in a conversation only if a
+/// `typing.start` from `actor` would be delivered now (module docs).
+async fn auto_stop(messages: &Messages, hub: &Weak<Hub>, target: &Target, actor: &Actor) {
+    if let Target::Dm(dm_id) = target {
+        let Some(hub) = hub.upgrade() else {
+            return;
+        };
+        match hub.dm_typing(actor, dm_id).await {
+            Ok(DmTypingVerdict::Deliver) => {}
+            Ok(_) => return,
+            Err(e) => {
+                // A start would not be delivered either (it is answered
+                // `service_unavailable`).
+                tracing::warn!(dm_id = %dm_id, error = %e,
+                    "a dm.typing stop was dropped: checking the typist failed");
+                return;
+            }
+        }
+    }
+    emit(messages, target, actor, TypingState::Stop).await;
+}
+
 /// Where one connection's actor is typing.
 pub struct Typing {
     messages: Arc<Messages>,
+    /// The hub, to judge a conversation's automatic `stop` (held weakly:
+    /// the hub owns the connection that owns this).
+    hub: Weak<Hub>,
     actor: Actor,
     /// Target key → (the target, when the `start` expires).
     active: HashMap<String, (Target, Instant)>,
 }
 
 impl Typing {
-    /// No indicator yet, for `actor`, fanned out through `messages`.
-    pub fn new(messages: Arc<Messages>, actor: Actor) -> Self {
+    /// No indicator yet, for `actor`, fanned out through `messages`, a
+    /// conversation's automatic `stop` judged by `hub`.
+    pub fn new(messages: Arc<Messages>, hub: Weak<Hub>, actor: Actor) -> Self {
         Self {
             messages,
+            hub,
             actor,
             active: HashMap::new(),
         }
@@ -86,7 +123,7 @@ impl Typing {
     }
 
     /// Stop the indicator at the channel or conversation `key`, if one is
-    /// active.
+    /// active: an explicit `typing.stop`, already judged by its caller.
     pub async fn stop(&mut self, key: &str) {
         if let Some((target, _)) = self.active.remove(key) {
             emit(&self.messages, &target, &self.actor, TypingState::Stop).await;
@@ -114,7 +151,9 @@ impl Typing {
             .map(|(key, _)| key.clone())
             .collect();
         for key in due {
-            self.stop(&key).await;
+            if let Some((target, _)) = self.active.remove(&key) {
+                auto_stop(&self.messages, &self.hub, &target, &self.actor).await;
+            }
         }
     }
 }
@@ -128,11 +167,11 @@ impl Drop for Typing {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        let (messages, actor) = (self.messages.clone(), self.actor.clone());
+        let (messages, hub, actor) = (self.messages.clone(), self.hub.clone(), self.actor.clone());
         let active = std::mem::take(&mut self.active);
         runtime.spawn(async move {
             for (_, (target, _)) in active {
-                emit(&messages, &target, &actor, TypingState::Stop).await;
+                auto_stop(&messages, &hub, &target, &actor).await;
             }
         });
     }
