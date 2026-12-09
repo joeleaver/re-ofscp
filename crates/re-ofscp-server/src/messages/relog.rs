@@ -1,20 +1,26 @@
 //! Moving a direct conversation's log to another `dmId` (§4.8.1, §7.4;
 //! docs/decisions/0036, *Guests*): a guest upgrade re-derives the `dmId`
 //! of every conversation the guest took part in, and the log moves with
-//! it. Every row keyed by the log (`Message`, `TimelineEvent`, `Reaction`,
-//! `MessageTally`, `UploadUse`, `ChannelLog`) and every key built from
-//! its `dmId` (`pos`, `client_key`, `apos`, `foreign_parent`, the tally
-//! keys) moves.
+//! it. Every row keyed by the log (`Message`, `Reaction`, `MessageTally`,
+//! `UploadUse`, `ChannelLog`; its `TimelineEvent`s are dropped, below)
+//! and every key built from its `dmId` (`pos`, `client_key`, `apos`,
+//! `foreign_parent`, the tally keys) moves.
 //!
 //! **A merge of two logs.** Where the new `dmId` already has a log (the
-//! target already talked with the same counterparty), the two are merged:
-//! the items of both (messages, and the edits and deletes on the
-//! timeline) are interleaved by their stored time (`createdAt`, an
-//! event's `at`), each log keeping its own order, the target's first on a
-//! tie, and handed positions `1, 2, 3…` afresh, so the merged timeline
-//! has no gaps and `seq` order is time order. A log moved where the new
-//! `dmId` has none is the same merge with an empty side: it keeps its
-//! order, its gaps closed up. Message ids never change, so replies
+//! target already talked with the same counterparty), the two are merged
+//! as §7.4 *Cursors across a merge* orders it (lost-conn/ofscp#79): the
+//! messages of both, each log keeping its own order, the target's next
+//! message taken unless the moved log's next one has a strictly earlier
+//! `createdAt`, and handed positions `1, 2, 3…` afresh, so the merged
+//! timeline has no gaps. Each message holds one position, standing as it
+//! now does (its row holds its current content, or its tombstone); the
+//! edits and deletes on either timeline take none and are dropped. The
+//! spec asks this of the moved messages; the target's are treated alike,
+//! since every cursor into the target's timeline is cut off by the new
+//! generation anyway (step 3), and one rule for both sides keeps the walk
+//! a plain merge of messages. A log moved where the new `dmId` has none
+//! is the same merge with an empty side: it keeps its order, its gaps
+//! closed up. Message ids never change, so replies
 //! (`reply_pos`, keyed by the parent's id) and reactions (`rpos`) stand.
 //! Every message is then numbered afresh (`numbering.rs`): creation
 //! ordinals, author ordinals and tallies. A moved message whose
@@ -29,10 +35,11 @@
 //! anywhere is finished by running the move again:
 //!
 //! 1. the old log and the new one go `moving` (a missing new log is made
-//!    so); each item of the new log moves to a placeholder position
+//!    so); each message of the new log moves to a placeholder position
 //!    `"{new}:~t{seq}"`, and each of the old one to `"{new}:~g{seq}"`,
-//!    re-keyed to the new `dmId`. Placeholders keep each side's order,
-//!    and the log rows keep each side's last position;
+//!    re-keyed to the new `dmId`, and each side's timeline events are
+//!    deleted. Placeholders keep each side's order, and the log rows keep
+//!    each side's last position;
 //! 2. the new log goes `merging`, and the placeholders are handed their
 //!    final positions in merged order, one at a time, so those handed out
 //!    are always `1..=k` and a resumed walk goes on from `k + 1`
@@ -411,8 +418,9 @@ impl Messages {
         db.execute(&q).await
     }
 
-    /// Step 1 for one side: every item at positions `1..=last` of `from`
-    /// moves to its placeholder of side `tag` in `new`.
+    /// Step 1 for one side: every message at positions `1..=last` of
+    /// `from` moves to its placeholder of side `tag` in `new`, and every
+    /// timeline event there is deleted.
     async fn hold_side(&self, from: &str, new: &str, tag: char, last: i64) -> Result<(), DbError> {
         let db = self.store.db();
         let mut start = 1;
@@ -428,16 +436,14 @@ impl Messages {
                 .await?;
             let events: Vec<MovingEvent> =
                 lookup(db, "TimelineEvent.filter(", ".pos == ", &keys).await?;
+            // An edit or a delete takes no position in the merged log: the
+            // message's row already stands as it left it (module docs).
             stream::iter(events)
                 .map(|e| async move {
                     let q = Ql::new("TimelineEvent.filter(.pos == ")
                         .str(&position(from, e.seq))
-                        .raw(").update({ channel_id: ")
-                        .str(new)
-                        .raw(", pos: ")
-                        .str(&placeholder(new, tag, e.seq))
-                        .raw(" })");
-                    db.write_one_object(&q).await.map(drop)
+                        .raw(").delete()");
+                    db.execute(&q).await
                 })
                 .buffer_unordered(WRITES)
                 .try_collect::<Vec<()>>()

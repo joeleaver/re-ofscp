@@ -1,13 +1,16 @@
 //! Step 2 of moving a direct conversation's log (`relog.rs`): handing the
 //! placeholders of both sides their final positions in merged order.
 //!
-//! Each side is read in its own order (by the position it had), a batch
-//! of point lookups at a time, and the two are merged by stored time,
-//! the target's side first on a tie. Positions are handed out one write
-//! at a time, so those handed out are always `1..=k`; a walk resumed
-//! after a crash finds `k` and goes on from the placeholders left, which
-//! are exactly the rest of the merge (a merge's next pick depends only on
-//! the two sides' heads).
+//! Only messages are walked: step 1 deleted both sides' timeline events,
+//! so each message takes one position, standing as it now does (§7.4
+//! *Cursors across a merge*, lost-conn/ofscp#79). Each side is read in
+//! its own order (by the position it had), a batch of point lookups at a
+//! time, and the two are merged by `createdAt`: the target's next message
+//! unless the moved side's next one is strictly earlier. Positions are
+//! handed out one write at a time, so those handed out are always
+//! `1..=k`; a walk resumed after a crash finds `k` and goes on from the
+//! placeholders left, which are exactly the rest of the merge (a merge's
+//! next pick depends only on the two sides' heads).
 
 use std::collections::{BTreeSet, VecDeque};
 
@@ -30,29 +33,17 @@ struct HeldMessage {
 }
 
 #[derive(Deserialize)]
-struct HeldEvent {
-    pos: String,
-    at: String,
-}
-
-#[derive(Deserialize)]
 struct PosRow {
     pos: String,
 }
 
-/// What sits at a placeholder.
-enum What {
-    Message(String),
-    Event,
-}
-
-/// One item of a side, at its placeholder.
+/// One message of a side, at its placeholder.
 struct Item {
     /// Its position on its own side.
     seq: i64,
-    /// Its stored time, in microseconds.
+    /// Its `createdAt`, in microseconds.
     at: i64,
-    what: What,
+    message_id: String,
     /// Its placeholder position.
     pos: String,
 }
@@ -63,7 +54,7 @@ struct Item {
 /// so an unreadable one means a damaged row. Sorting it first places it
 /// as early as the merge allows, which is right after its predecessor on
 /// its own side, since each side keeps its order: it stays beside the
-/// items it was written among, rather than drifting to the end of the
+/// messages it was written among, rather than drifting to the end of the
 /// merged log (as `i64::MAX` would make it) where it would be read as
 /// the newest. The move never fails on it, so one damaged row cannot
 /// keep a guest upgrade from finishing.
@@ -93,7 +84,7 @@ impl<'a> Side<'a> {
         }
     }
 
-    /// The side's next item, reading batches until one is found or the
+    /// The side's next message, reading batches until one is found or the
     /// side ends.
     async fn head(&mut self, db: &Db) -> Result<Option<&Item>, DbError> {
         while self.buf.is_empty() && self.next <= self.last {
@@ -105,31 +96,19 @@ impl<'a> Side<'a> {
                 pos.rsplit_once(&format!("~{}", self.tag))
                     .and_then(|(_, n)| n.parse::<i64>().ok())
             };
-            let mut items = Vec::new();
             let messages: Vec<HeldMessage> =
                 lookup(db, "Message.filter(", ".pos == ", &keys).await?;
-            for m in messages {
-                if let Some(seq) = seq_of(&m.pos) {
-                    items.push(Item {
+            let mut items: Vec<Item> = messages
+                .into_iter()
+                .filter_map(|m| {
+                    seq_of(&m.pos).map(|seq| Item {
                         seq,
                         at: micros(&m.created_at),
-                        what: What::Message(m.message_id),
+                        message_id: m.message_id,
                         pos: m.pos,
-                    });
-                }
-            }
-            let events: Vec<HeldEvent> =
-                lookup(db, "TimelineEvent.filter(", ".pos == ", &keys).await?;
-            for e in events {
-                if let Some(seq) = seq_of(&e.pos) {
-                    items.push(Item {
-                        seq,
-                        at: micros(&e.at),
-                        what: What::Event,
-                        pos: e.pos,
-                    });
-                }
-            }
+                    })
+                })
+                .collect();
             items.sort_by_key(|i| i.seq);
             self.buf.extend(items);
             self.next = end + 1;
@@ -163,6 +142,7 @@ impl Messages {
             let g = moved.head(db).await?.map(|i| i.at);
             let side = match (t, g) {
                 (None, None) => return Ok(k),
+                // Ties go to the target (§7.4).
                 (Some(t), Some(g)) if g < t => &mut moved,
                 (Some(_), _) => &mut target,
                 (None, Some(_)) => &mut moved,
@@ -176,21 +156,17 @@ impl Messages {
     }
 
     /// How many final positions of `new` are handed out: they are always
-    /// `1..=k` (module docs).
+    /// `1..=k` (module docs), and only messages hold them.
     async fn handed_out(&self, new: &str) -> Result<i64, DbError> {
         let db = self.store.db();
         let mut from = 1;
         loop {
             let keys: Vec<String> = (from..from + BATCH).map(|s| position(new, s)).collect();
-            let mut found = BTreeSet::new();
             let messages: Vec<PosRow> = lookup(db, "Message.filter(", ".pos == ", &keys).await?;
-            let events: Vec<PosRow> =
-                lookup(db, "TimelineEvent.filter(", ".pos == ", &keys).await?;
-            for r in messages.into_iter().chain(events) {
-                if let Some(n) = super::store::position_n(new, &r.pos) {
-                    found.insert(n);
-                }
-            }
+            let found: BTreeSet<i64> = messages
+                .iter()
+                .filter_map(|r| super::store::position_n(new, &r.pos))
+                .collect();
             if let Some(gap) = (from..from + BATCH).find(|s| !found.contains(s)) {
                 return Ok(gap - 1);
             }
@@ -201,14 +177,10 @@ impl Messages {
 
 /// Write `item` at final position `k` of `new`.
 async fn place(db: &Db, new: &str, item: &Item, k: i64) -> Result<(), DbError> {
-    let head = match &item.what {
-        What::Message(id) => Ql::new("Message.filter(.message_id == ")
-            .str(id)
-            .raw(" && .pos == ")
-            .str(&item.pos),
-        What::Event => Ql::new("TimelineEvent.filter(.pos == ").str(&item.pos),
-    };
-    let q = head
+    let q = Ql::new("Message.filter(.message_id == ")
+        .str(&item.message_id)
+        .raw(" && .pos == ")
+        .str(&item.pos)
         .raw(").update({ pos: ")
         .str(&position(new, k))
         .raw(", seq: ")

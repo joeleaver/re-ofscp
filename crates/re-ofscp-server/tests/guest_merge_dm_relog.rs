@@ -95,7 +95,8 @@ impl Logs {
     }
 
     /// Both logs, interleaved in time, with an edit on the guest's side:
-    /// merged, the timeline is a1 g1 b1 b2 (edit of g1) a2.
+    /// merged, the timeline is a1 g1 (as edited) b1 b2 a2: the edit takes
+    /// no position of its own (§7.4, lost-conn/ofscp#79).
     async fn fill(&self) -> Written {
         self.at(1);
         let a1 = self.write(&self.new, &self.a, "a1").await;
@@ -181,21 +182,21 @@ impl Logs {
         assert_eq!(
             log::read(db, Self::key(&self.new)).await.unwrap(),
             log::LogState::Open {
-                last: 6,
+                last: 5,
                 generation
             }
         );
         // Its cursors carry the new generation.
-        let newest = Mark { seq: 6, generation };
+        let newest = Mark { seq: 5, generation };
         assert_eq!(prev, Some(newest.cursor()));
-        // A resume in this generation replays the edit and the last
-        // message; one of the generation before does not place.
+        // A resume in this generation replays the last two messages; one
+        // of the generation before does not place.
         let dm = self.env.state.messages.in_scope(&self.new);
-        let since = Mark { seq: 4, generation };
+        let since = Mark { seq: 3, generation };
         let replayed = dm.replay_after(since).await.unwrap().unwrap();
-        assert_eq!(replayed.iter().map(|r| r.pos).collect::<Vec<_>>(), [5, 6]);
+        assert_eq!(replayed.iter().map(|r| r.pos).collect::<Vec<_>>(), [4, 5]);
         let stale = Mark {
-            seq: 4,
+            seq: 3,
             generation: generation - 1,
         };
         assert_eq!(dm.replay_after(stale).await.unwrap(), None);
@@ -207,7 +208,7 @@ impl Logs {
         // New messages follow the merged ones.
         self.at(20);
         let next = self.write(&self.new, &self.b, "after").await;
-        assert_eq!(dm.message(&next).await.unwrap().seq, 7);
+        assert_eq!(dm.message(&next).await.unwrap().seq, 6);
     }
 }
 
@@ -346,4 +347,50 @@ async fn a_drop_whose_compare_and_set_fails_purges_nothing() {
     assert!(matches!(e, DbError::Contended(_)), "{e:?}");
     assert_eq!(l.state(&l.old).await.as_deref(), Some("moving"));
     assert_eq!(l.rows_under(&l.old).await, rows);
+}
+
+/// §7.4 *Cursors across a merge* (lost-conn/ofscp#79): a moved message
+/// takes one position, as it now stands, whatever edits and deletes it
+/// had; the merge compares messages' `createdAt` only, ties to the
+/// target.
+#[tokio::test]
+async fn a_moved_message_edited_then_deleted_takes_one_position() {
+    let l = Logs::new().await;
+    let messages = &l.env.state.messages;
+    let moved = messages.in_scope(&l.old);
+    // a1 and g1 share a `createdAt`; so do a2 and g2.
+    l.at(1);
+    let a1 = l.write(&l.new, &l.a, "a1").await;
+    let g1 = l.write(&l.old, &l.g, "g1").await;
+    l.at(2);
+    let edit = json!({"content": {"mime": "text/plain", "text": "g1, edited"}});
+    moved.edit(&l.g.id(), &g1, edit, None).await.unwrap();
+    l.at(3);
+    moved.delete(&l.g.id(), &g1, false, None).await.unwrap();
+    let a2 = l.write(&l.new, &l.a, "a2").await;
+    let g2 = l.write(&l.old, &l.g, "g2").await;
+    l.resume().await;
+
+    let (old, new) = (Logs::key(&l.old), Logs::key(&l.new));
+    assert_eq!(
+        log::read(&l.env.state.db, new).await.unwrap(),
+        log::LogState::Open {
+            last: 4,
+            generation: 1
+        }
+    );
+    let dm = messages.in_scope(&l.new);
+    for (want, id) in [a1, g1.clone(), a2, g2].iter().enumerate() {
+        let m = dm.message(id).await.unwrap();
+        let want = i64::try_from(want).unwrap() + 1;
+        assert_eq!((m.seq, m.n), (want, Some(want)), "{id}");
+    }
+    assert!(dm.message(&g1).await.unwrap().is_deleted());
+    // No timeline event survives the move, on either side.
+    for key in [old, new] {
+        let q = Ql::new("TimelineEvent.filter(.channel_id == ")
+            .str(key)
+            .raw(")");
+        assert!(l.env.state.db.fetch::<Any>(&q).await.unwrap().is_empty());
+    }
 }

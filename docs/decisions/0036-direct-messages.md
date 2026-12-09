@@ -410,17 +410,29 @@ names the guest, the only time a counterparty may change (§7.4). The
 - The log (`messages::relog`, `dms::relog`), moved before the row naming
   its old `dmId` is deleted, so a crash never loses a log still to
   move. Every row whose `channel_id` is the old `dmId` (`Message`,
-  `TimelineEvent`, `Reaction`, `UploadUse.scope`) moves, with the keys
+  `Reaction`, `UploadUse.scope`) moves, except its `TimelineEvent`s,
+  which are dropped (below), with the keys
   built from it (`pos`, `client_key`, `apos`, `foreign_parent`); the old
   tallies go and the new log is numbered afresh. `reply_pos` and `rpos`
   are keyed by message ids, which never change.
   - **Two logs merge** where the target already talked with the same
-    counterparty (the conservative reading of §4.8.1, which says moved
-    messages are never dropped but not how they are ordered): the items
-    of both (messages, and the edits and deletes on the timeline) are
-    interleaved by stored time, each log keeping its own order, the
-    target's first on a tie, and given positions `1, 2, 3…` afresh. A
-    log moved with no counterpart keeps its order, gaps closed. A moved
+    counterparty, in the order §7.4 *Cursors across a merge* fixes
+    (lost-conn/ofscp#79): a stable two-way merge of the two logs'
+    messages, each in its own timeline order, taking the target's next
+    message unless the moved log's next one has a strictly earlier
+    `createdAt` (ties to the target), given positions `1, 2, 3…` afresh.
+    Each message holds one position, standing as it now does: its row
+    already holds its edited content or its tombstone, so the edits and
+    deletes on the timeline (`TimelineEvent`) are deleted in the move
+    and take no positions. The spec requires this of the moved
+    messages; the target's events are dropped too, because the new
+    generation (below) cuts off every cursor into the target's old
+    timeline anyway, so keeping them would replay to no one, and one
+    rule for both sides keeps the walk (`relog_walk.rs`) a plain merge
+    of messages compared only by `createdAt`. Ordinals and unread
+    counts follow: the merged log is numbered afresh from its messages,
+    and read markers name message ids. A log moved with no counterpart
+    keeps its order, gaps closed (and its events dropped). A moved
     message whose `clientMessageId` its author already used in the
     merged log has it cleared (§4.8.1).
   - **Cursors** (§7.4 *Cursors across a merge*, lost-conn/ofscp#78, a
