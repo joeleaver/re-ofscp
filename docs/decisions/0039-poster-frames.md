@@ -156,9 +156,10 @@ way, so failing per upload would only repeat it (`media/poster/outage.rs`):
   reliable.
 
 Tests: `uploads_go_on_without_poster_frames_while_no_worker_can_start`
-(`tests/media_poster.rs`) and
-`a_worker_that_could_not_start_is_tried_again_after_the_hold_off`
-(`tests/poster_worker.rs`).
+(`tests/media_poster.rs`); the outage tests in `tests/poster_worker.rs`
+(the hold-off, the retry after it, a worker that starts and then fails
+or replies, refused limits, and a video over the input cap), one
+behaviour each; and the unit tests in `media/poster/outage.rs`.
 
 ### Decoding
 

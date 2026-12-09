@@ -209,39 +209,223 @@ fn place(script_text: &str, to: &std::path::Path) {
     assert!(copied.success());
 }
 
-/// After a worker could not start, none is started until the hold-off
-/// is over; then one is tried again. A worker that starts ends the
-/// outage, so the next failure is a new outage, warned about again.
+// ---- When the worker cannot start (docs/decisions/0039) ----
+
+/// How long the outage tests hold off. Generous, so that a loaded CI
+/// host still makes the next call well inside it.
+const HOLD_OFF: Duration = Duration::from_secs(2);
+
+/// Longer than [`HOLD_OFF`], with room to spare.
+const PAST_HOLD_OFF: Duration = Duration::from_millis(2_600);
+
+const SPAWN_FAILED: &str = "no poster frames: the worker could not start";
+const LIMITS_FAILED: &str = "no poster frames: the worker could not set its resource limits";
+const STILL_FAILING: &str = "a poster worker still cannot start";
+const STARTED_AGAIN: &str = "poster frames: a worker started again";
+
+/// A worker path in a directory of its own, whose program the test
+/// swaps: missing (it cannot be spawned), a stand-in script, or the real
+/// binary.
+struct Slot {
+    dir: tempfile::TempDir,
+    worker: PathBuf,
+}
+
+impl Slot {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let worker = dir.path().join("worker");
+        Self { dir, worker }
+    }
+
+    /// The file the stand-ins touch when they run.
+    fn ran(&self) -> PathBuf {
+        self.dir.path().join("ran")
+    }
+
+    /// Whether a stand-in ran since the last call, forgetting it.
+    fn took_ran(&self) -> bool {
+        std::fs::remove_file(self.ran()).is_ok()
+    }
+
+    /// Nothing at the worker's path, so spawning it fails.
+    fn gone(&self) {
+        match std::fs::remove_file(&self.worker) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    /// A stand-in that notes it ran and exits with `code`. It uses only
+    /// shell builtins: the worker runs with an empty environment.
+    fn exits(&self, code: i32) {
+        // Removed first, so that `cp` never writes through a link to the
+        // real binary.
+        self.gone();
+        let ran = self.ran();
+        place(
+            &format!("#!/bin/sh\n: > '{}'\nexit {code}\n", ran.display()),
+            &self.worker,
+        );
+    }
+
+    /// The real worker.
+    fn real(&self) {
+        self.gone();
+        std::os::unix::fs::symlink(BIN, &self.worker).unwrap();
+    }
+
+    fn poster(&self, retry_after: Duration) -> ProcessPoster {
+        ProcessPoster::new(&self.worker).with_retry_after(retry_after)
+    }
+}
+
+/// How many captured events at `level` say `message`.
+fn logged(text: &str, level: &str, message: &str) -> usize {
+    let level = format!("\"level\":\"{level}\"");
+    text.lines()
+        .filter(|l| l.contains(&level) && l.contains(message))
+        .count()
+}
+
+/// During the hold-off after a worker could not be spawned, none is
+/// started, and the failure is warned about once.
+#[tokio::test]
+async fn no_worker_is_started_during_the_hold_off() {
+    let (logs, _guard) = capture_logs();
+    let slot = Slot::new();
+    let poster = slot.poster(Duration::from_secs(3600));
+    assert_eq!(frame_of(&poster, "video/mp4", H264).await, None);
+    slot.exits(1);
+    assert_eq!(frame_of(&poster, "video/mp4", H264).await, None);
+    assert!(!slot.took_ran(), "started during the hold-off");
+    let text = logs.text();
+    assert_eq!(logged(&text, "WARN", SPAWN_FAILED), 1, "{text}");
+}
+
+/// After the hold-off one worker is tried. If it cannot start either,
+/// that is logged at debug, not warned about again, and the hold-off
+/// starts over.
 #[tokio::test]
 async fn a_worker_that_could_not_start_is_tried_again_after_the_hold_off() {
     let (logs, _guard) = capture_logs();
-    let dir = tempfile::tempdir().unwrap();
-    let worker = dir.path().join("worker");
-    let poster = ProcessPoster::new(&worker).with_retry_after(Duration::from_millis(500));
+    let slot = Slot::new();
+    let poster = slot.poster(HOLD_OFF);
     assert_eq!(frame_of(&poster, "video/mp4", H264).await, None);
-    let ran = dir.path().join("ran");
-    place(
-        &format!("#!/bin/sh\n: > '{}'\nexit 1\n", ran.display()),
-        &worker,
-    );
-    assert_eq!(frame_of(&poster, "video/mp4", H264).await, None);
-    assert!(!ran.exists(), "started during the hold-off");
-    tokio::time::sleep(Duration::from_millis(600)).await;
-    assert_eq!(frame_of(&poster, "video/mp4", H264).await, None);
-    assert!(ran.exists(), "not tried again after the hold-off");
-    // The real worker, in its place, makes a frame.
-    std::fs::remove_file(&worker).unwrap();
-    std::os::unix::fs::symlink(BIN, &worker).unwrap();
-    assert_eq!(frame_of(&poster, "video/mp4", H264).await, Some((480, 270)));
-    // Gone again: a new outage, so a new warning, at once.
-    std::fs::remove_file(&worker).unwrap();
+    tokio::time::sleep(PAST_HOLD_OFF).await;
+    // Tried again, and still missing.
     assert_eq!(frame_of(&poster, "video/mp4", H264).await, None);
     let text = logs.text();
-    let count = |what: &str| text.lines().filter(|l| l.contains(what)).count();
-    assert_eq!(
-        count("no poster frames: the worker could not start"),
-        2,
-        "{text}"
-    );
-    assert_eq!(count("poster frames: a worker started again"), 1, "{text}");
+    assert_eq!(logged(&text, "WARN", SPAWN_FAILED), 1, "{text}");
+    assert_eq!(logged(&text, "DEBUG", STILL_FAILING), 1, "{text}");
+    // The hold-off started over: a worker now in place waits for it.
+    slot.exits(1);
+    assert_eq!(frame_of(&poster, "video/mp4", H264).await, None);
+    assert!(!slot.took_ran(), "started during the renewed hold-off");
+    tokio::time::sleep(PAST_HOLD_OFF).await;
+    assert_eq!(frame_of(&poster, "video/mp4", H264).await, None);
+    assert!(slot.took_ran(), "not tried again after the hold-off");
+}
+
+/// A worker that starts and takes its limits ends the outage even when
+/// it then fails (here, a bad exit status), so the next failure to start
+/// is a new outage, warned about again.
+#[tokio::test]
+async fn a_worker_that_starts_and_then_fails_ends_the_outage() {
+    let (logs, _guard) = capture_logs();
+    let slot = Slot::new();
+    // No hold-off, so every call starts a worker.
+    let poster = slot.poster(Duration::ZERO);
+    assert_eq!(frame_of(&poster, "video/mp4", H264).await, None);
+    slot.exits(1);
+    assert_eq!(frame_of(&poster, "video/mp4", H264).await, None);
+    assert!(slot.took_ran());
+    slot.gone();
+    assert_eq!(frame_of(&poster, "video/mp4", H264).await, None);
+    let text = logs.text();
+    assert_eq!(logged(&text, "INFO", STARTED_AGAIN), 1, "{text}");
+    assert_eq!(logged(&text, "WARN", SPAWN_FAILED), 2, "{text}");
+    assert_eq!(logged(&text, "DEBUG", STILL_FAILING), 0, "{text}");
+}
+
+/// A worker that starts and replies ends the outage, whether or not it
+/// found a frame.
+#[tokio::test]
+async fn a_worker_that_replies_ends_the_outage() {
+    for (video, frame) in [(H264, Some((480, 270))), (b"garbage".as_slice(), None)] {
+        let (logs, _guard) = capture_logs();
+        let slot = Slot::new();
+        let poster = slot.poster(Duration::ZERO);
+        assert_eq!(frame_of(&poster, "video/mp4", H264).await, None);
+        slot.real();
+        assert_eq!(frame_of(&poster, "video/mp4", video).await, frame);
+        slot.gone();
+        assert_eq!(frame_of(&poster, "video/mp4", H264).await, None);
+        let text = logs.text();
+        assert_eq!(logged(&text, "INFO", STARTED_AGAIN), 1, "{frame:?}: {text}");
+        assert_eq!(logged(&text, "WARN", SPAWN_FAILED), 2, "{frame:?}: {text}");
+    }
+}
+
+/// A worker that cannot take its limits begins an outage, logged once at
+/// error. It started, but did not take its limits, so it does not end the
+/// outage either: the next failure is the same outage.
+#[tokio::test]
+async fn a_worker_that_cannot_take_its_limits_begins_an_outage() {
+    let (logs, _guard) = capture_logs();
+    let slot = Slot::new();
+    let poster = slot.poster(Duration::ZERO);
+    slot.exits(worker::EXIT_LIMITS);
+    assert_eq!(frame_of(&poster, "video/mp4", H264).await, None);
+    assert!(slot.took_ran());
+    assert_eq!(frame_of(&poster, "video/mp4", H264).await, None);
+    assert!(slot.took_ran());
+    slot.gone();
+    assert_eq!(frame_of(&poster, "video/mp4", H264).await, None);
+    let text = logs.text();
+    assert_eq!(logged(&text, "ERROR", LIMITS_FAILED), 1, "{text}");
+    assert_eq!(logged(&text, "DEBUG", STILL_FAILING), 2, "{text}");
+    assert_eq!(logged(&text, "WARN", SPAWN_FAILED), 0, "{text}");
+    assert_eq!(logged(&text, "INFO", STARTED_AGAIN), 0, "{text}");
+
+    // And it holds off the next worker.
+    let held = Slot::new();
+    let poster = held.poster(Duration::from_secs(3600));
+    held.exits(worker::EXIT_LIMITS);
+    assert_eq!(frame_of(&poster, "video/mp4", H264).await, None);
+    assert!(held.took_ran());
+    assert_eq!(frame_of(&poster, "video/mp4", H264).await, None);
+    assert!(!held.took_ran(), "started during the hold-off");
+}
+
+/// A video over the input cap is refused before any worker is spawned,
+/// so it neither begins an outage nor ends one.
+#[tokio::test]
+async fn a_video_over_the_input_cap_neither_begins_nor_ends_an_outage() {
+    let (logs, _guard) = capture_logs();
+    let small = Limits {
+        max_input: 1000,
+        ..LIMITS
+    };
+
+    // No outage begins: the next video's worker starts at once.
+    let slot = Slot::new();
+    let poster = slot.poster(Duration::from_secs(3600)).with_limits(small);
+    slot.exits(1);
+    assert_eq!(frame_of(&poster, "video/mp4", H264).await, None);
+    assert!(!slot.took_ran(), "sent over the cap");
+    assert_eq!(frame_of(&poster, "video/mp4", b"garbage").await, None);
+    assert!(slot.took_ran(), "held off after a video over the cap");
+
+    // An outage under way goes on: the next failure is not a new one.
+    let down = Slot::new();
+    let poster = down.poster(Duration::ZERO).with_limits(small);
+    assert_eq!(frame_of(&poster, "video/mp4", b"garbage").await, None);
+    assert_eq!(frame_of(&poster, "video/mp4", H264).await, None);
+    assert_eq!(frame_of(&poster, "video/mp4", b"garbage").await, None);
+    let text = logs.text();
+    assert_eq!(logged(&text, "WARN", SPAWN_FAILED), 1, "{text}");
+    assert_eq!(logged(&text, "DEBUG", STILL_FAILING), 1, "{text}");
+    assert_eq!(logged(&text, "INFO", STARTED_AGAIN), 0, "{text}");
 }
