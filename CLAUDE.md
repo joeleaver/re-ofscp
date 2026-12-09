@@ -84,7 +84,7 @@ Each question should include:
 - **Conformance:**
   - Validate real responses against the spec's own JSON Schemas, referenced from the sibling `../ofscp` checkout. CI should clone `lost-conn/ofscp` beside the repo, as Forumall's CI does.
   - Reproduce the signing, WebSocket-auth and `dmId` vectors byte-for-byte.
-  - `CONFORMANCE.md` maps every item of the spec's §12 checklist to its status and evidence. **Every PR keeps it true:** a change that finishes, starts or breaks a §12 item updates that row in the same PR. `crates/re-ofscp-server/tests/conformance_doc.rs` fails when a §12 item has no row, a row's text no longer matches the spec, or cited evidence is missing. When the spec adds or rewords an item, update the file.
+  - `CONFORMANCE.md` maps every item of the spec's §12 checklist to its status and evidence. **Every PR keeps it true:** a change that finishes, starts or breaks a §12 item updates that row in the same PR. `crates/re-ofscp-server/tests/conformance_doc.rs` fails when a §12 item has no row, a row's text no longer matches the spec, or cited evidence is missing. When the spec adds or rewords an item, update the file. Change only the row: the file stores no counts, since two PRs that each move a row would merge cleanly and leave stored counts wrong. To quote counts (in a PR or a report), print them with `cargo test -p re-ofscp-server --test conformance_doc -- --exact print_summary --nocapture`.
 - **Operations:**
   - Structured JSON logs (`tracing`), `/api/health`, graceful shutdown, and rate limits on auth and federation ingest.
   - An audit log for admin actions.
