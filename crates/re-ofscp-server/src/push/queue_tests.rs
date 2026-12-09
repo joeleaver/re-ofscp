@@ -245,3 +245,64 @@ async fn a_push_offered_later_is_queued_then_and_waited_for() {
     assert!(tokio::time::Instant::now() >= at);
     assert_eq!(*log.lock().unwrap(), ["alice/msg_0"]);
 }
+
+#[tokio::test(start_paused = true)]
+async fn at_shutdown_put_off_pushes_are_dropped_not_waited_for() {
+    let (q, log) = recording(limits(1, 8, 64));
+    let start = tokio::time::Instant::now();
+    let at = start + Duration::from_secs(3600);
+    q.later(job("alice", 0), at);
+    q.later(job("bob", 1), at);
+    q.offer(job("carol", 2));
+    q.stop_delaying();
+    // Only carol's push is waited for: `finish` would time out first.
+    finish(&q).await;
+    assert!(tokio::time::Instant::now() < at);
+    // Nor is one put off afterwards.
+    q.later(job("alice", 3), start);
+    assert_eq!(q.unfinished(), 0);
+    tokio::time::sleep_until(at + Duration::from_secs(1)).await;
+    assert_eq!(*log.lock().unwrap(), ["carol/msg_2"]);
+    assert_eq!(q.dropped(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn put_off_pushes_count_toward_the_total() {
+    let (q, log) = recording(limits(1, 8, 2));
+    let hold = q.hold();
+    let at = tokio::time::Instant::now() + Duration::from_secs(3);
+    q.offer(job("alice", 0));
+    q.later(job("bob", 1), at);
+    // Full: neither a push put off nor one offered finds room.
+    q.later(job("carol", 2), at);
+    q.offer(job("dave", 3));
+    assert_eq!((q.unfinished(), q.dropped()), (2, 2));
+    drop(hold);
+    finish(&q).await;
+    assert_eq!(*log.lock().unwrap(), ["alice/msg_0", "bob/msg_1"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_user_s_put_off_pushes_are_bounded_and_queued_in_order() {
+    let (q, log) = recording(limits(1, 3, 64));
+    let at = tokio::time::Instant::now() + Duration::from_secs(3);
+    // More than the user's bound, all due at once: the oldest gives way,
+    // and the rest join the line in the order they were put off.
+    for i in 0..4 {
+        q.later(job("alice", i), at);
+    }
+    assert_eq!((q.unfinished(), q.dropped()), (3, 1));
+    // One due sooner, though put off later, is queued sooner.
+    let (r, early) = recording(limits(1, 3, 64));
+    r.later(job("bob", 0), at);
+    r.later(job("bob", 1), at - Duration::from_secs(2));
+    finish(&q).await;
+    finish(&r).await;
+    assert_eq!(
+        *log.lock().unwrap(),
+        ["alice/msg_1", "alice/msg_2", "alice/msg_3"]
+    );
+    assert_eq!(*early.lock().unwrap(), ["bob/msg_1", "bob/msg_0"]);
+    // Each user's timer stopped with their last push.
+    assert!(q.shared.lock().delayed.is_empty());
+}

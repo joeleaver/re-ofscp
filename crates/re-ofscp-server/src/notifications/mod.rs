@@ -172,7 +172,8 @@ impl Notifications {
 
     /// This provider hosts direct calls (§9.7), whose missed calls the
     /// feed holds: its answers' `counts` carry `missedCall` from now on
-    /// (§10.1). Called by the call layer when it is built.
+    /// (§10.1), and not only for users who have such entries
+    /// ([`counts`]). Called by the call layer when it is built.
     pub fn hosts_direct_calls(&self) {
         self.missed_calls.store(true, Ordering::Relaxed);
     }
@@ -346,9 +347,11 @@ impl Notifications {
     }
 }
 
-/// Unseen entries per kind; `missedCall` only where direct calls are
-/// hosted (§10.1: the count is optional, and the entries come only from
-/// a provider that hosts them).
+/// Unseen entries per kind. `missedCall` (optional in §10.1) where direct
+/// calls are hosted (`missed_calls`), and wherever `entries` hold one: a
+/// provider that stopped hosting calls still lists the missed calls made
+/// before, and §10.1's `counts` are the unseen entries of each type, so
+/// it counts them too rather than leave them out of the badge.
 fn counts(entries: &[StoredEntry], missed_calls: bool) -> NotificationCounts {
     let unseen = |k: &str| {
         entries
@@ -356,11 +359,12 @@ fn counts(entries: &[StoredEntry], missed_calls: bool) -> NotificationCounts {
             .filter(|e| e.seen_at == 0 && e.kind == k)
             .count() as u64
     };
+    let any_missed = || entries.iter().any(|e| e.kind == kind::MISSED_CALL);
     NotificationCounts {
         mention: unseen(kind::MENTION),
         reply: unseen(kind::REPLY),
         message: Some(unseen(kind::MESSAGE)),
-        missed_call: missed_calls.then(|| unseen(kind::MISSED_CALL)),
+        missed_call: (missed_calls || any_missed()).then(|| unseen(kind::MISSED_CALL)),
     }
 }
 
@@ -399,4 +403,37 @@ fn to_wire(owner: &Actor, e: &StoredEntry) -> Result<Notification, DbError> {
 pub async fn purge_channel(db: &Db, channel_id: &str) -> Result<(), DbError> {
     store::purge_channel(db, channel_id).await?;
     settings::purge_channel(db, channel_id).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(kind: &str, seen_at: i64) -> StoredEntry {
+        StoredEntry {
+            id: "ntf_1".to_owned(),
+            n: 1,
+            kind: kind.to_owned(),
+            message_id: String::new(),
+            channel_id: String::new(),
+            group_id: String::new(),
+            call_id: "call_1".to_owned(),
+            video: false,
+            author: "bob@a.example".to_owned(),
+            created_at: 0,
+            seen_at,
+            read_at: 0,
+        }
+    }
+
+    #[test]
+    fn missed_calls_are_counted_where_hosted_or_held() {
+        let mention = [entry(kind::MENTION, 0)];
+        assert_eq!(counts(&mention, false).missed_call, None);
+        assert_eq!(counts(&mention, true).missed_call, Some(0));
+        // No longer hosted, the entries made before are still counted.
+        let held = [entry(kind::MISSED_CALL, 0), entry(kind::MISSED_CALL, 5)];
+        assert_eq!(counts(&held, false).missed_call, Some(1));
+        assert_eq!(counts(&held[1..], false).missed_call, Some(0));
+    }
 }

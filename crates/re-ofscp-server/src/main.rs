@@ -251,14 +251,17 @@ async fn serve() -> anyhow::Result<()> {
         );
     }
     // The pushes those entries and earlier ones are still owed
-    // (docs/decisions/0024), likewise.
-    if let Some(push) = push
-        && !shutdown::wait(began, shutdown::PUSHES, push.flush()).await
-    {
-        tracing::warn!(
-            pushes = push.unfinished(),
-            "shutting down with pushes not sent"
-        );
+    // (docs/decisions/0024), likewise. Ring pushes put off until their
+    // callee's rest ends are dropped rather than waited for: their rings
+    // end with the process.
+    if let Some(push) = push {
+        push.stop_delaying();
+        if !shutdown::wait(began, shutdown::PUSHES, push.flush()).await {
+            tracing::warn!(
+                pushes = push.unfinished(),
+                "shutting down with pushes not sent"
+            );
+        }
     }
     // The fence's last round: the queues just flushed wrote rows naming
     // guests, and the notes of those writes live only in memory. Its

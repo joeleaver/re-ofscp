@@ -32,11 +32,17 @@ pub struct Lanes {
     call: Lane,
 }
 
+/// The drainers of the `message` lane, and again of the call lane, out of
+/// `slots` ([`Limits::slots`]): a quarter, and at least one. The one rule
+/// for both [`Lanes::new`] and [`CALL_DRAINERS`](super::CALL_DRAINERS).
+pub const fn quarter(slots: usize) -> usize {
+    if slots < 4 { 1 } else { slots / 4 }
+}
+
 impl Lanes {
-    /// Lanes that run `run`, with `limits` (of its slots, a quarter for
-    /// `message` entries and the rest for the direct lane; a quarter again
-    /// for rings, see [`CALL_DRAINERS`](super::CALL_DRAINERS); the other bounds for each lane)
-    /// and `pace`.
+    /// Lanes that run `run`, with `limits` (of its slots, a [`quarter`]
+    /// for `message` entries and the rest for the direct lane; a quarter
+    /// again for rings; the other bounds for each lane) and `pace`.
     pub fn new(run: &Run, limits: Limits, pace: &Pace) -> Self {
         let (burst, per_minute) = pace.per_user;
         let lane = |slots| Lane {
@@ -44,7 +50,7 @@ impl Lanes {
             sends: RateLimiter::new(burst, per_minute, RATE_KEYS),
             rests: Rests::default(),
         };
-        let few = (limits.slots / 4).max(1);
+        let few = quarter(limits.slots);
         Self {
             direct: lane(limits.slots.saturating_sub(few).max(1)),
             message: lane(few),
@@ -75,6 +81,14 @@ impl Lanes {
             self.message.queue.hold(),
             self.call.queue.hold(),
         ]
+    }
+
+    /// Drop every push put off and any put off from now on
+    /// ([`Queue::stop_delaying`]): at shutdown.
+    pub fn stop_delaying(&self) {
+        self.direct.queue.stop_delaying();
+        self.message.queue.stop_delaying();
+        self.call.queue.stop_delaying();
     }
 
     /// Wait until every push offered so far has been sent or given up on.

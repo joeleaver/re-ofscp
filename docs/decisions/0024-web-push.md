@@ -131,7 +131,11 @@ DMs are not built, so nothing pushes them. A push's contents come from a
   a drainer of a lane for about a fifth of the time at most. Without a free
   slot a push holds one for 4 s of retry waits and no rest follows; and many such accounts together can still slow
   everyone's pushes (there is no open registration). The price is that their
-  other browsers miss pushes meanwhile.
+  other browsers miss pushes meanwhile. A ring push is put off until the
+  rest ends instead (0028): put-off pushes wait outside the user's line, at
+  most 16 per user (the oldest gives way) and counted toward the 8192, and
+  when their time comes they join the line in the order they were put off,
+  under its rules. A graceful shutdown drops them rather than waiting.
 
 ### Delivery (`src/push/deliver.rs`)
 

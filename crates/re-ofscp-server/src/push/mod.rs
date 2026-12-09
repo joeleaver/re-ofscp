@@ -57,8 +57,8 @@ use crate::signing::Clock;
 /// different user of its lane ([`Limits::slots`]).
 pub const DRAINERS: usize = 16;
 /// Pushes handled at once by the call lane, on top of [`DRAINERS`]
-/// (`lane.rs`).
-pub const CALL_DRAINERS: usize = DRAINERS / 4;
+/// (`lane.rs`), when [`Limits::slots`] is the default.
+pub const CALL_DRAINERS: usize = lane::quarter(DRAINERS);
 /// Requests to push services at once: a slot for every subscription of
 /// every push being handled, so none waits for one after its checks.
 const MAX_IN_FLIGHT: usize = (DRAINERS + CALL_DRAINERS) * MAX_PER_USER;
@@ -367,6 +367,14 @@ impl Push {
     /// Start no push until the returned [`Hold`]s are dropped (tests).
     pub fn hold(&self) -> [Hold; 3] {
         self.lanes.hold()
+    }
+
+    /// Drop every ring push put off until its user's rest ends, and any
+    /// put off from now on, so that [`Self::flush`] waits for none: at
+    /// shutdown, where the rings end with the process
+    /// ([`queue::Queue::stop_delaying`]).
+    pub fn stop_delaying(&self) {
+        self.lanes.stop_delaying();
     }
 
     /// Wait until every push offered so far has been sent or given up on.
