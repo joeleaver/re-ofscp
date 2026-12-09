@@ -46,7 +46,9 @@ use crate::ws::Hub;
 /// its ring-ended and missed-call pushes to wait their turn and be tried.
 /// A push whose ring is forgotten is not sent.
 const RETAIN: Duration = Duration::from_secs(10 * 60);
-/// Most rings remembered; past it the oldest are forgotten first.
+/// Most rings remembered before ended ones are forgotten early, oldest
+/// ended first. A ring that still rings is never forgotten for room
+/// (docs/decisions/0028, **Pushes and missed calls**).
 const MAX_RINGS: usize = 10_000;
 
 /// One ring, as the ledger holds it.
@@ -72,24 +74,89 @@ pub(super) struct Ring {
     pub entry: Option<String>,
 }
 
+/// The rings remembered.
+///
+/// Each is forgotten [`RETAIN`] after it could last have rung. Past
+/// [`MAX_RINGS`], ended rings are forgotten early, the first to end first:
+/// their ring-ended and missed-call pushes, if still to be sent, are then
+/// not sent (their `missedCall` entries are made all the same, from the
+/// copy [`RingNotices::ended`] took). A ring that still rings is never
+/// forgotten for room, so its end always finds it: each is a call the
+/// call machine holds in memory too, ending within its ring time, so the
+/// ledger adds one record to each of those and no bound of its own.
 #[derive(Debug, Default)]
 struct Ledger {
     rings: HashMap<LocalId, Ring>,
     /// The rings in the order they started, with when each may be
-    /// forgotten.
+    /// forgotten. May name rings already forgotten.
     order: VecDeque<(Instant, LocalId)>,
+    /// The rings that ended, in the order they ended. May name rings
+    /// already forgotten.
+    ended: VecDeque<LocalId>,
+    /// Ended rings forgotten early for room.
+    evicted: u64,
+    /// Rings started while the ledger held [`MAX_RINGS`] that still rang.
+    beyond: u64,
 }
 
 impl Ledger {
-    /// Forget the rings past their time at `now`, and the oldest beyond
-    /// [`MAX_RINGS`].
-    fn prune(&mut self, now: Instant) {
-        while let Some((forget_at, call)) = self.order.front() {
-            if *forget_at > now && self.order.len() < MAX_RINGS {
-                break;
+    /// Remember `ring` (the call `call`), started at `now`.
+    fn start(&mut self, call: LocalId, ring: Ring, now: Instant) {
+        self.prune(now);
+        if self.rings.len() >= MAX_RINGS {
+            self.beyond += 1;
+            if self.beyond.is_power_of_two() {
+                tracing::warn!(
+                    beyond = self.beyond,
+                    "the ring ledger holds only rings still ringing; it grows past its bound"
+                );
             }
-            self.rings.remove(call);
-            self.order.pop_front();
+        }
+        self.order.push_back((ring.until + RETAIN, call.clone()));
+        self.rings.insert(call, ring);
+    }
+
+    /// `call`'s ring ended with `outcome`: it as it now stands, if it is
+    /// remembered.
+    fn end(&mut self, call: &LocalId, outcome: RingOutcome) -> Option<Ring> {
+        let ring = self.rings.get_mut(call)?;
+        if ring.outcome.is_none() {
+            self.ended.push_back(call.clone());
+        }
+        ring.outcome = Some(outcome);
+        Some(ring.clone())
+    }
+
+    /// Forget the rings past their time at `now`, and ended ones, the
+    /// first to end first, until there is room for one more.
+    fn prune(&mut self, now: Instant) {
+        while self.order.front().is_some_and(|(at, _)| *at <= now) {
+            if let Some((_, call)) = self.order.pop_front() {
+                self.rings.remove(&call);
+            }
+        }
+        while self.rings.len() >= MAX_RINGS {
+            let Some(call) = self.ended.pop_front() else {
+                break;
+            };
+            if self.rings.remove(&call).is_some() {
+                self.evicted += 1;
+                if self.evicted.is_power_of_two() {
+                    tracing::warn!(
+                        evicted = self.evicted,
+                        "the ring ledger is full; ended rings are forgotten early, and their \
+                         pushes still to be sent are not sent"
+                    );
+                }
+            }
+        }
+        // Names of forgotten rings, dropped once they are most of a queue.
+        let rings = &self.rings;
+        if self.order.len() > 2 * rings.len() + 64 {
+            self.order.retain(|(_, call)| rings.contains_key(call));
+        }
+        if self.ended.len() > 2 * rings.len() + 64 {
+            self.ended.retain(|call| rings.contains_key(call));
         }
     }
 }
@@ -136,6 +203,8 @@ impl std::fmt::Debug for RingNotices {
 impl RingNotices {
     /// Notices made of `parts`, the source of Web Push's call pushes.
     pub fn new(parts: NoticeParts) -> Arc<Self> {
+        // Built only where direct calls are hosted.
+        parts.feed.hosts_direct_calls();
         let notices = Arc::new_cyclic(|me: &Weak<Self>| Self {
             me: me.clone(),
             gate: parts.gate,
@@ -177,25 +246,21 @@ impl RingNotices {
     pub(super) fn started(&self, call: LocalId, ring: StartedRing) {
         let now = Instant::now();
         let until = now + ring.rings_for;
-        {
-            let mut ledger = self.ledger();
-            ledger.prune(now);
-            ledger.order.push_back((until + RETAIN, call.clone()));
-            ledger.rings.insert(
-                call.clone(),
-                Ring {
-                    dm_id: ring.dm_id.clone(),
-                    caller: ring.caller,
-                    callee: ring.callee.clone(),
-                    video: ring.video,
-                    rings_for: ring.rings_for,
-                    until,
-                    outcome: None,
-                    rung: HashSet::new(),
-                    entry: None,
-                },
-            );
-        }
+        self.ledger().start(
+            call.clone(),
+            Ring {
+                dm_id: ring.dm_id.clone(),
+                caller: ring.caller,
+                callee: ring.callee.clone(),
+                video: ring.video,
+                rings_for: ring.rings_for,
+                until,
+                outcome: None,
+                rung: HashSet::new(),
+                entry: None,
+            },
+            now,
+        );
         self.offer(CALL_KIND, &ring.callee, &ring.dm_id, &call);
     }
 
@@ -204,13 +269,10 @@ impl RingNotices {
     /// and for a missed or cancelled ring make the `missedCall` entry and
     /// offer its push, off this thread. Never waits.
     pub(super) fn ended(&self, call: LocalId, outcome: RingOutcome) {
-        let Some(ring) = ({
-            let mut ledger = self.ledger();
-            ledger.rings.get_mut(&call).map(|ring| {
-                ring.outcome = Some(outcome);
-                ring.clone()
-            })
-        }) else {
+        let ended = self.ledger().end(&call, outcome);
+        let Some(ring) = ended else {
+            // Forgotten only past its time, long after it could ring.
+            tracing::warn!(call = %call, "a ring ended that the ledger no longer holds");
             return;
         };
         // Offered whether or not the ring push has been sent yet: they
@@ -354,25 +416,71 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_ledger_forgets_rings_past_their_time_and_beyond_its_bound() {
+    async fn the_ledger_forgets_rings_past_their_time() {
         let now = Instant::now();
         let mut ledger = Ledger::default();
         for n in 0..3 {
-            let at = now + Duration::from_secs(n);
-            ledger.order.push_back((at, id(n as usize)));
-            ledger.rings.insert(id(n as usize), ring(at));
+            let until = now + Duration::from_secs(n);
+            ledger.start(id(n as usize), ring(until), now);
         }
-        ledger.prune(now + Duration::from_secs(1));
+        ledger.prune(now + RETAIN + Duration::from_secs(1));
         assert_eq!(ledger.rings.len(), 1);
         assert!(ledger.rings.contains_key(&id(2)));
-        let far = now + Duration::from_secs(3600);
-        for n in 3..MAX_RINGS + 5 {
-            ledger.order.push_back((far, id(n)));
-            ledger.rings.insert(id(n), ring(far));
+        // Ringing or not.
+        ledger.end(&id(2), RingOutcome::Missed);
+        ledger.prune(now + RETAIN + Duration::from_secs(2));
+        assert!(ledger.rings.is_empty());
+        assert_eq!(ledger.evicted, 0);
+    }
+
+    /// Full, the ledger forgets ended rings first, the first to end first,
+    /// and never a ring that still rings: its end finds it, so its
+    /// ring-ended push and missed call are owed as ever.
+    #[tokio::test]
+    async fn a_full_ledger_forgets_ended_rings_never_ringing_ones() {
+        let now = Instant::now();
+        let until = now + Duration::from_secs(45);
+        let mut ledger = Ledger::default();
+        // The oldest rings still ring; later ones ended, in reverse order.
+        for n in 0..MAX_RINGS {
+            ledger.start(id(n), ring(until), now);
         }
-        ledger.prune(now);
-        assert!(ledger.rings.len() < MAX_RINGS);
-        assert!(!ledger.rings.contains_key(&id(3)));
-        assert!(ledger.rings.contains_key(&id(MAX_RINGS + 4)));
+        for n in (100..200).rev() {
+            assert!(ledger.end(&id(n), RingOutcome::Answered).is_some());
+        }
+        for n in MAX_RINGS..MAX_RINGS + 10 {
+            ledger.start(id(n), ring(until), now);
+        }
+        assert_eq!(ledger.rings.len(), MAX_RINGS);
+        assert_eq!(ledger.evicted, 10);
+        // The first ten to end: 199 down to 190.
+        for n in 190..200 {
+            assert!(!ledger.rings.contains_key(&id(n)), "{n}");
+        }
+        assert!(ledger.rings.contains_key(&id(189)));
+        for n in 0..100 {
+            let ended = ledger.end(&id(n), RingOutcome::Missed);
+            assert!(ended.is_some(), "ringing {n} was kept");
+        }
+        assert_eq!(ledger.beyond, 0);
+    }
+
+    /// With only rings still ringing, the ledger goes past its bound
+    /// rather than lose one, and counts it.
+    #[tokio::test]
+    async fn a_ledger_of_ringing_rings_grows_past_its_bound() {
+        let now = Instant::now();
+        let until = now + Duration::from_secs(45);
+        let mut ledger = Ledger::default();
+        for n in 0..MAX_RINGS + 3 {
+            ledger.start(id(n), ring(until), now);
+        }
+        assert_eq!(ledger.rings.len(), MAX_RINGS + 3);
+        assert_eq!((ledger.evicted, ledger.beyond), (0, 3));
+        assert!(ledger.end(&id(0), RingOutcome::Missed).is_some());
+        // Once rings end, room is made from them again.
+        ledger.start(id(MAX_RINGS + 3), ring(until), now);
+        assert_eq!(ledger.evicted, 1);
+        assert!(!ledger.rings.contains_key(&id(0)));
     }
 }

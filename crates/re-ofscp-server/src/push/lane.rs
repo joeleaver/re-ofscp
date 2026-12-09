@@ -6,8 +6,11 @@
 //! drainers, rates and rests, so a flood of one takes none of these from
 //! the others. A ring and the ring-ended push that stops it share their
 //! lane, so a user's ring-ended push is handled after their ring push has
-//! been (a user is in at most one turn of a lane at a time). A subscription's cooldown and a push service's slots
-//! are common to both (docs/decisions/0024, *Queueing*).
+//! been (a user is in at most one turn of a lane at a time). The call
+//! lane's drainers are its own, on top of the others', so rings take none
+//! of the drainers mentions and DMs had before calls. A subscription's
+//! cooldown and a push service's slots are common to all three
+//! (docs/decisions/0024, *Queueing*; 0028, **Pushes and missed calls**).
 
 use super::known::Rests;
 use super::queue::{Hold, Limits, Queue, Run};
@@ -30,8 +33,9 @@ pub struct Lanes {
 }
 
 impl Lanes {
-    /// Lanes that run `run`, with `limits` (a quarter of its slots each
-    /// for `message` entries and for rings, the other bounds for each lane)
+    /// Lanes that run `run`, with `limits` (of its slots, a quarter for
+    /// `message` entries and the rest for the direct lane; a quarter again
+    /// for rings, see [`CALL_DRAINERS`](super::CALL_DRAINERS); the other bounds for each lane)
     /// and `pace`.
     pub fn new(run: &Run, limits: Limits, pace: &Pace) -> Self {
         let (burst, per_minute) = pace.per_user;
@@ -42,7 +46,7 @@ impl Lanes {
         };
         let few = (limits.slots / 4).max(1);
         Self {
-            direct: lane(limits.slots.saturating_sub(2 * few).max(1)),
+            direct: lane(limits.slots.saturating_sub(few).max(1)),
             message: lane(few),
             call: lane(few),
         }
@@ -137,7 +141,7 @@ mod tests {
     #[tokio::test]
     async fn the_lanes_share_out_the_slots() {
         let run: Run = Arc::new(|_| Box::pin(std::future::ready(())));
-        for (slots, want) in [(16, (8, 4, 4)), (4, (2, 1, 1)), (1, (1, 1, 1))] {
+        for (slots, want) in [(16, (12, 4, 4)), (4, (3, 1, 1)), (1, (1, 1, 1))] {
             let limits = Limits {
                 slots,
                 ..Limits::default()

@@ -103,7 +103,8 @@ DMs are not built, so nothing pushes them. A push's contents come from a
   the poster (as 0023's queue is): the feed entry is the record, and the push
   only a hint of it, so past a bound pushes are **dropped**: a user's oldest
   past 16 of theirs, the new one past 8192 in all. Drops are logged at each
-  power of two.
+  power of two. A ring-ended push gives way to no other kind
+  (0028, **Pushes and missed calls**).
 - **Two lanes** (`src/push/lane.rs`), each with its own queue, bounds, rate,
   drainers and rests: mentions and replies, and `message` entries. One
   message makes a `message` entry for every `all`-mode member, so a busy
@@ -118,7 +119,9 @@ DMs are not built, so nothing pushes them. A push's contents come from a
   user who never subscribed usually costs one read in that time, not one per
   message.
 - At most 16 pushes are handled at once (12 and 4), one per user and lane,
-  users taking turns.
+  users taking turns. A third lane, for direct calls' ring and ring-ended
+  pushes, has 4 drainers of its own on top (0028, **Pushes and missed
+  calls**).
 - **A user whose push service took more than a second rests**: for four times
   as long as it took (requests, and the waits its failures caused), that
   user's pushes of that lane whose turn comes are dropped. It does not matter

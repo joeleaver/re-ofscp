@@ -8,6 +8,7 @@ use tokio::sync::Semaphore;
 
 use super::*;
 use crate::notifications::store::kind;
+use crate::push::{CALL_ENDED_KIND, CALL_KIND};
 
 fn job(user: &str, message: usize) -> Job {
     Job {
@@ -176,4 +177,71 @@ async fn offering_outside_a_turn_never_waits() {
     }
     assert!(q.unfinished() <= 5);
     assert!(q.dropped() >= 995);
+}
+
+/// A push of `kind` about the call `call`, to `user`.
+fn call_job(user: &str, kind: &'static str, call: usize) -> Job {
+    Job {
+        owner: Actor::parse_canonical(&format!("{user}@a.example")).unwrap(),
+        kind,
+        channel_id: "dm_1".to_owned(),
+        group_id: String::new(),
+        message_id: format!("call_{call}"),
+    }
+}
+
+#[tokio::test]
+async fn a_ring_ended_push_gives_way_to_no_other_kind() {
+    let (q, log) = recording(limits(1, 3, 64));
+    let hold = q.hold();
+    q.offer(call_job("alice", CALL_ENDED_KIND, 0));
+    // A burst behind it: each new push takes the place of the oldest that
+    // is not a ring-ended push.
+    for i in 1..6 {
+        q.offer(call_job("alice", CALL_KIND, i));
+    }
+    assert_eq!((q.unfinished(), q.dropped()), (3, 3));
+    // Full of ring-ended pushes, the line drops a new push of another
+    // kind, and a new ring-ended push takes the oldest one's place.
+    for i in 6..8 {
+        q.offer(call_job("alice", CALL_ENDED_KIND, i));
+    }
+    q.offer(call_job("alice", CALL_KIND, 8));
+    q.offer(call_job("alice", CALL_ENDED_KIND, 9));
+    assert_eq!((q.unfinished(), q.dropped()), (3, 7));
+    drop(hold);
+    finish(&q).await;
+    assert_eq!(
+        *log.lock().unwrap(),
+        ["alice/call_6", "alice/call_7", "alice/call_9"]
+    );
+}
+
+#[tokio::test]
+async fn a_ring_push_that_gives_way_takes_its_ring_ended_push() {
+    let (q, log) = recording(limits(1, 3, 64));
+    let hold = q.hold();
+    q.offer(call_job("alice", CALL_KIND, 0));
+    q.offer(call_job("alice", CALL_KIND, 1));
+    q.offer(call_job("alice", CALL_ENDED_KIND, 0));
+    // Ring 0's push gives way, and its ring-ended push goes with it.
+    q.offer(call_job("alice", CALL_KIND, 2));
+    assert_eq!((q.unfinished(), q.dropped()), (2, 2));
+    assert_eq!(q.shared.lock().queued, 2);
+    drop(hold);
+    finish(&q).await;
+    assert_eq!(*log.lock().unwrap(), ["alice/call_1", "alice/call_2"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_push_offered_later_is_queued_then_and_waited_for() {
+    let (q, log) = recording(limits(1, 8, 64));
+    let at = tokio::time::Instant::now() + Duration::from_secs(5);
+    q.later(job("alice", 0), at);
+    assert_eq!(q.unfinished(), 1);
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(log.lock().unwrap().is_empty());
+    finish(&q).await;
+    assert!(tokio::time::Instant::now() >= at);
+    assert_eq!(*log.lock().unwrap(), ["alice/msg_0"]);
 }

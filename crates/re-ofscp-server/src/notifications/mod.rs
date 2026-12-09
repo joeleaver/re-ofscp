@@ -37,6 +37,7 @@ pub mod settings;
 pub mod store;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
 use ofscp_core::wire::{
@@ -101,6 +102,9 @@ pub struct Notifications {
     /// Messages whose `message` entries are still to be made, off the
     /// request path.
     background: Background,
+    /// Whether this provider hosts direct calls, and so counts missed
+    /// calls (§10.1 `counts.missedCall`).
+    missed_calls: AtomicBool,
 }
 
 impl std::fmt::Debug for Notifications {
@@ -142,6 +146,7 @@ impl Notifications {
                 hub: OnceLock::new(),
                 push: OnceLock::new(),
                 background: Background::new(run),
+                missed_calls: AtomicBool::new(false),
             }
         })
     }
@@ -163,6 +168,18 @@ impl Notifications {
         }
         let this: Arc<dyn crate::push::Source> = self.clone();
         push.attach(Arc::downgrade(&this));
+    }
+
+    /// This provider hosts direct calls (§9.7), whose missed calls the
+    /// feed holds: its answers' `counts` carry `missedCall` from now on
+    /// (§10.1). Called by the call layer when it is built.
+    pub fn hosts_direct_calls(&self) {
+        self.missed_calls.store(true, Ordering::Relaxed);
+    }
+
+    /// Unseen entries per kind among `entries`.
+    fn counts(&self, entries: &[StoredEntry]) -> NotificationCounts {
+        counts(entries, self.missed_calls.load(Ordering::Relaxed))
     }
 
     /// Wait until every message a create queued so far has had its
@@ -220,7 +237,7 @@ impl Notifications {
         query: &ListQuery,
     ) -> Result<NotificationsResponse, NotificationError> {
         let mut entries = self.visible(actor).await?;
-        let counts = counts(&entries);
+        let counts = self.counts(&entries);
         entries.retain(|e| {
             query.kind.is_none_or(|k| e.kind == k) && query.before.is_none_or(|b| e.n < b)
         });
@@ -264,7 +281,7 @@ impl Notifications {
             .map(|e| e.id.clone())
             .collect();
         if targets.is_empty() {
-            return Ok((0, counts(&entries)));
+            return Ok((0, self.counts(&entries)));
         }
         let changed = self
             .feed
@@ -278,7 +295,7 @@ impl Notifications {
                 *e = now;
             }
         }
-        Ok((affected, counts(&entries)))
+        Ok((affected, self.counts(&entries)))
     }
 
     /// `GET /api/me/notification-settings`.
@@ -329,8 +346,10 @@ impl Notifications {
     }
 }
 
-/// Unseen entries per kind.
-fn counts(entries: &[StoredEntry]) -> NotificationCounts {
+/// Unseen entries per kind; `missedCall` only where direct calls are
+/// hosted (§10.1: the count is optional, and the entries come only from
+/// a provider that hosts them).
+fn counts(entries: &[StoredEntry], missed_calls: bool) -> NotificationCounts {
     let unseen = |k: &str| {
         entries
             .iter()
@@ -341,7 +360,7 @@ fn counts(entries: &[StoredEntry]) -> NotificationCounts {
         mention: unseen(kind::MENTION),
         reply: unseen(kind::REPLY),
         message: Some(unseen(kind::MESSAGE)),
-        missed_call: Some(unseen(kind::MISSED_CALL)),
+        missed_call: missed_calls.then(|| unseen(kind::MISSED_CALL)),
     }
 }
 

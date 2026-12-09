@@ -114,9 +114,14 @@ impl Rests {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// When `user`'s rest ends, if they rest at `now`.
+    pub fn until(&self, user: &str, now: Instant) -> Option<Instant> {
+        self.lock().get(user).copied().filter(|until| now < *until)
+    }
+
     /// Whether `user` rests at `now`.
     pub fn resting(&self, user: &str, now: Instant) -> bool {
-        self.lock().get(user).is_some_and(|until| now < *until)
+        self.until(user, now).is_some()
     }
 
     /// A push to `user` ended at `now`; their push service took `took`.
@@ -170,6 +175,7 @@ mod tests {
         assert!(!r.resting("bob", t));
         r.ended("bob", Duration::from_secs(5), t);
         assert!(r.resting("bob", t + Duration::from_secs(19)));
+        assert_eq!(r.until("bob", t), Some(t + Duration::from_secs(20)));
         assert!(!r.resting("carol", t));
         assert!(!r.resting("bob", t + Duration::from_secs(20)));
         // A shorter one later does not cut it short.

@@ -97,9 +97,9 @@ async fn a_queued_missed_call_push_is_checked_again() {
     assert_eq!(missed[0]["callId"], call.as_str());
 }
 
-/// Without Web Push's subscriptions for the callee, a missed call is still
-/// recorded, and a caller who rings a callee that blocks him is refused
-/// before anything is made (decision 0028, *Who may ring*).
+/// A caller who rings a callee that already blocks him is refused
+/// `dm_refused` before anything is made: her subscribed phone gets no
+/// push, and she has no missed call (decision 0028, *Who may ring*).
 #[tokio::test]
 async fn a_refused_ring_makes_nothing() {
     let p = DirectPush::new().await;
