@@ -183,6 +183,7 @@ impl World {
         let before = store.group(&self.g).await.unwrap().unwrap();
         let fields = GroupFields {
             name: before.name.clone(),
+            avatar: before.avatar.clone(),
             tier: Tier::Private,
             join_policy: before.join_policy,
             doc: before.doc.clone(),

@@ -6,7 +6,9 @@
 //! (with its flags as they stand then), its flags follow every
 //! `call.participant` `updated` or `joined` about it, and it leaves with
 //! its `left`. So the roster never holds a session the machine has ended,
-//! and never holds flags older than the last step the machine took.
+//! and never holds flags older than the last step the machine took. A
+//! resume (`updated` with `resumed: true`, §9.3) counts in the member's
+//! [`Member::resumes`], which the unit follows (0028, *Negotiation*).
 //!
 //! The media loop reads it only when its version moves, so a packet costs
 //! one atomic load, not a lock.
@@ -74,6 +76,9 @@ pub struct Member {
     pub call: LocalId,
     /// Its flags, as the machine last set them.
     pub flags: MediaFlags,
+    /// How many times it has resumed (§9.3, *Reconnecting*) since it
+    /// entered the roster.
+    pub resumes: u64,
 }
 
 /// The sessions of `sfu` calls that have signalled the host, with their
@@ -86,21 +91,44 @@ pub struct Roster {
 }
 
 impl Roster {
-    /// Add `session` of `call` with `flags`, or refresh its flags. `true`
-    /// if it was not a member before.
-    pub fn admit(&self, session: &SessionId, call: &LocalId, flags: MediaFlags) -> bool {
-        let member = Member {
-            call: call.clone(),
-            flags,
-        };
+    /// Add `session` of `call` with `flags`, or refresh its flags (keeping
+    /// its resume count). Returns whether it was not a member before, and
+    /// its resume count now: a signal is stamped with it, so the unit can
+    /// tell one sent before a resume it has followed (0028,
+    /// *Negotiation*).
+    pub fn admit(&self, session: &SessionId, call: &LocalId, flags: MediaFlags) -> (bool, u64) {
         let mut members = self.lock();
-        let before = members.get(session);
-        let new = before.is_none();
-        if before != Some(&member) {
-            members.insert(session.clone(), member);
+        match members.get_mut(session) {
+            Some(member) if &member.call == call => {
+                if member.flags != flags {
+                    member.flags = flags;
+                    self.bump();
+                }
+                (false, member.resumes)
+            }
+            before => {
+                let new = before.is_none();
+                members.insert(
+                    session.clone(),
+                    Member {
+                        call: call.clone(),
+                        flags,
+                        resumes: 0,
+                    },
+                );
+                self.bump();
+                (new, 0)
+            }
+        }
+    }
+
+    /// `session` resumed (§9.3), if it is a member.
+    pub fn resumed(&self, session: &SessionId) {
+        let mut members = self.lock();
+        if let Some(member) = members.get_mut(session) {
+            member.resumes += 1;
             self.bump();
         }
-        new
     }
 
     /// Whether `session` is a member.
@@ -153,5 +181,31 @@ impl Roster {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<SessionId, Member>> {
         self.members.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_resume_count_survives_a_refresh_and_moves_the_version() {
+        let roster = Roster::default();
+        let call = LocalId::new("call_1").unwrap();
+        let a = SessionId::new("cps_a").unwrap();
+        assert_eq!(roster.admit(&a, &call, MediaFlags::default()), (true, 0));
+        let (seen, _) = roster.changed_since(0).unwrap();
+        roster.resumed(&a);
+        let (seen, members) = roster.changed_since(seen).expect("a resume is a change");
+        assert_eq!(members[&a].resumes, 1);
+        // A refresh of the flags keeps the count.
+        let muted = MediaFlags {
+            muted: true,
+            ..MediaFlags::default()
+        };
+        assert_eq!(roster.admit(&a, &call, muted), (false, 1));
+        let (_, members) = roster.changed_since(seen).unwrap();
+        assert_eq!(members[&a].resumes, 1);
+        assert!(members[&a].flags.muted);
     }
 }

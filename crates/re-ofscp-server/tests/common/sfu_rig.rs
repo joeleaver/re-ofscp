@@ -35,8 +35,13 @@ pub struct Rig {
     inbox: Vec<(SessionId, Signal)>,
     /// Sessions the rig refuses delivery to (as to a suspended one).
     pub unreachable: HashSet<SessionId>,
-    /// Clients that leave the host's offers unanswered.
+    /// Clients that leave the host's offers unanswered: they are held
+    /// here instead.
     pub silent: HashSet<SessionId>,
+    /// The host's offers held for silent clients, in order.
+    pub held: Vec<(SessionId, Signal)>,
+    /// Every signal a client sent the host, in order.
+    pub client_sent: Vec<(SessionId, Signal)>,
     /// Sections each client streams on.
     streaming: HashMap<SessionId, Vec<TrackSource>>,
     last_frame: Instant,
@@ -72,6 +77,8 @@ impl Rig {
             inbox: Vec::new(),
             unreachable: HashSet::new(),
             silent: HashSet::new(),
+            held: Vec::new(),
+            client_sent: Vec::new(),
             streaming: HashMap::new(),
             last_frame: Instant::now(),
         }
@@ -85,14 +92,49 @@ impl Rig {
     /// Set `session`'s flags in the roster (as a `call.participant`
     /// `updated` would).
     pub fn set(&mut self, session: &SessionId, flags: MediaFlags) {
+        let resumes = self.roster.get(session).map_or(0, |m| m.resumes);
         self.roster.insert(
             session.clone(),
             Member {
                 call: self.call.clone(),
                 flags,
+                resumes,
             },
         );
         self.sync();
+    }
+
+    /// `session` resumes (§9.3): its `updated` with `resumed: true`.
+    pub fn resume(&mut self, session: &SessionId) {
+        self.roster.get_mut(session).unwrap().resumes += 1;
+        self.sync();
+    }
+
+    /// Give silent `session`'s held offers to it, in order.
+    pub fn release(&mut self, session: &SessionId) {
+        let (mine, others) = std::mem::take(&mut self.held)
+            .into_iter()
+            .partition(|(s, _)| s == session);
+        self.held = others;
+        self.inbox.extend(mine);
+    }
+
+    /// Take silent `session`'s held offers.
+    pub fn take_held(&mut self, session: &SessionId) -> Vec<Signal> {
+        let (mine, others): (Vec<_>, Vec<_>) = std::mem::take(&mut self.held)
+            .into_iter()
+            .partition(|(s, _)| s == session);
+        self.held = others;
+        mine.into_iter().map(|(_, sig)| sig).collect()
+    }
+
+    /// The host's signals to `session` so far.
+    pub fn sent_to(&self, session: &SessionId) -> Vec<&Signal> {
+        self.sent
+            .iter()
+            .filter(|(s, _)| s == session)
+            .map(|(_, sig)| sig)
+            .collect()
     }
 
     /// End `session`'s participation (its `left`).
@@ -113,12 +155,20 @@ impl Rig {
         session
     }
 
-    /// Hand `signal` from `session` to the core.
+    /// Hand `signal` from `session` to the core, as the hub takes it now.
     pub fn signal(&mut self, session: &SessionId, signal: Signal) {
+        let resumes = self.roster.get(session).map_or(0, |m| m.resumes);
+        self.signal_stamped(session, resumes, signal);
+    }
+
+    /// Hand `signal` from `session` to the core, as the hub took it when
+    /// `session` had resumed `resumes` times.
+    pub fn signal_stamped(&mut self, session: &SessionId, resumes: u64, signal: Signal) {
+        self.client_sent.push((session.clone(), signal.clone()));
         let mut out = Vec::new();
         let call = self.call.clone();
         self.core
-            .signal(&call, session, signal, Instant::now(), &mut out);
+            .signal(&call, session, resumes, signal, Instant::now(), &mut out);
         self.route(out);
     }
 
@@ -191,6 +241,7 @@ impl Rig {
         self.route(out);
         for (session, signal) in std::mem::take(&mut self.inbox) {
             if self.silent.contains(&session) && matches!(signal, Signal::Offer { .. }) {
+                self.held.push((session, signal));
                 continue;
             }
             let reply = self.clients.get_mut(&session).and_then(|c| c.take(&signal));
