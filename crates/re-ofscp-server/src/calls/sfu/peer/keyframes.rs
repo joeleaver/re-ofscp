@@ -12,8 +12,11 @@
 //! too), and put off to the gap's end once a keyframe answered it (a
 //! receiver that started waiting after that keyframe needs another).
 //! However many receivers switch to a layer at once, or ask, the sender
-//! gets at most five forced requests a second for it, and no receiver
-//! waits more than the gap for its request to go out.
+//! gets at most five forced requests a second for it. A receiver's request
+//! goes out within the gap, unless it was dropped and the keyframe it
+//! shares never arrives: then a pending switch asks again after
+//! [`KEYFRAME_INTERVAL`], and a receiver's own request may be resent once
+//! its own limit allows.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
