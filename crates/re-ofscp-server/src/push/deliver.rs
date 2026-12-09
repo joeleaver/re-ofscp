@@ -100,7 +100,9 @@ impl Push {
         }
         let subs: Vec<_> = subs
             .iter()
-            .filter(|s| s.vapid == self.public_key() && s.skip_until <= now)
+            .filter(|s| {
+                s.vapid == self.public_key() && s.skip_until <= now && !self.removals.skips(s)
+            })
             .collect();
         // The push's one token of the user's rate is taken when the first of
         // its attempts is found to have something to send.
@@ -157,7 +159,10 @@ impl Push {
         let written = match outcome {
             Outcome::Sent if sub.failures > 0 => self.store.set_failures(sub, 0, 0).await,
             Outcome::Sent | Outcome::Skipped | Outcome::Busy => Ok(()),
-            Outcome::Gone => self.store.delete(sub).await,
+            Outcome::Gone => {
+                self.removals.delete(sub).await;
+                Ok(())
+            }
             Outcome::Failed { wait } => self.failed(sub, wait).await,
             Outcome::Rejected => self.failed(sub, None).await,
         };

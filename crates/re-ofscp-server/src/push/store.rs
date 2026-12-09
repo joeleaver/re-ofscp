@@ -77,6 +77,11 @@ impl StoredSubscription {
             Recipient::parse(&self.p256dh, &self.auth)?,
         ))
     }
+
+    /// When it was last subscribed (unix milliseconds).
+    pub fn updated_at(&self) -> i64 {
+        self.updated_at
+    }
 }
 
 /// Storage for push subscriptions.
@@ -292,15 +297,10 @@ impl SubscriptionStore {
         Ok(())
     }
 
-    /// Delete `owner`'s subscriptions made with the device key `key_id`, or
-    /// all of them.
-    pub async fn delete_by_key(&self, owner: &Actor, key_id: Option<&str>) -> Result<(), DbError> {
-        for s in self.rows(owner).await? {
-            if key_id.is_none_or(|k| k == s.key_id) {
-                self.delete(&s).await?;
-            }
-        }
-        Ok(())
+    /// All of `owner`'s rows, also those beyond [`MAX_PER_USER`] that a
+    /// failed drop left (at most [`READ_CAP`]).
+    pub async fn all_of(&self, owner: &Actor) -> Result<Vec<StoredSubscription>, DbError> {
+        self.rows(owner).await
     }
 
     /// Record that pushes to `s` have failed `failures` times in a row and

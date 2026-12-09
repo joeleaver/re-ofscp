@@ -6,6 +6,8 @@
 //! - [`queue`], [`lane`]: pushes waiting to be sent. Offering one never
 //!   waits.
 //! - [`deliver`], [`known`]: sending one to each of its user's subscriptions.
+//! - [`removals`]: deleting dead subscriptions, and trying again when that
+//!   fails.
 //! - [`encrypt`], [`preview`]: what is sent.
 //!
 //! A [`Job`] names a message and holds nothing of it. What a push says is
@@ -25,6 +27,7 @@ pub mod known;
 pub mod lane;
 pub mod preview;
 pub mod queue;
+pub mod removals;
 pub mod request;
 pub mod routes;
 pub mod store;
@@ -43,8 +46,9 @@ use self::encrypt::Recipient;
 use self::known::Nobody;
 use self::lane::Lanes;
 use self::queue::{Hold, Limits, Run};
+use self::removals::Removals;
 use self::request::Endpoint;
-use self::store::{MAX_PER_USER, SubscriptionStore, class};
+use self::store::{MAX_PER_USER, SubscriptionStore};
 use self::vapid::VapidKey;
 use crate::accounts::store::AccountStore;
 use crate::accounts::{Revocation, RevocationListener};
@@ -163,6 +167,9 @@ pub struct Pace {
     pub deadline: Duration,
     /// Pushes of one lane a user gets at once, and per minute after that.
     pub per_user: (u32, u32),
+    /// The wait before trying again to delete a dead subscription; it
+    /// doubles after each failure ([`removals`]).
+    pub removal_retry: Duration,
 }
 
 impl Default for Pace {
@@ -172,6 +179,7 @@ impl Default for Pace {
             retry_delay: Duration::from_secs(1),
             deadline: Duration::from_secs(20),
             per_user: (10, 20),
+            removal_retry: removals::Bounds::default().first_wait,
         }
     }
 }
@@ -242,6 +250,8 @@ pub struct Push {
     contact: String,
     home: Authority,
     store: Arc<SubscriptionStore>,
+    /// Dead subscriptions whose deletion failed, tried again.
+    removals: Arc<Removals>,
     accounts: AccountStore,
     outbound: OutboundClient,
     clock: Arc<dyn Clock>,
@@ -287,11 +297,17 @@ impl Push {
                     }
                 })
             });
+            let store = Arc::new(SubscriptionStore::new(parts.db));
+            let bounds = removals::Bounds {
+                first_wait: parts.pace.removal_retry,
+                ..removals::Bounds::default()
+            };
             Self {
                 vapid: parts.vapid,
                 contact: parts.contact,
                 home: parts.home,
-                store: Arc::new(SubscriptionStore::new(parts.db)),
+                removals: Removals::new(store.clone(), bounds),
+                store,
                 accounts: parts.accounts,
                 outbound: parts.outbound.for_user_hosts(
                     &parts.allow_hosts,
@@ -377,6 +393,18 @@ impl Push {
         self.lanes.stop_delaying();
     }
 
+    /// Dead subscriptions being deleted (`removals.rs`).
+    pub fn removals(&self) -> &Removals {
+        &self.removals
+    }
+
+    /// Stop trying again to delete dead subscriptions, at shutdown, after
+    /// [`Self::flush`]: their rows are left to the database
+    /// ([`Removals::stop`]).
+    pub fn stop_removing(&self) {
+        self.removals.stop();
+    }
+
     /// Wait until every push offered so far has been sent or given up on.
     pub async fn flush(&self) {
         self.lanes.flush().await;
@@ -440,21 +468,15 @@ impl Push {
 }
 
 /// A subscription ends with the device key it was made with
-/// (docs/decisions/0024). Deleting it here is housekeeping, and may fail:
-/// what stops its pushes is that every attempt looks the key up.
+/// (docs/decisions/0024). Deleting it here is housekeeping, tried again
+/// while it fails ([`Removals::revoked`]): what stops its pushes is that
+/// every attempt looks the key up.
 impl RevocationListener for Push {
     fn revoked(&self, r: &Revocation) {
         let Ok(owner) = Actor::new(&r.handle, self.home.clone()) else {
             return;
         };
-        let (store, key_id) = (self.store.clone(), r.key_id.clone());
-        tokio::spawn(async move {
-            if let Err(e) = store.delete_by_key(&owner, key_id.as_deref()).await {
-                tracing::warn!(
-                    error = class(&e),
-                    "deleting a revoked key's push subscriptions failed"
-                );
-            }
-        });
+        let at = unix_ms(self.clock.now());
+        self.removals.revoked(owner, r.key_id.clone(), at);
     }
 }

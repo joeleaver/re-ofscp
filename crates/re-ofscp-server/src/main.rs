@@ -262,6 +262,9 @@ async fn serve() -> anyhow::Result<()> {
                 "shutting down with pushes not sent"
             );
         }
+        // Dead subscriptions whose deletion failed are left to the
+        // database: a dead endpoint answers `410` again to the next push.
+        push.stop_removing();
     }
     // The fence's last round: the queues just flushed wrote rows naming
     // guests, and the notes of those writes live only in memory. Its

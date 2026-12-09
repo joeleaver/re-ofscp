@@ -82,8 +82,9 @@ DMs are not built, so nothing pushes them. A push's contents come from a
   exception for it.
 - **A subscription belongs to the device key that signed its latest
   subscribe**, so a lost or logged-out device gets no previews. Revoking the
-  key (or disabling the account) deletes its subscriptions in the background;
-  if that fails, or a subscribe lands just after it, the next push finds the
+  key (or disabling the account) deletes its subscriptions in the background,
+  tried again while it fails (*Dead subscriptions*, below). If a subscribe
+  lands just after it, or the removal is given up, the next push finds the
   key revoked, sends nothing and deletes the row. A client that changes its
   key must subscribe again with the new one, before or after.
 - **Eight subscriptions per user.** One more drops the one subscribed
@@ -92,6 +93,10 @@ DMs are not built, so nothing pushes them. A push's contents come from a
 - 20 subscribes at once per user and 20 a minute after that, then `429`.
 - Unsubscribe deletes the caller's row for the endpoint and answers `204`
   whether or not there was one, so it tells nothing about anyone else's.
+- When the database is unavailable or busy, or a write's outcome is unknown,
+  subscribe and unsubscribe answer `503` with `Retry-After: 1`. Either may
+  be sent again as it is: it leaves the same rows whether or not the failed
+  attempt landed.
 
 ### Queueing (`src/push/queue.rs`)
 
@@ -179,6 +184,34 @@ DMs are not built, so nothing pushes them. A push's contents come from a
   bound. A success, or subscribing again, ends that.
   Having no slot or a failed check does not count as its failure; a network
   error does, though it may be ours.
+
+### Dead subscriptions (`src/push/removals.rs`)
+
+- A subscription is dead when its push service answers `404` or `410`, or
+  its device key is revoked (at a push's check, or announced by the
+  accounts). Its row is deleted at once, unless it was subscribed again
+  since it was read (`rev`).
+- **A delete that fails** (the database unavailable, a write conflict) is
+  kept in memory and tried again after 1 s, doubling up to 60 s, ten tries
+  in all. **Meanwhile nothing is pushed to that row**: delivery skips a row
+  whose removal is pending. A row subscribed again since has a new `rev`,
+  so it is neither skipped nor deleted, and the retry that finds it so is
+  done. A revoked key's rows are removed the same way: read as the
+  revocation is announced, each deleted on its own, and the read itself
+  tried again if it fails. When every key of an account stopped verifying
+  (`key_id` none), a read tried again takes only the rows last subscribed
+  no later than the revocation, since the user may have signed in and
+  subscribed again since.
+- At most 4096 removals are kept. One more, one given up on, and those kept
+  at shutdown (after the push queue's drain) are dropped, and logged.
+- **The database stays the truth.** What is kept is per process and lost
+  with it. A row it leaves behind is not lost track of: a dead endpoint
+  answers `410` to the next push (after a restart too), and the cycle
+  starts again; a revoked key's row is never sent to, since every attempt
+  looks the key up, and is deleted by the next push to its user. A row
+  last subscribed in the same millisecond as others of its user can have a
+  later time than the revocation, and a retried every-key read then leaves
+  it; it is not sent to while its keys do not verify.
 
 ### What a push says (`src/push/preview.rs`, `src/notifications/push.rs`)
 
