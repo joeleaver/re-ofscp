@@ -45,7 +45,7 @@ pub use self::capacity::{Capacity, DATAGRAM_OVERHEAD_BYTES, Load, RESERVATION_TT
 pub use self::core::{CHOOSE_INTERVAL, INITIAL_ESTIMATE_BPS, SfuCore, SfuOutput, Ticket};
 pub use self::egress::{MEDIA_SHARE_PERCENT, MIN_RECEIVER_FLOOR_BPS, media_budget_bps};
 pub use self::io::{Sfu, SfuListen, SfuRefused};
-pub use self::layers::MEDIA_BUDGET_BPS;
+pub use self::layers::{MEDIA_BUDGET_BPS, STEP_UP_HOLD};
 pub use self::month::Month;
 pub use self::peer::ANSWER_TIMEOUT;
 pub use self::roster::{MediaFlags, Member, Roster};
