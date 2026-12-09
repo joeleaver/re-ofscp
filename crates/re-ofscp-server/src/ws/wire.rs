@@ -218,7 +218,15 @@ pub struct WsError {
     /// Machine-readable details, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<Value>,
+    /// Private, so that outside this module an error is made only by
+    /// [`WsError::new`] and its helpers, from a registered code.
+    #[serde(skip)]
+    sealed: Sealed,
 }
+
+/// Made only here: see [`WsError`]'s `sealed`.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct Sealed;
 
 impl WsError {
     /// An error with `code`, and the status it pairs with. Every code is
@@ -230,6 +238,7 @@ impl WsError {
             message: message.into(),
             status: code.status,
             details: None,
+            sealed: Sealed,
         }
     }
 

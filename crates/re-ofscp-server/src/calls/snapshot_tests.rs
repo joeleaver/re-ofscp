@@ -226,6 +226,8 @@ fn every_error_maps_to_its_registry_code_and_status() {
         (CallError::BadRequest, "bad_request", 400),
         (CallError::NotFound, "not_found", 404),
         (CallError::Forbidden, "forbidden", 403),
+        (CallError::DmRefused, "dm_refused", 403),
+        (CallError::DmRequestPending, "dm_request_pending", 403),
         (CallError::CallFull, "call_full", 409),
         (CallError::VideoLimit, "video_limit", 409),
         (CallError::Conflict, "conflict", 409),
