@@ -28,7 +28,7 @@ pub fn shown_inline(mime: &str) -> bool {
 }
 
 /// The type the bytes' signature shows, if known.
-fn sniffed(bytes: &[u8]) -> Option<&'static str> {
+pub(super) fn sniffed(bytes: &[u8]) -> Option<&'static str> {
     infer::get(bytes).map(|t| t.mime_type())
 }
 

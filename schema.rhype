@@ -553,7 +553,9 @@ type ChannelLog {
     channel_id: String @unique
     group_id: String @indexed
     last_seq: i64
-    // "open" or "closed".
+    // "open" or "closed"; a direct conversation's log being moved by a
+    // guest upgrade is "moving", "merging", "settling" or, for good,
+    // "rekeyed" (`messages::relog`).
     state: String @indexed
     // 0 until the sweeper's first purge of a closed log.
     purged_at: i64
@@ -571,6 +573,12 @@ type ChannelLog {
     // while `pending_id` is set; absent on logs from before it, and on
     // creates by a process from before it, which give nothing back.
     pending_parent: String
+    // A direct conversation's log rebuilt by a guest upgrade takes a new
+    // generation, which every timeline cursor carries, so a cursor issued
+    // before the rebuild is told apart (§7.4 *Cursors across a merge*,
+    // lost-conn/ofscp#78; docs/decisions/0036). Absent (generation 0) on
+    // a log never rebuilt, and on every channel's.
+    generation: i64
 }
 
 // A message in a channel (§5.3). `doc` holds the body as JSON
@@ -889,6 +897,16 @@ type Upload {
     removal_failures: i64
 }
 
+// A pre-signed upload's slot (media/slots.rs; docs/decisions/0029
+// *Two-step uploads*): `secret` is the SHA-256 of the secret in its
+// `uploadUrl`, so a reader of the database cannot send the bytes. Created
+// with its `awaiting` `Upload`, deleted when the bytes arrive or the
+// upload is removed.
+type UploadSlot {
+    upload_id: String @unique
+    secret: String
+}
+
 // A use of an upload (§5.8 *Revocation*; docs/decisions/0029): `key` is
 // "{upload_id} {holder}", where `holder` is "m {messageId}" (a message's
 // attachments), "a {handle}" (a local user's avatar), "g {groupId}" (a
@@ -1028,8 +1046,8 @@ type DmPair {
 // conversation pointer's cached `lastMessage` (canonical Message JSON, ""
 // for none) and `sent_at` when it was stored; `pointer` is 1 once the
 // owner recorded a pointer (or sent a DM here). `consent` is "accepted",
-// "request" or "declined"; `requests` counts the messages delivered while
-// it is "request". `updated_at` (unix microseconds) is the conversation's
+// "request" or "declined", and `consent_at` (unix microseconds) when it was
+// last set. `updated_at` (unix microseconds) is the conversation's
 // activity time, which orders the listing. `rev` changes on every write
 // (compare-and-set).
 type DmEntry {
@@ -1039,11 +1057,14 @@ type DmEntry {
     peer: String @indexed
     received_id: String
     received_at: i64
+    // The log position of `received_id`'s message; 0 when unknown
+    // (absent on entries written before it was kept: no migration).
+    received_seq: i64
     sent_doc: String
     sent_at: i64
     pointer: i64
     consent: String
-    requests: i64
+    consent_at: i64
     updated_at: i64
     rev: String
 }

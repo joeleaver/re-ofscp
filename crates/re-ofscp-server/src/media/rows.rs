@@ -11,6 +11,9 @@ use crate::db::{Db, DbError, Ql, key_range};
 /// meanwhile.
 const USAGE_ATTEMPTS: usize = 16;
 
+/// `Upload.state` of a pre-signed upload whose bytes have not been sent
+/// (`presign.rs`).
+pub const AWAITING: &str = "awaiting";
 /// `Upload.state` while its bytes are being written.
 pub const STORING: &str = "storing";
 /// `Upload.state` once it can be used and served.
@@ -308,6 +311,15 @@ impl MediaRows {
 
     /// Create an `Upload` row in state [`STORING`].
     pub async fn create_upload(&self, u: &NewUpload<'_>) -> Result<(), DbError> {
+        self.create_upload_in(u, STORING).await
+    }
+
+    /// Create an `Upload` row in state `state`.
+    pub(super) async fn create_upload_in(
+        &self,
+        u: &NewUpload<'_>,
+        state: &str,
+    ) -> Result<(), DbError> {
         let q = Ql::new("Upload.create({ upload_id: ")
             .str(u.upload_id)
             .raw(", uploader: ")
@@ -319,7 +331,7 @@ impl MediaRows {
             .raw(", doc: ")
             .str(u.doc)
             .raw(", state: ")
-            .str(STORING)
+            .str(state)
             .raw(", bytes: ")
             .int(to_i64(u.bytes))
             .raw(", sweep_at: ")

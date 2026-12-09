@@ -32,6 +32,10 @@ impl Notifications {
     /// check does not apply to `m` (it came after the message); if the
     /// check fails, `m` is queued anyway and its turn reads the settings.
     pub(super) async fn queue_all_mode(&self, m: &StoredMessage) {
+        // Only a channel's message has `all` settings (§10.2).
+        if m.scope.as_channel().is_none() {
+            return;
+        }
         match self.any_all_mode(m).await {
             Ok(false) => return,
             Ok(true) => {}
@@ -81,7 +85,9 @@ impl Notifications {
             return Ok(());
         }
         let mut messages = self.messages.by_ids(&batch.message_ids).await?;
-        messages.retain(|m| !m.is_deleted() && m.scope.log_key() == channel_id);
+        messages.retain(|m| {
+            !m.is_deleted() && m.scope.as_channel().is_some() && m.scope.log_key() == channel_id
+        });
         messages.sort_by_key(|m| m.seq);
         for m in &messages {
             if let Err(e) = self.message_entries(m, &eligible).await {

@@ -186,6 +186,40 @@ async fn replies_are_listed_under_their_parent_and_in_the_timeline() {
     assert_eq!(ids(&f2), [r[2]]);
     assert_eq!(next_cursor(&f2), None);
 
+    // The listing's cursors are the channel's timeline cursors, valid in
+    // its history, and the history's are valid here (§7.2).
+    let history = chan.messages();
+    let after = cast
+        .page(&format!("{history}?direction=forward&cursor={c}"))
+        .await;
+    assert_eq!(ids(&after)[0], r[2]);
+    let h = cast
+        .page(&format!("{history}?direction=forward&limit=3"))
+        .await;
+    let at_r0 = next_cursor(&h).unwrap();
+    let h = cast
+        .page(&format!("{history}?direction=forward&limit=4"))
+        .await;
+    let at_r1 = next_cursor(&h).unwrap();
+    let replies = chan.replies(&parent);
+    for (q, want) in [
+        (
+            format!("direction=forward&cursor={at_r0}"),
+            vec![r[1], r[2]],
+        ),
+        (format!("cursor={at_r1}"), vec![r[0]]),
+        (format!("cursor={at_r0}"), vec![]),
+        // An `r{n}` cursor from before is still taken.
+        ("direction=forward&cursor=r1".to_owned(), vec![r[1], r[2]]),
+        ("cursor=r3".to_owned(), vec![r[1], r[0]]),
+    ] {
+        assert_eq!(
+            ids(&cast.page(&format!("{replies}?{q}")).await),
+            want,
+            "{q}"
+        );
+    }
+
     // A reply to a tombstone is allowed, and a deleted reply stays listed.
     let (s, _) = call(
         env,
@@ -207,18 +241,21 @@ async fn replies_are_listed_under_their_parent_and_in_the_timeline() {
     let timeline = cast.page(&chan.messages()).await;
     assert_eq!(ids(&timeline).len(), 7);
 
-    // Replies of a missing message: 404; a timeline cursor: 400.
+    // Replies of a missing message: 404; a reaction cursor, or a timeline
+    // cursor of another generation: 400.
     let (s, p) = call(env, Some(&cast.bob), "GET", &chan.replies("msg_nope"), None).await;
     assert_problem(s, StatusCode::NOT_FOUND, &p);
-    let (s, p) = call(
-        env,
-        Some(&cast.bob),
-        "GET",
-        &format!("{}?cursor=t1", chan.replies(&other)),
-        None,
-    )
-    .await;
-    assert_problem(s, StatusCode::BAD_REQUEST, &p);
+    for bad in ["x1", "t1g2", "zzz"] {
+        let (s, p) = call(
+            env,
+            Some(&cast.bob),
+            "GET",
+            &format!("{}?cursor={bad}", chan.replies(&other)),
+            None,
+        )
+        .await;
+        assert_problem(s, StatusCode::BAD_REQUEST, &p);
+    }
 }
 
 #[tokio::test]

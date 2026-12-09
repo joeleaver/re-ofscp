@@ -72,11 +72,7 @@ pub async fn parse(
         match name.as_str() {
             "file" | "thumbnail" => {
                 let declared = field.content_type().map(ToString::to_string);
-                let filename = field
-                    .file_name()
-                    .map(str::trim)
-                    .filter(|f| !f.is_empty() && f.len() <= FILENAME_MAX && !has_control(f))
-                    .map(str::to_owned);
+                let filename = field.file_name().and_then(filename);
                 let bytes = field.bytes().await.map_err(|e| too_large(e, &name))?;
                 let part = FilePart {
                     bytes,
@@ -166,6 +162,13 @@ fn integer<T: std::str::FromStr>(value: &str, name: &str) -> Result<T, Problem> 
 
 fn has_control(s: &str) -> bool {
     s.chars().any(char::is_control)
+}
+
+/// An uploader's file name, trimmed; `None` (recorded without one) when it
+/// is empty, too long or holds a control character.
+pub(super) fn filename(name: &str) -> Option<String> {
+    let name = name.trim();
+    (!name.is_empty() && name.len() <= FILENAME_MAX && !has_control(name)).then(|| name.to_owned())
 }
 
 fn malformed(e: multer::Error) -> Problem {

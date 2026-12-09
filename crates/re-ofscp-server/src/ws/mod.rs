@@ -26,6 +26,7 @@ pub mod access;
 pub mod channels;
 pub mod commands;
 pub mod conn;
+pub mod dm_topics;
 mod handshake;
 pub mod lease;
 pub mod live;
@@ -175,6 +176,8 @@ pub struct Hub {
     epoch: AtomicU64,
     /// The call layer, when this provider hosts calls (§9).
     calls: OnceLock<Arc<CallHub>>,
+    /// Direct conversations' topics and typing (`dm_topics.rs`).
+    dms: OnceLock<std::sync::Weak<dyn dm_topics::DmTopics>>,
     presence: presence::PresenceState,
 }
 
@@ -206,8 +209,14 @@ impl Hub {
             seams,
             epoch: AtomicU64::new(0),
             calls: OnceLock::new(),
+            dms: OnceLock::new(),
             presence: presence::PresenceState::default(),
         }
+    }
+
+    /// This provider's authority.
+    pub fn local(&self) -> &Authority {
+        &self.local
     }
 
     /// The configuration.

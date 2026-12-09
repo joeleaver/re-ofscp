@@ -12,6 +12,14 @@
 //! | `GET /api/dms/{dmId}/messages/{messageId}` | signed, participant | `200`, `404` |
 //! | `GET /api/dms/{dmId}/messages/{messageId}/replies` | signed, participant | `200`, `400`, `404` |
 //! | `GET /api/dms/{dmId}/messages/{messageId}/reactions` | signed, participant | `200`, `400`, `404` |
+//! | `PATCH /api/dms/{dmId}/messages/{messageId}` | user-signed, author | `200`, `400`, `403`, `404`, `409`, `429` |
+//! | `DELETE /api/dms/{dmId}/messages/{messageId}` | user-signed, author | `204`, `403`, `404`, `429` |
+//! | `PUT /api/dms/{dmId}/messages/{messageId}/reactions/{key}` | user-signed, participant | `201`, `200`, `400`, `403`, `404`, `429` |
+//! | `DELETE /api/dms/{dmId}/messages/{messageId}/reactions/{key}` | user-signed, participant | `204`, `400`, `404`, `429` |
+//!
+//! The four writes are served under `/api/federation/dms/…` too, with the
+//! same checks and answers (§7.4 *Write paths*; `edits.rs` has their
+//! order): either path serves a local or a remote actor.
 //!
 //! Every route is signed: an unsigned request is `401` (§4.5, none of them
 //! takes anonymous readers). On the `/api/me` routes a remote signer is
@@ -21,21 +29,24 @@
 //! *Authorization*). Accept and decline define no body; one sent is
 //! ignored.
 
+use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{get, patch, post, put};
 use axum::{Json, Router};
 use ofscp_core::wire::{DmConversation, Message, MessagesPage, Paged, Reaction};
 use serde_json::Value;
 
 use super::DmError;
+use super::inline::DmHistoryPage;
 use super::store::Consent;
 use crate::AppState;
 use crate::groups::paging::PageQuery;
 use crate::json_text::Bounded;
-use crate::messages::Created;
 use crate::messages::routes::MESSAGE_BODY_LIMIT;
+use crate::messages::routes::reaction_put;
+use crate::messages::{Added, Created};
 use crate::problem::Problem;
 use crate::query::QueryParams;
 use crate::signing::Authenticated;
@@ -64,6 +75,23 @@ pub fn router() -> Router<AppState> {
         .route(
             "/api/dms/{dm_id}/messages/{message_id}/reactions",
             get(reactions),
+        )
+        .merge(writes("/api/dms"))
+        .merge(writes("/api/federation/dms"))
+}
+
+/// The writes of §7.4 *Write paths* under `prefix`: the message's `PATCH`
+/// and `DELETE` (and its `GET` under `/api/dms`, routed above), and a
+/// reaction's `PUT` and `DELETE`.
+fn writes(prefix: &str) -> Router<AppState> {
+    let limit = || DefaultBodyLimit::max(MESSAGE_BODY_LIMIT);
+    let message = format!("{prefix}/{{dm_id}}/messages/{{message_id}}");
+    let reaction = format!("{message}/reactions/{{key}}");
+    Router::new()
+        .route(&message, patch(edit).delete(delete).layer(limit()))
+        .route(
+            &reaction,
+            put(add_reaction).delete(remove_reaction).layer(limit()),
         )
 }
 
@@ -168,7 +196,7 @@ async fn history(
     auth: Authenticated,
     Path(dm_id): Path<String>,
     q: QueryParams,
-) -> Result<Json<MessagesPage>, Problem> {
+) -> Result<Json<DmHistoryPage>, Problem> {
     Ok(Json(state.dms.history(auth.actor(), &dm_id, &q).await?))
 }
 
@@ -212,4 +240,75 @@ async fn reactions(
             .reactions(auth.actor(), &dm_id, &message_id, &q)
             .await?,
     ))
+}
+
+/// `PATCH …/dms/{dmId}/messages/{messageId}` (§7.4 *Write paths*): the
+/// edited message.
+async fn edit(
+    State(state): State<AppState>,
+    auth: Authenticated,
+    Path((dm_id, message_id)): Path<(String, String)>,
+    Json(Bounded(body)): Json<Bounded<Value>>,
+) -> Result<Json<Message>, Problem> {
+    let actor = auth.actor();
+    state.dms.throttle(actor)?;
+    let edited = state.dms.edit(actor, &dm_id, &message_id, body).await?;
+    Ok(Json(edited.to_wire()))
+}
+
+/// `DELETE …/dms/{dmId}/messages/{messageId}`: `204`, a repeat too.
+async fn delete(
+    State(state): State<AppState>,
+    auth: Authenticated,
+    Path((dm_id, message_id)): Path<(String, String)>,
+) -> Result<StatusCode, Problem> {
+    let actor = auth.actor();
+    state.dms.throttle(actor)?;
+    state.dms.delete(actor, &dm_id, &message_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `PUT …/dms/{dmId}/messages/{messageId}/reactions/{key}`: `201` with a
+/// new reaction, `200` with one the caller held.
+async fn add_reaction(
+    State(state): State<AppState>,
+    auth: Authenticated,
+    Path((dm_id, message_id, key)): Path<(String, String, String)>,
+    body: Bytes,
+) -> Result<Response, Problem> {
+    let actor = auth.actor();
+    state.dms.throttle(actor)?;
+    let put = reaction_put(&body);
+    Ok(
+        match state
+            .dms
+            .add_reaction(
+                actor,
+                &dm_id,
+                &message_id,
+                &key,
+                put.as_ref().map_err(Clone::clone),
+            )
+            .await?
+        {
+            Added::New(r) => (StatusCode::CREATED, Json(r.to_wire())).into_response(),
+            Added::Existing(r) => (StatusCode::OK, Json(r.to_wire())).into_response(),
+        },
+    )
+}
+
+/// `DELETE …/dms/{dmId}/messages/{messageId}/reactions/{key}`: `204`,
+/// whether or not the caller held it.
+async fn remove_reaction(
+    State(state): State<AppState>,
+    auth: Authenticated,
+    Path((dm_id, message_id, key)): Path<(String, String, String)>,
+) -> Result<StatusCode, Problem> {
+    let actor = auth.actor();
+    state.dms.throttle(actor)?;
+    state
+        .dms
+        .remove_reaction(actor, &dm_id, &message_id, &key)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }

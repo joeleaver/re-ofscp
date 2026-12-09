@@ -64,13 +64,24 @@ readers as today and a DM scope as below.
   (`@indexed`), `peer` (the counterparty, canonical), and:
   - `received_id`, `received_at`: the newest message delivered to the
     owner here and when this provider stored it (µs), or `""`/`0`;
+  - `received_seq`: that message's position in the log, or `0` (none,
+    or an entry written before it was kept: absent on old rows, read as
+    `0`, so no migration). It lets a late retry be told from a newer
+    delivery even after the log no longer holds the named message;
   - `sent_doc`, `sent_at`: the conversation pointer's cached
     `lastMessage` (the canonical `Message` JSON) and when this provider
     stored it, or `""`/`0`;
   - `pointer`: 1 once the owner has a conversation pointer;
   - `consent`: `accepted`, `request` or `declined` (decision 0030), and
-    `requests`, the messages delivered while it was `request` (the gate's
-    limit);
+    `consent_at` (µs), when this provider last changed it. An accepted
+    contact settles the entry when it is read (decision 0030 *Contacts
+    settle a DM's consent*): a `request` entry becomes `accepted`, and a
+    `declined` one does too only if the contact was accepted after the
+    decline (`consent_at`). Contacts are timed in whole seconds, so a
+    decline in the same second as the acceptance stands, and so does a
+    decline whose time is unknown (`consent_at` = 0, an entry written
+    before the time was kept), since the contact cannot be shown to be
+    later;
   - `updated_at` (µs): the newer of the last delivery and the last
     pointer write; the listing's order;
   - `rev`: a fresh id on every write, so each write is a compare-and-set
@@ -159,9 +170,14 @@ author; the single send path. Order of checks:
 
 The gate and the write run under the conversation's lock (one per
 `dmId`, in-process), so concurrent requests cannot both pass the request
-limit here; across processes the entry's compare-and-set keeps the
-count exact, but two deliveries may both pass the limit's check, which
-overshoots it by at most the number of processes. After the write, still
+limit here; across processes two deliveries may both pass the limit's
+check, which overshoots it by at most the number of processes. The
+limit counts the author's messages in the conversation's log (its
+`MessageTally`), not deliveries the entry recorded: a delivery whose
+entry write failed still counts, so a failing record cannot reopen the
+limit. The tally counts every message the author has in the log, so
+messages sent before a decline-then-reaccept are counted too; the
+conservative reading. After the write, still
 under the log's lock and before `dm.message` goes out
 (`messages::AfterWrite`): the recipient's `DmEntry` records the delivery
 and the consent the gate decided, and if that created the entry or
@@ -170,16 +186,22 @@ if the author is local too, the author's `DmEntry` records it as their
 pointer (cached `lastMessage`, consent `accepted`: writing is consent)
 and the author gets `dm.conversation`. A failure to record the delivery
 is logged; the message is stored and announced anyway, and a retry of
-the send (a duplicate) records it. Answer
+the send (a duplicate) records it, unless the entry already records
+that message or a later one (a newer position in the log, `received_seq`;
+for an entry without it, a named message the log no longer holds counts
+as later), so a late retry never moves the entry back, and a delivery
+never replaces a later message with an earlier one. Answer
 `201` with the stored `Message`, or `200` for a duplicate, each with its
 `clientMessageId`. The provider forwards nothing: §8.3 makes the client
 deliver to the recipient's provider, so DMs add **no outbound request
 path** (the Web Push of §10.3 uses the existing push sender and its
-rules).
+rules, *Read markers and push* below).
 
-Rate limit: writes (sends, pointers, accept, decline) per actor (60 at
-once, 120 a minute), and a remote author's also per provider (600,
-1,200), `429` with `Retry-After`.
+Rate limit: writes (sends, edits, deletes, reactions, pointers, accept,
+decline) per actor (60 at once, 120 a minute), and a remote author's
+also per provider (600, 1,200), `429` with `Retry-After`. The provider's
+token is taken first and given back if the actor's check then fails, so
+one actor's flood does not drain its provider's budget.
 
 ### Replies (§7.4 *Replies*)
 
@@ -225,10 +247,18 @@ goes to all of the caller's connections. `200` with the
   The owner's entries are read whole, sorted in memory (by `updated_at`,
   then `dmId`) and paged with the group lists' cursors
   (`groups::paging`), as the other per-user lists are; a user's list is
-  bounded by the conversations they take part in.
+  bounded by the conversations they take part in. Only the page's own
+  entries are then settled against contacts and turned into
+  `DmConversation`s (a message read each), so a request's work is
+  bounded by its page size, not by the length of the list.
 - `GET /api/dms/{dmId}/messages`: the log's history, §7.2 shape and
-  cursors. Reactions are not inlined (§7.4 makes that a MAY): clients read
-  them from `…/reactions`, as for channels.
+  cursors, with each message's reactions inlined (§7.4 makes that a
+  MAY; CONFORMANCE Y8): a `reactions` array of `Reaction`s ordered by
+  `createdAt` (then by when they were stored), omitted when there are
+  none. A message with more than 50 reactions carries none inline, and
+  the client reads them from `…/reactions`; the cap keeps a page's size
+  bounded. Single-message reads (`…/{messageId}`) do not inline them:
+  the spec offers it only in history.
 - `GET /api/dms/{dmId}/messages/{messageId}`: one message of the log
   (tombstones `200`), fresh attachment URLs (§5.8). Unsigned: `401`.
 - `GET /api/dms/{dmId}/messages/{messageId}/replies?provider=…`, and
@@ -239,18 +269,42 @@ is `401`. That is the spec's own rule, not a choice here: §4.5's list of
 routes open to anonymous viewers does not include §7.4's (confirmed by
 the OFSCP oracle, 2026-12-07).
 
-## Edits, deletes, reactions (§7.4, §8.3)
+## Edits, deletes, reactions (merged spec §7.4 *Write paths*, lost-conn/ofscp#76)
 
-`PATCH|DELETE /api/federation/dms/{dmId}/messages/{messageId}` and
-`PUT|DELETE /api/federation/dms/{dmId}/messages/{messageId}/reactions/{key}`,
-user-signed, participants only (`404` otherwise). Only the author edits
-or deletes (`403`); the §7.1 tombstone and no-op rules apply as decision
-0017 has them. Edits and deletes are re-sent as `dm.message` with the new
-position's cursor; a repeated delete is `204` and emits nothing. A
-reaction add or remove emits `dm.reaction` with `messageId`
-(lost-conn/ofscp#63). Consent: an edit or reaction from a sender the
-recipient has blocked or declined is `403` `dm_refused` (a delete is
-always allowed); a reaction from a requester is `dm_request_pending`.
+Each write is served on both prefixes, `/api/dms/…` and
+`/api/federation/dms/…`, with the same handler and answers:
+`PATCH|DELETE …/dms/{dmId}/messages/{messageId}` and
+`PUT|DELETE …/dms/{dmId}/messages/{messageId}/reactions/{key}`,
+user-signed, local or remote signer. Order of checks, as the merged
+§7.4 *Write paths* gives it:
+
+1. Participant: `404` otherwise (as unknown, §7.4).
+2. The message, in this conversation's log: `404`; a tombstone is `404`
+   for `PATCH` and `PUT` (decision 0017).
+3. Author (`403`, edit and delete only), then the edit window (`403`).
+4. The body or the reaction key: `400`.
+5. A reaction add the actor already holds: `200` with the existing
+   `Reaction`, emitting nothing, whatever consent would decide (the same
+   way a delivery's duplicate lookup comes before consent).
+6. Consent, last: an edit or reaction add towards a local counterparty
+   whose `DmGate` would refuse the actor's next DM is `403` `dm_refused`,
+   one that would be a request past its limit is `dm_request_pending`.
+   A request's sender may edit and react while the request is under its
+   limit. A delete and a reaction remove are always allowed. A remote
+   counterparty's consent is its own provider's to apply.
+7. The change, under the conversation's lock; the consent check runs
+   inside the log's lock (`messages::WriteGate`) so it sees the same
+   state as the write.
+8. When consent let an edit or a new reaction through as an accepted
+   conversation's because the actor is inside the counterparty's `allow`
+   now (§6.9 rule 3), the counterparty's stored `request` becomes
+   `accepted`, as a delivery would make it, with `dm.conversation` to
+   them. A `declined` entry is never changed this way.
+
+Edits and deletes are re-sent as `dm.message` with the new position's
+cursor; a repeated delete is `204` and emits nothing. A reaction add
+(`201`) or remove (`204`) emits `dm.reaction` with `messageId`
+(lost-conn/ofscp#63). DM writes never create notifications.
 
 ## Real-time (§7.4 *Real-time*)
 
@@ -261,7 +315,12 @@ always allowed); a reaction from a requester is `dm_request_pending`.
   `publish_to_and_actor`). Only the recipient's inbox holds a message,
   so only the recipient is reached this way: a local author learns of
   what they sent through `dm.conversation`, and follows the
-  counterparty's provider by subscribing there (§7.4).
+  counterparty's provider by subscribing there (§7.4). This holds when
+  both participants are local too: a reaction (or edit, or delete) on a
+  message goes to the connections of the participant whose inbox holds
+  it, plus the conversation's subscribers, and the other participant's
+  connections hear it only by subscribing to the `dmId`, as the spec
+  has it.
 - **`dmId` subscriptions:** `subscribe` with a `dmId` is authorized by the
   participant rule (remote actors over direct-WS too); a non-participant
   gets `not_found`. Subscribers get the conversation's `dm.message` and
@@ -270,26 +329,59 @@ always allowed); a reaction from a requester is `dm_request_pending`.
   copy.
 - **Resume:** `since` on a `dmId` replays the log after the cursor as
   `dm.message`s carrying the message as it stands, edits and deletes at
-  their own positions, with decision 0017's truncation rules. The hub's
+  their own positions, with decision 0017's truncation rules; a cursor
+  issued before a guest upgrade rebuilt the log is truncated too
+  (*Guests*, *Cursors*). The hub's
   `Timeline` and `TopicAuthorizer` dispatch on the topic: `dm_…` to
   `dms`, anything else to channels.
 - **Typing:** `typing.start|stop` with a `dmId` as `channelId`: a
-  non-participant gets `not_found`; a blocked or declined sender gets
-  `forbidden`; a requester's typing is dropped silently. `dm.typing` goes
-  to both participants' connections here and the subscribers, with the
-  channel typing expiry (6 s) and disconnect rules.
+  non-participant gets `not_found`. A `typing.start` is judged as the
+  typist's next DM would be: refused (`error` `dm_refused`) where it
+  would be refused, dropped silently where it would be a request, and
+  delivered where it would be accepted; towards a remote counterparty it
+  is delivered. A `typing.stop` is never answered with a consent error:
+  it is delivered where a start would be, and otherwise dropped.
+  `dm.typing` goes to the counterparty's connections here and the
+  conversation's subscribers (not back to the typist), with the channel
+  typing expiry (6 s) and disconnect rules. The stop that an expiry or a
+  closed connection sends on the typist's behalf is judged as a start
+  would be at that moment: it is dropped once the counterparty has
+  declined or blocked the typist since the start, as an explicit stop
+  would be.
 - Events are delivered under the conversation's lock, in position order.
 
 ## Read markers and push
 
-- `GET /api/me/read-markers` lists every listed `DmEntry` as a scope
-  (`scopeId` = the `dmId`, no `groupId`), with exact unread counts from
-  the log's ordinals (the owner's own messages excluded); `PATCH` accepts
-  a marker naming a message of that log. A `dmId` the user has no entry
-  for is an unknown scope (ignored, decision 0022).
-- Web Push (§10.3): a delivery to a user with no live connection pushes
-  `data.type = "dm"`, `dmId`, `messageId`, tag `dm:<dmId>`; never for a
-  message request (0030).
+- `GET /api/me/read-markers` (§7.7) lists every listed `DmEntry` as a
+  scope (`scopeId` = the `dmId`, no `groupId`) after the channel scopes,
+  with exact unread counts from the log's ordinals (the owner's own
+  messages excluded), as channels count (`read_markers::scopes`). A
+  declined conversation is still listed, so still a scope. `PATCH`
+  accepts a marker naming a message of that log, and `read.updated`
+  goes to the user's connections as for channels. A `dmId` the user
+  does not list (no entry, or one with neither a received message nor a
+  pointer), a malformed one, or a message of another log is an unknown
+  scope: ignored with `200` (decision 0022).
+- Web Push (§10.3): a delivery recorded as an accepted conversation's,
+  to a local recipient with no live connection, queues a push through
+  the existing sender (`dms::push`), on its direct lane:
+  `data.type = "dm"`, `dmId`, `messageId`, tag `dm:<dmId>`, title "New
+  direct message from …", the message's preview as body. Never for a
+  message request (0030), never to the author. Before each attempt the
+  push is checked again (`push::Source`): the recipient still has no
+  live connection, the message is still there and not deleted, their
+  entry is still `accepted` with its author, and they have not blocked
+  the author; otherwise it is not sent, so a decline or block made
+  after the message was queued holds.
+- At most one push per delivery, within one process: only the write
+  that records the delivery in the recipient's entry pushes, whether a
+  first delivery's or a retry's repair (`dms::send`), and the dms lock
+  that orders those writes is held per process. Across processes a
+  first delivery and a repair can both find the delivery unrecorded and
+  both push. That is accepted: the cost is a duplicate notification
+  (with the same tag, `dm:<dmId>`, which replaces the earlier one where
+  the client honours tags), with no effect on data: the entry, the
+  pointers and the log are written the same either way.
 
 ## For the direct-calls work (§9.7)
 
@@ -317,16 +409,95 @@ names the guest, the only time a counterparty may change (§7.4). The
   its own target is dropped. Where the target already holds an entry for
   the same conversation, the target's is kept (its pointer and preview)
   with the stronger consent state (`declined` over `accepted` over
-  `request`, §6.9 *Guest accounts*). A moved entry drops its record of
-  the last message received, which names a message of the old `dmId`'s
-  log.
-- In the shared channel tables, every row whose `channel_id` is the old
-  `dmId` (`Message`, `Reaction`, `TimelineEvent`, `ChannelLog`,
-  `MessageTally`): `channel_id` itself, and the keys built from it
-  (`pos`, `client_key`, `apos`, `reply_pos`, `rpos`, `foreign_parent`,
-  and the log and tally keys). **Not done yet**: until it is, a merged
-  conversation's earlier messages stay under the old `dmId`, which no
-  participant derives any more.
+  `request`, §6.9 *Guest accounts*). When `declined` wins that way, its
+  `consent_at` becomes the merge's time, so a contact the target held
+  from before the merge does not undo it when the entry is next settled
+  (*New rows*, `consent_at`); the same holds for a guest's `declined`
+  entry that moves under a merge. A moved entry keeps its record of the
+  last message received, at that message's position in the moved log;
+  where the target's entry stands, it takes the later of the two.
+- The log (`messages::relog`, `dms::relog`), moved before the row naming
+  its old `dmId` is deleted, so a crash never loses a log still to
+  move. Every row whose `channel_id` is the old `dmId` (`Message`,
+  `Reaction`, `UploadUse.scope`) moves, except its `TimelineEvent`s,
+  which are dropped (below), with the keys
+  built from it (`pos`, `client_key`, `apos`, `foreign_parent`); the old
+  tallies go and the new log is numbered afresh. `reply_pos` and `rpos`
+  are keyed by message ids, which never change.
+  - **Two logs merge** where the target already talked with the same
+    counterparty, in the order §7.4 *Cursors across a merge* fixes
+    (lost-conn/ofscp#79): a stable two-way merge of the two logs'
+    messages, each in its own timeline order, taking the target's next
+    message unless the moved log's next one has a strictly earlier
+    `createdAt` (ties to the target), given positions `1, 2, 3…` afresh.
+    Each message holds one position, standing as it now does: its row
+    already holds its edited content or its tombstone, so the edits and
+    deletes on the timeline (`TimelineEvent`) are deleted in the move
+    and take no positions. The spec requires this of the moved
+    messages; the target's events are dropped too, because the new
+    generation (below) cuts off every cursor into the target's old
+    timeline anyway, so keeping them would replay to no one, and one
+    rule for both sides keeps the walk (`relog_walk.rs`) a plain merge
+    of messages compared only by `createdAt`. Ordinals and unread
+    counts follow: the merged log is numbered afresh from its messages,
+    and read markers name message ids. A log moved with no counterpart
+    keeps its order, gaps closed (and its events dropped). A moved
+    message whose `clientMessageId` its author already used in the
+    merged log has it cleared (§4.8.1).
+  - **Cursors** (§7.4 *Cursors across a merge*, lost-conn/ofscp#78, a
+    MUST). Positions are handed out afresh, so a cursor issued before
+    the move no longer marks the same point. Each log row keeps a
+    generation (`ChannelLog.generation`, absent and so 0 until the first
+    rebuild), and every timeline cursor carries the generation it was
+    issued in (`messages::pager::Mark`): `t{seq}` for generation 0, as
+    every cursor was before this, and `t{seq}g{gen}` after. A move
+    reopens the new log in a generation above both its own and the old
+    log's (`log::next_generation`), computed while the log is still
+    `merging`, so a resumed move picks the same one. A `since` cursor of
+    another generation is one the log cannot place: the `dmId` is listed
+    in `truncated` and nothing is replayed, through decision 0017's
+    truncation path, and history (and the foreign-reply listing, in the
+    same cursor space) answers it `400` as a cursor it did not issue.
+    This covers the target's cursors after a merge (even an overlapping
+    one where no position moved: the provider does not prove which
+    points survive), a cursor of the guest's old `dmId` sent for the new
+    one (§7.4 calls it another conversation's; it is always of a lower
+    generation), and the same after a claim, which moves each log to its
+    re-derived `dmId` with no counterpart and so rebuilds it too. Live
+    events carry the generation the write's compare-and-set returned.
+    A log never rebuilt (every channel's, and every conversation no
+    guest upgrade touched) keeps generation 0, so its cursors, from
+    before this change or after, resume as before. Reply and reaction
+    cursors are keyed by message ids, which a move does not change, and
+    carry no generation.
+  - **Fencing.** Both logs leave `open` (`moving`, then `merging`) for
+    the move, so no write takes a position in either meanwhile. The old
+    log ends `rekeyed` and is never opened again: a write under the old
+    `dmId` is refused, or taken back if it raced the fence. Rows that land
+    there anyway (a reaction, or a writer that died before taking its
+    write back) are found by the upgrade's later passes (decision 0032,
+    *Writes that land late*), which move such a log again, looking under
+    the old `dmId` of each of the target's counterparties, found by the
+    target's entries and by its pairs (a conversation can leave the
+    target a pair and no entry). Such a move merges the late rows into
+    the target's log, which rebuilds it once more: it takes a new
+    generation again, and cursors issued since the first move are
+    truncated too.
+  - **Crashes.** Each step is idempotent and the log rows' states say
+    which comes next, so a move stopped anywhere is finished by running
+    it again (tests: `guest_merge_dm_relog.rs`, stopping at each state
+    with `Messages::relog_until`). A step whose compare-and-set finds
+    the log already moved on by another process fails as contended
+    rather than carrying on from a state it did not read.
+  - **Read markers** of the old `dmId` move to the new one; where an
+    owner then holds two (the target, or the counterparty), the
+    further-forward one in the merged timeline is kept (§4.8.1,
+    lost-conn/ofscp#68), and the owner is told with `read.updated`, as for
+    a merge's channel markers. Each marker's ordinal and own-message
+    count are recomputed in the merged log.
+  - **A conversation with oneself** (the guest's with its own target) is
+    dropped with its markers, notifications and upload uses, as a deleted
+    channel's log is; its log row stays `rekeyed`.
 
 The contact, block and
 DM-preference fields are listed in decision 0030 *What names an actor*.

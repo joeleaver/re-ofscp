@@ -16,12 +16,24 @@
 //!   conversation list.
 //! - `read.rs`: the conversation's history, messages, replies and
 //!   reactions.
+//! - `edits.rs`: edits, deletes and reactions (§7.4 *Write paths*).
+//! - `live.rs`: `dmId` subscriptions, their resume, and typing (§7.4
+//!   *Real-time*).
 //! - `routes.rs`: the HTTP endpoints.
 //! - `rekey.rs`: a guest upgrade's share of the DM rows (§4.8.1).
+//! - `relog.rs`: moving a conversation's log, read markers and entries'
+//!   records to a re-derived `dmId` (§4.8.1).
 //! - `contacts.rs`: becoming contacts makes a conversation `accepted`
 //!   (§6.9).
+//! - `push.rs`: Web Push of a DM to a recipient with no live connection
+//!   (§10.3).
+//! - `inline.rs`: reactions embedded in a history page (§7.4).
+//!
+//! A conversation in a user's list is also a read-marker scope (§7.7,
+//! `read_markers/scopes.rs`), through [`Dms::listed`] and
+//! [`Dms::is_listed`].
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use futures_util::future::BoxFuture;
 use ofscp_core::wire::DmConversation;
@@ -31,10 +43,11 @@ use ofscp_core::{Actor, Authority, DmId};
 use crate::accounts::{AccountStore, StoreError};
 use crate::db::{Db, DbError};
 use crate::federation::FederationPolicy;
-use crate::messages::Messages;
 use crate::messages::locks::ChannelLocks;
+use crate::messages::{Messages, tally};
 use crate::privacy::RelError;
 use crate::privacy::seams::Relationships;
+use crate::push::Push;
 use crate::ratelimit::{Limited, RateLimiter};
 use crate::signing::verify::Clock;
 use crate::timefmt;
@@ -42,11 +55,16 @@ use crate::ws::Hub;
 use crate::ws::live::DmPairs;
 
 pub mod contacts;
+pub mod edits;
 pub mod gate;
+pub mod inline;
+pub mod live;
 pub mod participants;
 pub mod pointers;
+pub mod push;
 pub mod read;
 pub mod rekey;
+pub mod relog;
 pub mod routes;
 pub mod send;
 pub mod store;
@@ -128,6 +146,8 @@ pub struct Dms {
     rel: Relationships,
     policy: Arc<FederationPolicy>,
     hub: Arc<Hub>,
+    /// Web Push, when this provider offers it (`push.rs`).
+    push: OnceLock<Arc<Push>>,
     clock: Arc<dyn Clock>,
     /// One send, pointer or consent change at a time per conversation, so
     /// the gate's request count holds within this process (the entries'
@@ -182,6 +202,7 @@ impl Dms {
             rel: parts.rel,
             policy: parts.policy,
             hub: parts.hub,
+            push: OnceLock::new(),
             clock: parts.clock,
             locks: ChannelLocks::default(),
             per_actor: RateLimiter::new(PER_ACTOR_BURST, PER_ACTOR_PER_MINUTE, LIMITER_CAPACITY),
@@ -216,12 +237,21 @@ impl Dms {
         self.per_actor
             .peek(&me, now)
             .map_err(DmError::RateLimited)?;
-        if !actor.is_local_to(&self.home) {
+        let remote = !actor.is_local_to(&self.home);
+        if remote {
             self.per_provider
                 .check(actor.domain().as_str(), now)
                 .map_err(DmError::RateLimited)?;
         }
-        self.per_actor.check(&me, now).map_err(DmError::RateLimited)
+        // The peek above passed, but another request may have taken the
+        // actor's last token since: then give the provider's back, so a
+        // refused request costs the provider nothing.
+        self.per_actor.check(&me, now).map_err(|l| {
+            if remote {
+                self.per_provider.refund(actor.domain().as_str(), now);
+            }
+            DmError::RateLimited(l)
+        })
     }
 
     /// `caller`'s counterparty in `dm_id`, if `caller` is a participant
@@ -248,17 +278,25 @@ impl Dms {
     }
 
     /// Whether a new DM from `author` to the local user `to` in `dm_id`
-    /// would be delivered now, and as what (`gate.rs`).
+    /// would be delivered now, and as what (`gate.rs`): on `to`'s entry
+    /// as their contact with `author` makes it (`contacts.rs`), counting
+    /// the messages `author` has in `to`'s inbox there, which every
+    /// delivery records as it stores the message (so a delivery whose
+    /// entry failed to record still counts).
     pub async fn may_deliver(
         &self,
         author: &Actor,
         dm_id: &DmId,
         to: &Actor,
     ) -> Result<gate::Verdict, DmError> {
-        let entry = self.store.entry(to, dm_id).await?;
-        let entry = entry.filter(|e| e.peer == *author);
+        let entry = match self.store.entry(to, dm_id).await? {
+            Some(e) if e.peer == *author => Some(self.settle_contact(e).await?),
+            _ => None,
+        };
+        let db = self.messages.store().db();
+        let delivered = tally::get(db, dm_id.as_str(), &author.to_string()).await?;
         Ok(gate::DmGate::new(&self.rel)
-            .decide(to, author, entry.as_ref())
+            .decide(to, author, entry.as_ref(), delivered)
             .await?)
     }
 
@@ -283,6 +321,10 @@ impl Dms {
             // stored wrongly is corrected to the one that derives it.
             next.peer = peer.clone();
             change(&mut next);
+            // When the consent state was set: on a new entry, or a change.
+            if before.as_ref().is_none_or(|b| b.consent != next.consent) {
+                next.consent_at = self.now_micros();
+            }
             if let Written::Done(after) = self.store.write(&next).await? {
                 return Ok((before, *after));
             }

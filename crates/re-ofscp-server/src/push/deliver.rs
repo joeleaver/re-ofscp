@@ -230,7 +230,7 @@ impl Push {
 
     /// What `job`'s push to `sub` says, if everything allows it now.
     async fn check(&self, job: &Job, sub: &StoredSubscription) -> Result<PushPayload, Outcome> {
-        let Some(source) = self.source.get().and_then(std::sync::Weak::upgrade) else {
+        let Some(source) = self.source_of(job) else {
             return Err(Outcome::Skipped);
         };
         let Some(payload) = source.payload(job).await else {

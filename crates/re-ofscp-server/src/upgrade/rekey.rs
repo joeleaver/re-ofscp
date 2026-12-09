@@ -238,9 +238,13 @@ mod tests {
         "ProviderIcon",
         // A peer provider; `added_by` names an admin, not an actor.
         "KnownProvider",
+        // Names no actor; a direct conversation's moves with its log
+        // (`dms::relog`).
         "TimelineEvent",
         // An upload's servable object; its upload names the uploader.
         "MediaObject",
+        // A two-step upload's secret; its upload names the uploader.
+        "UploadSlot",
         // Never issued for a guest, which has no password (decision 0033).
         "PasswordReset",
     ];

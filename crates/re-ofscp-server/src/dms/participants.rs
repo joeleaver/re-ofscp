@@ -206,14 +206,21 @@ impl Participants {
         self.per_caller
             .peek(&me, now)
             .map_err(DmError::RateLimited)?;
-        if let Some(p) = self.provider_of(caller) {
+        let provider = self.provider_of(caller);
+        if let Some(p) = provider {
             self.per_provider
                 .check(p, now)
                 .map_err(DmError::RateLimited)?;
         }
-        self.per_caller
-            .check(&me, now)
-            .map_err(DmError::RateLimited)
+        // The peek above passed, but another request may have taken the
+        // caller's last token since: then give the provider's back, so a
+        // refused request costs the provider nothing.
+        self.per_caller.check(&me, now).map_err(|l| {
+            if let Some(p) = provider {
+                self.per_provider.refund(p, now);
+            }
+            DmError::RateLimited(l)
+        })
     }
 
     /// Give back the tokens [`take_tokens`](Self::take_tokens) took.

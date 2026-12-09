@@ -50,7 +50,7 @@ pub enum UploadError {
 }
 
 /// One object of an upload, ready to store.
-struct Prepared {
+pub(super) struct Prepared {
     role: &'static str,
     id: String,
     token: String,
@@ -65,6 +65,37 @@ struct Prepared {
 }
 
 impl Prepared {
+    /// Object `id` of upload `upload_id` in role `role`, served at
+    /// `(token, name)`, recorded as `mime`, holding `part`.
+    pub(super) fn new(
+        role: &'static str,
+        upload_id: &str,
+        id: String,
+        (token, name): (String, String),
+        mime: String,
+        part: FilePart,
+    ) -> Self {
+        let (width, height) = sniff::dimensions(&mime, &part.bytes).unzip();
+        Self {
+            role,
+            token,
+            name,
+            key: format!("media/{upload_id}/{role}"),
+            hash: hash(&part.bytes),
+            id,
+            mime,
+            width,
+            height,
+            filename: part.filename,
+            bytes: part.bytes,
+        }
+    }
+
+    /// The bytes.
+    pub(super) fn bytes(&self) -> &Bytes {
+        &self.bytes
+    }
+
     fn row(&self, upload_id: &str) -> MediaObject {
         MediaObject {
             token: self.token.clone(),
@@ -85,7 +116,7 @@ pub fn hash(bytes: &[u8]) -> String {
     format!("sha-256:{}", B64.encode(Sha256::digest(bytes)))
 }
 
-fn local_id(id: &str) -> Result<LocalId, DbError> {
+pub(super) fn local_id(id: &str) -> Result<LocalId, DbError> {
     LocalId::new(id).map_err(|_| DbError::Query("a minted id is not a local id".to_owned()))
 }
 
@@ -204,7 +235,7 @@ impl Media {
 
     /// Steps 3–5: write the objects, make them servable, make the upload
     /// usable.
-    async fn finish(
+    pub(super) async fn finish(
         &self,
         upload_id: &str,
         local: bool,
@@ -227,7 +258,7 @@ impl Media {
     /// Undo a failed upload: stop serving its objects, delete them, delete
     /// its row, give its bytes back. Stops at the first failure, leaving the
     /// `storing` row (and any charge) for the sweeper.
-    async fn abandon(&self, upload_id: &str, owner: &str, objects: &[Prepared]) {
+    pub(super) async fn abandon(&self, upload_id: &str, owner: &str, objects: &[Prepared]) {
         for o in objects {
             if let Err(e) = self.rows.delete_object(&o.token).await {
                 tracing::warn!(
@@ -244,6 +275,11 @@ impl Media {
                 return;
             }
         }
+        // A two-step upload's slot (`presign.rs`); none for a single step.
+        if let Err(e) = self.rows.delete_slot(upload_id).await {
+            tracing::warn!(error = e.kind(), upload_id, "abandoning an upload: slot");
+            return;
+        }
         if let Err(e) = self.rows.delete_upload(upload_id).await {
             tracing::warn!(error = e.kind(), upload_id, "abandoning an upload: row");
             return;
@@ -259,7 +295,7 @@ impl Media {
 
     /// An object of upload `upload_id`, typed `mime` (a thumbnail's, from
     /// its signature) or as [`sniff::determine`] decides.
-    fn prepare(
+    pub(super) fn prepare(
         &self,
         role: &'static str,
         upload_id: &str,
@@ -267,28 +303,24 @@ impl Media {
         mime: Option<String>,
     ) -> Result<Prepared, UploadError> {
         let mime = mime.unwrap_or_else(|| sniff::determine(part.declared.as_deref(), &part.bytes));
-        let (width, height) = sniff::dimensions(&mime, &part.bytes).unzip();
         let id = if role == rows::ROLE_FILE {
             upload_id.to_owned()
         } else {
             doc::new_id("att_")?
         };
-        Ok(Prepared {
+        let token = token::new_token()?;
+        let name = token::url_name(part.filename.as_deref());
+        Ok(Prepared::new(
             role,
-            token: token::new_token()?,
-            name: token::url_name(part.filename.as_deref()),
-            key: format!("media/{upload_id}/{role}"),
-            hash: hash(&part.bytes),
+            upload_id,
             id,
+            (token, name),
             mime,
-            width,
-            height,
-            filename: part.filename,
-            bytes: part.bytes,
-        })
+            part,
+        ))
     }
 
-    fn thumbnail(&self, t: &Prepared) -> Result<Thumbnail, DbError> {
+    pub(super) fn thumbnail(&self, t: &Prepared) -> Result<Thumbnail, DbError> {
         Ok(Thumbnail {
             id: local_id(&t.id)?,
             mime: t.mime.clone(),

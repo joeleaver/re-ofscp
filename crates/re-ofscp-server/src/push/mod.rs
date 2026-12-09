@@ -10,8 +10,9 @@
 //!
 //! A [`Job`] names a message and holds nothing of it. What a push says is
 //! made just before each send by [`Source::payload`], from what may be read
-//! then (security requirements 5 and 7); the notification feed is the
-//! source (`notifications/push.rs`).
+//! then (security requirements 5 and 7). The notification feed is the
+//! source of channel activity (`notifications/push.rs`), and direct
+//! messages of a DM's push (`dms/push.rs`, kind [`DM_KIND`]).
 //!
 //! Endpoints are capability URLs: neither they nor subscriptions' keys
 //! appear in any log, error or `Debug` output.
@@ -64,16 +65,20 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Most users whose rates are tracked.
 const RATE_KEYS: usize = 10_000;
 
-/// One push to make: that `owner` has a new entry of `kind` about a message.
+/// The [`Job::kind`] of a DM's push (§10.3 `data.type`).
+pub const DM_KIND: &str = "dm";
+
+/// One push to make: that `owner` has a new entry of `kind` about a
+/// message, or (kind [`DM_KIND`]) a new DM in their inbox.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Job {
     /// Whose subscriptions it goes to.
     pub owner: Actor,
-    /// The entry's type (§10.1).
+    /// The entry's type (§10.1), or [`DM_KIND`].
     pub kind: &'static str,
-    /// The message's channel.
+    /// The message's log: its channel, or a DM's `dmId`.
     pub channel_id: String,
-    /// The channel's group.
+    /// The channel's group; `""` for a DM (`messages::DM_GROUP`).
     pub group_id: String,
     /// The message.
     pub message_id: String,
@@ -187,6 +192,8 @@ pub struct Push {
     /// Attached once the feed is built (the feed offers pushes to this, so
     /// it is held weakly).
     source: OnceLock<Weak<dyn Source>>,
+    /// The source of DM pushes ([`DM_KIND`]), attached as `source` is.
+    dm_source: OnceLock<Weak<dyn Source>>,
     lanes: Lanes,
     nobody: Nobody,
     subscribes: RateLimiter,
@@ -234,6 +241,7 @@ impl Push {
                 clock: parts.clock,
                 pace: parts.pace,
                 source: OnceLock::new(),
+                dm_source: OnceLock::new(),
                 lanes: Lanes::new(&run, parts.limits, &parts.pace),
                 nobody: Nobody::default(),
                 subscribes: RateLimiter::new(20, 20, RATE_KEYS),
@@ -247,6 +255,24 @@ impl Push {
         if self.source.set(source).is_err() {
             tracing::warn!("web push already has a source; ignoring another");
         }
+    }
+
+    /// Make DM pushes' contents ([`DM_KIND`]) with `source` from now on.
+    /// Attached once; a later call changes nothing.
+    pub fn attach_dms(&self, source: Weak<dyn Source>) {
+        if self.dm_source.set(source).is_err() {
+            tracing::warn!("web push already has a DM source; ignoring another");
+        }
+    }
+
+    /// The source of `job`'s contents.
+    fn source_of(&self, job: &Job) -> Option<Arc<dyn Source>> {
+        let slot = if job.kind == DM_KIND {
+            &self.dm_source
+        } else {
+            &self.source
+        };
+        slot.get().and_then(Weak::upgrade)
     }
 
     /// The key browsers subscribe with (§10.3).

@@ -17,17 +17,19 @@
 
 use std::sync::Arc;
 
-use ofscp_core::LocalId;
 use ofscp_core::wire::ReactionPut;
 use ofscp_core::ws::{ChannelMessageDelete, ReactionAdd, ReactionRemove, Typing as TypingCommand};
+use ofscp_core::{DmId, LocalId};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use super::commands::Session;
+use super::dm_topics::{DmTypingVerdict, dm_topic};
 use super::protocol::{self, Command, WsError};
-use super::typing::Typing;
+use super::typing::{Target, Typing};
+use crate::dms::NO_CONVERSATION;
 use crate::messages::{
-    Created, DbOutcome, Deleted, Live, MessageError, Messages, Origin, db_outcome,
+    Created, DbOutcome, Deleted, Live, MessageError, Messages, Origin, Refusal, db_outcome,
 };
 
 /// The commands this module runs.
@@ -61,6 +63,13 @@ fn ws_error(e: MessageError) -> WsError {
         MessageError::Invalid(i) => WsError::bad_request(i.0),
         MessageError::BadCursor(c) => WsError::bad_request(c.to_string()),
         MessageError::Conflict(d) => WsError::new("conflict", 409, d),
+        // Only a DM's writes are gated, and none has a command (§7.4).
+        MessageError::Refused(Refusal::Refused) => {
+            WsError::new("dm_refused", 403, "refused by the recipient")
+        }
+        MessageError::Refused(Refusal::Pending) => {
+            WsError::new("dm_request_pending", 403, "a message request is pending")
+        }
         MessageError::Numbering(c) => {
             tracing::info!(channel = %c, "message command: channel being numbered");
             WsError::service_unavailable(
@@ -271,7 +280,8 @@ impl Session {
 
     /// `typing.start` / `typing.stop`: no answer on success; the event is
     /// `channel.typing` to the channel's readers. Both need read access,
-    /// so a `stop` cannot probe a private channel either.
+    /// so a `stop` cannot probe a private channel either. A `dmId` target
+    /// is a direct conversation's ([`Self::dm_typing`]).
     async fn typing(
         &self,
         messages: &Arc<Messages>,
@@ -280,16 +290,68 @@ impl Session {
         start: bool,
     ) -> Result<(), WsError> {
         let t: TypingCommand = parse(cmd)?;
+        if let Some(dm_id) = dm_topic(t.channel_id.as_str()) {
+            return self.dm_typing(dm_id.ok(), typing, start).await;
+        }
         let group_id = messages
             .typing_target(&self.actor, &t.channel_id)
             .await
             .map_err(ws_error)?;
         if start {
-            typing.start(group_id, &t.channel_id).await;
+            typing
+                .start(Target::Channel {
+                    group_id,
+                    channel_id: t.channel_id,
+                })
+                .await;
         } else {
-            typing.stop(&t.channel_id).await;
+            typing.stop(t.channel_id.as_str()).await;
         }
         Ok(())
+    }
+
+    /// `typing.start` / `typing.stop` in conversation `dm_id` (§7.4
+    /// *Typing*, §6.9, lost-conn/ofscp#76): a non-participant (or a
+    /// malformed `dmId`) gets `not_found` either way. A `start` from a
+    /// participant whose next DM would be refused gets `dm_refused`; one
+    /// whose next DM would be a message request is dropped without an
+    /// answer, as a delivered one has none. A `stop` is never answered
+    /// with an error: it is delivered or dropped exactly as a `start` from
+    /// the same participant would be now (a dropped one also forgets the
+    /// indicator, so its expiry announces nothing either).
+    async fn dm_typing(
+        &self,
+        dm_id: Option<DmId>,
+        typing: &mut Typing,
+        start: bool,
+    ) -> Result<(), WsError> {
+        let no_conversation = || WsError::not_found(NO_CONVERSATION);
+        let dm_id = dm_id.ok_or_else(no_conversation)?;
+        let verdict = self.hub.dm_typing(&self.actor, &dm_id).await.map_err(|e| {
+            tracing::warn!(conn = %self.id, error = %e, "checking a DM typist failed");
+            WsError::service_unavailable("the provider is unavailable; retry", 1)
+        })?;
+        match (verdict, start) {
+            (DmTypingVerdict::NotFound, _) => Err(no_conversation()),
+            (DmTypingVerdict::Deliver, true) => {
+                typing.start(Target::Dm(dm_id)).await;
+                Ok(())
+            }
+            (DmTypingVerdict::Deliver, false) => {
+                typing.stop(dm_id.as_str()).await;
+                Ok(())
+            }
+            (DmTypingVerdict::Refused, true) => Err(WsError::new(
+                "dm_refused",
+                403,
+                "the recipient does not take direct messages from you",
+            )),
+            (DmTypingVerdict::Drop, true) => Ok(()),
+            (DmTypingVerdict::Refused | DmTypingVerdict::Drop, false) => {
+                typing.forget(dm_id.as_str());
+                Ok(())
+            }
+        }
     }
 }
 

@@ -10,21 +10,24 @@
 //! [`Live`] holds the channel events and a DM log's ([`Scope::Dm`],
 //! docs/decisions/0036): a DM's create, edit and delete are each a
 //! `dm.message` carrying the message as it now stands (§7.4 *Edits and
-//! deletes are re-sent as `dm.message`*). DM reactions (`dm.reaction`)
-//! come with the DM reaction routes, so the reaction constructors answer
-//! `None` for a DM scope.
+//! deletes are re-sent as `dm.message`*), a reaction added or removed is
+//! `dm.reaction` (with `messageId`, lost-conn/ofscp#63) and typing is
+//! `dm.typing`. A DM event carries the actor whose inbox it is about, so
+//! the fan-out can deliver it to that participant's connections without a
+//! subscription (§7.4 *Real-time*: implicit delivery).
 
 use std::future::Future;
 use std::pin::Pin;
 
 use ofscp_core::ws::{
-    ChannelMessage, ChannelTyping, DmMessage, MessageDeleted, ReactionAdded, ReactionRemoved,
+    ChannelMessage, ChannelTyping, DmMessage, DmReaction, DmTyping, MessageDeleted, ReactionAdded,
+    ReactionRemoved, ReactionState, TypingState,
 };
 use ofscp_core::{Actor, DmId, LocalId};
 use serde_json::Value;
 
 use super::model::{StoredMessage, StoredReaction};
-use super::pager::{self, CursorKind};
+use super::pager::Mark;
 use super::scope::Scope;
 use crate::timefmt;
 use crate::ws::ConnId;
@@ -46,6 +49,16 @@ pub enum Live {
     Typing(ChannelTyping),
     /// `dm.message`: a DM created, edited or deleted.
     DmMessage(DmMessage),
+    /// `dm.reaction`: a reaction to a DM added or removed.
+    DmReaction {
+        /// The event.
+        event: DmReaction,
+        /// The author of the message reacted to: its holder is the other
+        /// participant, whose inbox the event is for.
+        message_author: Actor,
+    },
+    /// `dm.typing`: a participant typing, for the other's inbox.
+    DmTyping(DmTyping),
 }
 
 impl Live {
@@ -59,6 +72,8 @@ impl Live {
             Live::ReactionRemoved(_) => "reaction.removed",
             Live::Typing(_) => "channel.typing",
             Live::DmMessage(_) => "dm.message",
+            Live::DmReaction { .. } => "dm.reaction",
+            Live::DmTyping(_) => "dm.typing",
         }
     }
 
@@ -71,14 +86,17 @@ impl Live {
             Live::ReactionRemoved(d) => serde_json::to_value(d),
             Live::Typing(d) => serde_json::to_value(d),
             Live::DmMessage(d) => serde_json::to_value(d),
+            Live::DmReaction { event, .. } => serde_json::to_value(event),
+            Live::DmTyping(d) => serde_json::to_value(d),
         };
         // These are plain data structs: serializing them cannot fail.
         encoded.unwrap_or(Value::Null)
     }
 
-    /// `message.created` for `m`, with the timeline cursor of position
-    /// `seq` when it is a timeline event; `dm.message` for a DM.
-    pub fn created(m: &StoredMessage, seq: Option<i64>) -> Live {
+    /// `message.created` for `m`, with the timeline cursor of `seq` (its
+    /// position, in its log's generation) when it is a timeline event;
+    /// `dm.message` for a DM.
+    pub fn created(m: &StoredMessage, seq: Option<Mark>) -> Live {
         match &m.scope {
             Scope::Channel {
                 group_id,
@@ -89,7 +107,7 @@ impl Live {
     }
 
     /// `message.updated` for `m`, as [`Live::created`].
-    pub fn updated(m: &StoredMessage, seq: Option<i64>) -> Live {
+    pub fn updated(m: &StoredMessage, seq: Option<Mark>) -> Live {
         match &m.scope {
             Scope::Channel {
                 group_id,
@@ -101,7 +119,7 @@ impl Live {
 
     /// `message.deleted` for the tombstone `m`, as [`Live::created`]: a
     /// DM's tombstone is re-sent whole as `dm.message`.
-    pub fn deleted(m: &StoredMessage, seq: Option<i64>) -> Live {
+    pub fn deleted(m: &StoredMessage, seq: Option<Mark>) -> Live {
         match &m.scope {
             Scope::Channel {
                 group_id,
@@ -109,7 +127,7 @@ impl Live {
             } => Live::Deleted(MessageDeleted {
                 group_id: group_id.clone(),
                 channel_id: channel_id.clone(),
-                cursor: seq.map(|s| pager::encode_cursor(CursorKind::Timeline, s)),
+                cursor: seq.map(Mark::cursor),
                 message_id: m.id.clone(),
                 deleted_at: m.deleted_at.map(timefmt::timestamp),
             }),
@@ -117,32 +135,78 @@ impl Live {
         }
     }
 
-    /// `reaction.added` for `r`, in `scope`. `None` for a DM scope.
-    pub fn reaction_added(scope: &Scope, r: &StoredReaction) -> Option<Live> {
-        let (group_id, channel_id) = scope.as_channel()?;
-        Some(Live::ReactionAdded(ReactionAdded {
-            group_id: group_id.clone(),
-            channel_id: channel_id.clone(),
-            reaction: r.to_wire(),
-        }))
+    /// `reaction.added` for `r`, a reaction to `message`; `dm.reaction`
+    /// (`added`) in a DM.
+    pub fn reaction_added(message: &StoredMessage, r: &StoredReaction) -> Live {
+        match &message.scope {
+            Scope::Channel {
+                group_id,
+                channel_id,
+            } => Live::ReactionAdded(ReactionAdded {
+                group_id: group_id.clone(),
+                channel_id: channel_id.clone(),
+                reaction: r.to_wire(),
+            }),
+            Scope::Dm { dm_id } => Live::DmReaction {
+                event: DmReaction {
+                    dm_id: dm_id.clone(),
+                    message_id: message.id.clone(),
+                    state: ReactionState::Added,
+                    reaction: Some(r.to_wire()),
+                    key: None,
+                    author: None,
+                },
+                message_author: message.author.clone(),
+            },
+        }
     }
 
-    /// `reaction.removed` of `author`'s `key` on `message_id`, in `scope`.
-    /// `None` for a DM scope.
-    pub fn reaction_removed(
-        scope: &Scope,
-        message_id: &LocalId,
-        key: &str,
-        author: &Actor,
-    ) -> Option<Live> {
-        let (group_id, channel_id) = scope.as_channel()?;
-        Some(Live::ReactionRemoved(ReactionRemoved {
-            group_id: group_id.clone(),
-            channel_id: channel_id.clone(),
-            message_id: message_id.clone(),
-            key: key.to_owned(),
-            author: author.clone(),
-        }))
+    /// `reaction.removed` of `author`'s `key` on `message`; `dm.reaction`
+    /// (`removed`) in a DM.
+    pub fn reaction_removed(message: &StoredMessage, key: &str, author: &Actor) -> Live {
+        match &message.scope {
+            Scope::Channel {
+                group_id,
+                channel_id,
+            } => Live::ReactionRemoved(ReactionRemoved {
+                group_id: group_id.clone(),
+                channel_id: channel_id.clone(),
+                message_id: message.id.clone(),
+                key: key.to_owned(),
+                author: author.clone(),
+            }),
+            Scope::Dm { dm_id } => Live::DmReaction {
+                event: DmReaction {
+                    dm_id: dm_id.clone(),
+                    message_id: message.id.clone(),
+                    state: ReactionState::Removed,
+                    reaction: None,
+                    key: Some(key.to_owned()),
+                    author: Some(author.clone()),
+                },
+                message_author: message.author.clone(),
+            },
+        }
+    }
+
+    /// `dm.typing` of `user` in conversation `dm_id`.
+    pub fn dm_typing(dm_id: &DmId, user: &Actor, state: TypingState) -> Live {
+        Live::DmTyping(DmTyping {
+            dm_id: dm_id.clone(),
+            user: user.clone(),
+            state,
+        })
+    }
+
+    /// The participant who caused a DM event: whose inbox it is *not*
+    /// for. `None` for a channel event.
+    pub fn dm_actor(&self) -> Option<&Actor> {
+        match self {
+            Live::DmMessage(d) => Some(&d.message.author),
+            Live::DmReaction { message_author, .. } => Some(message_author),
+            Live::DmTyping(d) => Some(&d.user),
+            _ => None,
+        }
     }
 }
 
@@ -153,22 +217,22 @@ fn channel_message(
     group_id: &LocalId,
     channel_id: &LocalId,
     m: &StoredMessage,
-    seq: Option<i64>,
+    seq: Option<Mark>,
 ) -> ChannelMessage {
     ChannelMessage {
         group_id: group_id.clone(),
         channel_id: channel_id.clone(),
-        cursor: seq.map(|s| pager::encode_cursor(CursorKind::Timeline, s)),
+        cursor: seq.map(Mark::cursor),
         message: Box::new(m.to_wire()),
     }
 }
 
 /// The `dm.message` for `m`, a message of conversation `dm_id`, as
 /// [`channel_message`].
-fn dm_message(dm_id: &DmId, m: &StoredMessage, seq: Option<i64>) -> Live {
+fn dm_message(dm_id: &DmId, m: &StoredMessage, seq: Option<Mark>) -> Live {
     Live::DmMessage(DmMessage {
         dm_id: dm_id.clone(),
-        cursor: seq.map(|s| pager::encode_cursor(CursorKind::Timeline, s)),
+        cursor: seq.map(Mark::cursor),
         message: Box::new(m.to_wire()),
     })
 }

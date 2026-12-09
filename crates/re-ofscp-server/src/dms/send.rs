@@ -18,7 +18,9 @@
 //! with the log's lock still held, before `dm.message` goes out, the
 //! recipient's entry is recorded and, when it is new or its consent
 //! changed, `dm.conversation` sent to them (§6.9); a local author's own
-//! pointer is recorded and `dm.conversation` sent to them too.
+//! pointer is recorded and `dm.conversation` sent to them too. A DM
+//! delivered as an accepted conversation's is offered to Web Push
+//! (`push.rs`, §10.3); a message request never is.
 
 use futures_util::future::BoxFuture;
 use ofscp_core::wire::{DmMessageCreate, MessageCreate, MessageType, ReferenceKind};
@@ -26,7 +28,7 @@ use ofscp_core::{Actor, DmId};
 use serde_json::Value;
 
 use super::gate::Verdict;
-use super::store::Consent;
+use super::store::{Consent, Entry};
 use super::{DmError, Dms};
 use crate::messages::model::StoredMessage;
 use crate::messages::validate::{self, MAX_CLIENT_MESSAGE_ID_BYTES};
@@ -246,7 +248,11 @@ impl Dms {
     }
 
     /// Record what a delivery of `message` changes (module docs), at
-    /// `consent` as the gate decided it.
+    /// `consent` as the gate decided it, and offer the push of an
+    /// accepted conversation's delivery as `push` says, once the
+    /// recipient's entry is written: the push needs only that write, so a
+    /// failure on the author's pointer after it still pushes, and a
+    /// retry's repair (which finds the delivery recorded) need not.
     async fn delivered(
         &self,
         author: &Actor,
@@ -254,11 +260,17 @@ impl Dms {
         dm_id: &DmId,
         consent: Consent,
         message: &StoredMessage,
+        push: PushWhen,
     ) -> Result<(), DmError> {
         let at = self.now_micros();
         let (before, after) = self
             .update_entry(recipient, dm_id, author, consent, |e| {
-                e.received = Some((message.id.clone(), at));
+                // Never back to an older message: a repaired record of a
+                // message the entry already passed leaves it where it is.
+                if e.received.is_none() || e.received_seq < message.seq {
+                    e.received = Some((message.id.clone(), at));
+                    e.received_seq = message.seq;
+                }
                 // A change committed since the gate decided stands: a
                 // decline is never reversed here, an acceptance never
                 // undone.
@@ -267,15 +279,22 @@ impl Dms {
                     (Consent::Accepted, _) | (_, Consent::Accepted) => Consent::Accepted,
                     _ => Consent::Request,
                 };
-                if e.consent == Consent::Request {
-                    e.requests += 1;
-                }
                 e.updated_at = e.updated_at.max(at);
             })
             .await?;
+        // Whether this write is the one that recorded `message`: the
+        // entry's compare-and-set lets only one of two concurrent writes
+        // do so.
+        let names = |e: &Entry| e.received.as_ref().is_some_and(|(id, _)| *id == message.id);
+        let recorded = names(&after) && !before.as_ref().is_some_and(names);
         let changed = before.is_none_or(|b| !b.listed() || b.consent != after.consent);
         if changed {
             self.announce(&after).await;
+        }
+        // Never for a message request (§10.3, §6.9); the push re-reads
+        // the conversation's state before it is sent.
+        if consent == Consent::Accepted && (push == PushWhen::Written || recorded) {
+            self.offer_push(recipient, dm_id, message);
         }
         if author.is_local_to(&self.home) {
             let sent = message.to_wire();
@@ -295,20 +314,19 @@ impl Dms {
 
     /// A retried send found its message already stored: record the
     /// delivery if recording it failed the first time (the recipient's
-    /// entry does not have it yet). Not when the recipient refuses the
-    /// author now (blocked, or declined, since the first delivery): the
-    /// message stays readable, but the conversation is not listed,
-    /// counted or announced for an author the recipient refuses.
+    /// entry has neither it nor a later message), and offer the push the
+    /// first attempt could not. Not when the recipient
+    /// refuses the author now (blocked, or declined, since the first
+    /// delivery): the message stays readable, but the conversation is not
+    /// listed or announced for an author the recipient refuses.
     async fn repair(&self, author: &Actor, recipient: &Actor, dm_id: &DmId, m: &StoredMessage) {
-        let entry = match self.store.entry(recipient, dm_id).await {
-            Ok(e) => e,
+        match self.recorded(recipient, dm_id, m).await {
+            Ok(true) => return,
+            Ok(false) => {}
             Err(e) => {
                 tracing::warn!(dm_id = %dm_id, error = %e, "checking a DM delivery failed");
                 return;
             }
-        };
-        if entry.as_ref().is_some_and(|e| e.received.is_some()) {
-            return;
         }
         // The message was delivered: as an accepted conversation's if the
         // gate would deliver it so now, otherwise as a request (past the
@@ -322,10 +340,61 @@ impl Dms {
                 return;
             }
         };
-        if let Err(e) = self.delivered(author, recipient, dm_id, consent, m).await {
+        // The first attempt recorded nothing, so it pushed nothing: push
+        // now, under the same rules as a first delivery. Only the retry
+        // whose write records it pushes, so concurrent retries push once.
+        if let Err(e) = self
+            .delivered(author, recipient, dm_id, consent, m, PushWhen::Recorded)
+            .await
+        {
             tracing::warn!(dm_id = %dm_id, error = %e, "recording a DM delivery failed");
         }
     }
+
+    /// Whether `recipient`'s entry for `dm_id` records `m`'s delivery: it
+    /// names `m`, or a message after it in the log (whose delivery
+    /// recorded the conversation since). The entry keeps the log position
+    /// of the message it names, so this holds even when the log no longer
+    /// has that message. An entry written before positions were kept is
+    /// compared through the log; if the message it names is gone there,
+    /// it counts as recorded: what it names may be later than `m`, and a
+    /// repair must never move the entry back.
+    async fn recorded(
+        &self,
+        recipient: &Actor,
+        dm_id: &DmId,
+        m: &StoredMessage,
+    ) -> Result<bool, DmError> {
+        let Some(entry) = self.store.entry(recipient, dm_id).await? else {
+            return Ok(false);
+        };
+        let Some((id, _)) = &entry.received else {
+            return Ok(false);
+        };
+        if *id == m.id {
+            return Ok(true);
+        }
+        if entry.received_seq > 0 {
+            return Ok(entry.received_seq >= m.seq);
+        }
+        let scope = Scope::dm(dm_id.clone());
+        let held = self
+            .messages
+            .store()
+            .message(scope.log_key(), id.as_str())
+            .await?;
+        Ok(held.is_none_or(|r| r.seq > m.seq))
+    }
+}
+
+/// When [`Dms::delivered`] offers the push of an accepted delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PushWhen {
+    /// Once the recipient's entry is written: a first delivery.
+    Written,
+    /// Only if this write recorded the message there: a repair, which
+    /// another retry may have beaten to it.
+    Recorded,
 }
 
 /// The [`AfterWrite`] of a DM delivery: [`Dms::delivered`].
@@ -341,13 +410,22 @@ impl AfterWrite for Delivery<'_> {
     fn written<'a>(&'a self, message: &'a StoredMessage) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             let d = self;
+            // The message is stored and goes out either way. If the
+            // recipient's entry could not be written, nothing was pushed,
+            // and a retry of the send records it and pushes
+            // ([`Dms::repair`]).
             if let Err(e) = d
                 .dms
-                .delivered(d.author, d.recipient, d.dm_id, d.consent, message)
+                .delivered(
+                    d.author,
+                    d.recipient,
+                    d.dm_id,
+                    d.consent,
+                    message,
+                    PushWhen::Written,
+                )
                 .await
             {
-                // The message is stored and goes out; a retry of the send
-                // records what this could not ([`Dms::repair`]).
                 tracing::warn!(dm_id = %d.dm_id, error = %e, "recording a DM delivery failed");
             }
         })

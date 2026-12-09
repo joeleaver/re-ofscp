@@ -100,6 +100,12 @@ impl ClientPeer {
     /// An offer adding a section for each of `sources` (§9.4: the client
     /// offers first, labelling what it sends).
     pub fn offer(&mut self, sources: &[TrackSource]) -> Signal {
+        self.offer_as(sources, Direction::SendOnly)
+    }
+
+    /// [`ClientPeer::offer`], its sections offered `direction` (a browser
+    /// offers `sendrecv` for a track it adds by default).
+    pub fn offer_as(&mut self, sources: &[TrackSource], direction: Direction) -> Signal {
         let mut change = self.rtc.sdp_api();
         let mut added = Vec::new();
         for source in sources {
@@ -107,7 +113,7 @@ impl ClientPeer {
                 TrackSource::Camera | TrackSource::Screen => MediaKind::Video,
                 TrackSource::Microphone | TrackSource::ScreenAudio => MediaKind::Audio,
             };
-            let mid = change.add_media(kind, Direction::SendOnly, None, None, None);
+            let mid = change.add_media(kind, direction, None, None, None);
             added.push((mid, *source));
         }
         let (offer, pending) = change.apply().unwrap();

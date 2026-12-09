@@ -93,7 +93,7 @@ impl Dms {
             if entry.consent == consent {
                 return self.view(&entry).await;
             }
-            entry.consent = consent;
+            entry.set_consent(consent, self.now_micros());
             if let Written::Done(after) = self.store.write(&entry).await? {
                 self.announce(&after).await;
                 return self.view(&after).await;
@@ -108,22 +108,68 @@ impl Dms {
     /// conversations of their list, newest activity first, paged as §7.2.
     /// An entry whose counterparty does not derive its `dmId` is left out
     /// (§7.4 *Conversation pointers*).
+    ///
+    /// The owner's entries are read whole (one bounded scan) and the page
+    /// is cut from them first; only the page's entries are then settled
+    /// against contacts (`settle_contact`: a contact lookup for each that
+    /// is not `accepted`, and a write for each that changes) and read
+    /// (`view`: the last message received), so the per-entry work is
+    /// bounded by the page size, not the list. Settling never moves an
+    /// entry's activity time, so the page cut before it stays right.
     pub async fn list(
         &self,
         owner: &Actor,
         query: &PageQuery,
     ) -> Result<Paged<DmConversation>, DmError> {
-        let mut items = Vec::new();
-        for entry in self.store.entries(owner).await? {
-            if !(entry.listed() && entry.derives()) {
-                continue;
-            }
-            let key = SortKey {
-                at: entry.updated_at,
-                id: entry.dm_id.to_string(),
-            };
-            items.push((key, self.view(&entry).await?));
+        let items: Vec<(SortKey, Entry)> = self
+            .store
+            .entries(owner)
+            .await?
+            .into_iter()
+            .filter(|e| e.listed() && e.derives())
+            .map(|e| {
+                let key = SortKey {
+                    at: e.updated_at,
+                    id: e.dm_id.to_string(),
+                };
+                (key, e)
+            })
+            .collect();
+        let page = paging::page(&format!("dms {owner}"), items, query)
+            .map_err(|e| DmError::Invalid(e.0))?;
+        let mut out = Vec::with_capacity(page.items.len());
+        for entry in page.items {
+            let entry = self.settle_contact(entry).await?;
+            out.push(self.view(&entry).await?);
         }
-        paging::page(&format!("dms {owner}"), items, query).map_err(|e| DmError::Invalid(e.0))
+        Ok(Paged {
+            items: out,
+            page: page.page,
+        })
+    }
+
+    /// The `dmId`s of `owner`'s conversation list (§7.4: a message in
+    /// their inbox, or a pointer, with a counterparty that derives it):
+    /// the DM scopes of their read markers (§7.7).
+    pub async fn listed(&self, owner: &Actor) -> Result<Vec<DmId>, DmError> {
+        let mut ids: Vec<DmId> = self
+            .store
+            .entries(owner)
+            .await?
+            .into_iter()
+            .filter(|e| e.listed() && e.derives())
+            .map(|e| e.dm_id)
+            .collect();
+        ids.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
+        Ok(ids)
+    }
+
+    /// Whether `dm_id` is in `owner`'s conversation list (as [`Self::listed`]).
+    pub async fn is_listed(&self, owner: &Actor, dm_id: &DmId) -> Result<bool, DmError> {
+        Ok(self
+            .store
+            .entry(owner, dm_id)
+            .await?
+            .is_some_and(|e| e.listed() && e.derives()))
     }
 }

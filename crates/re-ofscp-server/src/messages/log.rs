@@ -16,21 +16,44 @@
 //! *pending* on the log until its message is written. `ordinals.rs`
 //! settles a pending create, and `numbering.rs` numbers logs from before
 //! ordinals.
+//!
+//! A direct conversation's log can also be moved to another `dmId`, and
+//! rebuilt, by a guest upgrade; the row's side of that, and the
+//! generation that tells its cursors apart, are in `log_moves.rs`.
 
 use std::collections::BTreeMap;
 
 use serde::Deserialize;
 
-use super::scope::DM_GROUP;
+use super::pager::Mark;
+use super::scope::{DM_GROUP, DM_PREFIX};
 use crate::db::lookup::lookup;
 use crate::db::{Db, DbError, Ql};
 
-/// `ChannelLog.state` values.
-mod state {
+#[path = "log_moves.rs"]
+mod moves;
+
+pub use moves::{create_in, generation, next_generation, raw_state, reopen_uncounted, set_state};
+
+/// `ChannelLog.state` values. Every state but `open` refuses positions,
+/// and only `closed` logs are purged by the sweeper.
+pub(super) mod state {
     /// Positions may be taken.
     pub const OPEN: &str = "open";
     /// The channel was deleted: no position may be taken.
     pub const CLOSED: &str = "closed";
+    /// A direct conversation's log being moved to another `dmId` by a
+    /// guest upgrade, or being merged into (`relog.rs`).
+    pub const MOVING: &str = "moving";
+    /// The log a moved conversation is being merged into, its positions
+    /// being handed out afresh (`relog.rs`).
+    pub const MERGING: &str = "merging";
+    /// A moved conversation's old log: its rows are in the new one, which
+    /// is being settled (`relog.rs`).
+    pub const SETTLING: &str = "settling";
+    /// A moved conversation's old log, for good: kept so that no write can
+    /// open the old `dmId`'s log again (`relog.rs`).
+    pub const REKEYED: &str = "rekeyed";
 }
 
 /// How often a position is tried for while other writers keep winning.
@@ -59,9 +82,17 @@ struct LogRow {
     pending_author: Option<String>,
     #[serde(default)]
     pending_parent: Option<String>,
+    // Absent until a guest upgrade first rebuilds the log (`relog.rs`).
+    #[serde(default)]
+    generation: Option<i64>,
 }
 
 impl LogRow {
+    /// The log's generation (`pager::Mark`): 0 until it is first rebuilt.
+    fn generation(&self) -> i64 {
+        self.generation.unwrap_or(0)
+    }
+
     /// What the log says for counting: its counts if open, or that it is
     /// closed.
     fn standing(&self) -> Standing {
@@ -151,6 +182,8 @@ pub enum CreateTake {
         seq: i64,
         /// Its creation ordinal (`Message.n`).
         n: i64,
+        /// The generation of the log it took them in.
+        generation: i64,
     },
     /// The log is absent or closed: the channel takes no messages.
     Closed,
@@ -168,6 +201,9 @@ pub enum LogState {
     Open {
         /// The last position handed out.
         last: i64,
+        /// The log's generation (`pager::Mark`): 0 until a guest upgrade
+        /// first rebuilds it.
+        generation: i64,
     },
     /// Closed: the channel was deleted.
     Closed,
@@ -177,7 +213,16 @@ impl LogState {
     /// The last position handed out, as far as readers are concerned.
     pub fn last(self) -> i64 {
         match self {
-            LogState::Open { last } => last,
+            LogState::Open { last, .. } => last,
+            LogState::Absent | LogState::Closed => 0,
+        }
+    }
+
+    /// The generation of an open log: 0 for one that is absent or closed,
+    /// whose timeline holds nothing to place a cursor in.
+    pub fn generation(self) -> i64 {
+        match self {
+            LogState::Open { generation, .. } => generation,
             LogState::Absent | LogState::Closed => 0,
         }
     }
@@ -194,6 +239,7 @@ pub async fn read(db: &Db, channel_id: &str) -> Result<LogState, DbError> {
         None => LogState::Absent,
         Some(r) if r.data.state == state::OPEN => LogState::Open {
             last: r.data.last_seq,
+            generation: r.data.generation(),
         },
         Some(_) => LogState::Closed,
     })
@@ -293,10 +339,11 @@ pub async fn open(db: &Db, group_id: &str, channel_id: &str) -> Result<LogState,
 
 /// Take the next position of the open log of `channel_id` for an edit or
 /// a delete: `None` if the log is absent or closed. A create takes its
-/// position with [`take_create`].
-pub async fn take(db: &Db, channel_id: &str) -> Result<Option<i64>, DbError> {
+/// position with [`take_create`]. The position comes with the generation
+/// of the log it was taken in, as the compare-and-set wrote it.
+pub async fn take(db: &Db, channel_id: &str) -> Result<Option<Mark>, DbError> {
     for _ in 0..TAKE_ATTEMPTS {
-        let LogState::Open { last } = read(db, channel_id).await? else {
+        let LogState::Open { last, .. } = read(db, channel_id).await? else {
             return Ok(None);
         };
         let next = last.saturating_add(1);
@@ -308,8 +355,16 @@ pub async fn take(db: &Db, channel_id: &str) -> Result<Option<i64>, DbError> {
             .raw(").update({ last_seq: ")
             .int(next)
             .raw(" })");
-        if !db.write_one_object(&q).await?.into_objects().is_empty() {
-            return Ok(Some(next));
+        if let Some(row) = db
+            .write_one_object_as::<LogRow>(&q)
+            .await?
+            .into_iter()
+            .next()
+        {
+            return Ok(Some(Mark {
+                seq: next,
+                generation: row.data.generation(),
+            }));
         }
     }
     Err(DbError::Contended(format!(
@@ -352,8 +407,17 @@ pub async fn take_create(db: &Db, channel_id: &str, p: &Pending) -> Result<Creat
             .raw(", pending_parent: ")
             .str(p.parent.as_deref().unwrap_or(""))
             .raw(" })");
-        if !db.write_one_object(&q).await?.into_objects().is_empty() {
-            return Ok(CreateTake::Taken { seq, n });
+        if let Some(row) = db
+            .write_one_object_as::<LogRow>(&q)
+            .await?
+            .into_iter()
+            .next()
+        {
+            return Ok(CreateTake::Taken {
+                seq,
+                n,
+                generation: row.data.generation(),
+            });
         }
     }
     Err(DbError::Contended(format!(
@@ -456,10 +520,11 @@ pub async fn mark_uncounted(db: &Db, channel_id: &str, last_seq: i64) -> Result<
 
 /// Close the log of `channel_id`, creating it closed if the channel never
 /// had one, so that nothing can be written to it from now on. Only a
-/// channel's log closes: a call naming [`DM_GROUP`] changes nothing, since
+/// channel's log closes: a call naming [`DM_GROUP`] or a `dmId` (`dm_…`,
+/// which no channel id is) changes nothing, whatever group it names, since
 /// a DM log is never closed (docs/decisions/0036).
 pub async fn close_channel(db: &Db, group_id: &str, channel_id: &str) -> Result<(), DbError> {
-    if group_id == DM_GROUP {
+    if group_id == DM_GROUP || channel_id.starts_with(DM_PREFIX) {
         return Ok(());
     }
     let close = by_channel(channel_id)

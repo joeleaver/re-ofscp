@@ -25,8 +25,10 @@
 //! * **Resumes.** The host follows a rejoiner ([`Peer::follow_resume`]):
 //!   it abandons its negotiation in progress and offers nothing until it
 //!   has answered the rejoiner's offer.
+//! * **Sections it does not send on.** The host answers send only on a
+//!   section it forwards a track on ([`Peer::withhold_unforwarded`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use ofscp_core::wire::{Signal, TrackLabel, TrackSource};
@@ -163,6 +165,7 @@ impl Peer {
                 return None;
             }
         };
+        let answer = self.withhold_unforwarded(answer);
         self.stalled = false;
         self.ignoring = false;
         self.remote_session = Some(remote_session);
@@ -372,6 +375,50 @@ impl Peer {
         {
             self.rollback();
             self.stalled = true;
+        }
+    }
+
+    /// `answer` with send withheld from every section the host forwards
+    /// no track on (§9.3, *Reconnecting*, lost-conn/ofscp#77; RFC 9429
+    /// §5.3.1). str0m answers a section an offer adds by inverting the
+    /// offer's direction, so a `recvonly` section the host does not hold
+    /// would be answered `sendonly` with nothing behind it and no `tracks`
+    /// label. A rejoiner offers just that when it applied a host offer the
+    /// host then rolled back. Such a section is answered `inactive` (or
+    /// `recvonly`, where the client sends on it), as JSEP answers a
+    /// transceiver created by a remote offer, and str0m's own direction is
+    /// set to match so its later offers say the same. The direction change
+    /// needs no offer of its own: this answer carries it, so the
+    /// [`SdpApi`] used to make it is dropped unapplied. The host's
+    /// renegotiation afterwards opens whatever it still forwards.
+    fn withhold_unforwarded(&mut self, answer: SdpAnswer) -> SdpAnswer {
+        let sending: HashSet<Mid> = self
+            .tracks_out
+            .iter()
+            .filter_map(|t| t.state.sending_mid())
+            .collect();
+        let mut sdp = (*answer).clone();
+        let mut api = self.rtc.sdp_api();
+        let mut changed = false;
+        for m in &mut sdp.media_lines {
+            let dir = m.direction();
+            if !m.typ.is_media() || m.disabled || !dir.is_sending() || sending.contains(&m.mid()) {
+                continue;
+            }
+            let to = if dir.is_receiving() {
+                Direction::RecvOnly
+            } else {
+                Direction::Inactive
+            };
+            m.set_direction(to);
+            api.set_direction(m.mid(), to);
+            changed = true;
+        }
+        drop(api);
+        if changed {
+            SdpAnswer::from(sdp)
+        } else {
+            answer
         }
     }
 

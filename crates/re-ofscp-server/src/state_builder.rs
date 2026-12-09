@@ -445,6 +445,9 @@ impl AppStateBuilder {
         // recipient's connections without a subscription.
         let pairs: Arc<dyn ws::live::DmPairs> = dms.clone();
         fanout.attach_dms(&pairs);
+        // `dmId` subscriptions, their resume, and DM typing (§7.4).
+        let topics: Arc<dyn ws::dm_topics::DmTopics> = dms.clone();
+        ws.attach_dms(&topics);
         // Becoming contacts is consent (§6.9).
         let consent: Arc<dyn contacts::BecameContacts> = dms.clone();
         contact_book.attach(&consent);
@@ -464,6 +467,7 @@ impl AppStateBuilder {
         });
         if let Some(push) = &push {
             notifications.attach_push(push);
+            dms.attach_push(push);
             accounts.on_revocation(push.clone());
         }
         accounts.on_revocation(ws.clone());
@@ -500,6 +504,7 @@ impl AppStateBuilder {
         let read_markers = Arc::new(read_markers::ReadMarkers::new(
             read_markers::store::MarkerStore::new(db.clone()),
             groups.clone(),
+            dms.clone(),
             messages.clone(),
             ws.clone(),
         ));

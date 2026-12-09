@@ -10,6 +10,7 @@ use super::error::MessageError;
 use super::fanout::{Live, Origin};
 use super::model::StoredMessage;
 use super::numbering::InlineBudget;
+use super::pager::Mark;
 use super::scoped::{Draft, NO_MESSAGE, Parent, ScopedLog, foreign_parent_key};
 use super::store::{Counter, NewMessage, event_kind};
 use super::uploads::hosted_ids;
@@ -60,6 +61,27 @@ pub trait AfterWrite: Send + Sync {
     fn written<'a>(&'a self, message: &'a StoredMessage) -> BoxFuture<'a, ()>;
 }
 
+/// The last check before a change to an existing message or its
+/// reactions is made, after every check of the request itself (the
+/// message, the author, the edit window, the body or key), under the log's
+/// lock: a direct conversation's consent, which spec §6.9 orders last
+/// (§7.4 *Write paths*, lost-conn/ofscp#76). A repeated reaction add is
+/// answered before it is asked. It refuses with [`MessageError::Refused`].
+pub trait WriteGate: Send + Sync {
+    /// Whether the change may be made now.
+    fn check(&self) -> BoxFuture<'_, Result<(), MessageError>>;
+}
+
+/// The [`WriteGate`] of a log that gates nothing (a channel's, whose
+/// checks are the caller's and precede the write).
+pub struct Ungated;
+
+impl WriteGate for Ungated {
+    fn check(&self) -> BoxFuture<'_, Result<(), MessageError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
 /// The [`AfterWrite`] of a create that needs none.
 struct Nothing;
 
@@ -85,7 +107,7 @@ pub enum Created {
 /// [`DbError::Contended`], `routes.rs`), never a guess at the ordinals.
 pub(super) fn foreign_pending(log_key: &str) -> MessageError {
     MessageError::Db(DbError::Contended(format!(
-        "channel log {log_key}: another process's create is pending"
+        "log {log_key}: another process's create is pending"
     )))
 }
 
@@ -168,25 +190,25 @@ impl ScopedLog<'_> {
             .await?
             .ok_or_else(upload_gone)?;
         let db = m.store.db();
-        let (seq, n) = match log::take_create(db, key, &pending).await? {
-            log::CreateTake::Taken { seq, n } => (seq, n),
+        let (mark, n) = match log::take_create(db, key, &pending).await? {
+            log::CreateTake::Taken { seq, n, generation } => (Mark { seq, generation }, n),
             log::CreateTake::Closed => return Err(self.gone()),
             log::CreateTake::Unsettled => return Err(foreign_pending(key)),
         };
-        let written = self.write_taken(draft, &pending, seq, n, claim).await;
+        let written = self.write_taken(draft, &pending, mark.seq, n, claim).await;
         match &written {
             Ok(Created::New(message)) => {
                 if let Err(e) = log::clear_pending(db, key, &pending.message_id).await {
-                    tracing::warn!(error = %e, channel = key, "settling a create failed");
+                    tracing::warn!(error = %e, log = key, "settling a create failed");
                 }
                 after.written(message).await;
-                self.announce(Live::created(message, Some(seq)), origin)
+                self.announce(Live::created(message, Some(mark)), origin)
                     .await;
             }
             // Not written, or taken back: give the ordinals back.
             Ok(Created::Existing(_)) | Err(_) => {
                 if let Err(e) = m.settle_pending(key, &pending).await {
-                    tracing::warn!(error = %e, channel = key, "settling a create failed");
+                    tracing::warn!(error = %e, log = key, "settling a create failed");
                 }
             }
         }
@@ -279,6 +301,20 @@ impl ScopedLog<'_> {
         body: Value,
         origin: Option<&Origin>,
     ) -> Result<StoredMessage, MessageError> {
+        self.edit_gated(actor, message_id, body, origin, &Ungated)
+            .await
+    }
+
+    /// [`Self::edit`], asking `gate` once every check of the request has
+    /// passed, before anything is claimed or written.
+    pub async fn edit_gated(
+        &self,
+        actor: &Actor,
+        message_id: &str,
+        body: Value,
+        origin: Option<&Origin>,
+        gate: &dyn WriteGate,
+    ) -> Result<StoredMessage, MessageError> {
         let m = self.messages;
         let _turn = m.locks.lock(self.scope.log_key()).await;
         let message = self.message(message_id).await?;
@@ -306,6 +342,7 @@ impl ScopedLog<'_> {
             None => None,
         };
         let doc = validate::edited_doc(&message.kind, &message.doc, &edit, attachments)?;
+        gate.check().await?;
 
         // New attachments are claimed before the edit is written; one that
         // replaced the old ones may drop some, so the sweeper is told to
@@ -330,7 +367,7 @@ impl ScopedLog<'_> {
                 .release_holder(holder, &kept, m.now().saturating_add(STALE_SECS))
                 .await?;
         }
-        let seq = self.take_position().await?;
+        let mark = self.take_position().await?;
         let now = m.now();
         if !claim.fresh(now) {
             return Err(claim_stale());
@@ -349,8 +386,9 @@ impl ScopedLog<'_> {
         if replaces {
             self.dropped(edited.id.as_str(), &kept, now).await;
         }
-        self.record(seq, event_kind::UPDATED, &edited, now).await?;
-        self.announce(Live::updated(&edited, Some(seq)), origin)
+        self.record(mark.seq, event_kind::UPDATED, &edited, now)
+            .await?;
+        self.announce(Live::updated(&edited, Some(mark)), origin)
             .await;
         Ok(edited)
     }
@@ -387,7 +425,7 @@ impl ScopedLog<'_> {
                 .release_holder(holder, &[], m.now().saturating_add(STALE_SECS))
                 .await?;
         }
-        let seq = self.take_position().await?;
+        let mark = self.take_position().await?;
         let now = m.now();
         let Some(gone) = m.store.tombstone(&message.id, now).await? else {
             // Deleted meanwhile, by another process: nothing more to do.
@@ -396,8 +434,10 @@ impl ScopedLog<'_> {
         if held {
             self.dropped(gone.id.as_str(), &[], now).await;
         }
-        self.record(seq, event_kind::DELETED, &gone, now).await?;
-        self.announce(Live::deleted(&gone, Some(seq)), origin).await;
+        self.record(mark.seq, event_kind::DELETED, &gone, now)
+            .await?;
+        self.announce(Live::deleted(&gone, Some(mark)), origin)
+            .await;
         Ok(Deleted::Now)
     }
 

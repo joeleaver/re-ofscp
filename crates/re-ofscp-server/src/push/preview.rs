@@ -4,6 +4,7 @@
 use ofscp_core::wire::Content;
 use ofscp_core::{Actor, Authority};
 
+use super::DM_KIND;
 use crate::notifications::store::kind;
 
 /// Longest preview, counted in UTF-16 code units: never more than 120
@@ -16,6 +17,7 @@ pub fn title(kind: &str, author: &Actor, home: &Authority) -> String {
     let what = match kind {
         kind::MENTION => "mention",
         kind::REPLY => "reply",
+        DM_KIND => "direct message",
         _ => "message",
     };
     if author.is_local_to(home) {

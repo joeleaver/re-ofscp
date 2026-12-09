@@ -17,7 +17,7 @@ fn req(direction: Direction, cursor: Option<i64>, limit: usize) -> PageRequest {
 /// queries.
 async fn run(present: &BTreeSet<i64>, last: i64, r: PageRequest) -> (Vec<i64>, Page, usize) {
     let mut queries = 0;
-    let walked = walk(CursorKind::Timeline, r, last, |ps: Vec<i64>| {
+    let walked = walk(CursorKind::Timeline(0), r, last, |ps: Vec<i64>| {
         queries += 1;
         let found: Vec<(i64, ())> = ps
             .into_iter()
@@ -37,7 +37,7 @@ async fn run(present: &BTreeSet<i64>, last: i64, r: PageRequest) -> (Vec<i64>, P
 }
 
 fn cur(p: i64) -> Option<String> {
-    Some(encode_cursor(CursorKind::Timeline, p))
+    Some(encode_cursor(CursorKind::Timeline(0), p))
 }
 
 #[tokio::test]
@@ -119,7 +119,8 @@ fn query_parameters_follow_section_7_2() {
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
             .collect()
     };
-    let parse = |pairs: &[(&str, &str)]| PageRequest::from_params(CursorKind::Timeline, &q(pairs));
+    let parse =
+        |pairs: &[(&str, &str)]| PageRequest::from_params(CursorKind::Timeline(0), &q(pairs));
     let d = parse(&[]).unwrap();
     assert_eq!(d, req(Direction::Backward, None, DEFAULT_LIMIT));
     for (raw, want) in [
@@ -151,8 +152,9 @@ fn query_parameters_follow_section_7_2() {
 #[test]
 fn a_repeated_paging_parameter_is_refused() {
     use crate::query::QueryParams;
-    let parse =
-        |raw: &str| PageRequest::from_query(CursorKind::Timeline, &QueryParams::parse(Some(raw)));
+    let parse = |raw: &str| {
+        PageRequest::from_query(CursorKind::Timeline(0), &QueryParams::parse(Some(raw)))
+    };
     for raw in [
         "limit=1&limit=2",
         "limit=1&%6Cimit=2",
@@ -166,4 +168,27 @@ fn a_repeated_paging_parameter_is_refused() {
         parse("cursor=nope"),
         Err(MessageError::BadCursor(_))
     ));
+}
+
+#[test]
+fn timeline_cursors_carry_the_logs_generation() {
+    let at = |seq, generation| Mark { seq, generation };
+    // Generation 0 is unstamped, as cursors were before generations.
+    assert_eq!(at(7, 0).cursor(), "t7");
+    assert_eq!(at(7, 3).cursor(), "t7g3");
+    assert_eq!(encode_cursor(CursorKind::Timeline(3), 7), "t7g3");
+    for g in [0, 3] {
+        assert_eq!(Mark::parse(&at(7, g).cursor()), Some(at(7, g)));
+    }
+    // A cursor answers only in its own generation of the log.
+    assert_eq!(decode_cursor(CursorKind::Timeline(0), "t7"), Some(7));
+    assert_eq!(decode_cursor(CursorKind::Timeline(3), "t7g3"), Some(7));
+    assert_eq!(decode_cursor(CursorKind::Timeline(3), "t7"), None);
+    assert_eq!(decode_cursor(CursorKind::Timeline(0), "t7g3"), None);
+    assert_eq!(decode_cursor(CursorKind::Timeline(2), "t7g3"), None);
+    // Each mark has one cursor: generation 0 is never stamped.
+    for bad in ["t7g0", "t7g", "tg3", "t7g3g1", "t7g-1", "t7gx"] {
+        assert_eq!(Mark::parse(bad), None, "{bad}");
+    }
+    assert_eq!(decode_cursor(CursorKind::Replies, "r7"), Some(7));
 }

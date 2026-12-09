@@ -78,6 +78,10 @@ pub struct Entry {
     /// The last message the owner received, and when this provider stored
     /// it (unix microseconds).
     pub received: Option<(LocalId, i64)>,
+    /// The log position (`seq`) of that message, so a late record of an
+    /// older one never moves the entry back; `0` when unknown (none
+    /// received, or an entry written before it was kept).
+    pub received_seq: i64,
     /// The pointer's cached `lastMessage` (§7.4), and when it was stored.
     pub sent: Option<(Message, i64)>,
     /// Whether the owner recorded a conversation pointer (or sent a DM
@@ -85,8 +89,12 @@ pub struct Entry {
     pub pointer: bool,
     /// The consent state.
     pub consent: Consent,
-    /// Messages delivered while the state is `request` (§6.9 rule 5).
-    pub requests: i64,
+    /// When the consent state was last set (unix microseconds; `0` for an
+    /// entry not yet written): by the delivery that created the entry, an
+    /// accept or decline, a pointer, a DM sent, or becoming contacts. A
+    /// contact accepted after a decline overrides it, and any accepted
+    /// contact a stored `request` (`Dms::settle_contact`).
+    pub consent_at: i64,
     /// The conversation's last activity (unix microseconds).
     pub updated_at: i64,
     /// The compare-and-set version, `""` for an entry not yet written.
@@ -101,12 +109,22 @@ impl Entry {
             dm_id,
             peer,
             received: None,
+            received_seq: 0,
             sent: None,
             pointer: false,
             consent,
-            requests: 0,
+            consent_at: 0,
             updated_at: 0,
             rev: String::new(),
+        }
+    }
+
+    /// Set the consent state to `consent` at `at` (unix microseconds),
+    /// recording when only if it changes.
+    pub fn set_consent(&mut self, consent: Consent, at: i64) {
+        if self.consent != consent {
+            self.consent = consent;
+            self.consent_at = at;
         }
     }
 
@@ -145,6 +163,8 @@ struct EntryRow {
     #[serde(default)]
     received_at: i64,
     #[serde(default)]
+    received_seq: i64,
+    #[serde(default)]
     sent_doc: String,
     #[serde(default)]
     sent_at: i64,
@@ -152,7 +172,7 @@ struct EntryRow {
     pointer: i64,
     consent: String,
     #[serde(default)]
-    requests: i64,
+    consent_at: i64,
     #[serde(default)]
     updated_at: i64,
     rev: String,
@@ -186,10 +206,11 @@ impl EntryRow {
             dm_id: DmId::parse(&self.dm_id).map_err(|_| bad("dm_id"))?,
             peer: actor(&self.peer, "peer")?,
             received,
+            received_seq: self.received_seq,
             sent,
             pointer: self.pointer != 0,
             consent: Consent::parse(&self.consent).ok_or_else(|| bad("consent"))?,
-            requests: self.requests,
+            consent_at: self.consent_at,
             updated_at: self.updated_at,
             rev: self.rev.clone(),
         })
@@ -246,6 +267,46 @@ impl DmStore {
             Ok(_) | Err(DbError::Conflict(_)) => Ok(()),
             Err(e) => Err(e),
         }
+    }
+
+    /// Every pair naming `actor`, as `(dmId, a, b)` text.
+    pub async fn pairs_of(&self, actor: &Actor) -> Result<Vec<(String, String, String)>, DbError> {
+        #[derive(Deserialize)]
+        struct Row {
+            dm_id: String,
+            a: String,
+            b: String,
+        }
+        let me = actor.to_string();
+        let rows = key_range::read_all(
+            ENTRY_SCAN_PAGE,
+            |r: &Row| r.dm_id.as_str(),
+            |after, through, limit| {
+                let me = me.clone();
+                async move {
+                    let q = Ql::new("DmPair.filter((.a == ")
+                        .str(&me)
+                        .raw(" || .b == ")
+                        .str(&me)
+                        .raw(") && .dm_id > ")
+                        .str(&after);
+                    let q = match through {
+                        Some(t) => q.raw(" && .dm_id <= ").str(&t),
+                        None => q,
+                    };
+                    let q = q.raw(").limit(").uint(limit).raw(")");
+                    Ok(self
+                        .db
+                        .fetch::<Row>(&q)
+                        .await?
+                        .into_iter()
+                        .map(|r| r.data)
+                        .collect())
+                }
+            },
+        )
+        .await?;
+        Ok(rows.into_iter().map(|r| (r.dm_id, r.a, r.b)).collect())
     }
 
     /// Up to `limit` pairs naming `actor`, as `(dmId, a, b)` text.
@@ -389,6 +450,12 @@ impl DmStore {
             .str(received_id)
             .raw(", received_at: ")
             .int(received_at)
+            .raw(", received_seq: ")
+            .int(if entry.received.is_some() {
+                entry.received_seq
+            } else {
+                0
+            })
             .raw(", sent_doc: ")
             .names(&owner)
             .str(&sent_doc)
@@ -398,8 +465,8 @@ impl DmStore {
             .int(i64::from(entry.pointer))
             .raw(", consent: ")
             .str(entry.consent.as_str())
-            .raw(", requests: ")
-            .int(entry.requests)
+            .raw(", consent_at: ")
+            .int(entry.consent_at)
             .raw(", updated_at: ")
             .int(entry.updated_at)
             .raw(", rev: ")
