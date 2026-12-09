@@ -383,32 +383,37 @@ impl Media {
         file_bytes: u64,
     ) -> Result<Option<Prepared>, CompleteError> {
         let quota = self.user_quota_bytes as u64;
-        match self
+        let failed = match self
             .rows
             .charge(&row.uploader, t.bytes().len() as u64, quota)
             .await
         {
-            Ok(Charge::OverQuota) => {}
+            Ok(Charge::OverQuota) => false,
             Ok(_) => return Ok(Some(t)),
-            // Should it have been applied after all, usage over-counts
-            // until the next recount: the safe side.
-            Err(e) => tracing::warn!(
-                error = e.kind(),
-                upload_id = row.upload_id,
-                "charging a thumbnail failed; leaving it out"
-            ),
-        }
+            Err(e) => {
+                tracing::warn!(
+                    error = e.kind(),
+                    upload_id = row.upload_id,
+                    "charging a thumbnail failed; leaving it out"
+                );
+                true
+            }
+        };
         let dropped = self
             .rows
             .drop_thumbnail(&row.upload_id, plain, to_i64(file_bytes))
             .await;
         match dropped {
-            Ok(true) => Ok(None),
-            // Only this request moves a row it claimed on from `storing`.
-            Ok(false) => Err(UploadError::from(DbError::Query(
-                "an upload left storing while its bytes were sent".to_owned(),
-            ))
-            .into()),
+            Ok(true) => {
+                // A failed charge may have been applied after all: recount,
+                // now that the row no longer counts the thumbnail.
+                if failed && let Err(e) = self.rows.recount(&row.uploader).await {
+                    tracing::warn!(error = e.kind(), "recounting after a failed charge");
+                }
+                Ok(None)
+            }
+            // The sweeper took the row, past its `sweep_at`, and removes it.
+            Ok(false) => Err(CompleteError::NotFound),
             Err(e) => {
                 self.abandon(&row.upload_id, &row.uploader, &[]).await;
                 Err(UploadError::from(e).into())
