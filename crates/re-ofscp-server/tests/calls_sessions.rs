@@ -320,11 +320,12 @@ async fn signals_have_their_own_rate_and_size_limits() {
     }
 }
 
-/// The `call.signal` bucket refills at least 50 a second (§9.9: "at least
-/// 50 signals in any one second"), not only from its burst: once the burst
-/// is spent, each of two following seconds still relays 50 signals.
+/// Signals keep flowing once the burst is spent: after a pause, batches of
+/// 50 are relayed in full. A smoke check of the wiring; the rate itself
+/// (§9.9, at least 50 in any one second) is pinned by
+/// `ws::conn::tests::the_signal_bucket_allows_fifty_in_every_second_after_its_burst`.
 #[tokio::test]
-async fn signals_refill_at_fifty_a_second() {
+async fn signals_keep_flowing_after_the_burst_is_spent() {
     let w = World::new().await;
     let mut alice = w.connect(&w.alice, "10.1.7.1").await;
     let mut mia = w.connect(&w.mia, "10.1.7.2").await;
