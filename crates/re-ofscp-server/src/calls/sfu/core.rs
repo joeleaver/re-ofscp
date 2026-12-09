@@ -5,7 +5,10 @@
 //! returns. That makes every path testable with controlled time.
 //!
 //! One [`Peer`] per participant session that has offered to `"sfu"`; a
-//! new initial offer from the session replaces it (§9.3). Datagrams are
+//! new initial offer from the session replaces it, and so does an answer
+//! from another peer connection of the client's, with an initial offer of
+//! the host's (§9.3, *Initial offers*). The core follows a resume from the
+//! roster ([`Member::resumes`]; §9.3, *Reconnecting*). Datagrams are
 //! routed by [`Demux`], and a poll runs only the connections that got
 //! input, were written to, or whose timer is due ([`Timers`]), so a
 //! datagram costs one connection's work, not every connection's.
@@ -21,7 +24,7 @@ use str0m::media::{KeyframeRequestKind, MediaData};
 use str0m::net::{Protocol, Receive};
 
 use super::demux::{self, Demux};
-use super::peer::{ANSWER_TIMEOUT, Peer, PeerEvent, TrackKey};
+use super::peer::{ANSWER_TIMEOUT, AnswerOutcome, OfferKind, Peer, PeerEvent, TrackKey};
 use super::roster::Member;
 use super::sched::Timers;
 use super::{route, sdp};
@@ -112,7 +115,11 @@ impl SfuCore {
     }
 
     /// Take the roster at `version`: release every session no longer in it
-    /// (its participation ended), and follow the others' flags.
+    /// (its participation ended), follow the others' flags, and follow
+    /// each one that resumed since (§9.3, *Reconnecting*): its negotiation
+    /// in progress is abandoned, or its connection closed if it has no
+    /// remote description, and nothing is offered to it until its next
+    /// offer is answered.
     pub fn sync(&mut self, version: u64, members: HashMap<SessionId, Member>) {
         self.seen = version;
         let gone: Vec<SessionId> = self
@@ -124,13 +131,26 @@ impl SfuCore {
         for session in gone {
             self.release(&session);
         }
+        let mut closed = Vec::new();
         for (session, peer) in &mut self.peers {
-            if let Some(member) = members.get(session)
-                && member.flags != peer.flags
-            {
+            let Some(member) = members.get(session) else {
+                continue;
+            };
+            if member.flags != peer.flags {
                 peer.flags = member.flags;
                 self.dirty = true;
             }
+            if member.resumes != peer.resumes {
+                peer.resumes = member.resumes;
+                if peer.follow_resume() {
+                    self.ready.insert(session.clone());
+                } else {
+                    closed.push(session.clone());
+                }
+            }
+        }
+        for session in closed {
+            self.release(&session);
         }
         self.members = members;
     }
@@ -141,12 +161,16 @@ impl SfuCore {
     }
 
     /// A `call.signal` from `session` of `call` to `"sfu"`, already
-    /// routed by the machine. One from a session the roster no longer
-    /// holds is dropped: its participation ended after it was sent.
+    /// routed by the machine, which took it when `session` had resumed
+    /// `resumes` times. One from a session the roster no longer holds is
+    /// dropped: its participation ended after it was sent. So is one taken
+    /// before a resume the core has followed: it was sent on the
+    /// rejoiner's old connection, which the rejoiner disregards (§9.3).
     pub fn signal(
         &mut self,
         call: &LocalId,
         session: &SessionId,
+        resumes: u64,
         signal: Signal,
         now: Instant,
         out: &mut Vec<SfuOutput>,
@@ -154,98 +178,27 @@ impl SfuCore {
         let Some(member) = self.members.get(session).filter(|m| &m.call == call) else {
             return;
         };
-        let (call, flags) = (member.call.clone(), member.flags);
+        if resumes < member.resumes {
+            return;
+        }
+        let member = member.clone();
         match signal {
-            Signal::Offer { sdp, tracks } => {
-                // The hub refuses these with `bad_request`; this guards
-                // the core's other callers.
-                let offer = match sdp::check_offer(&sdp) {
-                    Ok(offer) => offer,
-                    Err(e) => {
-                        tracing::debug!(error = %e, "an sfu client's offer was refused");
-                        return;
-                    }
-                };
-                // A new peer connection's offer, or one to a connection
-                // that ended, gets a new connection (§9.3: "a peer that
-                // receives an initial offer from a session with which it
-                // still holds a peer connection MUST replace that
-                // connection with a new one").
-                let fresh = self.peers.get(session).is_none_or(|p| {
-                    !p.is_alive()
-                        || p.remote_session()
-                            .is_some_and(|r| r != sdp::session_of(&offer))
-                });
-                if fresh {
-                    self.release(session);
-                    let conn = self.next_conn;
-                    match Peer::new(
-                        conn,
-                        call.clone(),
-                        flags,
-                        self.public,
-                        self.answer_timeout,
-                        now,
-                    ) {
-                        Ok(peer) => {
-                            self.next_conn += 1;
-                            self.peers.insert(session.clone(), peer);
-                        }
-                        Err(e) => {
-                            tracing::warn!(error = %e, "an sfu peer connection could not be made");
-                            return;
-                        }
-                    }
-                }
-                let Some(peer) = self.peers.get_mut(session) else {
-                    return;
-                };
-                let Some(answer) = peer.accept_offer(offer, &tracks, now) else {
-                    return;
-                };
-                let ticket = Ticket {
-                    conn: peer.conn,
-                    offer: 0,
-                };
-                if let Some(ufrag) = peer.ufrag() {
-                    self.demux.set_ufrag(session, ufrag.to_owned());
-                }
-                out.push(SfuOutput::Signal {
-                    call: call.clone(),
-                    session: session.clone(),
-                    signal: answer,
-                    ticket,
-                });
-                if fresh {
-                    // The host's one candidate is in its answer; there
-                    // are no more (§9.4: an empty candidate ends them).
-                    out.push(SfuOutput::Signal {
-                        call,
-                        session: session.clone(),
-                        signal: Signal::Ice {
-                            candidate: IceCandidate {
-                                candidate: String::new(),
-                                sdp_mid: None,
-                                sdp_m_line_index: None,
-                                username_fragment: None,
-                            },
-                        },
-                        ticket,
-                    });
-                }
-                self.ready.insert(session.clone());
-                self.dirty = true;
-            }
+            Signal::Offer { sdp, tracks } => self.offer(&member, session, &sdp, &tracks, now, out),
             Signal::Answer { sdp, tracks } => {
                 let Some(peer) = self.peers.get_mut(session) else {
                     return;
                 };
-                let opened = peer.accept_answer(&sdp, &tracks);
-                for key in opened {
-                    self.keyframe(&key, KeyframeRequestKind::Pli, now, true);
+                match peer.accept_answer(&sdp, &tracks, now) {
+                    AnswerOutcome::Applied(opened) => {
+                        for key in opened {
+                            self.keyframe(&key, KeyframeRequestKind::Pli, now, true);
+                        }
+                        self.dirty = true;
+                    }
+                    AnswerOutcome::Stale => {}
+                    AnswerOutcome::Replace => self.replace(&member, session, now, out),
                 }
                 self.ready.insert(session.clone());
-                self.dirty = true;
             }
             Signal::Ice { candidate } => {
                 if let Some(peer) = self.peers.get_mut(session) {
@@ -371,6 +324,139 @@ impl SfuCore {
         self.ready.remove(session);
     }
 
+    /// The client's offer (§9.3, *Initial offers*): an initial one is
+    /// answered on a new connection, which replaces the one held, unless
+    /// it crosses the host's own initial offer (the host is impolite and
+    /// ignores it); a renegotiation is answered on the connection held,
+    /// unless it collides with the host's offer in flight.
+    fn offer(
+        &mut self,
+        member: &Member,
+        session: &SessionId,
+        sdp: &str,
+        tracks: &[ofscp_core::wire::TrackLabel],
+        now: Instant,
+        out: &mut Vec<SfuOutput>,
+    ) {
+        // The hub refuses these with `bad_request`; this guards the
+        // core's other callers.
+        let offer = match sdp::check_offer(sdp) {
+            Ok(offer) => offer,
+            Err(e) => {
+                tracing::debug!(error = %e, "an sfu client's offer was refused");
+                return;
+            }
+        };
+        let kind = self.peers.get_mut(session).map_or(OfferKind::Initial, |p| {
+            p.offer_kind(sdp::session_of(&offer), now)
+        });
+        match kind {
+            OfferKind::Crossing => return,
+            OfferKind::Initial => {
+                self.release(session);
+                if !self.connect(member, session, now) {
+                    return;
+                }
+            }
+            OfferKind::Renegotiation => {}
+        }
+        let Some(peer) = self.peers.get_mut(session) else {
+            return;
+        };
+        let Some(answer) = peer.accept_offer(offer, tracks, now) else {
+            return;
+        };
+        let ticket = Ticket {
+            conn: peer.conn,
+            offer: 0,
+        };
+        if let Some(ufrag) = peer.ufrag() {
+            self.demux.set_ufrag(session, ufrag.to_owned());
+        }
+        out.push(SfuOutput::Signal {
+            call: member.call.clone(),
+            session: session.clone(),
+            signal: answer,
+            ticket,
+        });
+        if kind == OfferKind::Initial {
+            // The host's one candidate is in its answer; there are no
+            // more (§9.4: an empty candidate ends them).
+            out.push(end_of_candidates(&member.call, session, ticket));
+        }
+        self.ready.insert(session.clone());
+        self.dirty = true;
+    }
+
+    /// Close `session`'s connection, which its client's answer cannot
+    /// continue, and send an initial offer from a new one (§9.3, *Initial
+    /// offers*: "in `sfu`, the host too"; §9.4 *SFU*), carrying what the
+    /// client is forwarded.
+    fn replace(
+        &mut self,
+        member: &Member,
+        session: &SessionId,
+        now: Instant,
+        out: &mut Vec<SfuOutput>,
+    ) {
+        self.release(session);
+        if !self.connect(member, session, now) {
+            return;
+        }
+        let wanted = self.wanted_by(session);
+        let Some(peer) = self.peers.get_mut(session) else {
+            return;
+        };
+        peer.reconcile(&wanted);
+        let Some((offer, seq)) = peer.initial_offer(now) else {
+            return;
+        };
+        let conn = peer.conn;
+        let deadline = peer.deadline();
+        if let Some(ufrag) = peer.ufrag() {
+            self.demux.set_ufrag(session, ufrag.to_owned());
+        }
+        out.push(SfuOutput::Signal {
+            call: member.call.clone(),
+            session: session.clone(),
+            signal: offer,
+            ticket: Ticket { conn, offer: seq },
+        });
+        out.push(end_of_candidates(
+            &member.call,
+            session,
+            Ticket { conn, offer: 0 },
+        ));
+        if let Some(at) = deadline {
+            self.timers.schedule(session, at);
+        }
+    }
+
+    /// Make a new connection for `session`, a `member` of the roster.
+    /// `false` if str0m could not make one.
+    fn connect(&mut self, member: &Member, session: &SessionId, now: Instant) -> bool {
+        let conn = self.next_conn;
+        match Peer::new(
+            conn,
+            member.call.clone(),
+            member.flags,
+            self.public,
+            self.answer_timeout,
+            now,
+        ) {
+            Ok(mut peer) => {
+                peer.resumes = member.resumes;
+                self.next_conn += 1;
+                self.peers.insert(session.clone(), peer);
+                true
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "an sfu peer connection could not be made");
+                false
+            }
+        }
+    }
+
     /// Forward `data`, received from `from`, to everyone in its call that
     /// §9.5 lets have it.
     fn forward(&mut self, from: &SessionId, data: &MediaData, now: Instant) {
@@ -494,5 +580,23 @@ impl SfuCore {
                     })
             })
             .collect()
+    }
+}
+
+/// The end of the host's candidates (§9.4: an empty candidate ends them):
+/// its one candidate is in its description.
+fn end_of_candidates(call: &LocalId, session: &SessionId, ticket: Ticket) -> SfuOutput {
+    SfuOutput::Signal {
+        call: call.clone(),
+        session: session.clone(),
+        signal: Signal::Ice {
+            candidate: IceCandidate {
+                candidate: String::new(),
+                sdp_mid: None,
+                sdp_m_line_index: None,
+                username_fragment: None,
+            },
+        },
+        ticket,
     }
 }
