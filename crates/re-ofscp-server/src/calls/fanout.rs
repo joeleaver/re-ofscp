@@ -51,8 +51,8 @@ use std::collections::HashSet;
 use std::sync::{Arc, Weak};
 
 use ofscp_core::LocalId;
-use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::{mpsc, watch};
 
 use super::hub::CallHub;
 use super::snapshots::Snapshots;
@@ -66,7 +66,12 @@ pub const FANOUT_QUEUE: usize = 4_096;
 
 /// The sending end of the fan-out queue, bounded at [`FANOUT_QUEUE`].
 #[derive(Debug)]
-pub struct FanOutQueue(mpsc::Sender<FanOut>);
+pub struct FanOutQueue {
+    jobs: mpsc::Sender<FanOut>,
+    /// How many [`FanOutHold`]s live; the worker starts no job while any
+    /// does.
+    held: Arc<watch::Sender<usize>>,
+}
 
 impl FanOutQueue {
     /// A queue and the receiving end its worker reads.
@@ -75,8 +80,26 @@ impl FanOutQueue {
     }
 
     fn with_capacity(capacity: usize) -> (Self, mpsc::Receiver<FanOut>) {
-        let (tx, rx) = mpsc::channel(capacity);
-        (Self(tx), rx)
+        let (jobs, rx) = mpsc::channel(capacity);
+        let (held, _) = watch::channel(0);
+        let held = Arc::new(held);
+        (Self { jobs, held }, rx)
+    }
+
+    /// What the worker watches to know whether it may start a job
+    /// ([`run`]).
+    pub fn holds(&self) -> watch::Receiver<usize> {
+        self.held.subscribe()
+    }
+
+    /// Start no job until the returned [`FanOutHold`] is dropped; one
+    /// already started finishes. Jobs keep queueing (up to the bound) as
+    /// they would behind a slow access read, so a test can make the
+    /// worker lag behind the steps of a call, as a slow database does in
+    /// production. Nothing in the server takes one.
+    pub fn hold(&self) -> FanOutHold {
+        self.held.send_modify(|n| *n += 1);
+        FanOutHold(self.held.clone())
     }
 
     /// Queue `job` without waiting. If the queue is full, close the
@@ -92,7 +115,7 @@ impl FanOutQueue {
     }
 
     fn push(&self, job: FanOut) -> Pushed {
-        match self.0.try_send(job) {
+        match self.jobs.try_send(job) {
             Ok(()) => Pushed::Queued,
             Err(TrySendError::Full(job)) => {
                 tracing::warn!(
@@ -159,9 +182,28 @@ impl FanOut {
     }
 }
 
-/// Deliver `jobs` in order until the hub is gone.
-pub async fn run(hub: Weak<CallHub>, mut jobs: mpsc::Receiver<FanOut>) {
+/// While one lives, the fan-out worker starts no job
+/// ([`FanOutQueue::hold`]). For tests that need the worker to lag.
+#[derive(Debug)]
+pub struct FanOutHold(Arc<watch::Sender<usize>>);
+
+impl Drop for FanOutHold {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n -= 1);
+    }
+}
+
+/// Deliver `jobs` in order until the hub is gone, starting none while
+/// `holds` counts a live [`FanOutHold`].
+pub async fn run(
+    hub: Weak<CallHub>,
+    mut jobs: mpsc::Receiver<FanOut>,
+    mut holds: watch::Receiver<usize>,
+) {
     while let Some(job) = jobs.recv().await {
+        // `Err` only once every sender is gone, and the queue (in the hub)
+        // holds one: the hub is gone, which the upgrade below sees.
+        let _ = holds.wait_for(|n| *n == 0).await;
         let Some(hub) = hub.upgrade() else {
             return;
         };

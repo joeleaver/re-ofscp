@@ -386,6 +386,44 @@ fn closing_a_topics_subscribers_spares_and_filters() {
     assert_eq!(elsewhere.closing(), None, "another topic's subscriber kept");
 }
 
+/// Closing over every channel (`Topics::Channels`, for an event whose
+/// group's channels could not be listed) closes each connection with a
+/// channel subscription that takes the kind, and spares one subscribed only
+/// to direct conversations: no group event is published on a `dm_…` topic.
+#[test]
+fn closing_every_channels_subscribers_spares_direct_conversations() {
+    let r = Registry::new(limits(), local());
+    let mut conns = Vec::new();
+    let subscribed: [(&str, &[&str]); 3] = [
+        ("alice@a.example", &["ch"]),
+        ("bob@a.example", &["dm_abc"]),
+        ("carol@a.example", &["dm_def", "other"]),
+    ];
+    for (who, topics) in subscribed {
+        let Admitted { id, shared, events } = r.admit(who).unwrap();
+        r.authenticate(id, &actor(who), "k").unwrap();
+        grant_all(&r, id, topics, None).unwrap();
+        conns.push((shared, events));
+    }
+    let close = Close::abandon(close::TRY_AGAIN, "unknown channels");
+    r.close_missed(
+        Topics::Channels,
+        "member.updated",
+        r.mark(),
+        |_, _| false,
+        close,
+    );
+    let codes: Vec<_> = conns
+        .iter()
+        .map(|(s, _)| s.closing().map(|c| c.code))
+        .collect();
+    assert_eq!(
+        codes,
+        [Some(close::TRY_AGAIN), None, Some(close::TRY_AGAIN)],
+        "channel subscribers closed; the DM-only one kept"
+    );
+}
+
 /// A marked publish or close reaches only subscriptions made before the
 /// mark: held then, even if acknowledged later (the event waits with the
 /// hold), but not one made after, nor one dropped and made again.

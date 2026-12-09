@@ -216,8 +216,10 @@ pub struct SubMark(u64);
 pub enum Topics<'a> {
     /// Those to these topics.
     These(&'a [String]),
-    /// Every one, when which topics the event was on is unknown.
-    Every,
+    /// Those to any channel, when which channels the event was on is
+    /// unknown. A direct conversation's topic (`dm_…`) is never one: no
+    /// group's event is published on it, so its subscribers miss nothing.
+    Channels,
 }
 
 #[derive(Debug)]

@@ -478,8 +478,33 @@ and no other channel or connection. If it moved
 every time, the event goes to no subscriber (fail closed, logged), and the
 connections it might have reached are closed with `1013` so they reconnect
 and re-read (`ws/live.rs`; for `member.updated`, all but the member's own,
-and every subscription taking it if the group's channels cannot be listed).
-`tests/ws_member_reads.rs` forces these interleavings.
+and every channel subscription taking it if the group's channels cannot be
+listed). A connection subscribed only to direct conversations is spared even
+then: no group event is published on a `dmId` topic, so it can miss none.
+`tests/ws_member_reads.rs` forces these interleavings, and
+`tests/live_fail_closed.rs` fails the check under a real message post and a
+real call join.
+
+**Who can make the check run out, and why that is accepted.** Only a write
+that moves the group's or a channel's revision restarts the check: an edit
+of the group or a channel, an ownership transfer, a change of the owner's
+nickname, or the fence of a row a transfer marked (at most one per prepared
+transfer). Every one of these is the owner's or a `manage` admin's. Joins,
+leaves, role changes and other members' nicknames write only membership
+rows, which the check reads but does not compare. So the one way to make
+every check of a busy channel run out, and close its subscribers with
+`1013`, is for an administrator of that group to keep editing it, a write
+landing inside each of the five windows (75 ms). That is no power they
+lack: a change of the channel's `view` ends the same subscriptions at once
+(`unsubscribed {reason: "access_revoked"}`), and a kick ends them for good.
+It reaches only the subscribers of that group's channels, who reconnect and
+re-subscribe, checked afresh, under the per-client connection and command
+limits. When an undecided check only dropped the event, the same edits made
+it miss them silently, which is the failure the close exists to prevent.
+Coalescing access re-checks per group would not help: the check runs out
+because the revisions keep moving, so the only lever is to slow the
+administrator's own writes, which is a rate limit on group edits generally,
+not a property of live delivery.
 
 Each channel's event has an id of its own, and so has the member's own
 copy: an event's `id` must be unique within a connection (§7.1), and one

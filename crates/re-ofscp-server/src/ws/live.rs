@@ -267,9 +267,11 @@ impl Hub {
     /// If a read fails or never settles, the event goes to no subscriber,
     /// and those of the group's channels are closed (the module docs),
     /// except `member`'s own connections, which the caller tells directly.
-    /// If even the group's channels cannot be listed, every subscription
-    /// that takes `kind` is closed: which of them are on this group's
-    /// channels is unknown, and an unaware miss is what this prevents.
+    /// If even the group's channels cannot be listed, every channel
+    /// subscription that takes `kind` is closed: which of them are on this
+    /// group's channels is unknown, and an unaware miss is what this
+    /// prevents. A direct conversation's subscription is spared: no group
+    /// event is ever published on it ([`Topics::Channels`]).
     pub async fn publish_to_group_readers(
         &self,
         groups: &Groups,
@@ -319,7 +321,7 @@ impl Hub {
         }
         let topics = match &known {
             Some(ids) => Topics::These(ids),
-            None => Topics::Every,
+            None => Topics::Channels,
         };
         self.missed(topics, kind, mark, |_, actor| actor == Some(member));
     }
