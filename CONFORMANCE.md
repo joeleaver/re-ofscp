@@ -31,7 +31,7 @@ re-ofscp means to implement the whole spec, optional parts included, so no item 
 
 | Section | Items | Done | In progress | Partial | Missing | N/A |
 |---|---|---|---|---|---|---|
-| Provider MUST | 77 | 62 | 15 | 0 | 0 | 0 |
+| Provider MUST | 77 | 63 | 14 | 0 | 0 | 0 |
 | Provider SHOULD | 4 | 4 | 0 | 0 | 0 | 0 |
 | Provider MAY (optional) | 20 | 7 | 13 | 0 | 0 | 0 |
 | Client MUST | 21 | 0 | 0 | 0 | 0 | 21 |
