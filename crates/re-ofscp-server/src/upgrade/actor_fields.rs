@@ -90,7 +90,8 @@ const FIELDS: &[ActorField] = &[
     field("Upload", "uploader", Whole),
     field("MediaUsage", "owner", Whole),
     // "{upload_id} {holder}", and `holder` is "a {handle}" for an
-    // avatar's use ("m {message_id}" and "r {reaction_id}" name ids).
+    // avatar's use ("m {message_id}", "r {reaction_id}" and the group
+    // avatar's "g {group_id}" name ids).
     field("UploadUse", "key", Words(&[2])),
     field("UploadUse", "holder", Words(&[1])),
 ];
@@ -153,6 +154,8 @@ const NOT_ACTORS: &[(&str, &[&str])] = &[
             "join_policy",
             "status",
             "doc",
+            // A URL (§5.5).
+            "avatar",
             "owner_display_name",
             "transfer_id",
         ],

@@ -56,7 +56,9 @@ pub(crate) use self::channels::follow_groups;
 pub(crate) use self::members::HubMemberEvents;
 pub use self::presence::HubPresence;
 use self::protocol::{Close, close};
-pub use self::registry::{AccessChange, Admitted, ConnId, Limits, Refused, Registry, SubMark};
+pub use self::registry::{
+    AccessChange, Admitted, ConnId, Limits, Refused, Registry, SubMark, Topics,
+};
 pub use self::seams::{
     NoTimeline, NoTopics, Replay, SeamError, Timeline, TopicAccess, TopicAuthorizer,
 };

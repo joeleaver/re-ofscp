@@ -366,6 +366,9 @@ impl AppStateBuilder {
                 self.clock.clone(),
             ))
         });
+        if let Some(m) = &media {
+            groups.host_media(m.clone());
+        }
         // Every remote signer that verifies teaches the list its provider.
         let known = peers::KnownProviders::new(
             db.clone(),

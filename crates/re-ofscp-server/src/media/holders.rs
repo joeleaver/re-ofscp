@@ -8,6 +8,10 @@
 //!   claim (§4.8.1, decision 0032) moves the guest's avatar uses to the
 //!   handle it claims before that account exists: while the handle is the
 //!   claim's reservation, the guest's avatar is what it holds.
+//! * `g {groupId}`: the group is active and its `avatar` is the upload's
+//!   URL. A group being deleted holds nothing: its deletion cannot be
+//!   undone (§5.8 *Revocation*: the reference ends when the group is
+//!   deleted).
 //! * `r {reactionId}`: the reaction exists with the upload's URL as its
 //!   `image`. Only its author's upload was claimed, and its author changes
 //!   only by a guest's upgrade, which re-keys reactions and uploads in
@@ -45,6 +49,12 @@ struct AvatarRow {
 }
 
 #[derive(Deserialize)]
+struct GroupAvatarRow {
+    #[serde(default)]
+    avatar: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct ReactionRow {
     image: String,
 }
@@ -54,6 +64,7 @@ pub async fn holds(db: &Db, holder: &str, held: Held<'_>) -> Result<bool, DbErro
     match holder.split_once(' ') {
         Some(("m", id)) => message_holds(db, id, held).await,
         Some(("a", handle)) => avatar_holds(db, handle, held).await,
+        Some(("g", id)) => group_avatar_holds(db, id, held).await,
         Some(("r", id)) => reaction_holds(db, id, held).await,
         _ => {
             // Not a holder this provider writes: keep the upload.
@@ -103,6 +114,19 @@ async fn avatar_holds(db: &Db, handle: &str, held: Held<'_>) -> Result<bool, DbE
 async fn user(db: &Db, handle: &str) -> Result<Option<AvatarRow>, DbError> {
     let q = Ql::new("User.filter(.handle == ").str(handle).raw(")");
     Ok(db.fetch::<AvatarRow>(&q).await?.pop().map(|r| r.data))
+}
+
+async fn group_avatar_holds(db: &Db, group_id: &str, held: Held<'_>) -> Result<bool, DbError> {
+    let q = Ql::new("Group.filter(.group_id == ")
+        .str(group_id)
+        .raw(" && .status == ")
+        .str(crate::groups::store::status::ACTIVE)
+        .raw(")");
+    Ok(db
+        .fetch::<GroupAvatarRow>(&q)
+        .await?
+        .pop()
+        .is_some_and(|r| r.data.avatar.as_deref() == Some(held.url)))
 }
 
 async fn reaction_holds(db: &Db, id: &str, held: Held<'_>) -> Result<bool, DbError> {

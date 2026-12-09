@@ -83,6 +83,9 @@ pub struct StoredGroup {
     pub owner: Actor,
     /// Name.
     pub name: String,
+    /// The avatar URL as stored, if any. Only an `https` one is ever
+    /// returned ([`Self::avatar`]).
+    pub avatar: Option<String>,
     /// Tier.
     pub tier: Tier,
     /// Stored join policy.
@@ -131,12 +134,20 @@ impl StoredGroup {
         )
     }
 
+    /// The avatar this provider returns for the group: the stored one if it
+    /// is an `https` URL, else none (§5.5 MUST NOT return a non-`https`
+    /// one).
+    pub fn avatar(&self) -> Option<&str> {
+        self.avatar.as_deref().filter(|a| validate::is_https_url(a))
+    }
+
     /// The canonical `Group` object (§5.2).
     pub fn to_wire(&self) -> Group {
         Group {
             id: self.id.clone(),
             name: self.name.clone(),
             description: self.doc.description.clone(),
+            avatar: self.avatar().map(str::to_owned),
             owner: self.owner.to_string(),
             join_policy: self.join_policy,
             tier: self.tier,
@@ -155,12 +166,49 @@ impl StoredGroup {
 pub struct GroupFields {
     /// Name.
     pub name: String,
+    /// Avatar URL, if any (`https`; whether it may be set is checked
+    /// against the media, `avatar.rs`).
+    pub avatar: Option<String>,
     /// Tier.
     pub tier: Tier,
     /// Join policy.
     pub join_policy: JoinPolicy,
     /// Document fields.
     pub doc: GroupDoc,
+}
+
+impl GroupFields {
+    /// The avatar these fields set that `group` (as read) does not return:
+    /// a change, which `avatar.rs` checks (§5.5). `None` when the avatar is
+    /// kept, cleared, or set to the very value returned.
+    pub fn new_avatar(&self, group: Option<&StoredGroup>) -> Option<&str> {
+        let current = group.and_then(StoredGroup::avatar);
+        self.avatar.as_deref().filter(|a| Some(*a) != current)
+    }
+
+    /// Whether writing these fields over `group` changes its stored
+    /// avatar, so the uploads it held are to be rechecked.
+    pub fn changes_avatar(&self, group: &StoredGroup) -> bool {
+        self.avatar != group.avatar
+    }
+}
+
+/// An avatar in a request: it must be an `https` URL (§5.5 MUST), in
+/// canonical form and at most [`validate::MAX_AVATAR_BYTES`] long.
+fn avatar(url: &str) -> Result<(), Invalid> {
+    if url.len() > validate::MAX_AVATAR_BYTES {
+        return Err(Invalid(format!(
+            "avatar is limited to {} bytes",
+            validate::MAX_AVATAR_BYTES
+        )));
+    }
+    if validate::is_https_url(url) {
+        Ok(())
+    } else {
+        Err(Invalid(
+            "avatar must be an https URL in canonical form".to_owned(),
+        ))
+    }
 }
 
 fn check_group_doc(doc: &GroupDoc) -> Result<(), Invalid> {
@@ -185,8 +233,12 @@ pub fn new_group(req: GroupCreateRequest) -> Result<GroupFields, Invalid> {
         unreadable: false,
     };
     check_group_doc(&doc)?;
+    if let Some(url) = &req.avatar {
+        avatar(url)?;
+    }
     Ok(GroupFields {
         name: req.name,
+        avatar: req.avatar,
         tier: req.tier.unwrap_or(DEFAULT_GROUP_TIER),
         join_policy: req.join_policy.unwrap_or(DEFAULT_JOIN_POLICY),
         doc,
@@ -201,6 +253,9 @@ pub fn patch_group(
 ) -> Result<Option<GroupFields>, Invalid> {
     let mut next = GroupFields {
         name: group.name.clone(),
+        // A stored avatar that is not `https` is never returned, and is
+        // cleared by the next write (§5.5 SHOULD).
+        avatar: group.avatar().map(str::to_owned),
         tier: group.tier,
         join_policy: group.join_policy,
         doc: group.doc.clone(),
@@ -211,6 +266,16 @@ pub fn patch_group(
     }
     if let Some(d) = &patch.description {
         next.doc.description = Some(d.clone());
+    }
+    match &patch.avatar {
+        Patch::Keep => {}
+        Patch::Clear => next.avatar = None,
+        // The avatar returned, sent back: no change, and no check (§5.5).
+        Patch::Set(url) if Some(url.as_str()) == group.avatar() => {}
+        Patch::Set(url) => {
+            avatar(url)?;
+            next.avatar = Some(url.clone());
+        }
     }
     if let Some(t) = patch.tier {
         next.tier = t;
@@ -229,6 +294,7 @@ pub fn patch_group(
     }
     check_group_doc(&next.doc)?;
     let unchanged = next.name == group.name
+        && next.avatar == group.avatar
         && next.tier == group.tier
         && next.join_policy == group.join_policy
         && next.doc == group.doc;

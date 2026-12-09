@@ -156,6 +156,7 @@ const EVENTS: &[&str] = &[
     "ws-call-left.sample.json",
     "ws-call-moved.sample.json",
     "ws-call-participant-moved.sample.json",
+    "ws-call-participant-resumed.sample.json",
     "ws-call-participant.sample.json",
     "ws-call-ring.sample.json",
     "ws-call-signal-event-sfu.sample.json",
@@ -197,6 +198,8 @@ const INVALID: &[&str] = &[
     // §9.8: a `left` change names its reason. An event, so read
     // leniently; the schema refuses it.
     "ws-call-participant.left-no-reason.invalid.json",
+    // §9.8: `resumed` comes only on `updated` (lost-conn/ofscp#74).
+    "ws-call-participant.resumed-joined.invalid.json",
     "ws-call-signal.kind-mismatch.invalid.json",
     "ws-call-signal.offer-no-tracks.invalid.json",
     "ws-call-update.deafened-unmuted.invalid.json",

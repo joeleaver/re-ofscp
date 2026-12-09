@@ -475,7 +475,10 @@ again, subscribers and channels included, at most five times, after 5, 10,
 20 and 40 ms. A message event waits under its channel's write lock, so a
 group that keeps moving delays that channel's writers by those 75 ms more,
 and no other channel or connection. If it moved
-every time, the event goes to no subscriber (fail closed, logged).
+every time, the event goes to no subscriber (fail closed, logged), and the
+connections it might have reached are closed with `1013` so they reconnect
+and re-read (`ws/live.rs`; for `member.updated`, all but the member's own,
+and every subscription taking it if the group's channels cannot be listed).
 `tests/ws_member_reads.rs` forces these interleavings.
 
 Each channel's event has an id of its own, and so has the member's own

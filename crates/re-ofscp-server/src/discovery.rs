@@ -66,6 +66,9 @@ pub fn document(
                 registration: Some(config.registration.clone()),
             },
             public_keys: config.provider_key.public_entries(),
+            // The operator's icon comes with its own setting
+            // (decision 0029, *Later PRs*); until then discovery has none.
+            icon: None,
         },
         // Every capability this provider has an answer for is stated
         // explicitly, even when the answer is "none".
