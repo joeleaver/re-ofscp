@@ -139,6 +139,61 @@ fn audio_is_dropped_from_a_muted_server_muted_or_server_deafened_sender() {
     }
 }
 
+/// §9.5 (lost-conn/ofscp#75): `muted` silences only the microphone, so a
+/// muted presenter's screen audio still flows while `screen` is true;
+/// `serverMuted` silences it too.
+#[test]
+fn a_muted_presenter_keeps_its_screen_audio_until_server_muted() {
+    const SCREEN: TrackSource = TrackSource::Screen;
+    const SCREEN_AUDIO: TrackSource = TrackSource::ScreenAudio;
+    let sharing = MediaFlags {
+        screen: true,
+        ..MediaFlags::default()
+    };
+    let mut r = rig();
+    let a = r.join("cps_a", sharing, &[MIC, SCREEN, SCREEN_AUDIO]);
+    let b = r.join("cps_b", MediaFlags::default(), &[MIC]);
+    r.run_until(SETTLE, |r| {
+        r.clients[&a].connected && r.clients[&b].forwarded.len() == 3
+    });
+    r.run(STREAM);
+    assert!(r.clients[&b].got(&a, MIC) > 0);
+    assert!(r.clients[&b].got(&a, SCREEN_AUDIO) > 0);
+    r.set(
+        &a,
+        MediaFlags {
+            muted: true,
+            ..sharing
+        },
+    );
+    r.run(STREAM);
+    let (mic, screen_audio) = (
+        r.clients[&b].got(&a, MIC),
+        r.clients[&b].got(&a, SCREEN_AUDIO),
+    );
+    r.run(STREAM);
+    assert_eq!(r.clients[&b].got(&a, MIC), mic, "muted: no microphone");
+    assert!(
+        r.clients[&b].got(&a, SCREEN_AUDIO) > screen_audio,
+        "muted: screen audio still flows"
+    );
+    r.set(
+        &a,
+        MediaFlags {
+            server_muted: true,
+            ..sharing
+        },
+    );
+    r.run(STREAM);
+    let screen_audio = r.clients[&b].got(&a, SCREEN_AUDIO);
+    r.run(STREAM);
+    assert_eq!(
+        r.clients[&b].got(&a, SCREEN_AUDIO),
+        screen_audio,
+        "server-muted: no screen audio"
+    );
+}
+
 #[test]
 fn a_server_deafened_receiver_gets_video_but_no_audio() {
     let mut r = rig();
