@@ -9,6 +9,7 @@ name: CI
 #   rare urgent-fix path): the same jobs with the full suite. On `develop` the
 #   landing gate then posts the `landing` commit status, which `main`
 #   requires. No job may be named `landing` (scripts/check-landing-status.sh).
+# The release tier, the stall suites' long tables, is nightly.yml.
 on:
   push:
     branches: [develop]
@@ -44,34 +45,11 @@ jobs:
       # which link the whole server, is much smaller. `test` inherits `dev`.
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
-      # The runner's root disk no longer held the debug builds of the test
-      # binaries (it ran out on 2026-12-08). Delete preinstalled
-      # toolchains this job never uses before building anything, and print
-      # the space before and after.
-      - name: Free disk space
-        run: |
-          df -h /
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
-            /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
-          df -h /
       - uses: actions/checkout@v4
+      # Disk room, toolchain, build cache, ../ofscp and rhypedb-server.
+      - uses: ./.github/actions/server-env
       # Only the landing gate below may produce the `landing` check.
       - run: scripts/check-landing-status.sh
-      # rustup reads rust-toolchain.toml (pinned 1.99.0 + rustfmt/clippy).
-      - run: rustup show
-      - uses: Swatinem/rust-cache@v2
-      # Conformance tests read the spec's vectors and samples from a sibling
-      # checkout (../ofscp), as Forumall's CI does.
-      - run: git clone --depth 1 https://github.com/lost-conn/ofscp "$GITHUB_WORKSPACE/../ofscp"
-      # Integration tests run against a real rhypedb-server at the commit
-      # Cargo.toml pins (scripts/install-rhypedb.sh reads it from there).
-      - id: rhypedb-rev
-        run: echo "rev=$(scripts/install-rhypedb.sh --print-rev)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@v4
-        with:
-          path: ~/.local/rhypedb-*
-          key: rhypedb-server-${{ runner.os }}-${{ steps.rhypedb-rev.outputs.rev }}
-      - run: scripts/install-rhypedb.sh
       # The jkbase builder fetches with --locked: a stale lockfile must fail here.
       - run: cargo fetch --locked
       # jkbase's build image has gcc but no clang: aws-lc-sys (str0m's DTLS)

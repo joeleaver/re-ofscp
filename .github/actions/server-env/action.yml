@@ -1,0 +1,39 @@
+name: server test environment
+description: >-
+  What the server's tests need on a GitHub runner, after actions/checkout:
+  disk room, the pinned toolchain, the build cache, the spec checkout beside
+  the repo (../ofscp), and rhypedb-server at the commit Cargo.toml pins.
+  Shared by ci.yml's server job and nightly.yml.
+runs:
+  using: composite
+  steps:
+    # The runner's root disk no longer held the debug builds of the test
+    # binaries (it ran out on 2026-12-08). Delete preinstalled toolchains
+    # the server's jobs never use before building anything, and print the
+    # space before and after.
+    - name: Free disk space
+      shell: bash
+      run: |
+        df -h /
+        sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+          /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+        df -h /
+    # rustup reads rust-toolchain.toml (pinned 1.99.0 + rustfmt/clippy).
+    - shell: bash
+      run: rustup show
+    - uses: Swatinem/rust-cache@v2
+    # Conformance tests read the spec's vectors and samples from a sibling
+    # checkout (../ofscp), as Forumall's CI does.
+    - shell: bash
+      run: git clone --depth 1 https://github.com/lost-conn/ofscp "$GITHUB_WORKSPACE/../ofscp"
+    # Integration tests run against a real rhypedb-server at the commit
+    # Cargo.toml pins (scripts/install-rhypedb.sh reads it from there).
+    - id: rhypedb-rev
+      shell: bash
+      run: echo "rev=$(scripts/install-rhypedb.sh --print-rev)" >> "$GITHUB_OUTPUT"
+    - uses: actions/cache@v4
+      with:
+        path: ~/.local/rhypedb-*
+        key: rhypedb-server-${{ runner.os }}-${{ steps.rhypedb-rev.outputs.rev }}
+    - shell: bash
+      run: scripts/install-rhypedb.sh

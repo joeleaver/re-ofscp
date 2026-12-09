@@ -14,8 +14,9 @@
 //!   (each operation whole, or cut off at one of its first eight queries);
 //! - [`one_stall_two_in_the_gap`]: [`TWO_SAMPLE`] runs of sequences of two.
 //!
-//! By name only (`cargo test --test protocol_one_stall -- --ignored
-//! <name>`): [`one_stall_one_in_the_gap_exhaustive`], every run of the
+//! By name only, nightly (.github/workflows/nightly.yml) or by hand
+//! (`cargo test --test protocol_one_stall -- --ignored --exact <name>`):
+//! [`one_stall_one_in_the_gap_exhaustive`], every run of the
 //! table of one; [`one_stall_two_in_the_gap_wide_sample`] and
 //! [`one_stall_three_in_the_gap_sample`], [`TWO_WIDE_SAMPLE`] and
 //! [`THREE_SAMPLE`] runs of the tables of two and of three.

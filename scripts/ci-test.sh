@@ -14,7 +14,8 @@
 # per landing on `develop`. Everything else runs on every PR.
 #
 # The long by-name runs of those suites (`#[ignore = "long: run by name"]`)
-# are in neither tier: run them by hand with `-- --ignored <name>`.
+# are the release tier: .github/workflows/nightly.yml runs them every night
+# and on demand. One can be run by hand with `-- --ignored --exact <name>`.
 set -euo pipefail
 
 # The sampled stall tests, by exact name. Their files' fast harness checks
