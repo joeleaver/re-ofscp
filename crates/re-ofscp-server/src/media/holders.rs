@@ -12,6 +12,9 @@
 //!   URL. A group being deleted holds nothing: its deletion cannot be
 //!   undone (§5.8 *Revocation*: the reference ends when the group is
 //!   deleted).
+//! * `p icon`: the provider's icon (`ProviderIcon`) is the upload's URL
+//!   (§3.1; docs/decisions/0029 *Provider icon*). Removing or changing the
+//!   icon ends the reference.
 //! * `r {reactionId}`: the reaction exists with the upload's URL as its
 //!   `image`. Only its author's upload was claimed, and its author changes
 //!   only by a guest's upgrade, which re-keys reactions and uploads in
@@ -66,6 +69,12 @@ pub async fn holds(db: &Db, holder: &str, held: Held<'_>) -> Result<bool, DbErro
         Some(("a", handle)) => avatar_holds(db, handle, held).await,
         Some(("g", id)) => group_avatar_holds(db, id, held).await,
         Some(("r", id)) => reaction_holds(db, id, held).await,
+        Some(("p", crate::provider_icon::SETTING_NAME)) => {
+            Ok(crate::provider_icon::store::stored_url(db)
+                .await?
+                .as_deref()
+                == Some(held.url))
+        }
         _ => {
             // Not a holder this provider writes: keep the upload.
             tracing::warn!(holder, upload_id = held.upload_id, "unknown upload holder");

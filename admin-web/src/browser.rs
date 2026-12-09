@@ -1,6 +1,9 @@
-//! The few browser facilities the console uses beyond fetch: the clock and
-//! the clipboard.
+//! The few browser facilities the console uses beyond fetch: the clock,
+//! the clipboard and the file picker.
 
+use std::future::Future;
+
+use rinch::file::LocalFile;
 use wasm_bindgen_futures::JsFuture;
 
 /// The current time, in unix seconds.
@@ -19,4 +22,23 @@ pub async fn copy_text(text: &str) -> Result<(), String> {
         .await
         .map(|_| ())
         .map_err(|e| e.as_string().unwrap_or_else(|| format!("{e:?}")))
+}
+
+/// Open the browser's file picker **now** (call it from a click: a browser
+/// opens one only during a user gesture), offering files with `extensions`,
+/// and resolve to the file picked, if any.
+#[cfg(target_arch = "wasm32")]
+pub fn pick_file(extensions: &[&str]) -> impl Future<Output = Option<LocalFile>> + 'static {
+    let picked = rinch::file::FilePicker::new()
+        .add_filter("Images", extensions)
+        .pick();
+    async move { picked.await.into_iter().next() }
+}
+
+/// Native builds only run the unit tests of `logic`, and rinch has a picker
+/// there only with its desktop dialogs, which the console doesn't pull in:
+/// nothing is picked.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn pick_file(_extensions: &[&str]) -> impl Future<Output = Option<LocalFile>> + 'static {
+    std::future::ready(None)
 }

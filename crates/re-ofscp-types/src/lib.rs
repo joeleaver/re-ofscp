@@ -14,6 +14,7 @@ pub mod federation;
 pub mod groups;
 pub mod peers;
 pub mod profile;
+pub mod provider;
 
 pub use ofscp_core::{Actor, Authority, IdentError, dm_id, is_valid_handle};
 pub use ofscp_core::{actor, auth, discovery, dm, wire};

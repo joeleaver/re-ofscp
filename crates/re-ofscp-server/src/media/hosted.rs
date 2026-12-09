@@ -14,10 +14,10 @@ use url::Url;
 use ofscp_core::Actor;
 use ofscp_core::wire::Attachment;
 
-use super::Media;
 use super::refs::Holder;
 use super::rows::{self, UploadRow};
 use super::token;
+use super::{Media, PROVIDER_OWNER};
 use crate::db::DbError;
 use crate::messages::uploads::{
     ClaimFuture, DoneFuture, HostedFuture, HostedUpload, ImageFuture, Uploads,
@@ -190,8 +190,13 @@ pub(super) fn reaction_upload_of(row: &UploadRow, author: &Actor, url: &str) -> 
 }
 
 /// An `Upload` row as a hosted upload; `None` (and a log line) if its
-/// record cannot be read, which no code path writes.
+/// record cannot be read, which no code path writes. An upload the
+/// provider owns itself ([`PROVIDER_OWNER`]) is no account's, so it is no
+/// attachment, avatar or reaction image anyone may use: `None`, quietly.
 fn hosted_from(row: &UploadRow) -> Option<HostedUpload> {
+    if row.uploader == PROVIDER_OWNER {
+        return None;
+    }
     let attachment = serde_json::from_str::<Attachment>(&row.doc).ok();
     let uploader = Actor::parse_canonical(&row.uploader).ok();
     match (attachment, uploader) {

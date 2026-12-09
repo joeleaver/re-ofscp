@@ -10,6 +10,7 @@ mod invites;
 mod password;
 mod password_reset;
 mod peers;
+mod provider;
 mod setup;
 mod shell;
 mod sign_in;

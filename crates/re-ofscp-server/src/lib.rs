@@ -38,6 +38,7 @@ pub mod person_name;
 pub mod privacy;
 pub mod problem;
 pub mod profiles;
+pub mod provider_icon;
 pub mod provider_key;
 pub mod push;
 pub mod query;
@@ -113,8 +114,12 @@ pub struct AppState {
     /// Verifies every signed request, REST and federation alike, against the
     /// one provider-wide replay store.
     pub verifier: Arc<Verifier>,
-    /// The discovery document (§3.1), serialized once.
-    pub discovery: Arc<discovery::Published>,
+    /// The discovery document (§3.1), serialized again when its icon
+    /// changes.
+    pub discovery: Arc<discovery::Discovery>,
+    /// The operator's icon (§3.1 `provider.icon`; docs/decisions/0029
+    /// *Provider icon*).
+    pub provider_icon: Arc<provider_icon::ProviderIcon>,
     /// The federation allow/deny policy (§8 *Authorization*): stored, and
     /// in force in the verifier, the remote key resolver and the outbound
     /// client.

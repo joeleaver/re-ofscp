@@ -34,6 +34,10 @@ pub enum Action {
     ViewKnownProviders,
     /// Add, pin and remove known providers.
     EditKnownProviders,
+    /// See the provider's own settings (its icon).
+    ViewProvider,
+    /// Set and remove the provider's icon.
+    SetProviderIcon,
 }
 
 impl Action {
@@ -44,7 +48,8 @@ impl Action {
             | Self::ViewInvites
             | Self::ViewAudit
             | Self::ViewFederation
-            | Self::ViewKnownProviders => AdminRole::ReadOnly,
+            | Self::ViewKnownProviders
+            | Self::ViewProvider => AdminRole::ReadOnly,
             Self::CreateAccount
             | Self::DisableAccount
             | Self::ResetPassword
@@ -52,7 +57,9 @@ impl Action {
             | Self::RevokeInvite
             | Self::EditFederationRules
             | Self::EditKnownProviders => AdminRole::Operator,
-            Self::ManageAdmins | Self::SetFederationMode => AdminRole::Owner,
+            Self::ManageAdmins | Self::SetFederationMode | Self::SetProviderIcon => {
+                AdminRole::Owner
+            }
         }
     }
 }
@@ -93,6 +100,8 @@ pub enum Section {
     Federation,
     /// The known-providers list.
     KnownProviders,
+    /// The provider's own settings: its icon.
+    Provider,
     /// The audit log.
     Audit,
     /// The signed-in admin's own settings.
@@ -100,12 +109,13 @@ pub enum Section {
 }
 
 /// The navigation, in order.
-pub const SECTIONS: [Section; 7] = [
+pub const SECTIONS: [Section; 8] = [
     Section::Accounts,
     Section::Invites,
     Section::Admins,
     Section::Federation,
     Section::KnownProviders,
+    Section::Provider,
     Section::Audit,
     Section::Profile,
 ];
@@ -119,6 +129,7 @@ impl Section {
             Self::Admins => "Admins",
             Self::Federation => "Federation",
             Self::KnownProviders => "Known providers",
+            Self::Provider => "Provider",
             Self::Audit => "Audit log",
             Self::Profile => "Your password",
         }
@@ -132,6 +143,7 @@ impl Section {
             Self::Admins => Some(Action::ManageAdmins),
             Self::Federation => Some(Action::ViewFederation),
             Self::KnownProviders => Some(Action::ViewKnownProviders),
+            Self::Provider => Some(Action::ViewProvider),
             Self::Audit => Some(Action::ViewAudit),
             Self::Profile => None,
         }
@@ -165,11 +177,15 @@ mod tests {
             SetFederationMode,
             ViewKnownProviders,
             EditKnownProviders,
+            ViewProvider,
+            SetProviderIcon,
         ];
         let allowed = |role| all.iter().filter(|a| can(role, **a)).count();
-        assert_eq!(allowed(AdminRole::ReadOnly), 5);
-        assert_eq!(allowed(AdminRole::Operator), 12);
-        assert_eq!(allowed(AdminRole::Owner), 14);
+        assert_eq!(allowed(AdminRole::ReadOnly), 6);
+        assert_eq!(allowed(AdminRole::Operator), 13);
+        assert_eq!(allowed(AdminRole::Owner), 16);
+        assert!(can(AdminRole::ReadOnly, ViewProvider));
+        assert!(!can(AdminRole::Operator, SetProviderIcon));
         assert!(!can(AdminRole::ReadOnly, ResetPassword));
         assert!(can(AdminRole::Operator, ResetPassword));
         assert!(can(AdminRole::ReadOnly, ViewKnownProviders));
@@ -217,6 +233,7 @@ mod tests {
                 Section::Invites,
                 Section::Federation,
                 Section::KnownProviders,
+                Section::Provider,
                 Section::Audit,
                 Section::Profile
             ]

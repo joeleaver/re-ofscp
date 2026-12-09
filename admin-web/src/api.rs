@@ -29,6 +29,11 @@ async fn send(call: ApiCall, csrf: Option<&str>) -> Result<Body, ApiError> {
             .header("Content-Type", "application/json")
             .body_str(body);
     }
+    if let Some(upload) = call.upload {
+        request = request
+            .header("Content-Type", upload.content_type)
+            .body(upload.bytes);
+    }
     if let Some(token) = csrf {
         request = request.header(CSRF_HEADER, token);
     }
