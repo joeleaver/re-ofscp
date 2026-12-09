@@ -26,6 +26,7 @@ use re_ofscp_types::Authority;
 use serde_json::{Value, json};
 
 use super::harness::{SIGNED_AT, SettableClock, send};
+use super::proxy::Proxy;
 use super::rhypedb::RhypeServer;
 
 /// "Now" for every test: the store began well before, so no warm-up.
@@ -41,6 +42,9 @@ pub struct Env {
     pub app: Router,
     /// Its clock (starts at [`SIGNED_AT`]).
     pub clock: Arc<SettableClock>,
+    /// What the provider reaches its database through, with
+    /// [`EnvOptions::db_proxy`].
+    pub proxy: Option<Proxy>,
 }
 
 /// How to build an [`Env`].
@@ -99,6 +103,9 @@ pub struct EnvOptions {
     /// Run the forwarding unit on this UDP address, so channel calls are
     /// `sfu` (`AppStateBuilder::sfu_topology`).
     pub sfu: Option<std::net::SocketAddr>,
+    /// Reach the database through a [`Proxy`] ([`Env::proxy`]), so the
+    /// test can make queries fail.
+    pub db_proxy: bool,
 }
 
 /// `CALLS_TURN_COTURN_SECRET` when [`EnvOptions::calls`] is set.
@@ -156,12 +163,21 @@ pub async fn env_with(opts: EnvOptions) -> Env {
         .schema
         .map_or_else(RhypeServer::start, RhypeServer::start_with);
     let clock = SettableClock::at(SIGNED_AT - time::Duration::seconds(400));
+    let proxy = if opts.db_proxy {
+        Some(Proxy::new(&server.tcp_addr()).await)
+    } else {
+        None
+    };
+    let mut vars = opts.vars;
+    if let Some(p) = &proxy {
+        vars.push(("RHYPEDB_ADDR", p.addr().to_owned()));
+    }
     let config = config(
         &server,
         opts.registration,
         !opts.no_admin,
         opts.vapid,
-        &opts.vars,
+        &vars,
         opts.share_known_providers,
         opts.calls,
     );
@@ -234,6 +250,7 @@ pub async fn env_with(opts: EnvOptions) -> Env {
         state,
         app,
         clock,
+        proxy,
     }
 }
 
