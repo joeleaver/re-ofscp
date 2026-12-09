@@ -355,6 +355,12 @@ impl MessageStore {
     /// `reaction_seq`): a compare-and-set from the value last read, retried
     /// from a fresh read while another writer wins. `None` if the message
     /// is gone.
+    ///
+    /// A tombstone takes no new reactions (decision 0017), so taking
+    /// `reaction_seq` also requires the message to be live, in the same
+    /// compare-and-set: `None` once it is a tombstone, whichever process
+    /// made it one. A reply's parent may be a tombstone; that is for the
+    /// caller to judge.
     pub(super) async fn take_counter(
         &self,
         id: &LocalId,
@@ -372,8 +378,9 @@ impl MessageStore {
                 return Ok(None);
             };
             let (field, last): (&'static str, i64) = match counter {
-                Counter::Replies => (".reply_seq == ", m.reply_seq),
-                Counter::Reactions => (".reaction_seq == ", m.reaction_seq),
+                Counter::Replies => (" && .reply_seq == ", m.reply_seq),
+                Counter::Reactions if m.is_deleted() => return Ok(None),
+                Counter::Reactions => (" && .deleted_at == 0 && .reaction_seq == ", m.reaction_seq),
             };
             let set: &'static str = match counter {
                 Counter::Replies => ").update({ reply_seq: ",
@@ -382,7 +389,6 @@ impl MessageStore {
             let next = last.saturating_add(1);
             let q = Ql::new("Message.filter(.message_id == ")
                 .str(id.as_str())
-                .raw(" && ")
                 .raw(field)
                 .int(last)
                 .raw(set)

@@ -129,6 +129,39 @@ who can read it.
   and fans out nothing (lost-conn/ofscp#37).
 - Visibility comes first (§7.1): someone who cannot read the channel gets
   `404` for every one of these, even its author.
+- Reactions added before the delete stay on the tombstone. One added
+  after it must never be stored there, nor `reaction.added` fanned out
+  for it:
+  - **In this process** an add runs every check, from reading the message
+    to fanning out, under the channel's lock, and a delete tombstones
+    under it, so they take turns.
+  - **Across processes** (two servers on one database, as during a
+    deploy's overlap) the lock orders nothing, and rhypedb has no
+    transaction to bind the reaction counter, the reaction's insert and
+    the tombstone (decisions 0003, 0012). Two steps make the add
+    linearize with the tombstone, a single-row compare-and-set on the
+    message: the add takes its reaction position by a compare-and-set
+    that also requires the message to be live (`deleted_at == 0`), and
+    once the reaction is written it reads the message again. A tombstone
+    that landed before the counter fails that compare-and-set: `404`. One
+    that landed after it and before the second read is seen by that read:
+    the add deletes its reaction (releasing an image upload it claimed),
+    fans out nothing, and answers `404`. One that lands after the second
+    read came after the reaction was written, so the reaction preceded the
+    delete and stays, like any earlier one. Any other failure after the
+    insert also takes the reaction back, so an error answer leaves no
+    reaction behind. An add that finds the reaction written meanwhile by
+    another process answers it only if the message is still live.
+  - **Residual:** a process that dies between writing the reaction and
+    taking it back, or whose delete of it fails, leaves the reaction on
+    the tombstone. It was never fanned out (the add answered an error, or
+    nothing), but the tombstone's reaction listing shows it, and a later
+    remove by its author works as on any tombstone. Nothing short of an
+    insert conditioned on another row (a transaction rhypedb lacks) closes
+    this. A repair sweep cannot tell such a reaction from one added
+    before the delete: every reaction position was taken while the
+    message was live, and `created_at` against `deleted_at` compares the
+    clocks of two processes at a one-second grain.
 
 ### `replyCount` (§7.2 MAY)
 

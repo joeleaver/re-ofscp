@@ -119,15 +119,90 @@ impl ScopedLog<'_> {
             // Added meanwhile by another process.
             Err(DbError::Conflict(e)) => {
                 return match m.store.reaction(&message.id, actor, key).await? {
+                    Some(_) if !self.still_live(&message).await? => {
+                        Err(MessageError::NotFound(NO_MESSAGE))
+                    }
                     Some(r) => Ok(self.existing_reaction(&message, r, origin)),
                     None => Err(DbError::Conflict(e).into()),
                 };
             }
             Err(e) => return Err(e.into()),
         };
+        // The lock orders this add with a delete in this process only.
+        // One in another process tombstones the message with no lock of
+        // ours, and rhypedb has no transaction to bind the counter, the
+        // insert and the tombstone together (decision 0012). So the
+        // message is read again now that the reaction is written:
+        // - a tombstone that landed before the counter was taken failed
+        //   its compare-and-set (`take_counter`), and the add is `404`;
+        // - one that landed after that, and before this read, is seen by
+        //   it: the reaction is taken back, nothing is fanned out, `404`;
+        // - one that lands after this read was made while the reaction
+        //   already stood, so the reaction preceded the delete and stays
+        //   on the tombstone, as one added earlier does (decision 0017).
+        // Any failure from here on also takes the reaction back, so an
+        // error answer never leaves a reaction behind. Only an undo that
+        // itself fails (or a process that dies before it) can.
+        match self.still_live(&message).await {
+            Ok(true) => {}
+            Ok(false) => {
+                self.take_back(&reaction).await;
+                return Err(MessageError::NotFound(NO_MESSAGE));
+            }
+            Err(e) => {
+                self.take_back(&reaction).await;
+                return Err(e);
+            }
+        }
         let live = Live::reaction_added(&message, &reaction);
         m.fanout.deliver(self.scope, live, origin).await;
         Ok(Added::New(reaction))
+    }
+
+    /// Whether `message` is still in the log and not a tombstone, as read
+    /// from the database now.
+    async fn still_live(&self, message: &StoredMessage) -> Result<bool, MessageError> {
+        let now = self
+            .messages
+            .store
+            .message(self.scope.log_key(), message.id.as_str())
+            .await?;
+        Ok(now.is_some_and(|m| !m.is_deleted()))
+    }
+
+    /// Remove `reaction`, just written and never announced, because the
+    /// add it belongs to is not answered with it. A failure is logged: the
+    /// reaction then stays, unannounced (decision 0017).
+    async fn take_back(&self, reaction: &StoredReaction) {
+        if let Err(e) = self.drop_reaction(reaction).await {
+            tracing::warn!(
+                error = %e,
+                reaction = reaction.id.as_str(),
+                "taking back an unanswered reaction failed"
+            );
+        }
+    }
+
+    /// Delete reaction `r`. Its image may be an upload it holds: the
+    /// sweeper is told to recheck that, ahead of the delete in case its
+    /// later word is lost.
+    async fn drop_reaction(&self, r: &StoredReaction) -> Result<(), MessageError> {
+        let m = self.messages;
+        let holder = Holder::Reaction {
+            id: r.id.as_str(),
+            scope: self.scope.log_key(),
+        };
+        let holds = r.image.is_some() && r.author.is_local_to(&m.home);
+        if holds {
+            m.uploads
+                .release_holder(holder, &[], m.now().saturating_add(STALE_SECS))
+                .await?;
+        }
+        m.store.delete_reaction(&r.id).await?;
+        if holds && let Err(e) = m.uploads.release_holder(holder, &[], m.now()).await {
+            tracing::warn!(error = %e, "releasing a reaction's image failed");
+        }
+        Ok(())
     }
 
     /// A repeated add (§7.1): nothing changes, and a WebSocket requester
@@ -163,31 +238,8 @@ impl ScopedLog<'_> {
         check_key(key)?;
         let _turn = m.locks.lock(self.scope.log_key()).await;
         let existing = m.store.reaction(&message.id, actor, key).await?;
-        // An image may be an upload it holds: the sweeper is told to
-        // recheck, ahead of the delete in case its later word is lost.
-        let holds = existing
-            .as_ref()
-            .is_some_and(|r| r.image.is_some() && actor.is_local_to(&m.home));
-        if let (Some(r), true) = (&existing, holds) {
-            let holder = Holder::Reaction {
-                id: r.id.as_str(),
-                scope: self.scope.log_key(),
-            };
-            m.uploads
-                .release_holder(holder, &[], m.now().saturating_add(STALE_SECS))
-                .await?;
-        }
         if let Some(r) = &existing {
-            m.store.delete_reaction(&r.id).await?;
-        }
-        if let (Some(r), true) = (&existing, holds) {
-            let holder = Holder::Reaction {
-                id: r.id.as_str(),
-                scope: self.scope.log_key(),
-            };
-            if let Err(e) = m.uploads.release_holder(holder, &[], m.now()).await {
-                tracing::warn!(error = %e, "releasing a reaction's image failed");
-            }
+            self.drop_reaction(r).await?;
         }
         let removed = existing.is_some();
         let live = Live::reaction_removed(&message, key, actor);
