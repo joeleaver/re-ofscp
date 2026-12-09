@@ -463,6 +463,11 @@ impl Queue {
     /// Queue `job` at `at` (as [`Self::offer`] would then), counting it
     /// unfinished meanwhile, within the bounds (module docs). Never waits.
     /// Nothing once [`Self::stop_delaying`] was called.
+    ///
+    /// Assumes a user's `at` never goes backwards: the user's timer sleeps
+    /// until the earliest time it read, so a push put off later with an
+    /// earlier `at` waits until then. That holds because `at` is the end of
+    /// the user's rest, which only ever moves later (`known.rs`).
     pub fn later(&self, job: Job, at: Instant) {
         self.shared.later(job, at);
     }
@@ -470,7 +475,8 @@ impl Queue {
     /// Drop every push put off ([`Self::later`]) and any put off from now
     /// on, so that [`Self::flush`] waits for none of them. For shutdown: a
     /// ring push, the only kind put off, is worth nothing once the process
-    /// stops, since its ring ends with it.
+    /// stops, since its ring ends with it. These are logged, not counted in
+    /// the queue's `dropped`, which counts pushes lost while it runs.
     pub fn stop_delaying(&self) {
         self.shared.stop_delaying();
     }

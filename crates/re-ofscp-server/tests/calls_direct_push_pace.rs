@@ -106,6 +106,18 @@ async fn put_off(meanwhile: Meanwhile) -> (Vec<Value>, String) {
     // Bob's ring push ends, alice rests, and eve's ring push, whose turn
     // comes then, is put off: well before the rest ends.
     tokio::time::sleep(SLOW + Duration::from_millis(500)).await;
+    // Eve's ring push really is put off (neither sent nor dropped), so
+    // what follows exercises the check made when it is finally sent.
+    assert_eq!(
+        p.peer.hits("/sub/alice"),
+        1,
+        "only bob's ring push was sent"
+    );
+    let push = d.env.state.push.as_ref().unwrap();
+    assert!(
+        push.unfinished() > 0,
+        "eve's ring push is put off, not dropped"
+    );
     match meanwhile {
         Meanwhile::Cancelled => {
             eve.command("call.leave", json!({"call": call})).await;
