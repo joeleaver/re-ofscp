@@ -500,7 +500,7 @@ pub(super) fn encode(
 
 /// The WebSocket error for a refused call step (§2.6, §7.3).
 pub fn ws_error(e: CallError, message: &str) -> WsError {
-    let error = WsError::new(e.code(), e.status(), message);
+    let error = WsError::new(e.error_code(), message);
     match e {
         CallError::TooManyRequests { retry_after_secs }
         | CallError::ServiceUnavailable {

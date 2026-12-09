@@ -408,8 +408,7 @@ impl Reader<'_> {
     fn refuse_size(&self, text: &str) {
         let id = protocol::parse_command(text).ok().map(|c| c.id);
         let e = WsError::new(
-            "payload_too_large",
-            413,
+            &crate::problem::PAYLOAD_TOO_LARGE,
             format!("a call.signal is at most {MAX_SIGNAL_BYTES} bytes"),
         );
         self.error(id.as_deref(), &e);

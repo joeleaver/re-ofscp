@@ -31,6 +31,7 @@ use crate::dms::NO_CONVERSATION;
 use crate::messages::{
     Created, DbOutcome, Deleted, Live, MessageError, Messages, Origin, Refusal, db_outcome,
 };
+use crate::problem;
 
 /// The commands this module runs.
 pub const MESSAGE_COMMANDS: &[&str] = &[
@@ -62,13 +63,13 @@ fn ws_error(e: MessageError) -> WsError {
         MessageError::Forbidden(d) => WsError::forbidden(d),
         MessageError::Invalid(i) => WsError::bad_request(i.0),
         MessageError::BadCursor(c) => WsError::bad_request(c.to_string()),
-        MessageError::Conflict(d) => WsError::new("conflict", 409, d),
+        MessageError::Conflict(d) => WsError::new(&problem::CONFLICT, d),
         // Only a DM's writes are gated, and none has a command (§7.4).
         MessageError::Refused(Refusal::Refused) => {
-            WsError::new("dm_refused", 403, "refused by the recipient")
+            WsError::new(&problem::DM_REFUSED, "refused by the recipient")
         }
         MessageError::Refused(Refusal::Pending) => {
-            WsError::new("dm_request_pending", 403, "a message request is pending")
+            WsError::new(&problem::DM_REQUEST_PENDING, "a message request is pending")
         }
         MessageError::Numbering(c) => {
             tracing::info!(channel = %c, "message command: channel being numbered");
@@ -342,8 +343,7 @@ impl Session {
                 Ok(())
             }
             (DmTypingVerdict::Refused, true) => Err(WsError::new(
-                "dm_refused",
-                403,
+                &problem::DM_REFUSED,
                 "the recipient does not take direct messages from you",
             )),
             (DmTypingVerdict::Drop, true) => Ok(()),
