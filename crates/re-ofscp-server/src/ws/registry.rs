@@ -451,6 +451,17 @@ impl Registry {
             .is_some_and(|ids| !ids.is_empty())
     }
 
+    /// Every actor with at least one authenticated connection, copied out
+    /// so that the caller's work on them holds no lock.
+    pub fn connected_actors(&self) -> Vec<Actor> {
+        self.lock()
+            .by_actor
+            .iter()
+            .filter(|(_, ids)| !ids.is_empty())
+            .map(|(actor, _)| actor.clone())
+            .collect()
+    }
+
     /// Whether `actor` has at least one confirmed connection: whether
     /// they are online (§7.5).
     pub fn is_online(&self, actor: &Actor) -> bool {

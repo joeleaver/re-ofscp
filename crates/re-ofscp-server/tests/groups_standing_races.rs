@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use common::admin::now;
 use common::gated::{Gated, Held};
-use common::groups::{Env, Party, create_channel, env_with_remotes, id, join, local};
+use common::groups::{Env, Party, create_channel, env_without_edit_rate, id, join, local};
 use common::harness::SIGNED_AT;
 use common::joins::{done, group, patch};
 use common::legacy;
@@ -115,7 +115,9 @@ impl Reader {
 
 impl Scene {
     async fn new() -> Self {
-        let env = env_with_remotes(&[]).await;
+        // The owner's changes, test after test, run far past the edit
+        // rate (decision 0026, *Rates*), which is not what these test.
+        let env = env_without_edit_rate(&[]).await;
         let (olive, mia) = (local(&env, "olive").await, local(&env, "mia").await);
         let bob = local(&env, "bob").await;
         let g = group(&env, &olive, "private", "invite").await;

@@ -26,6 +26,7 @@ pub mod access;
 pub mod channels;
 pub mod commands;
 pub mod conn;
+mod dm_recipient;
 pub mod dm_topics;
 mod handshake;
 pub mod lease;

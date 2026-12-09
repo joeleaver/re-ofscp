@@ -7,8 +7,8 @@ mod common;
 use axum::http::StatusCode;
 use common::accounts::{EnvOptions, NOW, env_with};
 use common::groups::{
-    Env, Party, call, create_channel, create_group, env_with_remotes, group_body, id, join, local,
-    remote,
+    Env, Party, call, create_channel, create_group, env_with_remotes, env_without_edit_rate,
+    group_body, id, join, local, remote,
 };
 use common::harness::{new_key, send, signed_as};
 use re_ofscp_server::groups::AccessChange;
@@ -68,7 +68,9 @@ impl Cast {
     async fn new() -> Self {
         let remote_outsider = remote("rob", "providerb.example");
         let remote_admin = remote("ada", "providerb.example");
-        let env = env_with_remotes(&[&remote_outsider, &remote_admin]).await;
+        // Every tier and permission combination, set up by one owner,
+        // runs past the edit rate (decision 0026, *Rates*).
+        let env = env_without_edit_rate(&[&remote_outsider, &remote_admin]).await;
         Self {
             owner: local(&env, "alice").await,
             guest: local(&env, "gus").await,

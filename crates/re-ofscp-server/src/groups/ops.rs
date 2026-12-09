@@ -80,6 +80,11 @@ pub enum GroupError {
     /// (`shares.rs`, docs/decisions/0026). Nothing was read or written.
     #[error("you have too many group changes in progress; retry shortly")]
     OverShare,
+    /// `429` with `Retry-After`: the caller, or its remote provider, has
+    /// made as many group changes lately as its rate allows
+    /// (`edit_rate.rs`). Nothing was read or written.
+    #[error("you are changing groups too often; retry shortly")]
+    RateLimited(crate::ratelimit::Limited),
     /// `503` with `Retry-After`: the change took too long after claiming
     /// its avatar's upload (`media::refs::CLAIM_WRITE_SECS`), so it was not
     /// written. Nothing changed; a retry claims afresh.

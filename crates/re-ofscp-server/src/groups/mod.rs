@@ -41,6 +41,7 @@ mod claims;
 mod deletion;
 mod detached;
 pub mod discoverable;
+pub mod edit_rate;
 mod ending;
 mod entries;
 mod guest_upgrade;
@@ -212,6 +213,9 @@ pub struct Groups {
     edits: Arc<Semaphore>,
     /// Each caller's share of [`Self::edits`].
     edit_shares: Arc<shares::Shares>,
+    /// How often each caller may start one of [`Self::edits`]
+    /// (`edit_rate.rs`).
+    edit_rate: Arc<edit_rate::EditRate>,
     /// The live calls, set once at startup when this provider hosts calls
     /// (`calls.rs`; §9.1).
     calls: OnceLock<Arc<CallBook>>,
@@ -250,10 +254,22 @@ impl Groups {
                 shares::MAX_EDITS_PER_ACTOR,
                 shares::MAX_EDITS_PER_PROVIDER,
             )),
+            edit_rate: Arc::new(edit_rate::EditRate::new(
+                home.clone(),
+                edit_rate::EditRates::default(),
+            )),
             calls: OnceLock::new(),
             media: OnceLock::new(),
             home,
         }
+    }
+
+    /// These groups, each caller held to `rates` of changes instead of the
+    /// defaults (`edit_rate.rs`). Before the service is shared.
+    #[must_use]
+    pub fn with_edit_rates(mut self, rates: edit_rate::EditRates) -> Self {
+        self.edit_rate = Arc::new(edit_rate::EditRate::new(self.home.clone(), rates));
+        self
     }
 
     /// This provider's authority.

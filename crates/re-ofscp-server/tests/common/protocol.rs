@@ -204,6 +204,7 @@ pub fn answer<T>(r: Result<T, GroupError>) -> Answer {
         Err(
             e @ (GroupError::Busy
             | GroupError::OverShare
+            | GroupError::RateLimited(_)
             | GroupError::Slow
             | GroupError::Invalid(_)),
         ) => Answer::Bad(e.to_string()),

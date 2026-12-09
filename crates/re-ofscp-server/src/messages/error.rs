@@ -99,9 +99,10 @@ impl From<GroupError> for MessageError {
             // No message operation changes a group or takes a group permit
             // (they only read groups), so none can meet these; were one to,
             // it would be too many changes at once: `503`.
-            GroupError::Busy | GroupError::OverShare | GroupError::Slow => {
-                Self::Db(DbError::Contended(e.to_string()))
-            }
+            GroupError::Busy
+            | GroupError::OverShare
+            | GroupError::RateLimited(_)
+            | GroupError::Slow => Self::Db(DbError::Contended(e.to_string())),
             GroupError::Unknown(e) => Self::Unknown(e),
         }
     }
