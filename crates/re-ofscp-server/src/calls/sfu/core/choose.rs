@@ -7,7 +7,7 @@
 //! now with their measured bitrates. The receiver's [`Ladder`] picks a
 //! layer per section within the smaller of the media budget and the
 //! receiver's TWCC estimate (the initial estimate until str0m gives one),
-//! stepping down at once and up with hysteresis; each section switches at
+//! stepping down and up with hysteresis; each section switches at
 //! the chosen layer's next keyframe,
 //! which is asked for (PLI). The estimator is told what the receiver is
 //! sent, padded up to the next step, and what it could use, so probing

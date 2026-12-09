@@ -3,19 +3,15 @@
 //! asks of them (§9.4; 0028, **Simulcast**, *Keyframes*).
 
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use ofscp_core::wire::TrackSource;
 use str0m::media::{KeyframeRequestKind, MediaData, MediaKind, Mid, Rid};
 
 use super::Peer;
+use super::keyframes::Asks;
 use crate::calls::sfu::layers::Meter;
 use crate::calls::sfu::route;
-
-/// The fewest time between two keyframe requests for one received layer,
-/// and between two a receiver may have passed on for one forwarded
-/// section.
-pub(super) const KEYFRAME_INTERVAL: Duration = Duration::from_secs(1);
 
 /// The most simulcast layers taken from one section. RFC 8853 senders use
 /// two or three; media on further `rid`s is not forwarded, so a sender
@@ -30,8 +26,8 @@ pub struct InTrack {
     /// The layers it arrives on, by `rid` (`None`: not simulcast), with
     /// their bitrates.
     meters: HashMap<Option<Rid>, Meter>,
-    /// When a keyframe was last asked of each layer.
-    keyframe_requests: HashMap<Option<Rid>, Instant>,
+    /// The keyframes asked of its layers.
+    asks: Asks,
 }
 
 impl InTrack {
@@ -40,7 +36,7 @@ impl InTrack {
         Self {
             source,
             meters: HashMap::new(),
-            keyframe_requests: HashMap::new(),
+            asks: Asks::default(),
         }
     }
 }
@@ -59,6 +55,9 @@ impl Peer {
             return false;
         }
         let len = data.data.len();
+        if data.is_keyframe() {
+            track.asks.answered(data.rid);
+        }
         if let Some(meter) = track.meters.get_mut(&data.rid) {
             meter.record(now, len);
             return true;
@@ -96,9 +95,10 @@ impl Peer {
     }
 
     /// Ask the client for a keyframe on layer `rid` of its section `mid`,
-    /// at most once a second per layer (`force` skips that wait: a
-    /// receiver asked, within its own limit, or a receiver is switched to
-    /// the layer).
+    /// at most once a second per layer; `force`d (a receiver asked, within
+    /// its own limit, or a receiver is switched to the layer), once per
+    /// layer for every receiver waiting on the same keyframe
+    /// ([`super::keyframes`]).
     pub fn request_keyframe(
         &mut self,
         mid: Mid,
@@ -110,19 +110,36 @@ impl Peer {
         let Some(track) = self.tracks_in.get_mut(&mid) else {
             return;
         };
-        if !force
-            && track
-                .keyframe_requests
-                .get(&rid)
-                .is_some_and(|t| now.saturating_duration_since(*t) < KEYFRAME_INTERVAL)
-        {
-            return;
-        }
         if rid.is_some() && !track.meters.contains_key(&rid) {
             // Not a layer it sends (str0m would refuse it anyway).
             return;
         }
-        track.keyframe_requests.insert(rid, now);
+        if track.asks.ask(rid, kind, now, force) {
+            self.send_keyframe_request(mid, rid, kind);
+        }
+    }
+
+    /// Send the keyframe requests put off until `now`.
+    pub(super) fn send_due_keyframe_requests(&mut self, now: Instant) {
+        let due: Vec<(Mid, Option<Rid>, KeyframeRequestKind)> = self
+            .tracks_in
+            .iter_mut()
+            .flat_map(|(mid, t)| t.asks.due(now).into_iter().map(|(r, k)| (*mid, r, k)))
+            .collect();
+        for (mid, rid, kind) in due {
+            self.send_keyframe_request(mid, rid, kind);
+        }
+    }
+
+    /// When the first keyframe request put off is due.
+    pub(super) fn keyframe_deadline(&self) -> Option<Instant> {
+        self.tracks_in
+            .values()
+            .filter_map(|t| t.asks.deadline())
+            .min()
+    }
+
+    fn send_keyframe_request(&mut self, mid: Mid, rid: Option<Rid>, kind: KeyframeRequestKind) {
         if let Some(mut writer) = self.rtc.writer(mid)
             && let Err(e) = writer.request_keyframe(rid, kind)
         {
