@@ -23,7 +23,9 @@
 //! At 50 frames a second, on the wire: the microphone about 56 kbit/s,
 //! the camera's layers about 64, 184 and 528, the screen (where there is
 //! one) 64, as the camera's lowest layer, so that room for one of them is
-//! room for either and only the order decides which is kept.
+//! room for either and only the order decides which is kept. Of payload,
+//! which is all str0m's estimate counts (the packet overhead left out):
+//! 32, 40, 160 and 480, and 40.
 
 #[path = "common/sfu_peer.rs"]
 #[allow(dead_code)]
@@ -175,8 +177,8 @@ fn assert_never_silent(r: &Rig, a: &SessionId, b: &SessionId, from: Instant, to:
 
 /// Squeezed below what the camera's lowest layer needs beside the audio,
 /// a receiver's camera is paused, not only stepped down, while its audio
-/// flows on. The link is narrowed to 96 kbit/s: room for the audio
-/// (56), not for it and the lowest layer (120). While the camera still
+/// flows on. The link is narrowed to 96 kbit/s: room on the wire for the
+/// audio (56), not for it and the lowest layer (120). While the camera still
 /// floods the link, the network loses audio too (the forwarding unit
 /// cannot prevent that), but it never stops; once the camera is paused,
 /// nearly all of it arrives.
@@ -247,17 +249,74 @@ fn a_paused_camera_resumes_at_a_keyframe_once_the_squeeze_ends() {
     assert_flows(&r, &a, &b, MIC, paused, to);
 }
 
+/// The layers (1 the lowest, 3 the top) of the frames `b` got of `a`'s
+/// camera that `a` sent within `from..to`.
+fn camera_layers(r: &Rig, a: &SessionId, b: &SessionId, from: Instant, to: Instant) -> Vec<u8> {
+    sent_in(r, a, b, CAM, from, to)
+        .iter()
+        .filter_map(|f| tag_of(f))
+        .collect()
+}
+
+/// A squeezed receiver is held on `layer` of the camera (1 the lowest):
+/// it gets nine in ten of the camera's frames, every one on that layer,
+/// and nine in ten of the audio's.
+fn assert_held_on(r: &Rig, a: &SessionId, b: &SessionId, layer: u8, from: Instant, to: Instant) {
+    let layers = camera_layers(r, a, b, from, to);
+    assert!(
+        layers.iter().all(|l| *l == layer),
+        "{b:?}: layers {layers:?}, not only {layer}"
+    );
+    assert_flows(r, a, b, CAM, from, to);
+    assert_flows(r, a, b, MIC, from, to);
+}
+
+/// A squeeze with room for the audio and the camera's lowest layer keeps
+/// the camera on that layer. str0m's estimate counts RTP payload only, so
+/// the layers are held to it by their payload: 72 kbit/s for the audio
+/// and the lowest layer (120 on the wire). The link is narrowed to 200
+/// kbit/s, which carries them with room to spare, and under which the
+/// estimate settles between 72 and 120: compared with what the layers
+/// cost on the wire, the camera would be paused.
+#[test]
+fn a_squeeze_with_room_for_the_lowest_layer_keeps_the_camera_on_it() {
+    let mut r = rig(|c| c);
+    let (a, b) = call(&mut r, false, 3);
+    r.narrow(&b, 200_000, QUEUE);
+    r.run(REACT);
+    let held = r.now();
+    r.run(WATCH);
+    let end = r.now();
+    r.run(GRACE);
+    assert_held_on(&r, &a, &b, 1, held, end);
+}
+
+/// A squeeze with room for the audio and the camera's middle layer (192
+/// kbit/s of payload, 240 on the wire), not its top, holds the camera on
+/// the middle layer: the link is narrowed to 300 kbit/s.
+#[test]
+fn a_squeeze_with_room_for_the_middle_layer_keeps_the_camera_on_it() {
+    let mut r = rig(|c| c);
+    let (a, b) = call(&mut r, false, 3);
+    r.narrow(&b, 300_000, QUEUE);
+    r.run(REACT);
+    let held = r.now();
+    r.run(WATCH);
+    let end = r.now();
+    r.run(GRACE);
+    assert_held_on(&r, &a, &b, 2, held, end);
+}
+
 /// With a camera and a screen share, a squeeze that leaves room beside
 /// the audio for either but not both pauses the camera and keeps the
-/// screen. The link is narrowed to 300 kbit/s, under which the estimate
-/// settles between the audio with one of them (120) and the step up to
-/// both (184, with the step-up margin about 212): it stays well under
-/// such a link, the receiver being sent little beyond what probing adds.
+/// screen. The link is narrowed to 170 kbit/s: it carries the audio with
+/// one of them (120 on the wire), not with both (184). The estimate,
+/// of payload, settles under the 112 kbit/s of payload both would need.
 #[test]
 fn a_squeeze_that_fits_one_video_keeps_the_screen_over_the_camera() {
     let mut r = rig(|c| c);
     let (a, b) = call(&mut r, true, 3);
-    r.narrow(&b, 300_000, QUEUE);
+    r.narrow(&b, 170_000, QUEUE);
     r.run(REACT);
     let paused = r.now();
     r.run(WATCH);
@@ -270,8 +329,9 @@ fn a_squeeze_that_fits_one_video_keeps_the_screen_over_the_camera() {
 
 /// The same order when the provider-wide egress budget, not a receiver's
 /// estimate, is short (0028, *Provider-wide*): 450 kbit/s of media for
-/// every receiver. One receiver alone gets the camera (on its middle
-/// layer, with the screen and audio: 304). With three, even their floors
+/// every receiver, on the wire, as every figure here is. One receiver
+/// alone gets the camera (on its middle layer, with the screen and
+/// audio: 304). With three, even their floors
 /// (audio, screen and the camera's lowest layer, 184 each) do not fit,
 /// so each gets a fair share of 150: room for the audio and one video.
 /// Each keeps the screen and every audio frame; the cameras are paused.

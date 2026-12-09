@@ -205,7 +205,8 @@ impl Peer {
     }
 
     /// The bandwidth to the client as str0m's TWCC estimate last gave it,
-    /// in bits per second; `None` before it gave one (no TWCC feedback).
+    /// in bits per second of RTP payload (str0m counts no headers);
+    /// `None` before it gave one (no TWCC feedback).
     pub fn estimate(&self) -> Option<u64> {
         self.estimate
     }
@@ -219,7 +220,8 @@ impl Peer {
 
     /// Tell the estimator what the client is sent (`minimum`, padded up
     /// to the next step's rate) and what it could use (`desired`, probed
-    /// for), in bits per second.
+    /// for), in bits per second of payload, as the estimate they are
+    /// capped by.
     pub fn set_bitrate(&mut self, minimum: u64, desired: u64) {
         if self.bitrate == Some((minimum, desired)) {
             return;

@@ -10,7 +10,7 @@ use str0m::media::{KeyframeRequestKind, MediaData, MediaKind, Mid, Rid};
 
 use super::Peer;
 use super::keyframes::Asks;
-use crate::calls::sfu::layers::Meter;
+use crate::calls::sfu::layers::{Meter, Rate};
 use crate::calls::sfu::route;
 
 /// The most simulcast layers taken from one section. RFC 8853 senders use
@@ -71,16 +71,17 @@ impl Peer {
 
     /// The layers the client is sending on its section `mid` as of `now`,
     /// with their bitrates, lowest first.
-    pub fn layers(&self, mid: Mid, now: Instant) -> Vec<(Option<Rid>, u64)> {
+    pub fn layers(&self, mid: Mid, now: Instant) -> Vec<(Option<Rid>, Rate)> {
         let Some(track) = self.tracks_in.get(&mid) else {
             return Vec::new();
         };
-        let mut layers: Vec<(Option<Rid>, u64)> = track
+        let mut layers: Vec<(Option<Rid>, Rate)> = track
             .meters
             .iter()
             .filter_map(|(rid, m)| m.rate(now).map(|r| (*rid, r)))
             .collect();
-        // By rate, then by rid, so equal rates keep one order.
+        // By rate (payload, then wire), then by rid, so equal rates keep
+        // one order.
         layers.sort_by(|a, b| {
             a.1.cmp(&b.1)
                 .then_with(|| a.0.as_deref().cmp(&b.0.as_deref()))
@@ -90,8 +91,8 @@ impl Peer {
 
     /// The bitrate of the client's section `mid` as of `now`, all its
     /// layers together.
-    pub fn rate(&self, mid: Mid, now: Instant) -> u64 {
-        self.layers(mid, now).iter().map(|(_, r)| r).sum()
+    pub fn rate(&self, mid: Mid, now: Instant) -> Rate {
+        self.layers(mid, now).iter().map(|(_, r)| *r).sum()
     }
 
     /// Ask the client for a keyframe on layer `rid` of its section `mid`,
