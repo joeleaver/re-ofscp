@@ -24,7 +24,7 @@ use tokio::sync::Notify;
 /// What §9.5 lets a participant send and receive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MediaFlags {
-    /// `muted`: it sends no audio.
+    /// `muted`: it sends no microphone audio (§9.5).
     pub muted: bool,
     /// `camera`: it may send a camera track.
     pub camera: bool,
@@ -37,10 +37,17 @@ pub struct MediaFlags {
 }
 
 impl MediaFlags {
-    /// Whether this participant's audio may be forwarded: not `muted`,
-    /// `serverMuted` or `serverDeafened` (§9.5, *Enforcement*).
-    pub fn sends_audio(self) -> bool {
-        !(self.muted || self.server_muted || self.server_deafened)
+    /// Whether this participant's microphone audio may be forwarded: not
+    /// `muted`, `serverMuted` or `serverDeafened` (§9.5, *Enforcement*).
+    pub fn sends_microphone(self) -> bool {
+        !self.muted && self.sends_any_audio()
+    }
+
+    /// Whether any of this participant's audio may be forwarded, screen
+    /// audio included: not `serverMuted` or `serverDeafened` (§9.5,
+    /// *Enforcement*). `muted` silences only the microphone.
+    pub fn sends_any_audio(self) -> bool {
+        !(self.server_muted || self.server_deafened)
     }
 
     /// Whether audio may be forwarded to this participant: not
