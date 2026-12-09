@@ -553,7 +553,9 @@ type ChannelLog {
     channel_id: String @unique
     group_id: String @indexed
     last_seq: i64
-    // "open" or "closed".
+    // "open" or "closed"; a direct conversation's log being moved by a
+    // guest upgrade is "moving", "merging", "settling" or, for good,
+    // "rekeyed" (`messages::relog`).
     state: String @indexed
     // 0 until the sweeper's first purge of a closed log.
     purged_at: i64
@@ -571,6 +573,12 @@ type ChannelLog {
     // while `pending_id` is set; absent on logs from before it, and on
     // creates by a process from before it, which give nothing back.
     pending_parent: String
+    // A direct conversation's log rebuilt by a guest upgrade takes a new
+    // generation, which every timeline cursor carries, so a cursor issued
+    // before the rebuild is told apart (§7.4 *Cursors across a merge*,
+    // lost-conn/ofscp#78; docs/decisions/0036). Absent (generation 0) on
+    // a log never rebuilt, and on every channel's.
+    generation: i64
 }
 
 // A message in a channel (§5.3). `doc` holds the body as JSON

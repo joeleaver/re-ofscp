@@ -12,6 +12,7 @@ use common::messages::{call, post, public_channel, text};
 use ofscp_core::LocalId;
 use ofscp_core::ws::{ChannelTyping, TypingState};
 use re_ofscp_server::db::Ql;
+use re_ofscp_server::messages::pager::Mark;
 use re_ofscp_server::messages::{Added, PURGE_GRACE};
 use re_ofscp_server::messages::{
     Created, DM_GROUP, Deleted, Draft, MessageError, Parent, ReplayKind, Scope, log,
@@ -128,7 +129,10 @@ async fn a_dm_log_creates_dedupes_edits_and_tombstones() {
         log::read(messages.store().db(), cast.dm.log_key())
             .await
             .unwrap(),
-        log::LogState::Open { last: 1 }
+        log::LogState::Open {
+            last: 1,
+            generation: 0
+        }
     ));
 
     // The same clientMessageId again: the duplicate lookup, and a create
@@ -193,7 +197,10 @@ async fn a_dm_log_creates_dedupes_edits_and_tombstones() {
         log::read(messages.store().db(), cast.dm.log_key())
             .await
             .unwrap(),
-        log::LogState::Open { last: 6 }
+        log::LogState::Open {
+            last: 6,
+            generation: 0
+        }
     ));
     assert_eq!(
         ids(&cast.history("").await),
@@ -300,7 +307,14 @@ async fn a_dm_log_replays_after_a_position() {
     dm.edit(&alice, &a, edit, None).await.unwrap();
     dm.delete(&alice, &b, false, None).await.unwrap();
 
-    let replayed = dm.replay_after(1).await.unwrap().unwrap();
+    let replayed = dm
+        .replay_after(Mark {
+            seq: 1,
+            generation: 0,
+        })
+        .await
+        .unwrap()
+        .unwrap();
     let got: Vec<(i64, ReplayKind, String)> = replayed
         .iter()
         .map(|r| (r.pos, r.kind, r.message.id.to_string()))
@@ -324,8 +338,30 @@ async fn a_dm_log_replays_after_a_position() {
             .all(|r| matches!(r.live(), Live::DmMessage(d) if d.message.id == r.message.id))
     );
     // Nothing after the end; past the end is truncated.
-    assert_eq!(dm.replay_after(4).await.unwrap(), Some(Vec::new()));
-    assert_eq!(dm.replay_after(5).await.unwrap(), None);
+    assert_eq!(
+        dm.replay_after(Mark {
+            seq: 4,
+            generation: 0
+        })
+        .await
+        .unwrap(),
+        Some(Vec::new())
+    );
+    assert_eq!(
+        dm.replay_after(Mark {
+            seq: 5,
+            generation: 0
+        })
+        .await
+        .unwrap(),
+        None
+    );
+    // A cursor of another generation of the log no longer places.
+    let stale = Mark {
+        seq: 4,
+        generation: 1,
+    };
+    assert_eq!(dm.replay_after(stale).await.unwrap(), None);
 }
 
 #[tokio::test]
@@ -382,7 +418,10 @@ async fn channel_and_group_deletion_and_the_sweeper_leave_a_dm_log_alone() {
     // The DM log is open and whole: its message, its edit, its reaction.
     assert!(matches!(
         log::read(db, cast.dm.log_key()).await.unwrap(),
-        log::LogState::Open { last: 2 }
+        log::LogState::Open {
+            last: 2,
+            generation: 0
+        }
     ));
     let m = dm.message(&kept).await.unwrap();
     assert_eq!(m.doc.content.unwrap().text, "kept2");
@@ -391,7 +430,17 @@ async fn channel_and_group_deletion_and_the_sweeper_leave_a_dm_log_alone() {
         .await
         .unwrap();
     assert_eq!(reactions.items.len(), 1);
-    assert_eq!(dm.replay_after(0).await.unwrap().unwrap().len(), 2);
+    assert_eq!(
+        dm.replay_after(Mark {
+            seq: 0,
+            generation: 0
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .len(),
+        2
+    );
     // And it still takes writes.
     let next = cast.new_message(&alice, "after").await;
     assert_eq!(dm.message(&next).await.unwrap().seq, 3);

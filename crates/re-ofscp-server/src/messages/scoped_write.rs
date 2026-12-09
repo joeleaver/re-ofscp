@@ -10,6 +10,7 @@ use super::error::MessageError;
 use super::fanout::{Live, Origin};
 use super::model::StoredMessage;
 use super::numbering::InlineBudget;
+use super::pager::Mark;
 use super::scoped::{Draft, NO_MESSAGE, Parent, ScopedLog, foreign_parent_key};
 use super::store::{Counter, NewMessage, event_kind};
 use super::uploads::hosted_ids;
@@ -189,19 +190,19 @@ impl ScopedLog<'_> {
             .await?
             .ok_or_else(upload_gone)?;
         let db = m.store.db();
-        let (seq, n) = match log::take_create(db, key, &pending).await? {
-            log::CreateTake::Taken { seq, n } => (seq, n),
+        let (mark, n) = match log::take_create(db, key, &pending).await? {
+            log::CreateTake::Taken { seq, n, generation } => (Mark { seq, generation }, n),
             log::CreateTake::Closed => return Err(self.gone()),
             log::CreateTake::Unsettled => return Err(foreign_pending(key)),
         };
-        let written = self.write_taken(draft, &pending, seq, n, claim).await;
+        let written = self.write_taken(draft, &pending, mark.seq, n, claim).await;
         match &written {
             Ok(Created::New(message)) => {
                 if let Err(e) = log::clear_pending(db, key, &pending.message_id).await {
                     tracing::warn!(error = %e, log = key, "settling a create failed");
                 }
                 after.written(message).await;
-                self.announce(Live::created(message, Some(seq)), origin)
+                self.announce(Live::created(message, Some(mark)), origin)
                     .await;
             }
             // Not written, or taken back: give the ordinals back.
@@ -366,7 +367,7 @@ impl ScopedLog<'_> {
                 .release_holder(holder, &kept, m.now().saturating_add(STALE_SECS))
                 .await?;
         }
-        let seq = self.take_position().await?;
+        let mark = self.take_position().await?;
         let now = m.now();
         if !claim.fresh(now) {
             return Err(claim_stale());
@@ -385,8 +386,9 @@ impl ScopedLog<'_> {
         if replaces {
             self.dropped(edited.id.as_str(), &kept, now).await;
         }
-        self.record(seq, event_kind::UPDATED, &edited, now).await?;
-        self.announce(Live::updated(&edited, Some(seq)), origin)
+        self.record(mark.seq, event_kind::UPDATED, &edited, now)
+            .await?;
+        self.announce(Live::updated(&edited, Some(mark)), origin)
             .await;
         Ok(edited)
     }
@@ -423,7 +425,7 @@ impl ScopedLog<'_> {
                 .release_holder(holder, &[], m.now().saturating_add(STALE_SECS))
                 .await?;
         }
-        let seq = self.take_position().await?;
+        let mark = self.take_position().await?;
         let now = m.now();
         let Some(gone) = m.store.tombstone(&message.id, now).await? else {
             // Deleted meanwhile, by another process: nothing more to do.
@@ -432,8 +434,10 @@ impl ScopedLog<'_> {
         if held {
             self.dropped(gone.id.as_str(), &[], now).await;
         }
-        self.record(seq, event_kind::DELETED, &gone, now).await?;
-        self.announce(Live::deleted(&gone, Some(seq)), origin).await;
+        self.record(mark.seq, event_kind::DELETED, &gone, now)
+            .await?;
+        self.announce(Live::deleted(&gone, Some(mark)), origin)
+            .await;
         Ok(Deleted::Now)
     }
 

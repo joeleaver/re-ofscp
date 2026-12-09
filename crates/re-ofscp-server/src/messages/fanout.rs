@@ -27,7 +27,7 @@ use ofscp_core::{Actor, DmId, LocalId};
 use serde_json::Value;
 
 use super::model::{StoredMessage, StoredReaction};
-use super::pager::{self, CursorKind};
+use super::pager::Mark;
 use super::scope::Scope;
 use crate::timefmt;
 use crate::ws::ConnId;
@@ -93,9 +93,10 @@ impl Live {
         encoded.unwrap_or(Value::Null)
     }
 
-    /// `message.created` for `m`, with the timeline cursor of position
-    /// `seq` when it is a timeline event; `dm.message` for a DM.
-    pub fn created(m: &StoredMessage, seq: Option<i64>) -> Live {
+    /// `message.created` for `m`, with the timeline cursor of `seq` (its
+    /// position, in its log's generation) when it is a timeline event;
+    /// `dm.message` for a DM.
+    pub fn created(m: &StoredMessage, seq: Option<Mark>) -> Live {
         match &m.scope {
             Scope::Channel {
                 group_id,
@@ -106,7 +107,7 @@ impl Live {
     }
 
     /// `message.updated` for `m`, as [`Live::created`].
-    pub fn updated(m: &StoredMessage, seq: Option<i64>) -> Live {
+    pub fn updated(m: &StoredMessage, seq: Option<Mark>) -> Live {
         match &m.scope {
             Scope::Channel {
                 group_id,
@@ -118,7 +119,7 @@ impl Live {
 
     /// `message.deleted` for the tombstone `m`, as [`Live::created`]: a
     /// DM's tombstone is re-sent whole as `dm.message`.
-    pub fn deleted(m: &StoredMessage, seq: Option<i64>) -> Live {
+    pub fn deleted(m: &StoredMessage, seq: Option<Mark>) -> Live {
         match &m.scope {
             Scope::Channel {
                 group_id,
@@ -126,7 +127,7 @@ impl Live {
             } => Live::Deleted(MessageDeleted {
                 group_id: group_id.clone(),
                 channel_id: channel_id.clone(),
-                cursor: seq.map(|s| pager::encode_cursor(CursorKind::Timeline, s)),
+                cursor: seq.map(Mark::cursor),
                 message_id: m.id.clone(),
                 deleted_at: m.deleted_at.map(timefmt::timestamp),
             }),
@@ -216,22 +217,22 @@ fn channel_message(
     group_id: &LocalId,
     channel_id: &LocalId,
     m: &StoredMessage,
-    seq: Option<i64>,
+    seq: Option<Mark>,
 ) -> ChannelMessage {
     ChannelMessage {
         group_id: group_id.clone(),
         channel_id: channel_id.clone(),
-        cursor: seq.map(|s| pager::encode_cursor(CursorKind::Timeline, s)),
+        cursor: seq.map(Mark::cursor),
         message: Box::new(m.to_wire()),
     }
 }
 
 /// The `dm.message` for `m`, a message of conversation `dm_id`, as
 /// [`channel_message`].
-fn dm_message(dm_id: &DmId, m: &StoredMessage, seq: Option<i64>) -> Live {
+fn dm_message(dm_id: &DmId, m: &StoredMessage, seq: Option<Mark>) -> Live {
     Live::DmMessage(DmMessage {
         dm_id: dm_id.clone(),
-        cursor: seq.map(|s| pager::encode_cursor(CursorKind::Timeline, s)),
+        cursor: seq.map(Mark::cursor),
         message: Box::new(m.to_wire()),
     })
 }

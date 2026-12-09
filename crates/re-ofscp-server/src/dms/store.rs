@@ -269,6 +269,46 @@ impl DmStore {
         }
     }
 
+    /// Every pair naming `actor`, as `(dmId, a, b)` text.
+    pub async fn pairs_of(&self, actor: &Actor) -> Result<Vec<(String, String, String)>, DbError> {
+        #[derive(Deserialize)]
+        struct Row {
+            dm_id: String,
+            a: String,
+            b: String,
+        }
+        let me = actor.to_string();
+        let rows = key_range::read_all(
+            ENTRY_SCAN_PAGE,
+            |r: &Row| r.dm_id.as_str(),
+            |after, through, limit| {
+                let me = me.clone();
+                async move {
+                    let q = Ql::new("DmPair.filter((.a == ")
+                        .str(&me)
+                        .raw(" || .b == ")
+                        .str(&me)
+                        .raw(") && .dm_id > ")
+                        .str(&after);
+                    let q = match through {
+                        Some(t) => q.raw(" && .dm_id <= ").str(&t),
+                        None => q,
+                    };
+                    let q = q.raw(").limit(").uint(limit).raw(")");
+                    Ok(self
+                        .db
+                        .fetch::<Row>(&q)
+                        .await?
+                        .into_iter()
+                        .map(|r| r.data)
+                        .collect())
+                }
+            },
+        )
+        .await?;
+        Ok(rows.into_iter().map(|r| (r.dm_id, r.a, r.b)).collect())
+    }
+
     /// Up to `limit` pairs naming `actor`, as `(dmId, a, b)` text.
     pub async fn pairs_naming(
         &self,
