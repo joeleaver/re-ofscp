@@ -69,6 +69,7 @@ pub struct AppStateBuilder {
     ws_seams: Option<Seams>,
     uploads: Option<Arc<dyn Uploads>>,
     media_store: Option<Arc<dyn media::store::ObjectStore>>,
+    poster: Option<Option<Arc<dyn media::poster::PosterDecoder>>>,
     group_list_backlog: usize,
     push_pace: push::Pace,
     push_limits: push::queue::Limits,
@@ -173,6 +174,18 @@ impl AppStateBuilder {
     #[must_use]
     pub fn media_store(mut self, store: Arc<dyn media::store::ObjectStore>) -> Self {
         self.media_store = Some(store);
+        self
+    }
+
+    /// Make videos' poster frames with `decoder`, or make none (`None`),
+    /// instead of running this process's own executable as the worker
+    /// (tests, whose executable is the test harness).
+    #[must_use]
+    pub fn poster_decoder(
+        mut self,
+        decoder: Option<Arc<dyn media::poster::PosterDecoder>>,
+    ) -> Self {
+        self.poster = Some(decoder);
         self
     }
 
@@ -357,6 +370,14 @@ impl AppStateBuilder {
         let push_clock = self.clock.clone();
         let calls_clock = self.clock.clone();
         let dms_clock = self.clock.clone();
+        // This binary, run again as a worker, unless told otherwise
+        // (docs/decisions/0039).
+        let poster = match self.poster {
+            Some(poster) => poster,
+            None if media_store.is_some() => media::poster::ProcessPoster::this_binary()
+                .map(|p| Arc::new(p) as Arc<dyn media::poster::PosterDecoder>),
+            None => None,
+        };
         let media = media_store.map(|store| {
             Arc::new(media::Media::new(
                 config.domain.clone(),
@@ -364,6 +385,7 @@ impl AppStateBuilder {
                 store,
                 db.clone(),
                 self.clock.clone(),
+                poster.clone(),
             ))
         });
         if let Some(m) = &media {
@@ -582,6 +604,7 @@ impl AppState {
             ws_seams: None,
             uploads: None,
             media_store: None,
+            poster: None,
             group_list_backlog: my_groups::events::PENDING_MAX,
             push_pace: push::Pace::default(),
             push_limits: push::queue::Limits::default(),

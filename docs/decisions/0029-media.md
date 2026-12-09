@@ -549,9 +549,11 @@ after the upload is read and before anything is stored.
   each on a blocking thread, holding their place until they end even if
   the request is dropped. A probe that fails or panics gives nothing;
   the upload still succeeds.
-- **No poster frames yet.** A video gets no generated thumbnail: that needs
-  a video decoder, which `symphonia` is not. The uploader's `thumbnail`
-  part covers it until then.
+- **Poster frames** (decision 0039). An H.264 video in MP4 or QuickTime
+  that the uploader sent no `thumbnail` for gets one made from its first
+  keyframe, decoded by OpenH264 in a worker process under memory, CPU,
+  time and size limits. Any other video (WebM, HEVC, …), or one that does
+  not decode, keeps the uploader's `thumbnail` part, or has none.
 
 ## Two-step uploads
 
@@ -673,7 +675,7 @@ The first PR stores, serves and advertises uploads; the second adds
 attachments, avatars, reaction images, references and the sweeper.
 
 - Poster frames for video: a decoder in a separate process, so a hostile
-  file cannot take the server down.
+  file cannot take the server down. Done for H.264: decision 0039.
 - Fetching and caching a remote manager's group avatar that we do not
   host (§5.5 MAY), so viewers are not sent to its home provider. The
   fetch must go through `outbound` (§8); until then it is stored as given

@@ -6,7 +6,9 @@
 //! stored bytes when it can, and MAY generate a `thumbnail`. Every parser
 //! here is pure Rust, reads hostile bytes, and runs on a blocking thread
 //! with a bound on how many run at once ([`Media::probe`]); a panic in one
-//! costs the upload its metadata, never the request.
+//! costs the upload its metadata, never the request. A video's poster
+//! frame is not decoded here at all: a worker process makes it
+//! ([`super::poster`]).
 
 use std::sync::Arc;
 
@@ -19,6 +21,7 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::units::{Duration, TimeBase};
 use tokio::sync::Semaphore;
 
+use super::poster::PosterDecoder;
 use super::{Media, sniff, thumbnail};
 
 /// What the bytes showed. Each field is `None` when they did not show it.
@@ -120,12 +123,58 @@ pub const PROBES_AT_ONCE: usize = 2;
 
 impl Media {
     /// [`probe`] on a blocking thread, at most [`PROBES_AT_ONCE`] at a
-    /// time. Nothing, should the probe panic.
+    /// time. Nothing, should the probe panic. A video the probe made no
+    /// thumbnail for gets its poster frame, if wanted ([`Media::poster`]).
     pub(super) async fn probe(&self, mime: &str, bytes: &Bytes, want_thumbnail: bool) -> Probed {
+        let probed = {
+            let (mime, bytes) = (mime.to_owned(), bytes.clone());
+            bounded(&self.probing, move || probe(&mime, &bytes, want_thumbnail))
+                .await
+                .unwrap_or_default()
+        };
+        if !want_thumbnail || probed.thumbnail.is_some() || !mime.starts_with("video/") {
+            return probed;
+        }
+        Probed {
+            thumbnail: self.poster(mime, bytes).await,
+            ..probed
+        }
+    }
+
+    /// A thumbnail of the video in `bytes`, recorded as `mime`, made from
+    /// the frame [`Media`]'s [`PosterDecoder`] shows (docs/decisions/0039);
+    /// `None` if there is no decoder, it does not cover `mime`, or it
+    /// yields nothing.
+    ///
+    /// The decoder runs in one of the [`PROBES_AT_ONCE`] slots, and like a
+    /// probe keeps it, running to its end, even if the caller is dropped.
+    async fn poster(&self, mime: &str, bytes: &Bytes) -> Option<thumbnail::Generated> {
+        let decoder: Arc<dyn PosterDecoder> = self.poster.clone()?;
+        if !decoder.covers(mime) {
+            return None;
+        }
+        // The semaphore lives as long as its `Media` and is never closed.
+        let slot = self.probing.clone().acquire_owned().await.ok()?;
         let (mime, bytes) = (mime.to_owned(), bytes.clone());
-        bounded(&self.probing, move || probe(&mime, &bytes, want_thumbnail))
-            .await
-            .unwrap_or_default()
+        let work = tokio::spawn(async move {
+            let frame = decoder.first_frame(&mime, bytes).await;
+            let made = match frame {
+                Some(frame) => tokio::task::spawn_blocking(move || thumbnail::from_frame(frame))
+                    .await
+                    .ok()
+                    .flatten(),
+                None => None,
+            };
+            drop(slot);
+            made
+        });
+        match work.await {
+            Ok(made) => made,
+            Err(e) => {
+                tracing::warn!(error = %e, "making a poster frame failed");
+                None
+            }
+        }
     }
 }
 

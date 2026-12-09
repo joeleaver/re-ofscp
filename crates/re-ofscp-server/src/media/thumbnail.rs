@@ -1,6 +1,7 @@
 //! Thumbnails the provider makes from an uploaded image (§5.8 *Thumbnail*:
 //! "The provider MAY generate one from the stored bytes"; docs/decisions/0029
-//! *Dimensions, durations and thumbnails*).
+//! *Dimensions, durations and thumbnails*), and from a video's poster frame
+//! ([`from_frame`]; docs/decisions/0039).
 //!
 //! Only an image larger than [`EDGE`] on a side gets one: a smaller image
 //! is its own preview. The decoder is told the size the header declared
@@ -12,7 +13,9 @@ use std::io::Cursor;
 
 use bytes::Bytes;
 use image::codecs::jpeg::JpegEncoder;
-use image::{DynamicImage, ImageDecoder as _, ImageFormat, ImageReader, Limits};
+use image::{DynamicImage, ImageDecoder as _, ImageFormat, ImageReader, Limits, RgbImage};
+
+use super::poster::Frame;
 
 /// The longest side of a generated thumbnail, in pixels.
 pub const EDGE: u32 = 480;
@@ -70,18 +73,15 @@ pub fn generate(mime: &str, bytes: &[u8], width: u32, height: u32) -> Option<Gen
     // An animated GIF or WebP decodes to its first frame.
     let mut image = DynamicImage::from_decoder(decoder).ok()?;
     image.apply_orientation(orientation);
-    let small = image.thumbnail(EDGE, EDGE);
-    let mut out = Vec::new();
-    let mime = if transparent(&small) {
+    let small = fit(image);
+    let (mime, out) = if transparent(&small) {
+        let mut out = Vec::new();
         small
             .write_to(&mut Cursor::new(&mut out), ImageFormat::Png)
             .ok()?;
-        "image/png"
+        ("image/png", out)
     } else {
-        JpegEncoder::new_with_quality(&mut out, JPEG_QUALITY)
-            .encode_image(&small.to_rgb8())
-            .ok()?;
-        "image/jpeg"
+        ("image/jpeg", jpeg(&small.to_rgb8())?)
     };
     // A preview no smaller than the file helps nobody.
     if out.len() >= bytes.len() {
@@ -91,6 +91,38 @@ pub fn generate(mime: &str, bytes: &[u8], width: u32, height: u32) -> Option<Gen
         mime,
         bytes: Bytes::from(out),
     })
+}
+
+/// A video's poster frame (docs/decisions/0039) as a thumbnail: scaled
+/// like an image's, always a JPEG (a decoded picture is opaque), and kept
+/// however small, since a video is no preview of itself.
+pub fn from_frame(frame: Frame) -> Option<Generated> {
+    let (width, height) = (frame.width(), frame.height());
+    let picture = RgbImage::from_raw(width, height, frame.into_rgb())?;
+    let small = fit(DynamicImage::ImageRgb8(picture)).into_rgb8();
+    Some(Generated {
+        mime: "image/jpeg",
+        bytes: Bytes::from(jpeg(&small)?),
+    })
+}
+
+/// `image`, scaled down to fit [`EDGE`] × [`EDGE`] keeping its shape, or
+/// as it is if it already fits.
+pub fn fit(image: DynamicImage) -> DynamicImage {
+    if image.width() <= EDGE && image.height() <= EDGE {
+        image
+    } else {
+        image.thumbnail(EDGE, EDGE)
+    }
+}
+
+/// `image` as a JPEG of the thumbnails' quality.
+fn jpeg(image: &RgbImage) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    JpegEncoder::new_with_quality(&mut out, JPEG_QUALITY)
+        .encode_image(image)
+        .ok()?;
+    Some(out)
 }
 
 /// Whether any pixel of `image` is not fully opaque: an opaque image with

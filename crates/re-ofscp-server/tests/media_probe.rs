@@ -49,7 +49,8 @@ async fn a_video_upload_has_the_size_and_duration_its_bytes_state() {
     assert_eq!(body["mime"], "video/mp4");
     assert_eq!((&body["width"], &body["height"]), (&160.into(), &90.into()));
     assert!((ms(&body["durationMs"]) - 2000).abs() <= 50, "{body}");
-    // No poster frame is made for a video.
+    // An MPEG-4 Part 2 video gets no poster frame: only H.264 is decoded
+    // (docs/decisions/0039; tests/media_poster.rs).
     assert!(body.get("thumbnail").is_none(), "{body}");
 }
 

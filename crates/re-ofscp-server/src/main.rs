@@ -5,8 +5,18 @@ use tracing_subscriber::EnvFilter;
 /// How long startup waits for the replay ledger and the federation policy
 /// before serving (both keep retrying in the background after that).
 const STARTUP_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn main() -> anyhow::Result<()> {
+    // Run again as the poster-frame worker (docs/decisions/0039), this
+    // binary is that and nothing else: no runtime, logging or config.
+    if let Some(status) = re_ofscp_server::media::poster::worker::run_if_asked() {
+        std::process::exit(status);
+    }
+    serve()
+}
+
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn serve() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .json()

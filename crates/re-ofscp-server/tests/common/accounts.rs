@@ -12,6 +12,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use ed25519_dalek::SigningKey;
 use re_ofscp_server::mail::MailSender;
+use re_ofscp_server::media::poster::ProcessPoster;
 use re_ofscp_server::media::store::ObjectStore;
 use re_ofscp_server::outbound::OutboundClient;
 use re_ofscp_server::outbound::service::ServiceClient;
@@ -73,6 +74,8 @@ pub struct EnvOptions {
     pub ws_config: Option<WsConfig>,
     /// `AppStateBuilder::media_store` (media is off without one).
     pub media_store: Option<Arc<dyn ObjectStore>>,
+    /// The poster-frame decoder, if not the server binary as a worker.
+    pub poster: Option<ProcessPoster>,
     /// More configuration variables.
     pub vars: Vec<(&'static str, String)>,
     /// `SHARE_KNOWN_PROVIDERS=true`.
@@ -160,7 +163,12 @@ pub async fn env_with(opts: EnvOptions) -> Env {
     );
     let mut b = AppState::builder(config).clock(clock.clone());
     if let Some(store) = opts.media_store {
-        b = b.media_store(store);
+        // Poster frames come from the server binary run as a worker, as
+        // in production; this test's own executable is not that binary.
+        let poster = opts
+            .poster
+            .unwrap_or_else(|| ProcessPoster::new(env!("CARGO_BIN_EXE_re-ofscp")));
+        b = b.media_store(store).poster_decoder(Some(Arc::new(poster)));
     }
     if let Some(o) = opts.outbound {
         b = b.outbound(o);
