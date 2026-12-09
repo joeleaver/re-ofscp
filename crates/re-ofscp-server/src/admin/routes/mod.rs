@@ -29,6 +29,9 @@
 //! | `GET /api/admin/known-providers` | read_only | — |
 //! | `POST /api/admin/known-providers` | operator | `known_provider.add` |
 //! | `DELETE /api/admin/known-providers/{domain}` | operator | `known_provider.remove` |
+//! | `GET /api/admin/provider/icon` | read_only | — |
+//! | `PUT /api/admin/provider/icon` | owner | `provider.icon_set` |
+//! | `DELETE /api/admin/provider/icon` | owner | `provider.icon_remove` |
 //!
 //! "Any session" includes sessions still finishing setup; every other
 //! route needs a full one. Refusals (role, CSRF, restricted session) are
@@ -42,6 +45,7 @@ mod accounts;
 mod admins;
 mod federation;
 mod peers;
+mod provider;
 mod recovery;
 mod session;
 
@@ -111,6 +115,14 @@ pub fn router() -> Router<AppState> {
             get(peers::list).post(peers::add),
         )
         .route("/api/admin/known-providers/{domain}", delete(peers::remove))
+        // Its `PUT` reads the image itself, bounded by the upload limit
+        // rather than `ADMIN_BODY_LIMIT` (`provider.rs`).
+        .route(
+            "/api/admin/provider/icon",
+            get(provider::get_icon)
+                .put(provider::set_icon)
+                .delete(provider::remove_icon),
+        )
         // An unknown admin path answers 404 here, inside the `no_store`
         // layer, rather than from the outer router's fallback.
         .route("/api/admin", any(unknown))

@@ -23,8 +23,8 @@ use crate::ws::live::HubFanout;
 use crate::ws::{GroupTopics, Hub, Seams, WsConfig};
 use crate::{
     AppState, Config, MAX_SKEW_SECS, accounts, blocks, calls, contacts, discover, discovery, dms,
-    follows, mail, media, my_groups, notifications, outbound, peers, push, read_markers,
-    registrable, upgrade, ws,
+    follows, mail, media, my_groups, notifications, outbound, peers, provider_icon, push,
+    read_markers, registrable, upgrade, ws,
 };
 
 /// Why [`AppStateBuilder::build`] failed.
@@ -322,7 +322,7 @@ impl AppStateBuilder {
             mail_sender,
             self.clock.clone(),
         ));
-        let discovery = Arc::new(discovery::Published::new(
+        let discovery = Arc::new(discovery::Discovery::new(
             &config,
             recovery.enabled(),
             upload_limit,
@@ -391,6 +391,12 @@ impl AppStateBuilder {
         if let Some(m) = &media {
             groups.host_media(m.clone());
         }
+        let provider_icon = Arc::new(provider_icon::ProviderIcon::new(
+            db.clone(),
+            media.clone(),
+            discovery.clone(),
+            self.clock.clone(),
+        ));
         // Every remote signer that verifies teaches the list its provider.
         let known = peers::KnownProviders::new(
             db.clone(),
@@ -558,6 +564,7 @@ impl AppStateBuilder {
             messages,
             verifier,
             discovery,
+            provider_icon,
             federation,
             profiles,
             my_groups,

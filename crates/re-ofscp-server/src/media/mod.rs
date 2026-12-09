@@ -65,6 +65,12 @@ use axum::http::Method;
 /// *Revocation*: at least 24 hours).
 pub const PENDING_SECS: i64 = 24 * 60 * 60;
 
+/// `Upload.uploader` (and `MediaUsage.owner`) of an upload the provider
+/// owns itself: its icon (docs/decisions/0029 *Provider icon*). It has no
+/// `@`, so it is never an account's canonical actor: no account can use
+/// such an upload, and none is charged for it.
+pub const PROVIDER_OWNER: &str = "provider";
+
 /// Bytes of form overhead (boundaries, part headers, small parts) allowed
 /// in an upload body beyond its file and thumbnail.
 pub const FORM_OVERHEAD: usize = 64 * 1024;

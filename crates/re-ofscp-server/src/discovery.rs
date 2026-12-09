@@ -1,9 +1,18 @@
 //! `GET /.well-known/ofscp-provider`, the provider discovery document (§3.1).
 //!
-//! The document depends only on configuration, so it is built and
-//! serialized once at startup, with a strong `ETag` over its exact bytes.
+//! The document depends on configuration, and on the operator's icon
+//! (`provider_icon`), which an admin may change at any time. It is
+//! serialized once at startup, and again whenever the icon changes, with a
+//! strong `ETag` over its exact bytes: the next fetch after a change gets
+//! the new document, and a cache that kept the old one revalidates within
+//! [`CACHE_CONTROL_VALUE`]'s `max-age` and gets it then. Until the stored
+//! icon has been read, the document has no icon and is served
+//! [`UNCONFIRMED_CACHE_CONTROL`], so nobody keeps it.
 //! Capabilities state only what this provider implements today; each one
 //! grows as its feature lands (docs/decisions/0007).
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, PoisonError, RwLock};
 
 use axum::body::Bytes;
 use axum::extract::State;
@@ -27,6 +36,11 @@ pub const PATH: &str = "/.well-known/ofscp-provider";
 /// `Cache-Control` on the document: short, so a rotated provider key or a
 /// changed registration mode reaches peers within minutes (as Forumall).
 pub const CACHE_CONTROL_VALUE: &str = "public, max-age=300, must-revalidate";
+
+/// `Cache-Control` while the stored icon has not been read yet (the
+/// database is unreachable): the document may lack an icon it has, so
+/// every use must revalidate.
+pub const UNCONFIRMED_CACHE_CONTROL: &str = "no-cache";
 
 /// The account-recovery path (§4.1.3).
 pub const RECOVER_PATH: &str = "/api/auth/recover";
@@ -66,8 +80,7 @@ pub fn document(
                 registration: Some(config.registration.clone()),
             },
             public_keys: config.provider_key.public_entries(),
-            // The operator's icon comes with its own setting
-            // (decision 0029, *Later PRs*); until then discovery has none.
+            // The operator's icon, when one is set ([`Discovery::set_icon`]).
             icon: None,
         },
         // Every capability this provider has an answer for is stated
@@ -136,13 +149,9 @@ pub struct Published {
 }
 
 impl Published {
-    /// Serialize `config`'s document (see [`document`]).
-    pub fn new(
-        config: &Config,
-        recovery: bool,
-        max_upload_bytes: Option<u64>,
-    ) -> Result<Self, PublishError> {
-        let body = serde_json::to_vec(&document(config, recovery, max_upload_bytes))?;
+    /// Serialize `doc`.
+    fn of(doc: &DiscoveryDocument) -> Result<Self, PublishError> {
+        let body = serde_json::to_vec(doc)?;
         let etag = etag::strong(&body)?;
         Ok(Self {
             body: body.into(),
@@ -161,12 +170,79 @@ impl Published {
     }
 }
 
-/// `GET /.well-known/ofscp-provider`.
+/// The document served: configuration's, with the operator's icon.
+#[derive(Debug)]
+pub struct Discovery {
+    /// The document without an icon.
+    base: DiscoveryDocument,
+    /// What is served now.
+    current: RwLock<Arc<Published>>,
+    /// Whether the stored icon has been read (or set) since startup.
+    icon_known: AtomicBool,
+}
+
+impl Discovery {
+    /// `config`'s document (see [`document`]), with no icon until
+    /// [`Discovery::set_icon`].
+    pub fn new(
+        config: &Config,
+        recovery: bool,
+        max_upload_bytes: Option<u64>,
+    ) -> Result<Self, PublishError> {
+        let base = document(config, recovery, max_upload_bytes);
+        let current = RwLock::new(Arc::new(Published::of(&base)?));
+        Ok(Self {
+            base,
+            current,
+            icon_known: AtomicBool::new(false),
+        })
+    }
+
+    /// Serve `icon` as `provider.icon` from now on (none for `None`), and
+    /// count the icon as known. The caller passes only a stable `https`
+    /// URL of an upload this provider hosts (§3.1; `provider_icon`).
+    pub fn set_icon(&self, icon: Option<&str>) -> Result<(), PublishError> {
+        let mut doc = self.base.clone();
+        doc.provider.icon = icon.map(str::to_owned);
+        let published = Arc::new(Published::of(&doc)?);
+        *self.current.write().unwrap_or_else(PoisonError::into_inner) = published;
+        self.icon_known.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Whether the stored icon has been read since startup.
+    pub fn icon_known(&self) -> bool {
+        self.icon_known.load(Ordering::Acquire)
+    }
+
+    /// What is served now.
+    pub fn current(&self) -> Arc<Published> {
+        self.current
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The JSON bytes served now.
+    pub fn body(&self) -> Bytes {
+        self.current().body.clone()
+    }
+}
+
+/// `GET /.well-known/ofscp-provider`. The first fetch after startup reads
+/// the stored icon, if nothing has yet (`provider_icon`).
 pub async fn get(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let published = &state.discovery;
+    if !state.discovery.icon_known() {
+        state.provider_icon.load_for_discovery().await;
+    }
+    let cache_control = match state.discovery.icon_known() {
+        true => CACHE_CONTROL_VALUE,
+        false => UNCONFIRMED_CACHE_CONTROL,
+    };
+    let published = state.discovery.current();
     etag::json_response(
         &headers,
-        HeaderValue::from_static(CACHE_CONTROL_VALUE),
+        HeaderValue::from_static(cache_control),
         published.etag.clone(),
         published.body.clone(),
     )
@@ -285,6 +361,26 @@ mod tests {
         assert_eq!(off.discover_feed, Some(true));
         let on = caps(&[("SHARE_KNOWN_PROVIDERS", "true")]);
         assert_eq!(on.shares_known_providers, Some(true));
+    }
+
+    #[test]
+    fn an_icon_set_is_served_until_removed() {
+        let d = Discovery::new(&config(&[]), false, None).unwrap();
+        assert!(!d.icon_known());
+        let before = d.current().etag().clone();
+        let json = |d: &Discovery| serde_json::from_slice::<serde_json::Value>(&d.body()).unwrap();
+        assert!(json(&d)["provider"].get("icon").is_none());
+        d.set_icon(Some("https://social.example:8443/media/t/icon.png"))
+            .unwrap();
+        assert!(d.icon_known());
+        assert_eq!(
+            json(&d)["provider"]["icon"],
+            "https://social.example:8443/media/t/icon.png"
+        );
+        assert_ne!(d.current().etag(), &before);
+        d.set_icon(None).unwrap();
+        assert!(json(&d)["provider"].get("icon").is_none());
+        assert_eq!(d.current().etag(), &before);
     }
 
     #[test]

@@ -35,7 +35,7 @@ pub enum Method {
     Post,
     /// Admin updates.
     Patch,
-    /// Setting a value (the federation mode).
+    /// Setting a value (the federation mode, the provider icon).
     Put,
     /// Invite revocation.
     Delete,
@@ -50,6 +50,17 @@ pub struct ApiCall {
     pub url: String,
     /// A JSON body.
     pub body: Option<String>,
+    /// Or raw bytes with their type (the provider icon's image).
+    pub upload: Option<Upload>,
+}
+
+/// A body of raw bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Upload {
+    /// Its `Content-Type`.
+    pub content_type: String,
+    /// The bytes.
+    pub bytes: Vec<u8>,
 }
 
 impl ApiCall {
@@ -58,6 +69,7 @@ impl ApiCall {
             method,
             url: format!("{API_BASE}{path}"),
             body: None,
+            upload: None,
         }
     }
 
@@ -243,6 +255,26 @@ pub fn remove_known_provider(domain: &str) -> ApiCall {
     ApiCall::new(Method::Delete, &format!("/known-providers/{}", seg(domain)))
 }
 
+/// `GET /provider/icon`.
+pub fn get_provider_icon() -> ApiCall {
+    ApiCall::new(Method::Get, "/provider/icon")
+}
+
+/// `PUT /provider/icon`: the image itself is the body.
+pub fn set_provider_icon(content_type: &str, bytes: Vec<u8>) -> ApiCall {
+    let mut call = ApiCall::new(Method::Put, "/provider/icon");
+    call.upload = Some(Upload {
+        content_type: content_type.to_owned(),
+        bytes,
+    });
+    call
+}
+
+/// `DELETE /provider/icon`.
+pub fn remove_provider_icon() -> ApiCall {
+    ApiCall::new(Method::Delete, "/provider/icon")
+}
+
 #[cfg(test)]
 mod tests {
     use re_ofscp_types::admin::AdminRole;
@@ -258,6 +290,7 @@ mod tests {
             list_admins(),
             get_federation(),
             get_known_providers(),
+            get_provider_icon(),
         ] {
             assert_eq!(call.method, Method::Get);
             assert!(!call.is_mutation());
@@ -276,9 +309,23 @@ mod tests {
             reset_totp("ops"),
             remove_federation_rule("fr_1"),
             remove_known_provider("peer.example"),
+            remove_provider_icon(),
         ] {
             assert!(call.is_mutation(), "{call:?}");
         }
+        let icon = set_provider_icon("image/png", vec![1, 2]);
+        assert_eq!(
+            (icon.method, icon.url.as_str()),
+            (Method::Put, "/api/admin/provider/icon")
+        );
+        assert!(icon.is_mutation() && icon.body.is_none());
+        assert_eq!(
+            icon.upload,
+            Some(Upload {
+                content_type: "image/png".into(),
+                bytes: vec![1, 2]
+            })
+        );
         assert_eq!(revoke_invite("x").method, Method::Delete);
         let mode = SetFederationMode {
             mode: re_ofscp_types::federation::FederationMode::Denylist,
