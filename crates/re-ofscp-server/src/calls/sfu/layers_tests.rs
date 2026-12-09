@@ -477,10 +477,10 @@ fn the_initial_estimate_holds_until_the_first() {
     );
 }
 
-/// Padding bought with a wire budget, its packets' overhead counted, never
-/// costs more than the budget on the wire.
+/// Padding bought with a wire budget at full-size padding packets, their
+/// overhead counted, costs no more than the budget on the wire.
 #[test]
-fn padding_within_a_wire_budget_stays_within_it() {
+fn padding_within_a_wire_budget_counts_full_size_packets_overhead() {
     // A padding packet's 240 bytes of payload cost 300 on the wire.
     assert_eq!(padding_within(300_000), 240_000);
     assert_eq!(padding_within(0), 0);

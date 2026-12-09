@@ -60,12 +60,15 @@ pub fn wire_bytes(len: usize) -> usize {
 /// `MAX_BLANK_PADDING_PAYLOAD_SIZE`.
 const PADDING_PACKET_PAYLOAD_BYTES: u64 = 240;
 
-/// The most padding payload, in bits per second, that costs no more than
-/// `wire` bits per second on the wire. Padding is sent in packets of at
-/// most [`PADDING_PACKET_PAYLOAD_BYTES`] of payload, each with
-/// [`PACKET_OVERHEAD_BYTES`] more on the wire, so a wire budget buys less
-/// payload than it holds. (Padding str0m sends as resent media carries
-/// more payload per packet, so this errs on the side of the budget.)
+/// The padding payload, in bits per second, that `wire` bits per second on
+/// the wire buys at full-size padding packets: [`PADDING_PACKET_PAYLOAD_BYTES`]
+/// of payload each, with [`PACKET_OVERHEAD_BYTES`] more on the wire. It is
+/// the best case, not a bound: str0m cuts each 5 ms padding burst into
+/// packets of 16 to 240 bytes and may resend smaller cached packets, whose
+/// overhead is a larger share, so padding can cost somewhat more on the
+/// wire than this allows. That excess falls within the budget's reserve
+/// (0028 *Budget arithmetic*); without this conversion it would be at
+/// least a quarter more.
 pub fn padding_within(wire: u64) -> u64 {
     let packet = PADDING_PACKET_PAYLOAD_BYTES + PACKET_OVERHEAD_BYTES as u64;
     // u128: `wire` may be as large as a u64 budget allows.
