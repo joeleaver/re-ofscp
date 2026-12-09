@@ -390,16 +390,10 @@ impl Dms {
 }
 
 impl DmPairs for Dms {
-    fn pair<'a>(&'a self, dm_id: &'a DmId) -> BoxFuture<'a, Option<[Actor; 2]>> {
-        Box::pin(async move {
-            match self.store.pair(dm_id).await {
-                Ok(pair) => pair,
-                Err(e) => {
-                    tracing::warn!(dm_id = %dm_id, error = %e,
-                        "dm.message reaches only subscribers: reading the pair failed");
-                    None
-                }
-            }
-        })
+    fn pair<'a>(
+        &'a self,
+        dm_id: &'a DmId,
+    ) -> BoxFuture<'a, Result<Option<[Actor; 2]>, crate::db::DbError>> {
+        Box::pin(self.store.pair(dm_id))
     }
 }

@@ -62,6 +62,8 @@ pub struct EnvOptions {
     pub no_federation: bool,
     /// The group-list change backlog (`AppStateBuilder::group_list_backlog`).
     pub group_list_backlog: Option<usize>,
+    /// The group-change rates (`AppStateBuilder::group_edit_rates`).
+    pub group_edit_rates: Option<re_ofscp_server::groups::edit_rate::EditRates>,
     /// `VAPID_PRIVATE_KEY`, when set (Web Push is off otherwise).
     pub vapid: Option<&'static str>,
     /// The client outbound requests go through.
@@ -193,6 +195,9 @@ pub async fn env_with(opts: EnvOptions) -> Env {
     }
     if let Some(n) = opts.group_list_backlog {
         b = b.group_list_backlog(n);
+    }
+    if let Some(rates) = opts.group_edit_rates {
+        b = b.group_edit_rates(rates);
     }
     if let Some(grace) = opts.call_grace {
         b = b.call_grace(grace);

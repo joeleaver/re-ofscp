@@ -6,7 +6,9 @@
 //! the checks below; a direct conversation's (docs/decisions/0036) go to
 //! the subscribers of its `dmId` topic and to every connection of the
 //! participant whose inbox the event is for besides (§7.4 *Real-time*),
-//! found through [`DmPairs`]; a connection that is both gets one copy.
+//! found through [`DmPairs`] (or, when that read fails, among the actors
+//! connected here: `dm_recipient.rs`); a connection that is both gets one
+//! copy.
 //!
 //! A subscription that a just-committed change revoked stays registered
 //! until the group follower holds and re-checks it. Publishing through
@@ -104,11 +106,11 @@ impl std::fmt::Debug for HubFanout {
 /// the implicit delivery of `dm.message` to its recipient (§7.4
 /// *Real-time*). Implemented by `dms::Dms`.
 pub trait DmPairs: Send + Sync {
-    /// The two participants of `dm_id`, if this provider knows them. A
-    /// failed lookup is `None` (and logged by the implementation): the
-    /// event then reaches only the conversation's subscribers, and the
-    /// recipient reads the message from history.
-    fn pair<'a>(&'a self, dm_id: &'a DmId) -> BoxFuture<'a, Option<[Actor; 2]>>;
+    /// The two participants recorded for `dm_id`, if any. When this fails
+    /// or finds none, the recipient is looked for among the connected
+    /// actors instead (`dm_recipient.rs`), so the event is never dropped
+    /// for want of the read.
+    fn pair<'a>(&'a self, dm_id: &'a DmId) -> BoxFuture<'a, Result<Option<[Actor; 2]>, DbError>>;
 }
 
 impl HubFanout {
@@ -133,18 +135,21 @@ impl HubFanout {
     /// Whose inbox `live`, an event of conversation `dm_id`, is for: the
     /// participant who is not the message's author (`dm.message`), not the
     /// reacted message's author (`dm.reaction`), not the typist
-    /// (`dm.typing`).
-    async fn recipient(&self, dm_id: &DmId, live: &Live) -> Option<Actor> {
+    /// (`dm.typing`). Of the recorded pair, or, when reading it fails or
+    /// finds none, of the actors connected to `hub` (`dm_recipient.rs`):
+    /// only a connected recipient can be delivered to anyway.
+    async fn recipient(&self, hub: &Hub, dm_id: &DmId, live: &Live) -> Option<Actor> {
         let author = live.dm_actor()?;
         let dms = self.dms.get().and_then(Weak::upgrade)?;
-        let [a, b] = dms.pair(dm_id).await?;
-        if a == *author {
-            Some(b)
-        } else if b == *author {
-            Some(a)
-        } else {
-            None
-        }
+        let pair = dms.pair(dm_id).await;
+        super::dm_recipient::recipient(
+            hub.registry(),
+            hub.local(),
+            dm_id,
+            author,
+            live.kind(),
+            pair,
+        )
     }
 
     /// Deliver through `hub` from now on. A fan-out is attached once; a
@@ -186,7 +191,7 @@ impl HubFanout {
             // connection of the participant whose inbox the event is for
             // (§7.4: implicit delivery), when that inbox is here. One copy
             // per connection.
-            LogScope::Dm { dm_id } => match self.recipient(dm_id, &live).await {
+            LogScope::Dm { dm_id } => match self.recipient(&hub, dm_id, &live).await {
                 Some(to) if to.is_local_to(hub.local()) => {
                     hub.registry()
                         .publish_to_and_actor(dm_id.as_str(), kind, &text, &to, own);

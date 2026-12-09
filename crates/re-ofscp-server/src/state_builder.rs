@@ -71,6 +71,7 @@ pub struct AppStateBuilder {
     media_store: Option<Arc<dyn media::store::ObjectStore>>,
     poster: Option<Option<Arc<dyn media::poster::PosterDecoder>>>,
     group_list_backlog: usize,
+    group_edit_rates: crate::groups::edit_rate::EditRates,
     push_pace: push::Pace,
     push_limits: push::queue::Limits,
     push_allow_hosts: Vec<re_ofscp_types::Authority>,
@@ -197,6 +198,15 @@ impl AppStateBuilder {
     #[must_use]
     pub fn group_list_backlog(mut self, max: usize) -> Self {
         self.group_list_backlog = max;
+        self
+    }
+
+    /// Hold each caller to `rates` of group changes (default
+    /// [`crate::groups::edit_rate::EditRates::default`]): tests whose subject is
+    /// another limit loosen them to reach it at once.
+    #[must_use]
+    pub fn group_edit_rates(mut self, rates: crate::groups::edit_rate::EditRates) -> Self {
+        self.group_edit_rates = rates;
         self
     }
 
@@ -347,11 +357,10 @@ impl AppStateBuilder {
                 setup_token: config.admin_setup_token.as_ref().map(|t| t.0.clone()),
             },
         ));
-        let groups = Arc::new(Groups::new(
-            config.domain.clone(),
-            db.clone(),
-            self.clock.clone(),
-        ));
+        let groups = Arc::new(
+            Groups::new(config.domain.clone(), db.clone(), self.clock.clone())
+                .with_edit_rates(self.group_edit_rates),
+        );
         let block_list = Arc::new(blocks::BlockList::new(
             blocks::store::BlockStore::new(db.clone()),
             contacts::store::PairStore::new(db.clone()),
@@ -624,6 +633,7 @@ impl AppState {
             media_store: None,
             poster: None,
             group_list_backlog: my_groups::events::PENDING_MAX,
+            group_edit_rates: crate::groups::edit_rate::EditRates::default(),
             push_pace: push::Pace::default(),
             push_limits: push::queue::Limits::default(),
             push_allow_hosts: Vec::new(),

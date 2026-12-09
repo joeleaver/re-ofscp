@@ -55,6 +55,30 @@ pub async fn env_with_remotes(remotes: &[&Party]) -> Env {
     .await
 }
 
+/// As [`env_with_remotes`], each caller allowed as many group changes at
+/// once as a test needs to reach another limit (a group's channels, an
+/// owner's groups, rounds of racing edits) without the edit rate
+/// (docs/decisions/0026, *Rates*; `tests/groups_edit_rate.rs` tests it)
+/// standing in the way.
+pub async fn env_without_edit_rate(remotes: &[&Party]) -> Env {
+    let mut keys = StaticKeys::default();
+    for p in remotes {
+        keys = keys.with(p.id(), &p.key_id, p.key.verifying_key());
+    }
+    let roomy = re_ofscp_server::groups::edit_rate::EditRates {
+        actor_burst: 100_000,
+        actor_per_minute: 100_000,
+        provider_burst: 100_000,
+        provider_per_minute: 100_000,
+    };
+    env_with(EnvOptions {
+        remote: Some(keys),
+        group_edit_rates: Some(roomy),
+        ..Default::default()
+    })
+    .await
+}
+
 /// A local account `handle@providera.com` with one device key.
 pub async fn local(env: &Env, handle: &str) -> Party {
     let store = &env.state.accounts.store;

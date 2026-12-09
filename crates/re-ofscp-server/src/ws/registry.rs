@@ -451,6 +451,17 @@ impl Registry {
             .is_some_and(|ids| !ids.is_empty())
     }
 
+    /// The first actor with at least one authenticated connection for
+    /// which `matches` holds. `matches` runs under the registry's lock, so
+    /// it must be cheap and must not touch the registry.
+    pub fn find_connected(&self, mut matches: impl FnMut(&Actor) -> bool) -> Option<Actor> {
+        self.lock()
+            .by_actor
+            .iter()
+            .find(|(actor, ids)| !ids.is_empty() && matches(actor))
+            .map(|(actor, _)| actor.clone())
+    }
+
     /// Whether `actor` has at least one confirmed connection: whether
     /// they are online (§7.5).
     pub fn is_online(&self, actor: &Actor) -> bool {
