@@ -5,7 +5,7 @@
 mod common;
 
 use axum::http::StatusCode;
-use common::dms::{dm, dm_of, ids, list, listed, pointer, problem, read, sent};
+use common::dms::{block_of, dm, dm_of, ids, list, listed, pointer, problem, read, sent};
 use common::groups::{Env, call, env_with_remotes, local, local_guest, remote};
 use common::harness::SIGNED_AT;
 use common::schema;
@@ -312,4 +312,69 @@ async fn deriving_unknown_dm_ids_is_rate_limited() {
     at(&env, 60);
     let (s, b) = read(&env, Some(&carol), &probe(MISSES_PER_CALLER_BURST), "").await;
     assert_eq!(s, StatusCode::NOT_FOUND, "{b}");
+}
+
+#[tokio::test]
+async fn a_pointer_keeps_its_last_message_s_reference_provider() {
+    // §7.4 *Conversation pointers*: a `lastMessage.reference.provider` is
+    // kept as sent, even naming this provider or no participant's; a
+    // non-canonical one is refused (§2.2).
+    let carol = remote("carol", "b.example");
+    let env = env_with_remotes(&[&carol]).await;
+    let alice = local(&env, "alice").await;
+    let ac = dm(&alice, &carol);
+    for (n, provider) in ["providera.com", "z.example", "b.example"]
+        .into_iter()
+        .enumerate()
+    {
+        at(&env, n as i64 + 1);
+        let mut last = preview(&alice.actor, &format!("msg_r{n}"), "re");
+        last["reference"] = json!({"type": "reply", "id": "msg_parent", "provider": provider});
+        let body = json!({"with": carol.actor, "lastMessage": last});
+        let (s, c) = pointer(&env, &alice, &ac, body).await;
+        assert_eq!(s, StatusCode::OK, "{c}");
+        common::assert_valid(&schema("dm-conversation.json"), &c);
+        assert_eq!(c["lastMessage"], last, "{provider}");
+        let entry = listed(&env, &alice, &ac).await.unwrap();
+        assert_eq!(entry["lastMessage"], last, "{provider}");
+    }
+    let mut last = preview(&alice.actor, "msg_bad", "re");
+    last["reference"] = json!({"type": "reply", "id": "msg_parent", "provider": "B.example"});
+    let bad = pointer(
+        &env,
+        &alice,
+        &ac,
+        json!({"with": carol.actor, "lastMessage": last}),
+    )
+    .await;
+    problem(&bad, BAD, "bad_request");
+    let entry = listed(&env, &alice, &ac).await.unwrap();
+    assert_eq!(entry["lastMessage"]["id"], "msg_r2");
+}
+
+#[tokio::test]
+async fn a_blocked_actor_still_reads_the_conversation() {
+    // §6.8: a block refuses new writes, never reads.
+    let carol = remote("carol", "b.example");
+    let env = env_with_remotes(&[&carol]).await;
+    let alice = local(&env, "alice").await;
+    let bob = local(&env, "bob").await;
+    for (who, cid) in [(&bob, "b1"), (&carol, "c1")] {
+        let m = sent(&env, who, &alice, cid, "before the block").await;
+        let id = m["id"].as_str().unwrap();
+        let dm_id = dm(who, &alice);
+        block_of(&env, &alice, who).await;
+        let (s, page) = read(&env, Some(who), &dm_id, "").await;
+        assert_eq!(
+            (s, ids(&page)),
+            (StatusCode::OK, vec![id.to_owned()]),
+            "{page}"
+        );
+        let (s, one) = read(&env, Some(who), &dm_id, &format!("/{id}")).await;
+        assert_eq!((s, &one), (StatusCode::OK, &m));
+        for rest in ["replies", "reactions"] {
+            let (s, r) = read(&env, Some(who), &dm_id, &format!("/{id}/{rest}")).await;
+            assert_eq!(s, StatusCode::OK, "{rest} {r}");
+        }
+    }
 }

@@ -187,6 +187,27 @@ async fn a_closed_provider_refuses_every_claim() {
 }
 
 #[tokio::test]
+async fn an_open_provider_takes_a_claim_without_an_invite() {
+    // §4.8.1: the claim follows the registration mode (§4.1.1), and open
+    // registration needs no invite.
+    let env = env_with(EnvOptions {
+        registration: Some("open"),
+        ..Default::default()
+    })
+    .await;
+    let alice = local(&env, "alice").await;
+    let (guest, _) = guest_of(&env, &alice).await;
+    let (s, p) = claim(&env, &guest, json!({"handle": "ada", "password": PASSWORD})).await;
+    assert_eq!(s, StatusCode::OK, "{p}");
+    assert_eq!(p["actor"], json!("ada@providera.com"), "{p}");
+    assert_ne!(p["profile"]["guest"], json!(true), "{p}");
+    assert_eq!(
+        login(&env, "ada", PASSWORD, "10.9.0.1").await.0,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
 async fn an_expired_guest_not_yet_revoked_may_still_claim() {
     // §4.8.1, lost-conn/ofscp#69: expiry alone is no refusal; only
     // revocation stops an upgrade. The account made carries neither

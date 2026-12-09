@@ -247,6 +247,51 @@ async fn typing_goes_as_far_as_the_recipient_s_consent() {
 }
 
 #[tokio::test]
+async fn a_blocked_actor_s_typing_is_refused_as_a_decline_is() {
+    // §6.8: a block answers `typing.start` with an `error` `dm_refused`,
+    // exactly as a refusal for any other reason.
+    let env = env_with_remotes(&[]).await;
+    let alice = local(&env, "alice").await;
+    let bob = local(&env, "bob").await;
+    let erin = local(&env, "erin").await;
+    let ab = dm(&alice, &bob);
+    let ae = dm(&alice, &erin);
+    sent(&env, &bob, &alice, "k1", "hi").await;
+    sent(&env, &erin, &alice, "k2", "hi").await;
+    let mut alices = connect(&env, &alice).await;
+    let mut bobs = connect(&env, &bob).await;
+    let mut erins = connect(&env, &erin).await;
+
+    // Bob's conversation was accepted, then alice blocked him; erin's was
+    // declined.
+    assert_eq!(consent(&env, &alice, &ab, "accept").await.0, StatusCode::OK);
+    block_of(&env, &alice, &bob).await;
+    assert_eq!(
+        consent(&env, &alice, &ae, "decline").await.0,
+        StatusCode::OK
+    );
+    alices.events_for(QUIET).await;
+
+    let cmd = bobs.command("typing.start", json!({"channelId": ab})).await;
+    let blocked = bobs.event().await;
+    common::assert_valid(&schema("ws/error.json"), &blocked);
+    assert_eq!(
+        (&blocked["correlationId"], &blocked["data"]["code"]),
+        (&json!(cmd), &json!("dm_refused")),
+        "{blocked}"
+    );
+    let cmd = erins
+        .command("typing.start", json!({"channelId": ae}))
+        .await;
+    let declined = erins.event().await;
+    assert_eq!(declined["correlationId"], json!(cmd));
+    assert_eq!(blocked["type"], declined["type"]);
+    assert_eq!(blocked["data"], declined["data"]);
+    // Alice sees neither.
+    assert!(alices.silent_for(QUIET).await);
+}
+
+#[tokio::test]
 async fn a_dm_announces_no_channel_event_and_no_notification() {
     let carol = remote("carol", "b.example");
     let env = env_with_remotes(&[&carol]).await;

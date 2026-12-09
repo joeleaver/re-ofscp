@@ -95,7 +95,7 @@ fn a_participant_cannot_clear_its_server_flags_with_update() {
     let jane = h.enter("jane@a.com", 1, VOICE, t(0));
     let (g, c, me, m) = (id(GROUP), id(VOICE), actor("jane@a.com"), actor(MODERATOR));
     h.calls
-        .set_server_flags(&g, &c, &me, flags(Some(true), None), &m)
+        .set_server_flags(&g, &c, &me, flags(Some(true), Some(true)), &m)
         .unwrap();
     let u = ofscp_core::ws::CallUpdate {
         call: jane.call.id.clone(),
@@ -105,7 +105,8 @@ fn a_participant_cannot_clear_its_server_flags_with_update() {
         screen: None,
     };
     let p = h.calls.update(&me, conn(1), &u).unwrap().participant;
-    assert!(p.server_muted);
+    assert!(p.server_muted, "serverMuted survives call.update");
+    assert!(p.server_deafened, "serverDeafened survives call.update");
 }
 
 #[test]
@@ -298,6 +299,55 @@ fn move_keeps_audio_flags_admits_video_within_the_cap_and_resets_server_flags() 
         h.calls.update(&me, conn(1), &screen).unwrap_err(),
         CallError::VideoLimit
     );
+}
+
+/// A move never fails for the video cap (§9.5, *Video caps*): into a call
+/// already at `maxVideoTracks`, the participant is admitted with `camera`
+/// and `screen` both cleared, and cannot turn either back on there.
+#[test]
+fn move_into_a_call_with_no_video_room_clears_camera_and_screen() {
+    let mut h = Harness::with(machine_with(caps(8, 2)));
+    for (who, c) in [("cat@a.com", 3), ("dan@a.com", 4)] {
+        let mut req = channel_req(who, c, LOUNGE, allowed(None, false));
+        req.flags.camera = true;
+        h.join(req, t(0)).unwrap();
+    }
+    let mut jane = channel_req("jane@a.com", 1, VOICE, allowed(None, false));
+    jane.flags.camera = true;
+    let jane = h.join(jane, t(0)).unwrap();
+    let me = actor("jane@a.com");
+    let mut update = ofscp_core::ws::CallUpdate {
+        call: jane.call.id,
+        muted: None,
+        deafened: None,
+        camera: None,
+        screen: Some(true),
+    };
+    let p = h.calls.update(&me, conn(1), &update).unwrap().participant;
+    assert!(p.camera && p.screen, "both tracks on before the move");
+
+    let moved = h
+        .calls
+        .move_participant(&move_req("jane@a.com", open()), h.ids.next(), t(1))
+        .unwrap();
+    let p = &moved.participant;
+    assert!(!p.camera, "no room for the camera");
+    assert!(!p.screen, "no room for the screen");
+    let Effect::Moved { call, .. } = moved.effects.last().unwrap() else {
+        panic!("no call.moved")
+    };
+    let mine = call.participants.iter().find(|q| q.user == me).unwrap();
+    assert!(!mine.camera && !mine.screen, "the snapshot shows them off");
+
+    update.call = h.calls.participation(&me).unwrap().0;
+    for (camera, screen) in [(Some(true), None), (None, Some(true))] {
+        update.camera = camera;
+        update.screen = screen;
+        assert_eq!(
+            h.calls.update(&me, conn(1), &update).unwrap_err(),
+            CallError::VideoLimit
+        );
+    }
 }
 
 #[test]
