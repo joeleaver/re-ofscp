@@ -3,11 +3,11 @@
 //! Every §12 item has a row, in spec order, whose item text is the opening of
 //! the spec's own and whose hash pins the item's whole text; every status is
 //! one of the documented five, and no Done row names a session still working
-//! on it; no table of counts is stored (they are printed, from the rows, by
-//! `print_summary`); and every file, test function
-//! and decision record the evidence cites exists. When the spec (the checkout
-//! CI clones) adds, drops or rewords any part of an item, this goes red until
-//! the row has been re-checked.
+//! on it; no table but the checklist's is stored, so no counts are (the
+//! counts are printed from the rows by `print_summary`); and every file,
+//! test function and decision record the evidence cites exists. When the
+//! spec (the checkout CI clones) adds, drops or rewords any part of an
+//! item, this goes red until the row has been re-checked.
 
 mod common;
 
@@ -117,17 +117,18 @@ fn doc_checklist(doc: &str) -> Vec<(String, Vec<Row>)> {
     sections
 }
 
-/// The table lines under `## Summary`. There must be none: counts stored
-/// in the file go wrong when two PRs each move a row and merge cleanly.
-fn summary_tables(doc: &str) -> Vec<&str> {
-    let mut inside = false;
+/// The table lines outside `## Checklist`. There must be none: the rows
+/// are the only table, and counts stored anywhere in the file go wrong
+/// when two PRs each move a row and merge cleanly.
+fn tables_outside_checklist(doc: &str) -> Vec<&str> {
+    let mut in_checklist = false;
     doc.lines()
         .filter(|line| {
             if line.starts_with("## ") {
-                inside = *line == "## Summary";
+                in_checklist = *line == "## Checklist";
                 return false;
             }
-            inside && line.trim_start().starts_with('|')
+            !in_checklist && line.trim_start().starts_with('|')
         })
         .collect()
 }
@@ -235,9 +236,9 @@ fn conformance_md_maps_every_checklist_item_to_existing_evidence() {
     let doc_text = read(&repo_root().join("CONFORMANCE.md"));
     let doc = doc_checklist(&doc_text);
     let mut problems = Vec::new();
-    if let Some(line) = summary_tables(&doc_text).first() {
+    if let Some(line) = tables_outside_checklist(&doc_text).first() {
         problems.push(format!(
-            "Summary: counts are not stored in the file (print them with `print_summary`), found: {line}"
+            "a table outside Checklist: counts are not stored in the file (print them with `print_summary`), found: {line}"
         ));
     }
 
@@ -315,7 +316,7 @@ fn conformance_md_maps_every_checklist_item_to_existing_evidence() {
 
 /// Prints the counts per section and status, computed from the rows, as
 /// the Markdown table a PR or report can quote:
-/// `cargo test -p re-ofscp-server --test conformance_doc -- summary --nocapture`.
+/// `cargo test -p re-ofscp-server --test conformance_doc -- --exact print_summary --nocapture`.
 /// It reads only `CONFORMANCE.md`, so it needs no spec checkout.
 #[test]
 fn print_summary() {
@@ -331,15 +332,15 @@ fn print_summary() {
 }
 
 #[test]
-fn a_stored_summary_table_is_found() {
-    let doc = "## Summary\n\nPrinted, not stored.\n\n| Section | Items |\n|---|---|\n| Provider MUST | 1 |\n\n## Checklist\n\n| ID | Item |\n";
+fn a_table_outside_the_checklist_is_found() {
+    let doc = "## Summary\n\nPrinted, not stored.\n\n| Section | Items |\n|---|---|\n\n## Checklist\n\n### Provider MUST\n\n| ID | Item |\n|---|---|\n\n## Notes\n\n|x|\n";
     assert_eq!(
-        summary_tables(doc),
-        ["| Section | Items |", "|---|---|", "| Provider MUST | 1 |"]
+        tables_outside_checklist(doc),
+        ["| Section | Items |", "|---|---|", "|x|"]
     );
-    assert!(
-        summary_tables("## Summary\n\nPrinted, not stored.\n\n## Checklist\n| ID |\n").is_empty()
-    );
+    let clean =
+        "## Summary\n\nPrinted, not stored.\n\n## Checklist\n\n### Provider MUST\n\n| ID |\n";
+    assert!(tables_outside_checklist(clean).is_empty());
 }
 
 #[test]
