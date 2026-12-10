@@ -427,7 +427,7 @@ each gate with one or two others, whole or cut off, in the gap;
 answer, request, or delivers it late. Every run is judged on the
 invariants as the stored state and the answers show them, then a fresh
 transfer and removal must succeed. CI runs fixed samples of the tables
-of one and two (the table of one alone is 68,460 runs); the whole table
+of one and two (the table of one alone is 71,068 runs); the whole table
 of one and wider samples of two and three run by name. The history's
 failures and the design's mutants each have a named test
 (`protocol_known*.rs`), and every guard of the protocol's writes was

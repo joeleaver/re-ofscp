@@ -127,10 +127,68 @@ pub fn sample(total: usize, n: usize, seed: u64) -> Vec<usize> {
     picked.into_iter().collect()
 }
 
+/// One of `count` disjoint parts of a table's runs, numbered from 1, so
+/// one table can be run by several jobs at once (.github/workflows/nightly.yml).
+/// Every run of the table is in exactly one shard of a count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shard {
+    pub index: usize,
+    pub count: usize,
+}
+
+impl Shard {
+    /// The whole table.
+    pub const WHOLE: Shard = Shard { index: 1, count: 1 };
+
+    /// From `PROTOCOL_SHARD` (`<index>/<count>`, e.g. `3/8`); the whole
+    /// table when it is unset. Anything else panics: a mistyped shard must
+    /// not quietly run the whole table, or none of it.
+    pub fn from_env() -> Self {
+        match std::env::var("PROTOCOL_SHARD") {
+            Err(std::env::VarError::NotPresent) => Self::WHOLE,
+            Ok(s) => Self::parse(&s).unwrap_or_else(|| {
+                panic!("PROTOCOL_SHARD={s:?}: expected <index>/<count>, 1 <= index <= count")
+            }),
+            Err(e) => panic!("PROTOCOL_SHARD: {e}"),
+        }
+    }
+
+    /// `<index>/<count>`, with 1 <= index <= count.
+    pub fn parse(s: &str) -> Option<Self> {
+        let (i, n) = s.trim().split_once('/')?;
+        let (index, count) = (i.trim().parse().ok()?, n.trim().parse().ok()?);
+        (1..=count)
+            .contains(&index)
+            .then_some(Shard { index, count })
+    }
+
+    /// This shard's part of `picked`: every `count`-th of them, from the
+    /// `index`-th. Striding rather than cutting into blocks spreads each
+    /// held operation and start, and so the cost, evenly over the shards.
+    pub fn take(self, picked: Vec<usize>) -> Vec<usize> {
+        picked
+            .into_iter()
+            .skip(self.index - 1)
+            .step_by(self.count)
+            .collect()
+    }
+}
+
+impl fmt::Display for Shard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "shard {} of {}", self.index, self.count)
+    }
+}
+
+/// Runs between two progress lines ([`Tally::done_one`]).
+const PROGRESS_EVERY: usize = 1_000;
+
 /// What a suite's runs came to.
 #[derive(Debug, Default)]
 pub struct Tally {
     pub runs: AtomicUsize,
+    /// Runs ended, judged or not (a gate never reached included).
+    pub done: AtomicUsize,
     /// Operations in a gap that ended before the gate they were to be
     /// cut at: run whole instead.
     pub cut_past_end: AtomicUsize,
@@ -168,6 +226,20 @@ impl Tally {
                 .collect::<Vec<_>>()
                 .join("\n")
         );
+    }
+
+    /// Count a run as ended, and every [`PROGRESS_EVERY`] runs say how far
+    /// the suite is and its pace so far, so a long run's log shows how it
+    /// is going (and any slowing) before it ends.
+    pub fn done_one(&self, name: &str, of: usize, began: Instant) {
+        let done = self.done.fetch_add(1, Ordering::Relaxed) + 1;
+        if done.is_multiple_of(PROGRESS_EVERY) || done == of {
+            let secs = began.elapsed().as_secs_f64();
+            eprintln!(
+                "{name}: {done} of {of} runs ended at {secs:.0}s ({:.1} runs/s so far)",
+                done as f64 / secs
+            );
+        }
     }
 
     fn failed(&self, why: String) {
@@ -257,7 +329,8 @@ pub async fn to_gate(
 }
 
 /// Run every one of `picked` (numbers into the product of `held` and
-/// `seqs`, held gate major) as a one-stall run, many at once.
+/// `seqs`, held gate major) as a one-stall run, many at once; `name` and
+/// `began` are for the progress lines.
 pub async fn one_stall_runs(
     world: &World,
     gates: &Gates,
@@ -265,11 +338,14 @@ pub async fn one_stall_runs(
     seqs: &[Vec<Elem>],
     picked: Vec<usize>,
     tally: &Tally,
+    (name, began): (&str, Instant),
 ) {
+    let of = picked.len();
     futures_util::stream::iter(picked)
         .for_each_concurrent(AT_ONCE, |i| async move {
             let (h, s) = (held[i / seqs.len()], &seqs[i % seqs.len()]);
             one_stall(world, gates, h, s, tally).await;
+            tally.done_one(name, of, began);
         })
         .await;
 }
