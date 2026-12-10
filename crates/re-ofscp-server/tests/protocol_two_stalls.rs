@@ -26,7 +26,7 @@ use std::time::Instant;
 
 use common::protocol::{CATALOGUE, How, Log, Op, Start, World, holdable};
 use common::protocol_judge::{judge, unstuck};
-use common::protocol_table::{AT_ONCE, Gate, Shard, Tally, gates_of, sample, to_gate};
+use common::protocol_table::{AT_ONCE, Gate, Shard, Tally, expect_size, gates_of, sample, to_gate};
 use common::stall::{Gates, Reached, stall};
 use futures_util::StreamExt as _;
 
@@ -35,6 +35,10 @@ const SEED: u64 = 0x0f5c_0002;
 const SAMPLE: usize = 7_000;
 /// Layouts of the sample with a whole operation (by name).
 const WIDE_SAMPLE: usize = 60_000;
+/// The table's layouts with no whole operation besides (as of 2026-12-09).
+const LAYOUTS: usize = 98_996;
+/// The table's layouts with one whole operation besides (as of 2026-12-10).
+const WIDE_LAYOUTS: usize = 5_642_772;
 
 /// Where a whole operation runs: before Y is held, while both are, or
 /// between the two ends.
@@ -185,12 +189,12 @@ async fn run(world: &World, gates: &Gates, l: Layout, tally: &Tally, y_past: &At
 }
 
 /// `budget` layouts of the table with `wholes`, drawn from `seed`; of
-/// those, `shard`'s.
+/// those, `shard`'s. The table must come to `layouts` ([`expect_size`]).
 async fn suite(
     name: &str,
     wholes: Vec<Option<(Place, Op)>>,
     (budget, seed): (usize, u64),
-    shard: Shard,
+    (shard, layouts): (Shard, usize),
 ) {
     let began = Instant::now();
     let world = World::new().await;
@@ -201,6 +205,7 @@ async fn suite(
         by_start.push(gates_of(&world, &gates, &[start], &ops).await);
     }
     let table = Table { by_start, wholes };
+    expect_size(name, table.len(), layouts);
     let picked = sample(table.len(), budget, seed);
     let of = picked.len();
     let picked = shard.take(picked);
@@ -229,7 +234,13 @@ async fn suite(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn two_stalls() {
-    suite("two stalls", vec![None], (SAMPLE, SEED), Shard::WHOLE).await;
+    suite(
+        "two stalls",
+        vec![None],
+        (SAMPLE, SEED),
+        (Shard::WHOLE, LAYOUTS),
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
@@ -240,5 +251,6 @@ async fn two_stalls_and_one_whole_sample() {
         .flat_map(|p| CATALOGUE.iter().map(move |&op| Some((p, op))))
         .collect();
     let name = "two stalls and one whole";
-    suite(name, wholes, (WIDE_SAMPLE, SEED ^ 1), Shard::from_env()).await;
+    let shard = (Shard::from_env(), WIDE_LAYOUTS);
+    suite(name, wholes, (WIDE_SAMPLE, SEED ^ 1), shard).await;
 }

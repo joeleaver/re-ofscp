@@ -21,7 +21,7 @@
 //! [`one_stall_three_in_the_gap_sample`], [`TWO_WIDE_SAMPLE`] and
 //! [`THREE_SAMPLE`] runs of the tables of two and of three. Each of these
 //! runs one shard of its runs when `PROTOCOL_SHARD` is `<index>/<count>`
-//! ([`Shard`]); the nightly splits each table over several jobs so.
+//! ([`Shard`]), so the nightly can split each table over several jobs.
 //!
 //! [`a_sweep_waits_for_the_runs_in_flight`] checks the harness itself: a
 //! run's sweep never strikes another run's operation in flight.
@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 
 use common::protocol::{Answer, CATALOGUE, Op, Scene, Start, Who, World, holdable, perform};
 use common::protocol_table::{
-    CUT_GATES, Shard, Tally, gates_of, one_stall_runs, sample, sequences,
+    CUT_GATES, Shard, Tally, expect_size, gates_of, one_stall_runs, sample, sequences,
 };
 use common::stall::{Gates, Reached, count, stall};
 
@@ -46,6 +46,9 @@ const TWO_SAMPLE: usize = 4_000;
 const TWO_WIDE_SAMPLE: usize = 100_000;
 /// Runs of the sample of sequences of three (by name).
 const THREE_SAMPLE: usize = 100_000;
+/// The tables' sizes, of one, two and three in the gap: 436 held gates by
+/// 163, 5,833 and 162,811 sequences (as of 2026-12-10).
+const TOTALS: [usize; 3] = [71_068, 2_543_188, 70_985_596];
 
 /// Hold every operation of the table at every gate from every start, with
 /// `len` in the gap; `budget` runs of the product at most, sampled; of
@@ -57,6 +60,7 @@ async fn table(name: &str, len: usize, budget: Option<usize>, shard: Shard) {
     let held = gates_of(&world, &gates, &Start::ALL, &holdable()).await;
     let seqs = sequences(&CATALOGUE, len, CUT_GATES);
     let total = held.len() * seqs.len();
+    expect_size(name, total, TOTALS[len - 1]);
     let picked = match budget {
         Some(n) => sample(total, n, SEED ^ len as u64),
         None => (0..total).collect(),

@@ -180,6 +180,20 @@ impl fmt::Display for Shard {
     }
 }
 
+/// Panics unless `name`'s table came to `expected` runs (or layouts).
+/// Each job builds its table from the server's gates itself; were one
+/// shard's table a different size from another's, they would slice
+/// different samples, and runs would be skipped or run twice with nothing
+/// to say so. Checked for whole tables too, so that a change to the gates
+/// fails here and the counts the docs quote are updated with it.
+pub fn expect_size(name: &str, total: usize, expected: usize) {
+    assert_eq!(
+        total, expected,
+        "{name}: the table has {total} runs, not the {expected} expected; \
+         update the count here and where the docs quote it"
+    );
+}
+
 /// Runs between two progress lines ([`Tally::done_one`]).
 const PROGRESS_EVERY: usize = 1_000;
 
