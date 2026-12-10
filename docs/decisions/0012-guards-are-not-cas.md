@@ -10,8 +10,10 @@
 ## Update: rhypedb 7b78190
 
 The context below describes rhypedb c73cc88. rhypedb 7b78190 changed
-it; it was pinned here and rolled out to production on 2026-11-26. The
-current pin, b33eed5, keeps these changes:
+it; it was pinned here and rolled out to production on 2026-11-26. Later
+pins keep these changes: b33eed5 (2026-12-02), and the current pin,
+b7679c9 (rhypedb v0.3.1, what production's platform rhypedb runs), pinned
+on 2026-12-08:
 
 - **#59: guarded writes are compare-and-set, per object.** A write after
   a filter re-evaluates the filter on each object inside that object's
@@ -34,6 +36,12 @@ one object's fate, which a per-object guard cannot. Replacing the
 single-object claims (revisions, credential epochs, TOTP steps) with
 plain guarded updates is a separate change, not made by the bump. Until
 then the rule below still describes the code.
+
+rhypedb v0.3.1 (b7679c9) adds multi-statement write transactions
+(`transaction { ... }`, rhypedb 171c0f2), which could replace the
+multi-object claims too. The bump to it changed no code here: adopting
+transactions is its own change, and until then this decision still
+describes the code.
 
 ## Context (rhypedb c73cc88)
 

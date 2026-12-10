@@ -68,8 +68,8 @@ lettre = { version = "0.11", default-features = false, features = ["builder", "s
 ammonia = "4.2"
 
 # rhypedb (the database) — pinned to an exact upstream commit. Bump deliberately.
-rhypedb-client = { git = "https://github.com/joeleaver/rhypedb", rev = "b33eed5be9709b44402e87c4275872e9efe08811", features = ["async"] }
-rhypedb-schema = { git = "https://github.com/joeleaver/rhypedb", rev = "b33eed5be9709b44402e87c4275872e9efe08811" }
+rhypedb-client = { git = "https://github.com/joeleaver/rhypedb", rev = "b7679c9a43fbc42ae06f3dc01149acc2011e33e6", features = ["async"] }
+rhypedb-schema = { git = "https://github.com/joeleaver/rhypedb", rev = "b7679c9a43fbc42ae06f3dc01149acc2011e33e6" }
 
 [profile.release]
 lto = "thin"
