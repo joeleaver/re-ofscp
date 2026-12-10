@@ -190,14 +190,20 @@ async fn an_edit_during_numbering_costs_a_reread_of_its_position_only() {
     run.scan(&db, 12).await.unwrap();
     assert_eq!(run.positions_read(), 12);
     // An edit takes its position as the numbering is about to finish.
-    assert_eq!(log::take(&db, &chan.c).await.unwrap(), Some(13));
+    assert_eq!(
+        log::take(&db, &chan.c).await.unwrap().map(|m| m.seq),
+        Some(13)
+    );
     assert!(!run.finish(&db).await.unwrap());
     let counts = log::read_counts(&db, &chan.c).await.unwrap().unwrap();
     assert_eq!((counts.last_seq, counts.messages), (13, None));
 
     // Two more edits, then the numbering goes on from position 13.
     for want in [14, 15] {
-        assert_eq!(log::take(&db, &chan.c).await.unwrap(), Some(want));
+        assert_eq!(
+            log::take(&db, &chan.c).await.unwrap().map(|m| m.seq),
+            Some(want)
+        );
     }
     run.scan(&db, 15).await.unwrap();
     assert_eq!(run.positions_read(), 15);

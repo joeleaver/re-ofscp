@@ -29,30 +29,112 @@ where
     F: FnMut(String, Option<String>, u64) -> Fut,
     Fut: Future<Output = Result<Vec<R>, DbError>>,
 {
-    let page = page.max(2);
+    let mut ranges = Ranges::new(page, key, &mut read);
     let mut out = Vec::new();
-    let mut after = String::new();
-    let mut through: Option<String> = None;
-    // Upper bounds narrowed away, the innermost last; `None` is no bound.
-    let mut bounds: Vec<Option<String>> = Vec::new();
-    loop {
-        let rows = read(after.clone(), through.clone(), page as u64 + 1).await?;
-        if rows.len() > page {
-            let mut keys: Vec<&str> = rows.iter().map(&key).collect();
-            keys.sort_unstable();
-            // At least half of what was read lies above the new bound, and
-            // at least one key at or below it, so both halves shrink.
-            let middle = keys[keys.len() / 2 - 1].to_owned();
-            bounds.push(through.replace(middle));
-            continue;
-        }
+    while let Some(rows) = ranges.next().await? {
         out.extend(rows);
-        match through {
-            None => return Ok(out),
-            Some(read_through) => {
-                after = read_through;
-                through = bounds.pop().flatten();
+    }
+    Ok(out)
+}
+
+/// Every row `read` finds, as [`read_all`] finds them, handed to `sink`
+/// one range at a time instead of collected: a caller that keeps only some
+/// of the rows holds at most `page + 1` of them at once (plus the range
+/// bounds still to read, one per halving), however many match. `read`,
+/// `key` and `page` are as for [`read_all`].
+pub async fn for_each<R, K, F, Fut, S>(
+    page: usize,
+    key: K,
+    mut read: F,
+    mut sink: S,
+) -> Result<(), DbError>
+where
+    K: Fn(&R) -> &str,
+    F: FnMut(String, Option<String>, u64) -> Fut,
+    Fut: Future<Output = Result<Vec<R>, DbError>>,
+    S: FnMut(Vec<R>),
+{
+    let mut ranges = Ranges::new(page, key, &mut read);
+    while let Some(rows) = ranges.next().await? {
+        sink(rows);
+    }
+    Ok(())
+}
+
+/// The same walk as [`read_all`], a range at a time, for a caller that
+/// handles each range's rows before reading the next rather than holding
+/// them all. It holds its `key` and `read`, so every range is read the
+/// same way.
+pub struct Ranges<K, F> {
+    page: usize,
+    key: K,
+    read: F,
+    after: String,
+    through: Option<String>,
+    /// Upper bounds narrowed away, the innermost last; `None` is no bound.
+    bounds: Vec<Option<String>>,
+    done: bool,
+}
+
+impl<K, F> Ranges<K, F> {
+    /// A walk from the start, reading at most `page + 1` rows a query
+    /// (`page` at least 2, so a narrowed range always shrinks). `key` and
+    /// `read` are as for [`read_all`].
+    pub fn new<R, Fut>(page: usize, key: K, read: F) -> Self
+    where
+        // Bounded here, not only on `next`, so a closure passed in is
+        // typed for rows of any lifetime.
+        K: Fn(&R) -> &str,
+        F: FnMut(String, Option<String>, u64) -> Fut,
+        Fut: Future<Output = Result<Vec<R>, DbError>>,
+    {
+        Self {
+            page: page.max(2),
+            key,
+            read,
+            after: String::new(),
+            through: None,
+            bounds: Vec::new(),
+            done: false,
+        }
+    }
+
+    /// The rows of the next range, at most `page` of them (possibly none),
+    /// or `None` once every range has been read.
+    pub async fn next<R, Fut>(&mut self) -> Result<Option<Vec<R>>, DbError>
+    where
+        K: Fn(&R) -> &str,
+        F: FnMut(String, Option<String>, u64) -> Fut,
+        Fut: Future<Output = Result<Vec<R>, DbError>>,
+    {
+        if self.done {
+            return Ok(None);
+        }
+        loop {
+            let rows = (self.read)(
+                self.after.clone(),
+                self.through.clone(),
+                self.page as u64 + 1,
+            )
+            .await?;
+            if rows.len() > self.page {
+                let mut keys: Vec<&str> = rows.iter().map(&self.key).collect();
+                keys.sort_unstable();
+                // At least half of what was read lies above the new bound,
+                // and at least one key at or below it, so both halves
+                // shrink.
+                let middle = keys[keys.len() / 2 - 1].to_owned();
+                self.bounds.push(self.through.replace(middle));
+                continue;
             }
+            match self.through.take() {
+                None => self.done = true,
+                Some(read_through) => {
+                    self.after = read_through;
+                    self.through = self.bounds.pop().flatten();
+                }
+            }
+            return Ok(Some(rows));
         }
     }
 }
@@ -110,6 +192,52 @@ mod tests {
         assert_eq!(got.into_iter().collect::<BTreeSet<_>>(), keys);
         // Narrowing halves a range each time: far fewer than one query per row.
         assert!(*queries.borrow() < 300, "{} queries", queries.borrow());
+    }
+
+    #[test]
+    fn for_each_hands_over_every_row_at_most_a_page_at_a_time() {
+        let keys: BTreeSet<String> = (0..537).map(|i| format!("user{i:04}")).collect();
+        let rows = RefCell::new(keys.clone());
+        let queries = RefCell::new(0);
+        let mut seen = Vec::new();
+        let mut largest = 0;
+        run(for_each(
+            10,
+            |k: &String| k.as_str(),
+            reader(&rows, &queries),
+            |range| {
+                largest = largest.max(range.len());
+                seen.extend(range);
+            },
+        ))
+        .unwrap();
+        assert_eq!(seen.len(), keys.len());
+        assert_eq!(seen.into_iter().collect::<BTreeSet<_>>(), keys);
+        assert!(largest <= 10, "a range of {largest} rows");
+    }
+
+    #[test]
+    fn ranges_hand_over_every_row_once_a_page_at_a_time() {
+        let keys: BTreeSet<String> = (0..137).map(|i| format!("row{i:03}")).collect();
+        let rows = RefCell::new(keys.clone());
+        let queries = RefCell::new(0);
+        let mut read = reader(&rows, &queries);
+        let mut ranges = Ranges::new(10, |k: &String| k.as_str(), &mut read);
+        let mut got = Vec::new();
+        run(async {
+            while let Some(page) = ranges.next().await? {
+                assert!(page.len() <= 10, "{} rows in one range", page.len());
+                got.extend(page);
+            }
+            Ok::<_, DbError>(())
+        })
+        .unwrap();
+        assert_eq!(got.len(), keys.len());
+        assert_eq!(got.into_iter().collect::<BTreeSet<_>>(), keys);
+        // Finished: nothing more is read.
+        let before = *queries.borrow();
+        assert!(run(ranges.next()).unwrap().is_none());
+        assert_eq!(*queries.borrow(), before);
     }
 
     #[test]

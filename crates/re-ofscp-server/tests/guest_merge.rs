@@ -13,7 +13,8 @@ use common::guests::call_at;
 use common::members::roster;
 use common::read_markers::{connect, mark, unread};
 use common::upgrade::{
-    PASSWORD, account, guest_of, merge, react, reactions, say, setup, signing_as, stage, timeline,
+    PASSWORD, account, guest_of, handle_of, merge, react, reactions, say, setup, signing_as, stage,
+    timeline,
 };
 use common::{assert_valid, schema};
 use re_ofscp_server::db::Ql;
@@ -254,4 +255,42 @@ async fn push_subscriptions_move_with_the_key_and_the_oldest_give_way() {
     assert_eq!(moved.len(), 3);
     let guest_actor = Actor::parse_canonical(&guest.actor).unwrap();
     assert!(store.of(&guest_actor).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_expired_guest_not_yet_revoked_may_still_merge() {
+    // §4.8.1, lost-conn/ofscp#69: expiry alone is no refusal; only
+    // revocation stops an upgrade, a merge as much as a claim.
+    let (env, _alice, _chan, guest) = setup().await;
+    account(&env, "bob").await;
+    let later = "2026-02-01T12:00:00Z";
+    let at =
+        time::OffsetDateTime::parse(later, &time::format_description::well_known::Rfc3339).unwrap();
+    env.clock.set(at);
+    let expires = env
+        .state
+        .accounts
+        .store
+        .find_user(handle_of(&guest))
+        .await
+        .unwrap()
+        .and_then(|u| u.guest)
+        .and_then(|g| g.expires_at)
+        .unwrap();
+    assert!(expires <= at.unix_timestamp(), "the guest has expired");
+
+    let body = json!({"handle": "bob", "password": PASSWORD});
+    let (s, r) = call_at(&env, &guest, "POST", "/api/me/merge", Some(body), later).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(r["actor"], json!("bob@providera.com"), "{r}");
+    // The guest is gone: its device now signs as bob.
+    assert!(
+        env.state
+            .accounts
+            .store
+            .find_user(handle_of(&guest))
+            .await
+            .unwrap()
+            .is_none()
+    );
 }

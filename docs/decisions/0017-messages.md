@@ -52,10 +52,27 @@ half in `ws/message_commands.rs`, `ws/typing.rs` and `ws/live.rs`.
 
 ### Cursors
 
-- A cursor is a one-letter tag plus a position: `t{n}` for channel
-  history and timeline events, `r{n}` for replies, `x{n}` for reactions.
-  A cursor with another endpoint's tag is `400`, since cursors are valid
-  only on the endpoint that issued them (§7.2).
+- A cursor is a one-letter tag plus a position: `t{n}` for the timeline
+  (history, timeline events and the reply listing), `x{n}` for
+  reactions. A cursor with another endpoint's tag is `400`, since cursors
+  are valid only on the endpoint that issued them (§7.2). A direct
+  conversation's log rebuilt by a guest upgrade stamps its timeline
+  cursors with a generation (`t{n}g{gen}`); one of another generation is
+  `400` in history and the reply listing, and truncated on resume
+  (decision 0036, *Guests*).
+- **Replies page in the timeline's cursors** (§7.2: a channel's, or on
+  this provider a DM conversation's, timeline cursors are one space, the
+  reply listing's included). The listing issues the `t` cursor of each
+  reply's timeline position and takes any timeline cursor of the log's
+  current generation. It still reads replies by their position among the
+  parent's replies (`reply_pos`), which follows timeline order because a
+  log's creates take turns through its one pending slot, each taking its
+  timeline position and then its reply position, and a guest merge keeps
+  each side's order. A timeline cursor is turned into a reply position by
+  a binary search over point lookups (`messages/scoped_replies.rs`). The
+  `r{n}` reply cursors issued before this are still taken: a reply's
+  position never changes, so one still marks the same point. History
+  never took them and still refuses them.
 - Live timeline events carry the `t` cursor of their position, in the
   same space as REST history, so either one works as `since` or `cursor`
   (Q3, confirmed).
@@ -112,6 +129,47 @@ who can read it.
   and fans out nothing (lost-conn/ofscp#37).
 - Visibility comes first (§7.1): someone who cannot read the channel gets
   `404` for every one of these, even its author.
+- Reactions added before the delete stay on the tombstone. One added
+  after it must never be stored there, nor `reaction.added` fanned out
+  for it:
+  - **In this process** an add runs every check, from reading the message
+    to fanning out, under the channel's lock, and a delete tombstones
+    under it, so they take turns.
+  - **Across processes** (two servers on one database, as during a
+    deploy's overlap) the lock orders nothing, and rhypedb has no
+    transaction to bind the reaction counter, the reaction's insert and
+    the tombstone (decisions 0003, 0012). Two steps make the add
+    linearize with the tombstone, a single-row compare-and-set on the
+    message: the add takes its reaction position by a compare-and-set
+    that also requires the message to be live (`deleted_at == 0`), and
+    once the reaction is written it reads the message again. A tombstone
+    that landed before the counter fails that compare-and-set: `404`. One
+    that landed after it and before the second read is seen by that read:
+    the add deletes its reaction (releasing an image upload it claimed),
+    fans out nothing, and answers `404`. One that lands after the second
+    read came after the reaction was written, so the reaction preceded the
+    delete and stays, like any earlier one. Any other failure after the
+    insert also takes the reaction back, so an error answer leaves no
+    reaction behind. An add that finds the reaction written meanwhile by
+    another process answers it only if the message is still live.
+  - **Residual:** a process that dies between writing the reaction and
+    taking it back, or whose delete of it fails, leaves the reaction on
+    the tombstone. It was never fanned out (the add answered an error, or
+    nothing), but the tombstone's reaction listing shows it, and a later
+    remove by its author works as on any tombstone. Nothing short of an
+    insert conditioned on another row (a transaction rhypedb lacks) closes
+    this. A repair sweep cannot tell such a reaction from one added
+    before the delete: every reaction position was taken while the
+    message was live, and `created_at` against `deleted_at` compares the
+    clocks of two processes at a one-second grain.
+  - **A repeat add in that window:** a second add of the same reaction,
+    in another process, that conflicts with the first's row before the
+    first takes it back, and finds the message still live, answers with
+    that reaction (`reaction.added` to its requester). If the first then
+    takes it back, that requester holds a reaction that is gone, with no
+    `reaction.removed`; a listing of the tombstone in that window shows it
+    too. This also needs a transaction to close. A repeat add that finds
+    the row already taken back, and the message a tombstone, is `404`.
 
 ### `replyCount` (§7.2 MAY)
 
@@ -191,8 +249,10 @@ after the event's commit, only to the subscribers who can read the channel
 at that moment. It reads the group, the channel and those subscribers'
 memberships afresh. A revoking change committed before the event is
 therefore seen even if its follower has not yet held the subscription. If
-the read fails, the event goes to no subscriber (fail closed), and they
-backfill through history. An ownership transfer between the reads makes
+the read fails or never settles, the event goes to no subscriber (fail
+closed), and the connections it might have reached are closed with `1013`,
+so they reconnect, subscribe again and re-read through history rather than
+miss it unaware (`ws/live.rs`). An ownership transfer between the reads makes
 it check again (decision 0020, "`member.updated` and the commit→hold
 window"). `a_revoked_reader_gets_nothing_before_its_subscription_is_held`
 removes a member with no announcement, so no follower ever runs, and
@@ -233,7 +293,8 @@ writing also removes its own row.
   a local author is refused `400`. A remote author's attachments get only
   the checks for attachments this provider does not host (https,
   `expiresAt`). The media module will replace `NoUploads` through
-  `AppStateBuilder::uploads`.
+  `AppStateBuilder::uploads`. *Superseded by decision 0029: with media
+  configured the provider runs `media::HostedUploads`.*
 
 ### Scopes
 

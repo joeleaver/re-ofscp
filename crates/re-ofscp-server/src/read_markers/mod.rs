@@ -8,17 +8,21 @@
 //! - [`unread`]: the unread count from a marker and the channel's counts
 //!   (`messages::ordinals`).
 //! - [`routes`]: `GET`/`PATCH /api/me/read-markers`.
+//! - [`scopes`]: which scopes a user has: readable channels and the
+//!   direct conversations of their list (§7.4; docs/decisions/0036).
 //!
 //! A scope the user cannot read now is an unknown scope (§7.7, security
 //! requirement 5): never listed, never stored, never reported, and a
 //! marker for one is ignored with `200`, so nothing tells an outsider that
 //! a channel or a message exists. A channel being deleted (its log closed,
 //! its row perhaps not yet removed) is no longer readable either: it is
-//! left out of every answer and of `read.updated`. Direct-message scopes join this when
-//! direct messages (§7.4) are implemented.
+//! left out of every answer and of `read.updated`. A direct conversation is
+//! a scope while it is in the user's conversation list (`scopes.rs`), with
+//! no `groupId`; its count is of its DM log, as a channel's is of its own.
 
 pub mod request;
 pub mod routes;
+pub mod scopes;
 pub mod store;
 pub mod unread;
 
@@ -31,14 +35,15 @@ use ofscp_core::ws::ReadUpdated;
 use re_ofscp_types::Actor;
 
 use crate::db::DbError;
+use crate::dms::Dms;
 use crate::groups::Groups;
 use crate::groups::listing::ListingError;
-use crate::groups::model::StoredChannel;
 use crate::messages::Messages;
 use crate::messages::numbering::InlineBudget;
 use crate::messages::ordinals::{ChannelTotals, CountError, MarkPoint, Totals};
 use crate::ws::Hub;
 use request::MarkerUpdate;
+use scopes::MarkerScope;
 use store::{Advanced, MarkerStore, StoredMarker};
 
 /// The `read.updated` event type (§7.7).
@@ -72,6 +77,7 @@ impl From<CountError> for MarkerError {
 pub struct ReadMarkers {
     store: MarkerStore,
     groups: Arc<Groups>,
+    dms: Arc<Dms>,
     messages: Arc<Messages>,
     hub: Arc<Hub>,
 }
@@ -83,25 +89,29 @@ impl std::fmt::Debug for ReadMarkers {
 }
 
 impl ReadMarkers {
-    /// Markers kept in `store`, over `groups`' channels and `messages`'
-    /// counts, announcing changes through `hub`.
+    /// Markers kept in `store`, over `groups`' channels, `dms`'
+    /// conversations and `messages`' counts, announcing changes through
+    /// `hub`.
     pub fn new(
         store: MarkerStore,
         groups: Arc<Groups>,
+        dms: Arc<Dms>,
         messages: Arc<Messages>,
         hub: Arc<Hub>,
     ) -> Self {
         Self {
             store,
             groups,
+            dms,
             messages,
             hub,
         }
     }
 
     /// `GET /api/me/read-markers`: an entry for every channel `actor` can
-    /// read now in the groups they belong to. Bounded whatever the
-    /// channels hold: batched lookups of the markers, logs and tallies.
+    /// read now in the groups they belong to, and for every conversation in
+    /// their list (`scopes.rs`). Bounded whatever the scopes hold: batched
+    /// lookups of the markers, logs and tallies.
     ///
     /// §7.7 requires an entry, with an exact `unreadCount`, for every
     /// readable channel, so a channel still being numbered is not left out
@@ -112,10 +122,8 @@ impl ReadMarkers {
     /// channels handed over by then, never the whole pass
     /// (`messages/numbering.rs`).
     pub async fn scopes(&self, actor: &Actor) -> Result<Vec<ReadMarker>, MarkerError> {
-        let channels = self.groups.readable_member_channels(actor).await?;
-        let ids: Vec<String> = channels.iter().map(|c| c.id.clone()).collect();
-        self.entries(actor, &channels, &ids, &InlineBudget::new())
-            .await
+        let scopes = self.all_scopes(actor).await?;
+        self.entries(actor, &scopes, &InlineBudget::new()).await
     }
 
     /// `PATCH /api/me/read-markers` at `now` (unix seconds): move each
@@ -157,7 +165,7 @@ impl ReadMarkers {
             .totals(&named, &actor.to_string(), &budget)
             .await?;
         // Each scope that moved, with its marker as this request left it.
-        let mut moved: Vec<(StoredChannel, StoredMarker)> = Vec::new();
+        let mut moved: Vec<(MarkerScope, StoredMarker)> = Vec::new();
         let mut failed = None;
         for (channel, at) in &points {
             match self.store.advance(actor, &channel.id, at, now).await {
@@ -196,18 +204,13 @@ impl ReadMarkers {
     /// `GET /api/me/read-markers` would list are announced (§7.7: any
     /// other is an unknown scope), and nothing when none is left.
     pub async fn announce(&self, actor: &Actor, scope_ids: &[String]) -> Result<(), MarkerError> {
-        let mut channels = Vec::with_capacity(scope_ids.len());
+        let mut usable = Vec::with_capacity(scope_ids.len());
         for id in scope_ids {
-            if LocalId::new(id).is_ok()
-                && let Some(c) = self.groups.readable_member_channel(actor, id).await?
-            {
-                channels.push(c);
+            if let Some(scope) = self.usable_scope(actor, id).await? {
+                usable.push(scope);
             }
         }
-        let ids: Vec<String> = channels.iter().map(|c| c.id.clone()).collect();
-        let scopes = self
-            .entries(actor, &channels, &ids, &InlineBudget::new())
-            .await?;
+        let scopes = self.entries(actor, &usable, &InlineBudget::new()).await?;
         if scopes.is_empty() {
             return Ok(());
         }
@@ -228,13 +231,12 @@ impl ReadMarkers {
     async fn announced(
         &self,
         actor: &Actor,
-        moved: &[(StoredChannel, StoredMarker)],
+        moved: &[(MarkerScope, StoredMarker)],
         before: &BTreeMap<String, ChannelTotals>,
         budget: &InlineBudget,
     ) -> Vec<ReadMarker> {
-        let channels: Vec<StoredChannel> = moved.iter().map(|(c, _)| c.clone()).collect();
-        let ids: Vec<String> = channels.iter().map(|c| c.id.clone()).collect();
-        let e = match self.entries(actor, &channels, &ids, budget).await {
+        let scopes: Vec<MarkerScope> = moved.iter().map(|(c, _)| c.clone()).collect();
+        let e = match self.entries(actor, &scopes, budget).await {
             Ok(scopes) => return scopes,
             Err(e) => e,
         };
@@ -252,23 +254,16 @@ impl ReadMarkers {
         actor: &Actor,
         updates: &[MarkerUpdate],
         budget: &InlineBudget,
-    ) -> Result<Vec<(StoredChannel, MarkPoint)>, MarkerError> {
+    ) -> Result<Vec<(MarkerScope, MarkPoint)>, MarkerError> {
         let reader = actor.to_string();
-        // The usable channel of each scope named, looked up once.
-        let mut usable: BTreeMap<&str, Option<StoredChannel>> = BTreeMap::new();
+        // The usable scope each id names, looked up once.
+        let mut usable: BTreeMap<&str, Option<MarkerScope>> = BTreeMap::new();
         let mut points = Vec::new();
         let mut numbering = None;
         for u in updates {
             if !usable.contains_key(u.scope_id.as_str()) {
-                let channel = match LocalId::new(&u.scope_id) {
-                    Ok(_) => {
-                        self.groups
-                            .readable_member_channel(actor, &u.scope_id)
-                            .await?
-                    }
-                    Err(_) => None,
-                };
-                usable.insert(u.scope_id.as_str(), channel);
+                let scope = self.usable_scope(actor, &u.scope_id).await?;
+                usable.insert(u.scope_id.as_str(), scope);
             }
             let Some(Some(channel)) = usable.get(u.scope_id.as_str()) else {
                 continue;
@@ -295,28 +290,29 @@ impl ReadMarkers {
         }
     }
 
-    /// The entries for `channels` (whose ids are `ids`), in that order, with
-    /// `actor`'s markers and exact unread counts. A channel being deleted
-    /// is left out: its log is closed, or gone while the reader still holds
-    /// a marker there (only a written channel has markers, and only a
-    /// deleted one loses its log).
+    /// The entries for `scopes`, in that order, with `actor`'s markers and
+    /// exact unread counts. A channel being deleted is left out: its log is
+    /// closed, or gone while the reader still holds a marker there (only a
+    /// written channel has markers, and only a deleted one loses its log).
+    /// A conversation's log is never closed; one with no log yet (only a
+    /// pointer) has nothing unread.
     async fn entries(
         &self,
         actor: &Actor,
-        channels: &[StoredChannel],
-        ids: &[String],
+        scopes: &[MarkerScope],
         budget: &InlineBudget,
     ) -> Result<Vec<ReadMarker>, MarkerError> {
-        if channels.is_empty() {
+        if scopes.is_empty() {
             return Ok(Vec::new());
         }
-        let markers = self.store.for_scopes(actor, ids).await?;
+        let ids: Vec<String> = scopes.iter().map(|c| c.id.clone()).collect();
+        let markers = self.store.for_scopes(actor, &ids).await?;
         let totals = self
             .messages
-            .totals(ids, &actor.to_string(), budget)
+            .totals(&ids, &actor.to_string(), budget)
             .await?;
-        let mut out = Vec::with_capacity(channels.len());
-        for c in channels {
+        let mut out = Vec::with_capacity(scopes.len());
+        for c in scopes {
             let marker = markers.get(&c.id);
             let t = match totals.get(&c.id).copied().unwrap_or(ChannelTotals::NoLog) {
                 ChannelTotals::Counted(t) => t,
@@ -334,7 +330,7 @@ impl ReadMarkers {
 /// or gone by then is left out (deleted, as in `entries`); one whose entry
 /// cannot be built is logged and left out.
 fn entries_as_read(
-    moved: &[(StoredChannel, StoredMarker)],
+    moved: &[(MarkerScope, StoredMarker)],
     before: &BTreeMap<String, ChannelTotals>,
 ) -> Vec<ReadMarker> {
     let mut out = Vec::with_capacity(moved.len());
@@ -352,41 +348,37 @@ fn entries_as_read(
     out
 }
 
-/// The entry for `channel`, given the reader's marker and totals there.
+/// The entry for `scope`, given the reader's marker and totals there.
 fn entry(
-    channel: &StoredChannel,
+    scope: &MarkerScope,
     marker: Option<&StoredMarker>,
     totals: Totals,
 ) -> Result<ReadMarker, MarkerError> {
-    let bad = |what: &str| DbError::Decode(format!("read marker {}: bad {what}", channel.id));
+    let bad = |what: &str| DbError::Decode(format!("read marker {}: bad {what}", scope.id));
     let last_read_message_id = match marker {
         Some(m) => Some(LocalId::new(&m.message_id).map_err(|_| bad("message id"))?),
         None => None,
     };
+    let group_id = match &scope.group_id {
+        Some(g) => Some(LocalId::new(g).map_err(|_| bad("group id"))?),
+        None => None,
+    };
     Ok(ReadMarker {
-        scope_id: LocalId::new(&channel.id).map_err(|_| bad("scope id"))?,
+        scope_id: LocalId::new(&scope.id).map_err(|_| bad("scope id"))?,
         last_read_message_id,
-        unread_count: unread::count(&channel.id, totals, marker)?,
-        group_id: Some(LocalId::new(&channel.group_id).map_err(|_| bad("group id"))?),
+        unread_count: unread::count(&scope.id, totals, marker)?,
+        group_id,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::groups::model::ChannelDoc;
-    use re_ofscp_types::groups::{ChannelType, Tier};
 
-    fn channel(id: &str) -> StoredChannel {
-        StoredChannel {
+    fn channel(id: &str) -> MarkerScope {
+        MarkerScope {
             id: id.into(),
-            group_id: "grp_g".into(),
-            kind: ChannelType::Text,
-            tier: Tier::Public,
-            revision: 0,
-            doc: ChannelDoc::default(),
-            created_at: String::new(),
-            updated_at: String::new(),
+            group_id: Some("grp_g".into()),
         }
     }
 

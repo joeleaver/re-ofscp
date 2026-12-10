@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
@@ -11,8 +12,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use ed25519_dalek::SigningKey;
 use re_ofscp_server::mail::MailSender;
+use re_ofscp_server::media::poster::ProcessPoster;
 use re_ofscp_server::media::store::ObjectStore;
 use re_ofscp_server::outbound::OutboundClient;
+use re_ofscp_server::outbound::service::ServiceClient;
 use re_ofscp_server::privacy::{GroupMemberships, Liveness};
 use re_ofscp_server::push::Pace;
 use re_ofscp_server::push::queue::Limits;
@@ -23,6 +26,7 @@ use re_ofscp_types::Authority;
 use serde_json::{Value, json};
 
 use super::harness::{SIGNED_AT, SettableClock, send};
+use super::proxy::Proxy;
 use super::rhypedb::RhypeServer;
 
 /// "Now" for every test: the store began well before, so no warm-up.
@@ -38,6 +42,9 @@ pub struct Env {
     pub app: Router,
     /// Its clock (starts at [`SIGNED_AT`]).
     pub clock: Arc<SettableClock>,
+    /// What the provider reaches its database through, with
+    /// [`EnvOptions::db_proxy`].
+    pub proxy: Option<Proxy>,
 }
 
 /// How to build an [`Env`].
@@ -59,6 +66,8 @@ pub struct EnvOptions {
     pub no_federation: bool,
     /// The group-list change backlog (`AppStateBuilder::group_list_backlog`).
     pub group_list_backlog: Option<usize>,
+    /// The group-change rates (`AppStateBuilder::group_edit_rates`).
+    pub group_edit_rates: Option<re_ofscp_server::groups::edit_rate::EditRates>,
     /// `VAPID_PRIVATE_KEY`, when set (Web Push is off otherwise).
     pub vapid: Option<&'static str>,
     /// The client outbound requests go through.
@@ -71,15 +80,38 @@ pub struct EnvOptions {
     pub ws_config: Option<WsConfig>,
     /// `AppStateBuilder::media_store` (media is off without one).
     pub media_store: Option<Arc<dyn ObjectStore>>,
+    /// The poster-frame decoder, if not the server binary as a worker.
+    pub poster: Option<ProcessPoster>,
     /// More configuration variables.
     pub vars: Vec<(&'static str, String)>,
     /// `SHARE_KNOWN_PROVIDERS=true`.
     pub share_known_providers: bool,
+    /// Switch calls on and configure a coturn ICE provider, so the provider
+    /// hosts calls (§9.1).
+    pub calls: bool,
+    /// `AppStateBuilder::cloudflare_client`: where a Cloudflare ICE provider
+    /// (named in [`EnvOptions::vars`]) mints.
+    pub cloudflare_client: Option<ServiceClient>,
+    /// The call suspend grace (`AppStateBuilder::call_grace`).
+    pub call_grace: Option<Duration>,
+    /// How long a direct call rings (`AppStateBuilder::call_ring`).
+    pub call_ring: Option<Duration>,
     /// The recovery mail sender (recovery is off without one).
     pub mail: Option<Arc<dyn MailSender>>,
     /// Resolves every signing key (`AppStateBuilder::keys`).
     pub keys: Option<Arc<dyn KeyResolver>>,
+    /// Run the forwarding unit on this UDP address, so channel calls are
+    /// `sfu` (`AppStateBuilder::sfu_topology`).
+    pub sfu: Option<std::net::SocketAddr>,
+    /// Reach the database through a [`Proxy`] ([`Env::proxy`]), so the
+    /// test can make queries fail.
+    pub db_proxy: bool,
 }
+
+/// `CALLS_TURN_COTURN_SECRET` when [`EnvOptions::calls`] is set.
+pub const COTURN_SECRET: &str = "coturn-shared-secret-for-tests";
+/// `CALLS_TURN_COTURN_URLS` when [`EnvOptions::calls`] is set.
+pub const COTURN_URLS: &str = "turn:turn.providera.com:3478?transport=udp";
 
 /// `ADMIN_SETUP_TOKEN` in tests.
 pub const SETUP_TOKEN: &str = "setup-token-for-tests-0123456789abcdef";
@@ -94,6 +126,7 @@ fn config(
     vapid: Option<&'static str>,
     vars: &[(&'static str, String)],
     share_known_providers: bool,
+    calls: bool,
 ) -> Config {
     let addr = server.tcp_addr();
     let vars = vars.to_vec();
@@ -102,6 +135,9 @@ fn config(
             return Some(x.clone());
         }
         match k {
+            "CALLS_ENABLED" if calls => Some("true".into()),
+            "CALLS_TURN_COTURN_SECRET" if calls => Some(COTURN_SECRET.into()),
+            "CALLS_TURN_COTURN_URLS" if calls => Some(COTURN_URLS.into()),
             "SHARE_KNOWN_PROVIDERS" if share_known_providers => Some("true".into()),
             "DOMAIN" => Some("providera.com".into()),
             "PROVIDER_SIGNING_KEY" => Some(super::PROVIDER_SIGNING_KEY.into()),
@@ -127,17 +163,32 @@ pub async fn env_with(opts: EnvOptions) -> Env {
         .schema
         .map_or_else(RhypeServer::start, RhypeServer::start_with);
     let clock = SettableClock::at(SIGNED_AT - time::Duration::seconds(400));
+    let proxy = if opts.db_proxy {
+        Some(Proxy::new(&server.tcp_addr()).await)
+    } else {
+        None
+    };
+    let mut vars = opts.vars;
+    if let Some(p) = &proxy {
+        vars.push(("RHYPEDB_ADDR", p.addr().to_owned()));
+    }
     let config = config(
         &server,
         opts.registration,
         !opts.no_admin,
         opts.vapid,
-        &opts.vars,
+        &vars,
         opts.share_known_providers,
+        opts.calls,
     );
     let mut b = AppState::builder(config).clock(clock.clone());
     if let Some(store) = opts.media_store {
-        b = b.media_store(store);
+        // Poster frames come from the server binary run as a worker, as
+        // in production; this test's own executable is not that binary.
+        let poster = opts
+            .poster
+            .unwrap_or_else(|| ProcessPoster::new(env!("CARGO_BIN_EXE_re-ofscp")));
+        b = b.media_store(store).poster_decoder(Some(Arc::new(poster)));
     }
     if let Some(o) = opts.outbound {
         b = b.outbound(o);
@@ -161,14 +212,34 @@ pub async fn env_with(opts: EnvOptions) -> Env {
     if let Some(n) = opts.group_list_backlog {
         b = b.group_list_backlog(n);
     }
+    if let Some(rates) = opts.group_edit_rates {
+        b = b.group_edit_rates(rates);
+    }
+    if let Some(grace) = opts.call_grace {
+        b = b.call_grace(grace);
+    }
+    if let Some(ring) = opts.call_ring {
+        b = b.call_ring(ring);
+    }
+    if let Some(client) = opts.cloudflare_client {
+        b = b.cloudflare_client(client);
+    }
     if let Some(m) = opts.mail {
         b = b.mail_sender(m);
     }
     if let Some(c) = opts.ws_config {
         b = b.ws_config(c);
     }
+    if let Some(bind) = opts.sfu {
+        b = b.sfu_topology(bind);
+    }
     let state = b.build().unwrap();
     state.restore_replay().await.unwrap();
+    // As `main` does before admitting `sfu` receivers (0028, *Monthly
+    // quota*).
+    if let Some(calls) = &state.calls {
+        calls.restore_meter().await.unwrap();
+    }
     if !opts.no_federation {
         state.load_federation().await.unwrap();
     }
@@ -179,6 +250,7 @@ pub async fn env_with(opts: EnvOptions) -> Env {
         state,
         app,
         clock,
+        proxy,
     }
 }
 
@@ -186,6 +258,33 @@ pub async fn env_with(opts: EnvOptions) -> Env {
 /// with its federation policy loaded from it.
 pub async fn restarted(env: &Env) -> AppState {
     restarted_with(env, None, None, Vec::new()).await
+}
+
+/// [`restarted`], storing media in `store` (the first process's).
+pub async fn restarted_with_media(env: &Env, store: Arc<dyn ObjectStore>) -> AppState {
+    let state = AppState::builder(config(&env.server, None, true, None, &[], false, false))
+        .media_store(store)
+        .clock(env.clock.clone())
+        .build()
+        .unwrap();
+    state.load_federation().await.unwrap();
+    state
+}
+
+/// A second provider process over `env`'s database hosting calls with
+/// `vars` and the forwarding unit on a fresh loopback port, its egress
+/// meter restored (as after a restart; 0028, *Monthly quota*).
+pub async fn restarted_with_sfu(env: &Env, vars: &[(&'static str, String)]) -> AppState {
+    let state = AppState::builder(config(&env.server, None, true, None, vars, false, true))
+        .clock(env.clock.clone())
+        .sfu_topology(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+        .build()
+        .unwrap();
+    if let Some(calls) = &state.calls {
+        calls.restore_meter().await.unwrap();
+    }
+    state.load_federation().await.unwrap();
+    state
 }
 
 /// [`restarted`] with these `VAPID_PRIVATE_KEY` and outbound client, which
@@ -196,7 +295,7 @@ pub async fn restarted_with(
     outbound: Option<Arc<OutboundClient>>,
     push_hosts: Vec<Authority>,
 ) -> AppState {
-    let mut b = AppState::builder(config(&env.server, None, true, vapid, &[], false));
+    let mut b = AppState::builder(config(&env.server, None, true, vapid, &[], false, false));
     if let Some(o) = outbound {
         b = b.outbound(o);
     }

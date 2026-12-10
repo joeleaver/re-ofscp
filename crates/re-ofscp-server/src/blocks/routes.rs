@@ -9,11 +9,6 @@
 //! | `GET /api/me/dm-settings` | signed, local actor | `200` |
 //! | `PUT /api/me/dm-settings` | signed, local actor | `200`, `400` |
 //!
-//! The DM-settings routes are mounted only while
-//! [`crate::discovery::DM_CONSENT`] is on; until then they are the
-//! router's ordinary `404`, as §6.9 has a provider that does not advertise
-//! `dmConsent` answer them.
-//!
 //! Remote signers are refused with `403` before anything else (security
 //! requirement 1). The block routes define no body; one sent is ignored.
 //! Bodies are ofscp-core's wire types (`block.json`,
@@ -37,21 +32,17 @@ use crate::signing::Authenticated;
 /// for extension fields.
 pub const BODY_LIMIT: usize = 4 * 1024;
 
-/// The block routes, and the DM-settings routes while
-/// [`crate::discovery::DM_CONSENT`] is on.
+/// The block and DM-settings routes.
 pub fn router() -> axum::Router<AppState> {
-    let blocks = axum::Router::new()
+    axum::Router::new()
         .route("/api/me/blocks", get(list))
-        .route("/api/me/blocks/{user_ref}", put(block).delete(unblock));
-    if !crate::discovery::DM_CONSENT {
-        return blocks;
-    }
-    blocks.route(
-        "/api/me/dm-settings",
-        get(dm_settings)
-            .put(put_dm_settings)
-            .layer(axum::extract::DefaultBodyLimit::max(BODY_LIMIT)),
-    )
+        .route("/api/me/blocks/{user_ref}", put(block).delete(unblock))
+        .route(
+            "/api/me/dm-settings",
+            get(dm_settings)
+                .put(put_dm_settings)
+                .layer(axum::extract::DefaultBodyLimit::max(BODY_LIMIT)),
+        )
 }
 
 impl From<BlockError> for Problem {
@@ -139,7 +130,10 @@ pub async fn unblock(
 ) -> Result<StatusCode, Problem> {
     let owner = auth.local_actor(&state.config.domain)?;
     let actor = path_user(&raw, &state)?;
-    state.blocks.unblock(owner, &actor).await?;
+    state
+        .blocks
+        .unblock(owner, &actor, state.verifier.now())
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

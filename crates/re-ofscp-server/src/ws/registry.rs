@@ -18,6 +18,13 @@
 //! check acts only on the generation it checked, so a slow re-check of a
 //! subscription the client has since dropped and made again cannot
 //! release or end the new one.
+//!
+//! Generations also order subscriptions against events that have no
+//! cursor: [`Registry::mark`] takes the next generation as a [`SubMark`],
+//! and a subscription made at or after a mark is newer than whatever the
+//! mark was taken for. A publisher that delivers late (the call fan-out,
+//! `calls/fanout.rs`) passes the mark it took when its event happened, so
+//! the event never reaches a subscription made after it.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -195,6 +202,24 @@ pub enum Ended {
     Pending,
     /// An acknowledged subscription ended.
     Active,
+}
+
+/// A point in the order subscriptions are made ([`Registry::mark`]): a
+/// subscription is *before* a mark when it was made (held) before the
+/// mark was taken, whether or not it has been acknowledged yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SubMark(u64);
+
+/// The subscriptions an undeliverable event concerns
+/// ([`Registry::close_missed`]).
+#[derive(Debug, Clone, Copy)]
+pub enum Topics<'a> {
+    /// Those to these topics.
+    These(&'a [String]),
+    /// Those to any channel, when which channels the event was on is
+    /// unknown. A direct conversation's topic (`dm_…`) is never one: no
+    /// group's event is published on it, so its subscribers miss nothing.
+    Channels,
 }
 
 #[derive(Debug)]
@@ -426,10 +451,33 @@ impl Registry {
             .is_some_and(|ids| !ids.is_empty())
     }
 
+    /// The first actor with at least one authenticated connection for
+    /// which `matches` holds. `matches` runs under the registry's lock, so
+    /// it must be cheap and must not touch the registry.
+    pub fn find_connected(&self, mut matches: impl FnMut(&Actor) -> bool) -> Option<Actor> {
+        self.lock()
+            .by_actor
+            .iter()
+            .find(|(actor, ids)| !ids.is_empty() && matches(actor))
+            .map(|(actor, _)| actor.clone())
+    }
+
     /// Whether `actor` has at least one confirmed connection: whether
     /// they are online (§7.5).
     pub fn is_online(&self, actor: &Actor) -> bool {
         self.lock().online.contains_key(actor)
+    }
+
+    /// Whether `actor` has a confirmed connection authenticated with the
+    /// device key `key_id`: whether that device is online, and so is sent
+    /// `call.ring` rather than a ring push (§9.7, §10.3).
+    pub fn is_key_online(&self, actor: &Actor, key_id: &str) -> bool {
+        let s = self.lock();
+        s.by_actor.get(actor).into_iter().flatten().any(|id| {
+            s.conns
+                .get(id)
+                .is_some_and(|c| c.confirmed && c.key_id.as_deref() == Some(key_id))
+        })
     }
 
     /// Queue `text` for every authenticated connection of `actor`.
@@ -437,6 +485,19 @@ impl Registry {
         let s = self.lock();
         for id in s.by_actor.get(actor).into_iter().flatten() {
             if let Some(conn) = s.conns.get(id) {
+                conn.shared.deliver(text.clone());
+            }
+        }
+    }
+
+    /// Queue `text` for every confirmed connection of `actor`: those that
+    /// were sent `authenticated` ([`Registry::confirm`]).
+    pub fn send_to_confirmed(&self, actor: &Actor, text: &Arc<str>) {
+        let s = self.lock();
+        for id in s.by_actor.get(actor).into_iter().flatten() {
+            if let Some(conn) = s.conns.get(id)
+                && conn.confirmed
+            {
                 conn.shared.deliver(text.clone());
             }
         }

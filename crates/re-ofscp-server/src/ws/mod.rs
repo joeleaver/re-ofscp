@@ -26,6 +26,8 @@ pub mod access;
 pub mod channels;
 pub mod commands;
 pub mod conn;
+mod dm_recipient;
+pub mod dm_topics;
 mod handshake;
 pub mod lease;
 pub mod live;
@@ -39,8 +41,8 @@ pub mod seams;
 mod typing;
 pub mod wire;
 
-use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
@@ -55,11 +57,14 @@ pub(crate) use self::channels::follow_groups;
 pub(crate) use self::members::HubMemberEvents;
 pub use self::presence::HubPresence;
 use self::protocol::{Close, close};
-pub use self::registry::{AccessChange, Admitted, ConnId, Limits, Refused, Registry};
+pub use self::registry::{
+    AccessChange, Admitted, ConnId, Limits, Refused, Registry, SubMark, Topics,
+};
 pub use self::seams::{
     NoTimeline, NoTopics, Replay, SeamError, Timeline, TopicAccess, TopicAuthorizer,
 };
 use crate::AppState;
+use crate::calls::CallHub;
 use crate::client::{Peer, client_keys_by};
 use crate::messages::Messages;
 use crate::problem::Problem;
@@ -170,6 +175,10 @@ pub struct Hub {
     registry: Registry,
     seams: Seams,
     epoch: AtomicU64,
+    /// The call layer, when this provider hosts calls (§9).
+    calls: OnceLock<Arc<CallHub>>,
+    /// Direct conversations' topics and typing (`dm_topics.rs`).
+    dms: OnceLock<std::sync::Weak<dyn dm_topics::DmTopics>>,
     presence: presence::PresenceState,
 }
 
@@ -200,8 +209,15 @@ impl Hub {
             local,
             seams,
             epoch: AtomicU64::new(0),
+            calls: OnceLock::new(),
+            dms: OnceLock::new(),
             presence: presence::PresenceState::default(),
         }
+    }
+
+    /// This provider's authority.
+    pub fn local(&self) -> &Authority {
+        &self.local
     }
 
     /// The configuration.
@@ -212,6 +228,20 @@ impl Hub {
     /// The channel messages the messaging commands run against, if any.
     pub fn messages(&self) -> Option<&Arc<Messages>> {
         self.seams.messages.as_ref()
+    }
+
+    /// The call layer, when this provider hosts calls (§9): the `call.*`
+    /// commands run against it, and a closed connection is reported to it.
+    pub fn calls(&self) -> Option<&Arc<CallHub>> {
+        self.calls.get()
+    }
+
+    /// Run the `call.*` commands against `calls` from now on. Called once,
+    /// where the state is built.
+    pub(crate) fn host_calls(&self, calls: Arc<CallHub>) {
+        if self.calls.set(calls).is_err() {
+            tracing::error!("a second call layer was offered and ignored");
+        }
     }
 
     /// The registry of live connections.
@@ -300,7 +330,7 @@ pub async fn upgrade(
         Err(refused) => return refusal(refused).into_response(),
     };
     let requester = Requester::within(client.key, client.network);
-    let limit = hub.config.max_message_bytes;
+    let limit = conn::transport_limit(&hub);
     ws.max_message_size(limit)
         .max_frame_size(limit)
         .on_failed_upgrade(move |e| tracing::info!(error = %e, "WebSocket upgrade failed"))

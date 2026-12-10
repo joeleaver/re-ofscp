@@ -117,6 +117,47 @@ and registration settings (0004) are the operator's tools against a
 sustained flood. A finer fair-share scheme (reserving permits for
 callers holding none) would close it and is not built.
 
+### How often each caller may change groups (*Rates*)
+
+The shares bound how many changes a caller has *running*, not how many it
+*makes*: changes that finish quickly can follow each other without end,
+and each one is a write and a broadcast to the group's subscribers (on a
+failed access read, a `1013` close of each of them, 0020). So every group
+change a caller starts (group and channel edits, role, nickname and
+member changes, kicks, leaving, deletions, group creation, and invites
+created or revoked) also takes a token from a bucket, as DM writes do
+(0036) (`groups/edit_rate.rs`):
+
+- **Per actor:** 30 at once, refilled at 60 a minute. A moderator clearing
+  a raid by hand stays well inside it; a script flooding edits does not.
+- **Per remote provider:** 300 at once, 600 a minute, for its actors
+  together, since a provider can mint actors at will. Local actors have
+  no provider bucket.
+- **Order:** the token is taken after the permit and the share, so a
+  change refused `503` (full pool) or `429` for its share costs no token,
+  and one refused its token returns its permit unused, having read and
+  written nothing. A remote actor refused by its own bucket gives its
+  provider's token back. Invites are created and revoked without a permit
+  (each is one write to the group's invites, not a membership change), so
+  they take their token first, before anything is read.
+- **Invites share the bucket.** Creating or revoking one is a manager's
+  write to the group like any other change, by the same callers, so it
+  is counted with them rather than under a sibling limit: one number to
+  tune, and a caller cannot double its writes by alternating kinds.
+- **Answer:** `429` `too_many_requests`, with the bucket's own
+  `Retry-After`.
+- **Not counted:** joins and redemptions, which have their own pool and
+  shares; a manager's approval or denial of a join request, which spends
+  one pending request, itself bounded per group and made by a join; and
+  the provider's own changes (the seams).
+
+Limits that a group holds (`MAX_CHANNELS_PER_GROUP`, `MAX_GROUPS_PER_OWNER`
+and the rest) are still reached, only over minutes rather than at once.
+The rates are `EditRates`, set through `AppStateBuilder::group_edit_rates`
+(the defaults above in production). Tests whose subject is another limit
+or a race of many edits loosen them (`env_without_edit_rate`);
+`tests/groups_edit_rate.rs` holds the defaults to account.
+
 ### A member's redemption spends no use
 
 Someone who already belongs (the owner included) is answered with their

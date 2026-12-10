@@ -127,7 +127,8 @@ async fn merge_markers(r: &Rekey<'_>) -> Result<Vec<String>, DbError> {
 }
 
 /// The target holds the marker `key` for the scope of the guest's marker
-/// `g`: move it up to `g` if `g` is further forward. Returns whether the
+/// `g`: move it up to `g` if `g` is further forward, stamping when it
+/// moved as an advance does. Returns whether the
 /// target is to be told its marker moved. Its `own` is the guest's for
 /// now; [`recount_markers`] counts it afresh.
 ///
@@ -161,6 +162,8 @@ async fn keep_further(r: &Rekey<'_>, key: &str, g: &MarkerRow) -> Result<bool, D
             .int(g.n)
             .raw(", own: ")
             .int(g.own)
+            .raw(", updated_at: ")
+            .unix_seconds(r.state.verifier.now())
             .raw(" })");
         match r.db().write_one_object(&q).await {
             Ok(w) => {

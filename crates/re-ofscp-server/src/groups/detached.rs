@@ -196,9 +196,18 @@ impl Groups {
         }
     }
 
-    /// Take a permit for `caller` (`None`: the provider's own change) and
-    /// run `work` (given this service) detached: the one way a group change
-    /// other than a join starts.
+    /// Take a token of `actor`'s group-change rate (`edit_rate.rs`), as of
+    /// now: for every change `actor` starts, through [`Self::edit`] or, for
+    /// an invite created or revoked, directly.
+    pub(super) fn take_edit_token(&self, actor: &Actor) -> Result<(), GroupError> {
+        let now = self.clock.now().unix_timestamp();
+        self.edit_rate.take(actor, now)
+    }
+
+    /// Take a permit for `caller` (`None`: the provider's own change), then
+    /// a token of its rate (`edit_rate.rs`), and run `work` (given this
+    /// service) detached: the one way a group change other than a join
+    /// starts. A change refused its token gives the permit back unused.
     pub(super) fn edit<T, F, Fut>(
         &self,
         caller: Option<&Actor>,
@@ -211,6 +220,12 @@ impl Groups {
     {
         let task = self
             .begin_edit(caller)
+            .and_then(|permit| {
+                if let Some(actor) = caller {
+                    self.take_edit_token(actor)?;
+                }
+                Ok(permit)
+            })
             .map(|permit| self.detached(permit, work(self.clone())));
         async move { task?.await }
     }

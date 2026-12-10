@@ -15,8 +15,15 @@ use serde::Deserialize;
 use crate::db::{Db, DbError, Ql, Rekeyed, doc, key_range, lookup};
 
 /// How the `rev` of a block being unblocked begins
-/// ([`BlockStore::mark_unblocking`]).
+/// ([`BlockStore::mark_unblocking`]): `unb_{unix seconds}_{random}`.
 pub const UNBLOCKING: &str = "unb_";
+
+/// When the mark `rev` was made (unix seconds), if `rev` is a mark that
+/// says so. A mark from before marks carried their time says nothing.
+pub fn marked_at(rev: &str) -> Option<i64> {
+    let (secs, _) = rev.strip_prefix(UNBLOCKING)?.split_once('_')?;
+    secs.parse().ok()
+}
 
 /// Rows [`BlockStore::list_all`] reads per query.
 const SCAN_PAGE: usize = 1000;
@@ -238,21 +245,41 @@ impl BlockStore {
     }
 
     /// Mark `block`, while it is still that same row (its `rev`), as being
-    /// unblocked: a new `rev` that begins [`UNBLOCKING`]. Only one of
-    /// concurrent marks of one row gets it back, so only one unblock gives
-    /// its place back (docs/decisions/0038). `None` when the row changed or
-    /// is gone. A marked block still stands until it is deleted.
+    /// unblocked at `now`: a new `rev` that begins [`UNBLOCKING`] and
+    /// carries `now` ([`marked_at`]). Only one of concurrent marks of one
+    /// row gets it back, so only one unblock gives its place back
+    /// (docs/decisions/0038). `None` when the row changed or is gone. A
+    /// marked block still stands until it is deleted.
     pub async fn mark_unblocking(
         &self,
         block: &StoredBlock,
+        now: i64,
     ) -> Result<Option<StoredBlock>, DbError> {
-        let rev = doc::new_id(UNBLOCKING)?;
+        let rev = doc::new_id("")?;
+        self.swap_rev(block, &format!("{UNBLOCKING}{now}_{rev}"))
+            .await
+    }
+
+    /// Take back `block`, a block whose unblock was marked long ago and
+    /// never finished, while it is still that same row: a new unmarked
+    /// `rev`, so the stuck unblock's delete, guarded on its mark, misses
+    /// it. `None` when the row changed or is gone.
+    pub async fn take_back(&self, block: &StoredBlock) -> Result<Option<StoredBlock>, DbError> {
+        self.swap_rev(block, &doc::new_id("rev_")?).await
+    }
+
+    /// Set `block`'s `rev` to `rev` while it is still that same row.
+    async fn swap_rev(
+        &self,
+        block: &StoredBlock,
+        rev: &str,
+    ) -> Result<Option<StoredBlock>, DbError> {
         let q = Ql::new("Block.filter(.key == ")
             .str(&block.key)
             .raw(" && .rev == ")
             .str(&block.rev)
             .raw(").update({ rev: ")
-            .str(&rev)
+            .str(rev)
             .raw(" })");
         let rows = self.db.write_one_object_as::<BlockRow>(&q).await?;
         Ok(rows.into_iter().next().map(|r| r.data.decode()))
@@ -266,5 +293,18 @@ impl BlockStore {
             .str(&block.rev)
             .raw(").delete()");
         self.db.write_one_object(&q).await.map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::marked_at;
+
+    #[test]
+    fn a_mark_says_when_it_was_made() {
+        assert_eq!(marked_at("unb_1700000000_a_b-c"), Some(1_700_000_000));
+        assert_eq!(marked_at("unb_AbC_d"), None);
+        assert_eq!(marked_at("unb_AbCd"), None);
+        assert_eq!(marked_at("rev_1700000000_x"), None);
     }
 }

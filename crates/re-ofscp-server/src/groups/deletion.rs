@@ -150,11 +150,12 @@ impl Groups {
         // channel changes above already re-check every one.
         let ended = self.end_memberships(group_id).await;
         match (channels, ended) {
-            (Ok(_), Ok(true)) => {
-                if let Err(e) = self.store.purge_group(group_id).await {
+            (Ok(_), Ok(true)) => match self.store.purge_group(group_id).await {
+                Ok(()) => self.release_deleted_avatar(group_id).await,
+                Err(e) => {
                     tracing::warn!(error = %e, group_id, "purging a deleted group failed; the sweeper will finish it");
                 }
-            }
+            },
             (Err(e), _) | (_, Err(e)) => {
                 tracing::warn!(error = %e, group_id, "listing a deleted group's channels or ending its memberships failed; the sweeper will purge it");
             }

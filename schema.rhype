@@ -280,6 +280,10 @@ type Group {
     revision: i64
     // JSON: description, permissions, roles, metadata (model::GroupDoc).
     doc: String
+    // The group's image (spec §5.5 `avatar`): an https URL. Absent or null
+    // = none. A URL of one of this provider's uploads is held as a
+    // reference (`UploadUse` holder "g {group_id}", docs/decisions/0029).
+    avatar: String
     created_at: DateTime
     updated_at: DateTime
     // The owner's group-scoped nickname (§5.7 `displayNameOverride`): the
@@ -315,6 +319,9 @@ type Channel {
     revision: i64
     // JSON: name, topic, tags, permissions, metadata (model::ChannelDoc).
     doc: String
+    // The most participants the channel's call may hold (§9.6), a positive
+    // integer; absent or null for no limit. `call` channels only.
+    call_limit: i64
     created_at: DateTime
     updated_at: DateTime
 }
@@ -513,7 +520,7 @@ type Presence {
 // a REST cursor and a live event's cursor are the same kind of value.
 // A position whose write failed is simply a gap.
 //
-// A direct conversation's messages (docs/decisions/0029) are a log in the
+// A direct conversation's messages (docs/decisions/0036) are a log in the
 // same tables: in every type below, `channel_id` holds a channel id or a
 // dmId ("dm_" + 64 hex), and `group_id` is the channel's group, or "" for
 // a DM. A dmId is never a channel id and no group has an empty id, so no
@@ -546,7 +553,9 @@ type ChannelLog {
     channel_id: String @unique
     group_id: String @indexed
     last_seq: i64
-    // "open" or "closed".
+    // "open" or "closed"; a direct conversation's log being moved by a
+    // guest upgrade is "moving", "merging", "settling" or, for good,
+    // "rekeyed" (`messages::relog`).
     state: String @indexed
     // 0 until the sweeper's first purge of a closed log.
     purged_at: i64
@@ -564,6 +573,12 @@ type ChannelLog {
     // while `pending_id` is set; absent on logs from before it, and on
     // creates by a process from before it, which give nothing back.
     pending_parent: String
+    // A direct conversation's log rebuilt by a guest upgrade takes a new
+    // generation, which every timeline cursor carries, so a cursor issued
+    // before the rebuild is told apart (§7.4 *Cursors across a merge*,
+    // lost-conn/ofscp#78; docs/decisions/0036). Absent (generation 0) on
+    // a log never rebuilt, and on every channel's.
+    generation: i64
 }
 
 // A message in a channel (§5.3). `doc` holds the body as JSON
@@ -619,6 +634,10 @@ type Message {
     n: i64
     author_n: i64
     apos: String @unique
+    // A DM reply whose parent another provider holds (§7.4 *Replies*;
+    // docs/decisions/0036): "{dmId} {provider} {parent id}", for the
+    // replies listing. Absent on every other message.
+    foreign_parent: String @indexed
 }
 
 // How many messages an author has in a channel (§7.7; docs/decisions/0022):
@@ -724,10 +743,14 @@ type NotificationFeed {
     last_n: i64
 }
 
-// One feed entry. `source_key` is "{owner} {message_id}": at most one
-// entry per user per message. `kind` is "mention", "reply" or "message";
-// `seen_at` and `read_at` are unix seconds, 0 while unset. Purged with the
-// channel's messages when the channel is deleted.
+// One feed entry. `source_key` is "{owner} {message_id}" (or "{owner}
+// {call_id}"): at most one entry per user per message or call. `kind` is
+// "mention", "reply", "message" or "missedCall"; `seen_at` and `read_at`
+// are unix seconds, 0 while unset. A channel entry is purged with the
+// channel's messages when the channel is deleted. A `missedCall` entry
+// (§9.7, docs/decisions/0028) has empty message fields and sets `call_id`
+// and `video` (rows written before it lack both); its `dmId` is derived
+// from `owner` (the callee) and `author` (the caller), never stored.
 type Notification {
     id: String @unique
     source_key: String @unique
@@ -737,6 +760,8 @@ type Notification {
     message_id: String
     channel_id: String @indexed
     group_id: String
+    call_id: String
+    video: Bool
     author: String
     created_at: i64
     seen_at: i64
@@ -830,16 +855,40 @@ type UpgradedGuest {
     // The account it became or was merged into.
     target: String
     finished_at: DateTime
+    // The watch (upgrade/watch.rs): when the guest's next registry pass is
+    // due, and the interval it was due after, in seconds. Doubled after
+    // each pass up to a week, and reset to the first interval whenever the
+    // fence sees a write naming the guest; never stopped. Absent on rows
+    // written before the watch, which are given one at startup.
+    watch_due: DateTime @indexed
+    watch_every: i64
 }
 
 // ---- Media (spec §5.8; docs/decisions/0029) ----
 
 // An upload (§5.8, docs/decisions/0029). `doc` is the hosted `Attachment`
 // JSON. `target` is the canonical authority the upload is for; `local` is
-// whether that is this provider. `state` is "storing" (bytes being
+// whether that is this provider. `uploader` is the uploading account's
+// canonical actor, or "provider" for an upload the provider owns itself
+// (its icon, `ProviderIcon`). `state` is "storing" (bytes being
 // written), "live" or "removing". `bytes` is what it charges to its
-// uploader's `MediaUsage`. A local upload nothing has referenced may be
-// swept after `sweep_at` (unix seconds; 0 never).
+// uploader's `MediaUsage`. The sweeper visits it once `sweep_at` (unix
+// seconds; 0 never) has passed: a row still storing 24 hours after it was
+// made, a local upload pending for 24 hours, or one whose use just ended.
+// A live remote upload never has one.
+//
+// `claims` is bumped, compare-and-set, by every claim and every release
+// of a use (`UploadUse`), and the sweeper writes only guarded on the value
+// it read before counting uses, so it can never remove an upload a writer
+// has just claimed. Added with `UploadUse` (media PR 2); rows from media
+// PR 1 lack it until the startup backfill gives them 0
+// (docs/decisions/0029 *Upgrading from PR 1 data*).
+//
+// `removal_failures` counts the times the object store failed to delete a
+// `removing` upload's objects; each failure puts its next try off for
+// longer (media/due.rs). Rows written before it existed (media PR 1's,
+// which production holds) lack it, which reads as none; nothing filters
+// on it.
 type Upload {
     upload_id: String @unique
     uploader: String @indexed
@@ -850,6 +899,37 @@ type Upload {
     bytes: i64
     sweep_at: i64 @indexed
     created_at: i64
+    claims: i64
+    removal_failures: i64
+}
+
+// A pre-signed upload's slot (media/slots.rs; docs/decisions/0029
+// *Two-step uploads*): `secret` is the SHA-256 of the secret in its
+// `uploadUrl`, so a reader of the database cannot send the bytes. Created
+// with its `awaiting` `Upload`, deleted when the bytes arrive or the
+// upload is removed.
+type UploadSlot {
+    upload_id: String @unique
+    secret: String
+}
+
+// A use of an upload (§5.8 *Revocation*; docs/decisions/0029): `key` is
+// "{upload_id} {holder}", where `holder` is "m {messageId}" (a message's
+// attachments), "a {handle}" (a local user's avatar), "g {groupId}" (a
+// group's avatar), "r {reactionId}" (a reaction's image its author
+// uploaded) or "p icon" (the provider's discovery icon, `ProviderIcon`).
+// `scope` is the channel log
+// (channel id or dmId) a message or reaction is in, "" for an avatar, so
+// a deleted channel's purge can find its uses. Created before the holder
+// is written, and refreshed (`claimed_at`, unix seconds) by every claim;
+// only the sweeper deletes one, after finding that its holder no longer
+// holds the upload, guarded on the `claimed_at` it read.
+type UploadUse {
+    key: String @unique
+    upload_id: String @indexed
+    holder: String @indexed
+    scope: String @indexed
+    claimed_at: i64
 }
 
 // A servable object of an upload: its file ("file") or thumbnail ("thumb").
@@ -867,12 +947,28 @@ type MediaObject {
     hash: String
 }
 
+// The provider's icon (spec §3.1 `provider.icon`; docs/decisions/0029
+// *Provider icon*), set by an admin. One row, "icon"; absent means no
+// icon. `upload_id` and `url` name an upload this provider hosts, owned
+// by the provider itself ("provider", no account's) and held by the use
+// "p icon" while this row names it.
+type ProviderIcon {
+    name: String @unique
+    upload_id: String
+    url: String
+    // The admin who set it.
+    set_by: String
+    set_at: DateTime
+}
+
 // Bytes an account's uploads hold (docs/decisions/0029), updated
 // compare-and-set on `bytes`. Charged before an upload's bytes are written
 // and credited after they are deleted, so drift is towards over-counting.
 // The recount (media/recount.rs) corrects lasting drift either way from the
 // `Upload` rows (a step stalled past its grace can leave it briefly low);
-// `recounted_at` (unix seconds; 0 never) is when it last looked.
+// `recounted_at` (unix seconds; 0 never) is when it last looked. `owner`
+// is an uploader as `Upload.uploader` has it: an account's canonical actor,
+// or "provider" for the provider's own uploads, which no quota limits.
 type MediaUsage {
     owner: String @unique
     bytes: i64
@@ -937,4 +1033,56 @@ type DmPreferences {
     allow: String
     others: String
     updated_at: DateTime
+}
+
+// The two participants of a direct conversation (§7.4) this provider
+// found by derivation (docs/decisions/0036, *Participants*): `a` and `b`
+// are canonical actors, at least one of them a local user. Written the
+// first time a derivation finds the pair, so later lookups need none.
+type DmPair {
+    dm_id: String @unique
+    a: String @indexed
+    b: String @indexed
+}
+
+// One entry of a local user's conversation list (§7.4, §6.9;
+// docs/decisions/0036): `key` is "{owner} {dmId}", `peer` the other
+// participant. `received_id`/`received_at` name the last message the
+// owner received (unix microseconds, "" and 0 for none); `sent_doc` is the
+// conversation pointer's cached `lastMessage` (canonical Message JSON, ""
+// for none) and `sent_at` when it was stored; `pointer` is 1 once the
+// owner recorded a pointer (or sent a DM here). `consent` is "accepted",
+// "request" or "declined", and `consent_at` (unix microseconds) when it was
+// last set. `updated_at` (unix microseconds) is the conversation's
+// activity time, which orders the listing. `rev` changes on every write
+// (compare-and-set).
+type DmEntry {
+    key: String @unique
+    owner: String @indexed
+    dm_id: String @indexed
+    peer: String @indexed
+    received_id: String
+    received_at: i64
+    // The log position of `received_id`'s message; 0 when unknown
+    // (absent on entries written before it was kept: no migration).
+    received_seq: i64
+    sent_doc: String
+    sent_at: i64
+    pointer: i64
+    consent: String
+    consent_at: i64
+    updated_at: i64
+    rev: String
+}
+
+// ---- Calls (spec §9; docs/decisions/0028) ----
+
+// The forwarding unit's egress meter (0028, *Monthly quota*): one row per
+// UTC month, `month` = "YYYY-MM", `bytes` = what the unit sent that month
+// (datagram payloads plus IPv4 and UDP headers). Written every few seconds
+// and at shutdown, and only ever raised (the update is filtered on a lower
+// value), so a restart never resets it and racing writers never lower it.
+type SfuEgressMonth {
+    month: String @unique
+    bytes: i64
 }

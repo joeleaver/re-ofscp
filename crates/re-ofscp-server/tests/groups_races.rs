@@ -7,7 +7,9 @@
 mod common;
 
 use axum::http::StatusCode;
-use common::groups::{Env, call, create_channel, create_group, env_with_remotes, group_body, id};
+use common::groups::{
+    Env, call, create_channel, create_group, env_without_edit_rate, group_body, id,
+};
 use common::groups::{local, request};
 use common::harness::{SIGNED_AT, send};
 use re_ofscp_server::db::Ql;
@@ -21,8 +23,10 @@ const WRITERS: usize = 16;
 /// statement on the server), so one race alone rarely opens it.
 const ROUNDS: usize = 20;
 
+/// Rounds of racing edits by one owner, far past the edit rate (decision
+/// 0026, *Rates*), which is not what these test.
 async fn env() -> Env {
-    env_with_remotes(&[]).await
+    env_without_edit_rate(&[]).await
 }
 
 #[derive(Deserialize)]

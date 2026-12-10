@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
+use common::dms;
 use common::gated::Gated;
 use common::groups::{Env, Party, create_channel, create_group, env_with_remotes, group_body};
 use common::groups::{id, join, local};
@@ -107,12 +108,72 @@ impl World {
 
     /// Whether `c` receives the published event, whatever else it is told.
     async fn receives(&self, c: &mut Client, event: Event) -> bool {
-        c.events_for(QUIET).await.iter().any(|e| match event {
+        c.events_for(QUIET).await.iter().any(|e| self.is(e, event))
+    }
+
+    /// `who`, connected and subscribed to a channel of another group of
+    /// theirs.
+    async fn watching_another_group(&self, who: &Party) -> Client {
+        let g = id(&create_group(&self.env, who, group_body("Other", "group")).await);
+        let channel = json!({"type": "text", "tier": "group"});
+        let c = id(&create_channel(&self.env, who, &g, channel).await);
+        let addr = serve(self.env.app.clone()).await;
+        let mut client = Client::connect(addr, "10.0.0.3").await;
+        let now = SIGNED_AT.unix_timestamp();
+        client
+            .authenticate(&who.actor, &who.key_id, &who.key, now)
+            .await;
+        client
+            .command("subscribe", json!({ "channels": [c] }))
+            .await;
+        assert_eq!(client.event().await["type"], "subscribed");
+        client
+    }
+
+    /// `who`, connected and subscribed only to their direct conversation
+    /// with `peer`, which `who` has just written to.
+    async fn watching_a_dm(&self, who: &Party, peer: &Party) -> Client {
+        dms::sent(&self.env, who, peer, "c1", "hello").await;
+        let dm_id = dms::dm(who, peer);
+        let addr = serve(self.env.app.clone()).await;
+        let mut c = Client::connect(addr, "10.0.0.4").await;
+        let now = SIGNED_AT.unix_timestamp();
+        c.authenticate(&who.actor, &who.key_id, &who.key, now).await;
+        c.command("subscribe", json!({ "channels": [dm_id] })).await;
+        let ack = c.event().await;
+        assert_eq!(ack["type"], "subscribed", "{ack}");
+        c
+    }
+
+    /// `c` missed the event and was closed with `1013` for it, unaware of
+    /// nothing: it was not delivered first.
+    async fn missed(&self, c: &mut Client, event: Event) {
+        let (code, events) = c.closed().await;
+        assert_eq!(code, 1013, "{event:?}: {events:?}");
+        assert!(
+            !events.iter().any(|e| self.is(e, event)),
+            "{event:?}: {events:?}"
+        );
+    }
+
+    /// `max`, the member a `member.updated` is about, is told it directly
+    /// and stays connected; for a message event he is a subscriber like any
+    /// other, so he missed it.
+    async fn spared_only_if_concerned(&self, max: &mut Client, event: Event) {
+        match event {
+            Event::Member => assert!(self.receives(max, event).await),
+            Event::Message => self.missed(max, event).await,
+        }
+    }
+
+    /// Whether `e` is the published event.
+    fn is(&self, e: &serde_json::Value, event: Event) -> bool {
+        match event {
             Event::Message => e["type"] == "message.created",
             Event::Member => {
                 e["type"] == "member.updated" && e["data"]["member"]["user"] == self.max.actor
             }
-        })
+        }
     }
 
     /// Close the channel to all but the owner, through the store alone so
@@ -123,6 +184,7 @@ impl World {
         let mut fields = ChannelFields {
             tier: before.tier,
             doc: before.doc.clone(),
+            call_limit: before.call_limit,
         };
         let view = [("view".to_owned(), vec!["owner".to_owned()])];
         fields.doc.permissions = Some(view.into());
@@ -137,6 +199,7 @@ impl World {
         let before = store.group(&self.g).await.unwrap().unwrap();
         let fields = GroupFields {
             name: before.name.clone(),
+            avatar: before.avatar.clone(),
             tier: Tier::Private,
             join_policy: before.join_policy,
             doc: before.doc.clone(),
@@ -284,7 +347,7 @@ async fn a_group_edited_four_times_in_a_row_loses_no_event() {
 }
 
 #[tokio::test]
-async fn a_group_that_keeps_changing_is_checked_five_times_then_told_to_no_one() {
+async fn a_group_that_keeps_changing_is_checked_five_times_then_closes_its_subscribers() {
     for event in EVENTS {
         let w = World::new("group").await;
         let mut mia = w.watching(&w.mia).await;
@@ -305,11 +368,83 @@ async fn a_group_that_keeps_changing_is_checked_five_times_then_told_to_no_one()
         }
         publishing.await.unwrap();
         assert!(gated.none_held(), "no sixth check");
-        assert!(!w.receives(&mut mia, event).await, "{event:?}");
-        // The member concerned is told directly, whatever the check says.
-        let told = w.receives(&mut max, event).await;
-        assert_eq!(told, matches!(event, Event::Member), "{event:?}");
+        w.missed(&mut mia, event).await;
+        w.spared_only_if_concerned(&mut max, event).await;
     }
+}
+
+/// A read of the check that fails decides nothing either: the event goes
+/// to no subscriber, and those of the group's channels are closed so they
+/// reconnect and re-read rather than miss it unaware. A subscriber of
+/// another group's channel is left alone.
+#[tokio::test]
+async fn a_failed_check_closes_the_channels_subscribers_and_no_others() {
+    for event in EVENTS {
+        let w = World::new("group").await;
+        let mut mia = w.watching(&w.mia).await;
+        let mut max = w.watching(&w.max).await;
+        let mut elsewhere = w.watching_another_group(&w.alice).await;
+        let mut gated = Gated::new(&w.env, ROLES_READ).await;
+        let publishing = w.publish(&gated, event);
+        // A read is tried twice (`Db`); both fail.
+        gated.held().await.cut();
+        gated.held().await.cut();
+        gated.hold(None);
+        publishing.await.unwrap();
+        w.missed(&mut mia, event).await;
+        w.spared_only_if_concerned(&mut max, event).await;
+        assert!(elsewhere.silent_for(QUIET).await, "{event:?}");
+    }
+}
+
+/// When even the group's channels cannot be listed, which subscriptions a
+/// `member.updated` concerned is unknown, so every channel subscription
+/// that takes it is closed, except the member's own, who is told directly.
+/// A connection subscribed only to a direct conversation is left alone: no
+/// group event is published on one, so it can miss none.
+#[tokio::test]
+async fn a_member_event_whose_channels_cannot_be_listed_closes_every_subscriber() {
+    let w = World::new("group").await;
+    let mut mia = w.watching(&w.mia).await;
+    let mut max = w.watching(&w.max).await;
+    let mut elsewhere = w.watching_another_group(&w.alice).await;
+    let mut dm_only = w.watching_a_dm(&w.alice, &w.mia).await;
+    let mut gated = Gated::new(&w.env, CHANNEL_READ).await;
+    let publishing = w.publish(&gated, Event::Member);
+    // The check's first read, then the listing of the group's channels,
+    // each tried twice (`Db`); all fail.
+    for _ in 0..4 {
+        gated.held().await.cut();
+    }
+    gated.hold(None);
+    publishing.await.unwrap();
+    w.missed(&mut mia, Event::Member).await;
+    w.missed(&mut elsewhere, Event::Member).await;
+    w.spared_only_if_concerned(&mut max, Event::Member).await;
+    assert!(dm_only.silent_for(QUIET).await, "a DM subscriber kept");
+}
+
+/// The same never-settling group, read for a caller that cannot treat it
+/// as "nobody can read" (the call fan-out, decision 0028 *Audience*):
+/// after five checks the readers are reported unknown, not empty.
+#[tokio::test]
+async fn a_group_that_keeps_changing_reports_its_readers_unknown() {
+    let w = World::new("group").await;
+    let _mia = w.watching(&w.mia).await;
+    let mut gated = Gated::new(&w.env, ROLES_READ).await;
+    let (hub, groups) = (w.env.state.ws.clone(), gated.groups.clone());
+    let (g, c) = (w.g.clone(), w.c.clone());
+    let reading = tokio::spawn(async move { hub.channel_readers(&groups, &g, &c).await });
+    for name in ["A", "B", "C", "D", "E"] {
+        let roles = gated.held().await;
+        let body = json!({ "displayNameOverride": name });
+        let (s, m) = nickname(&w.env, &w.alice, &w.g, "alice", body).await;
+        assert_eq!(s, StatusCode::OK, "{m}");
+        drop(roles);
+    }
+    let readers = reading.await.unwrap().unwrap();
+    assert!(gated.none_held(), "no sixth check");
+    assert_eq!(readers, None, "unknown, not nobody");
 }
 
 /// An event's id is unique within a connection (§7.1), also for a member

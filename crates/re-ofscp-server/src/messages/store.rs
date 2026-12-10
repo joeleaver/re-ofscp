@@ -12,7 +12,7 @@ use super::model::{MessageDoc, StoredMessage};
 use super::scope::Scope;
 use crate::db::doc::json;
 use crate::db::lookup::lookup;
-use crate::db::{Db, DbError, Ql};
+use crate::db::{Db, DbError, Ql, key_range};
 use crate::timefmt;
 
 /// `TimelineEvent.kind` values.
@@ -101,6 +101,9 @@ impl MessageRow {
     }
 }
 
+/// Rows [`MessageStore::foreign_replies`] reads per query.
+const FOREIGN_SCAN_PAGE: usize = 500;
+
 /// The idempotency key of a create by `author` in `channel_id` carrying
 /// `client_message_id` (§7.1: keyed per channel and author).
 pub fn client_key(channel_id: &str, author: &Actor, client_message_id: &str) -> String {
@@ -155,6 +158,9 @@ pub struct NewMessage<'a> {
     pub kind: &'a MessageType,
     /// The parent and the reply position under it, for a reply.
     pub reply: Option<(&'a LocalId, i64)>,
+    /// `Message.foreign_parent`, for a DM reply to a parent another
+    /// provider holds (docs/decisions/0036).
+    pub foreign_parent: Option<&'a str>,
     /// The body.
     pub doc: &'a MessageDoc,
     /// Now (unix seconds).
@@ -211,7 +217,14 @@ impl MessageStore {
             .raw(", parent_id: ")
             .str(&parent)
             .raw(", reply_pos: ")
-            .str(&reply_pos)
+            .str(&reply_pos);
+        // Written only on a reply to a foreign parent: absent elsewhere,
+        // as on every row from before the field.
+        let q = match m.foreign_parent {
+            Some(f) => q.raw(", foreign_parent: ").str(f),
+            None => q,
+        };
+        let q = q
             .raw(", reply_seq: 0, reaction_seq: 0, doc: ")
             .str(&json(m.doc)?)
             .raw(", created_at: ")
@@ -300,6 +313,37 @@ impl MessageStore {
             .collect()
     }
 
+    /// Every message whose `foreign_parent` is `key` (a DM log's replies
+    /// to one parent another provider holds; docs/decisions/0036), in no
+    /// particular order, read in ranges of the message id so that each
+    /// query returns a bounded number of rows ([`key_range::read_all`]).
+    pub async fn foreign_replies(&self, key: &str) -> Result<Vec<StoredMessage>, DbError> {
+        let rows = key_range::read_all(
+            FOREIGN_SCAN_PAGE,
+            |r: &MessageRow| r.message_id.as_str(),
+            |after, through, limit| async move {
+                let q = Ql::new("Message.filter(.foreign_parent == ")
+                    .str(key)
+                    .raw(" && .message_id > ")
+                    .str(&after);
+                let q = match through {
+                    Some(t) => q.raw(" && .message_id <= ").str(&t),
+                    None => q,
+                };
+                let q = q.raw(").limit(").uint(limit).raw(")");
+                Ok(self
+                    .db
+                    .fetch::<MessageRow>(&q)
+                    .await?
+                    .into_iter()
+                    .map(|r| r.data)
+                    .collect())
+            },
+        )
+        .await?;
+        rows.into_iter().map(MessageRow::decode).collect()
+    }
+
     /// The messages with `ids`, in no particular order.
     pub async fn by_ids(&self, ids: &[String]) -> Result<Vec<StoredMessage>, DbError> {
         let rows: Vec<MessageRow> =
@@ -311,6 +355,12 @@ impl MessageStore {
     /// `reaction_seq`): a compare-and-set from the value last read, retried
     /// from a fresh read while another writer wins. `None` if the message
     /// is gone.
+    ///
+    /// A tombstone takes no new reactions (decision 0017), so taking
+    /// `reaction_seq` also requires the message to be live, in the same
+    /// compare-and-set: `None` once it is a tombstone, whichever process
+    /// made it one. A reply's parent may be a tombstone; that is for the
+    /// caller to judge.
     pub(super) async fn take_counter(
         &self,
         id: &LocalId,
@@ -328,8 +378,9 @@ impl MessageStore {
                 return Ok(None);
             };
             let (field, last): (&'static str, i64) = match counter {
-                Counter::Replies => (".reply_seq == ", m.reply_seq),
-                Counter::Reactions => (".reaction_seq == ", m.reaction_seq),
+                Counter::Replies => (" && .reply_seq == ", m.reply_seq),
+                Counter::Reactions if m.is_deleted() => return Ok(None),
+                Counter::Reactions => (" && .deleted_at == 0 && .reaction_seq == ", m.reaction_seq),
             };
             let set: &'static str = match counter {
                 Counter::Replies => ").update({ reply_seq: ",
@@ -338,7 +389,6 @@ impl MessageStore {
             let next = last.saturating_add(1);
             let q = Ql::new("Message.filter(.message_id == ")
                 .str(id.as_str())
-                .raw(" && ")
                 .raw(field)
                 .int(last)
                 .raw(set)

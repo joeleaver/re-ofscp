@@ -10,6 +10,7 @@ use re_ofscp_types::Authority;
 use re_ofscp_types::auth::RegistrationMode;
 
 use crate::admin::origin::AdminOrigin;
+use crate::calls::config::CallsConfig;
 use crate::mail::config::MailConfig;
 use crate::media::config::MediaConfig;
 use crate::origin::same_host;
@@ -88,6 +89,9 @@ pub struct Config {
     /// Unset: Web Push is off (docs/decisions/0024). Keep it: browsers'
     /// subscriptions are bound to it, so changing it ends every one.
     pub vapid: Option<Arc<VapidKey>>,
+    /// Calls: the ICE provider and the SFU (`CALLS_*`, see
+    /// [`CallsConfig`]; docs/decisions/0028).
+    pub calls: CallsConfig,
     /// Media uploads and attachment serving (`MEDIA_*`,
     /// docs/decisions/0029).
     pub media: MediaConfig,
@@ -276,6 +280,7 @@ impl Config {
                     })?,
             )),
         };
+        let calls = CallsConfig::from_lookup(&get)?;
         let mail = crate::mail::config::from_lookup(&get)?;
         let media = MediaConfig::from_lookup(&get, &domain)?;
         if let (Some(admin), Some(files)) = (&admin_origin.separate_host, &media.separate_host)
@@ -292,6 +297,7 @@ impl Config {
             mail,
             domain,
             vapid,
+            calls,
             media,
             provider_key,
             contact,
@@ -361,5 +367,4 @@ pub(crate) fn positive(
 }
 
 #[cfg(test)]
-#[path = "config_tests.rs"]
 mod tests;

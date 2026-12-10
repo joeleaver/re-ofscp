@@ -1,10 +1,11 @@
-//! Typing indicators in channels (§7.1 *Typing indicators*): ephemeral,
+//! Typing indicators in channels (§7.1 *Typing indicators*) and direct
+//! conversations (§7.4 *Typing*): ephemeral,
 //! never stored and never replayed. Which connection is typing where, and
 //! when a `start` expires, is the WebSocket session's state
 //! (`ws::typing`); this side checks access and fans the event out.
 
 use ofscp_core::ws::{ChannelTyping, TypingState};
-use ofscp_core::{Actor, LocalId};
+use ofscp_core::{Actor, DmId, LocalId};
 
 use super::Messages;
 use super::error::MessageError;
@@ -63,5 +64,16 @@ impl Messages {
             channel_id: channel_id.clone(),
         };
         self.fanout.deliver(&scope, live, None).await;
+    }
+
+    /// Fan out `dm.typing` for `actor` in conversation `dm_id` (§7.4
+    /// *Typing*), to the other participant's connections here and the
+    /// conversation's subscribers. The caller (`dms`) has checked that
+    /// `actor` takes part and may type there.
+    pub async fn dm_typing(&self, dm_id: &DmId, actor: &Actor, state: TypingState) {
+        let live = Live::dm_typing(dm_id, actor, state);
+        self.fanout
+            .deliver(&Scope::dm(dm_id.clone()), live, None)
+            .await;
     }
 }

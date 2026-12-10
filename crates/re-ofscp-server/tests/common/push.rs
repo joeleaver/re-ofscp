@@ -23,6 +23,7 @@ use super::groups::{Env, Party, id};
 use super::harness::SIGNED_AT;
 use super::messages::{call, post, text};
 use super::notifications::Cast;
+use super::proxy::Proxy;
 use super::remote_peer::{Received, RemotePeer, Reply};
 use super::{assert_valid, schema};
 
@@ -184,11 +185,29 @@ impl PushCast {
         pace: Pace,
         limits: Limits,
     ) -> Self {
+        Self::built(peer, hosts, (pace, limits), false).await
+    }
+
+    /// [`Self::with`], the provider reaching its database through a
+    /// proxy ([`Self::proxy`]).
+    pub async fn proxied(pace: Pace) -> Self {
+        let peer = RemotePeer::start().await;
+        let hosts = peer.authorities();
+        Self::built(peer, hosts, (pace, Limits::default()), true).await
+    }
+
+    async fn built(
+        peer: RemotePeer,
+        hosts: Vec<Authority>,
+        bounds: (Pace, Limits),
+        db_proxy: bool,
+    ) -> Self {
         let env = env_with(EnvOptions {
             vapid: Some(VAPID_PRIVATE_KEY),
             outbound: Some(Arc::new(peer.allowed_client())),
             push_allow_hosts: hosts,
-            push_bounds: Some((pace, limits)),
+            push_bounds: Some(bounds),
+            db_proxy,
             ..Default::default()
         })
         .await;
@@ -196,6 +215,11 @@ impl PushCast {
             peer,
             cast: Cast::over(env).await,
         }
+    }
+
+    /// The database proxy of [`Self::proxied`].
+    pub fn proxy(&self) -> &Proxy {
+        self.cast.env.proxy.as_ref().expect("a proxied provider")
     }
 
     pub fn push(&self) -> &re_ofscp_server::push::Push {
@@ -254,4 +278,47 @@ pub fn advance(p: &PushCast, secs: i64) {
         .env
         .clock
         .set(SIGNED_AT + time::Duration::seconds(secs));
+}
+
+/// Bob signs in on another device: bob, with its key.
+pub async fn second_device(p: &PushCast) -> Party {
+    let store = &p.cast.env.state.accounts.store;
+    let bob = store.find_user("bob").await.unwrap().unwrap();
+    let key = super::harness::new_key();
+    let public = base64::engine::general_purpose::STANDARD.encode(key.verifying_key().to_bytes());
+    let device = store
+        .add_device_key(
+            &bob,
+            &public,
+            "Ed25519",
+            "Phone",
+            SIGNED_AT.unix_timestamp(),
+        )
+        .await
+        .unwrap();
+    Party {
+        actor: p.cast.bob.actor.clone(),
+        key,
+        key_id: device.key_id,
+    }
+}
+
+/// `by` revokes the device key `key_id`.
+pub async fn revoke(p: &PushCast, by: &Party, key_id: &str) {
+    let path = format!("/api/auth/device-keys/{key_id}");
+    let (s, b) = call(&p.cast.env, Some(by), "DELETE", &path, None).await;
+    assert!(s.is_success(), "{s} {b}");
+}
+
+/// The `rev` of the subscription whose endpoint ends with `path`: what a
+/// delete of it, and only of it, names.
+pub async fn rev_of(p: &PushCast, path: &str) -> String {
+    let q = re_ofscp_server::db::Ql::new("PushSubscription.limit(100)");
+    let rows = p.cast.env.state.db.fetch::<Value>(&q).await.unwrap();
+    let row = rows
+        .iter()
+        .map(|r| &r.data)
+        .find(|r| r["endpoint"].as_str().unwrap().ends_with(path))
+        .expect("a subscription of that endpoint");
+    row["rev"].as_str().unwrap().to_owned()
 }

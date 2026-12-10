@@ -15,7 +15,7 @@ use tokio::time::Instant;
 
 use super::request::Endpoint;
 use super::store::{StoredSubscription, class};
-use super::{Job, Push};
+use super::{CALL_ENDED_KIND, CALL_KIND, Job, Push};
 use crate::notifications::store::kind;
 use crate::outbound::OutboundError;
 
@@ -51,13 +51,30 @@ enum Outcome {
 impl Push {
     /// Send `job` to its user's subscriptions, at once and each in its own
     /// time, and wait for them all.
+    ///
+    /// A ring-ended push neither rests nor spends the user's rate: it goes
+    /// only to subscriptions that were just sent its ring push, at most one
+    /// each, and a phone it misses rings on until the ring push's `TTL`.
+    /// A ring push whose user rests is offered again when the rest ends,
+    /// if its ring could still ring then ([`after_rest`]); any other push
+    /// is dropped.
     pub(super) async fn deliver(&self, job: Job) {
         let user = job.owner.to_string();
-        let rests = &self.lanes.of(&job).rests;
-        if !rests.resting(&user, Instant::now()) {
-            let took = self.send(&job, &user).await;
-            rests.ended(&user, took, Instant::now());
+        let lane = self.lanes.of(&job);
+        let now = Instant::now();
+        if !exempt(&job)
+            && let Some(rest) = lane.rests.until(&user, now)
+        {
+            if job.kind == CALL_KIND {
+                let ttl = self.source_of(&job).and_then(|s| s.ttl(&job));
+                if let Some(at) = after_rest(rest, ttl, now) {
+                    lane.queue.later(job, at);
+                }
+            }
+            return;
         }
+        let took = self.send(&job, &user).await;
+        lane.rests.ended(&user, took, Instant::now());
     }
 
     /// [`Self::deliver`] without its rests. The time the slowest push
@@ -66,7 +83,8 @@ impl Push {
     async fn send(&self, job: &Job, user: &str) -> Duration {
         let now = self.clock.now().unix_timestamp();
         let sends = &self.lanes.of(job).sends;
-        if sends.peek(user, now).is_err() {
+        let exempt = exempt(job);
+        if !exempt && sends.peek(user, now).is_err() {
             return Duration::ZERO;
         }
         let epoch = self.nobody.epoch();
@@ -82,12 +100,14 @@ impl Push {
         }
         let subs: Vec<_> = subs
             .iter()
-            .filter(|s| s.vapid == self.public_key() && s.skip_until <= now)
+            .filter(|s| {
+                s.vapid == self.public_key() && s.skip_until <= now && !self.removals.skips(s)
+            })
             .collect();
         // The push's one token of the user's rate is taken when the first of
         // its attempts is found to have something to send.
         let paid = OnceLock::new();
-        let may_send = || *paid.get_or_init(|| sends.check(user, now).is_ok());
+        let may_send = || exempt || *paid.get_or_init(|| sends.check(user, now).is_ok());
         let took = join_all(subs.into_iter().map(|s| self.send_to(job, s, &may_send))).await;
         took.into_iter().max().unwrap_or_default()
     }
@@ -131,10 +151,18 @@ impl Push {
             attempt += 1;
             delay *= 3;
         };
+        if outcome == Outcome::Sent
+            && let Some(source) = self.source_of(job)
+        {
+            source.sent(job, &sub.id);
+        }
         let written = match outcome {
             Outcome::Sent if sub.failures > 0 => self.store.set_failures(sub, 0, 0).await,
             Outcome::Sent | Outcome::Skipped | Outcome::Busy => Ok(()),
-            Outcome::Gone => self.store.delete(sub).await,
+            Outcome::Gone => {
+                self.removals.delete(sub).await;
+                Ok(())
+            }
             Outcome::Failed { wait } => self.failed(sub, wait).await,
             Outcome::Rejected => self.failed(sub, None).await,
         };
@@ -230,7 +258,7 @@ impl Push {
 
     /// What `job`'s push to `sub` says, if everything allows it now.
     async fn check(&self, job: &Job, sub: &StoredSubscription) -> Result<PushPayload, Outcome> {
-        let Some(source) = self.source.get().and_then(std::sync::Weak::upgrade) else {
+        let Some(source) = self.source_of(job) else {
             return Err(Outcome::Skipped);
         };
         let Some(payload) = source.payload(job).await else {
@@ -257,8 +285,10 @@ impl Push {
             }
         }
         match self.store.still(sub).await {
-            Ok(true) => Ok(payload),
-            Ok(false) => Err(Outcome::Skipped),
+            // Last, and awaiting nothing: whether this subscription is one
+            // the push goes to (a ring's device has no live connection).
+            Ok(true) if source.admits(job, &sub.id, &sub.key_id) => Ok(payload),
+            Ok(_) => Err(Outcome::Skipped),
             Err(e) => {
                 tracing::error!(error = class(&e), "reading a push subscription failed");
                 Err(Outcome::Skipped)
@@ -296,6 +326,10 @@ impl Push {
         } else {
             "high"
         };
+        let ttl = match self.source_of(job).and_then(|s| s.ttl(job)) {
+            Some(secs) => HeaderValue::from(secs),
+            None => HeaderValue::from_static(TTL),
+        };
         let mut h = HeaderMap::new();
         h.insert(header::AUTHORIZATION, token);
         h.insert(
@@ -306,10 +340,25 @@ impl Push {
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/octet-stream"),
         );
-        h.insert("ttl", HeaderValue::from_static(TTL));
+        h.insert("ttl", ttl);
         h.insert("urgency", HeaderValue::from_static(urgency));
         Some(h)
     }
+}
+
+/// Whether `job` is exempt from its user's rests and rate: a ring-ended
+/// push ([`Push::deliver`]).
+fn exempt(job: &Job) -> bool {
+    job.kind == CALL_ENDED_KIND
+}
+
+/// When a ring push whose user rests until `rest` is to be offered again,
+/// at `now` with `ttl` seconds of its ring left: when the rest ends, if
+/// the ring may still ring then. A ring push is worth nothing once its
+/// ring is over, and is checked again when its turn comes.
+fn after_rest(rest: Instant, ttl: Option<u64>, now: Instant) -> Option<Instant> {
+    let rings_until = now + Duration::from_secs(ttl?);
+    (rest < rings_until).then_some(rest)
 }
 
 /// What a push service's answer means (RFC 8030 §5, §8.4).
@@ -347,6 +396,17 @@ mod tests {
         for s in [400, 401, 403, 413] {
             assert_eq!(v(s), Outcome::Rejected, "{s}");
         }
+    }
+
+    #[test]
+    fn a_rested_ring_push_waits_out_the_rest_within_the_ring() {
+        let now = Instant::now();
+        let rest = now + Duration::from_secs(5);
+        assert_eq!(after_rest(rest, Some(40), now), Some(rest));
+        assert_eq!(after_rest(rest, Some(5), now), None);
+        assert_eq!(after_rest(rest, Some(1), now), None);
+        // A ring that is not remembered.
+        assert_eq!(after_rest(rest, None, now), None);
     }
 
     #[test]

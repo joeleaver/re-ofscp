@@ -9,9 +9,9 @@ use re_ofscp_types::{Health, OFSCP_VERSION};
 use crate::hosts::{self, Hosts};
 use crate::problem::{self, Problem, ProblemBase};
 use crate::{
-    AppState, accounts, admin, blocks, contacts, cors, discover, discovery, follows, groups, media,
-    messages, my_groups, notifications, peers, profiles, push, read_markers, signing, upgrade, web,
-    ws,
+    AppState, accounts, admin, blocks, calls, contacts, cors, discover, discovery, dms, follows,
+    groups, media, messages, my_groups, notifications, peers, profiles, push, read_markers,
+    signing, upgrade, web, ws,
 };
 
 /// Build the HTTP router.
@@ -115,6 +115,7 @@ pub fn router(state: AppState) -> Router {
         )
         .merge(contacts::routes::router())
         .merge(blocks::routes::router())
+        .merge(dms::routes::router())
         .route(
             "/api/me/read-markers",
             get(read_markers::routes::list)
@@ -172,6 +173,7 @@ pub fn router(state: AppState) -> Router {
         .route(discovery::PATH, get(discovery::get))
         .route("/problems/{code}", get(problem::describe))
         .merge(push::routes::router(state.push.as_ref()))
+        .merge(calls::routes::router(state.calls.as_ref()))
         .merge(messages::routes::router())
         // Inside the signature layer: on our own authority a signed request
         // to a media route is verified like any other (§5.8 *Serving
@@ -186,7 +188,8 @@ pub fn router(state: AppState) -> Router {
         // `403`/`401` instead of a socket (§4.5, §8 *Authorization*;
         // docs/decisions/0021).
         .route(ws::PATH, get(ws::upgrade))
-        // The sign-up page and its files (§4.1.1; docs/decisions/0035).
+        // The sign-up and recovery pages and their files (§4.1.1, §4.1.3;
+        // docs/decisions/0035).
         // Unsigned GETs; each response carries the pages' CSP and
         // `Referrer-Policy: no-referrer` (src/web/mod.rs).
         .merge(web::router())
@@ -224,9 +227,10 @@ pub fn router(state: AppState) -> Router {
                 // The path only, with invite tokens redacted: query strings
                 // and some paths carry secrets (account invite tokens in the
                 // sign-up page's `/register?invite=`, §4.1.1 "SHOULD NOT log
-                // invite tokens"; group invite tokens in
-                // `/api/invites/{token}/…`, §5.6). tests/web_pages.rs checks
-                // the page's.
+                // invite tokens"; the recovery page's `/recover?token=`,
+                // §4.1.3 "SHOULD NOT log recovery tokens"; group invite tokens in
+                // `/api/invites/{token}/…`, §5.6). tests/web_pages.rs and
+                // tests/web_recover.rs check the pages'.
                 |req: &axum::http::Request<axum::body::Body>| {
                     tracing::info_span!(
                         "request",
@@ -240,8 +244,8 @@ pub fn router(state: AppState) -> Router {
 }
 
 /// The signature layer: `POST /api/media` bodies up to the upload limit,
-/// charged to `MEDIA_BUFFER_BYTES`, and attachments served under
-/// `/media/`.
+/// charged to `MEDIA_BUFFER_BYTES` (a budget two-step upload bodies share,
+/// `media::presign`), and attachments served under `/media/`.
 fn signature_layer(state: &AppState) -> signing::SignatureLayer {
     let layer = signing::SignatureLayer::new(
         state.verifier.clone(),
@@ -249,12 +253,7 @@ fn signature_layer(state: &AppState) -> signing::SignatureLayer {
     )
     .attachments(media::serve::PREFIX);
     match &state.media {
-        Some(m) => layer.large_body(signing::LargeBodyRoute::new(
-            axum::http::Method::POST,
-            media::routes::UPLOAD_PATH,
-            m.max_body_bytes(),
-            state.config.media.buffer_bytes,
-        )),
+        Some(m) => layer.large_body(m.upload_bodies().clone()),
         None => layer,
     }
 }

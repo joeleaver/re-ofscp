@@ -1,11 +1,11 @@
-//! Tests of `config.rs`.
+//! Tests of [`super::Config::from_lookup`].
 
 use super::*;
 
 /// A test seed (bytes 0..32), base64.
 const SEED: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
 
-/// `pairs`, plus a valid `PROVIDER_SIGNING_KEY` unless `pairs` sets one.
+/// `pairs`, plus a valid `PROVIDER_SIGNING_KEY` unless `pairs` sets it.
 fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
     let pairs: Vec<(String, String)> = pairs
         .iter()
@@ -20,7 +20,10 @@ fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
 
 #[test]
 fn provider_signing_key_is_required_and_validated() {
-    let only_domain = |k: &str| (k == "DOMAIN").then(|| "a.example".to_owned());
+    let only_domain = |k: &str| match k {
+        "DOMAIN" => Some("a.example".to_owned()),
+        _ => None,
+    };
     assert!(matches!(
         Config::from_lookup(only_domain),
         Err(ConfigError::Missing("PROVIDER_SIGNING_KEY"))

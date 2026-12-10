@@ -48,6 +48,11 @@ pub trait GroupMemberships: Send + Sync {
 pub trait Contacts: Send + Sync {
     /// Whether `a` and `b` hold a mutual accepted contact relationship.
     fn are_contacts<'a>(&'a self, a: &'a Actor, b: &'a Actor) -> RelFuture<'a, bool>;
+
+    /// When `a` and `b` became accepted contacts (unix seconds), if they
+    /// are: the DM gate's check that a conversation's stored consent
+    /// reflects it (§6.9, `dms::Dms::settle_contact`).
+    fn accepted_at<'a>(&'a self, a: &'a Actor, b: &'a Actor) -> RelFuture<'a, Option<i64>>;
 }
 
 /// The actors local users have blocked (docs/decisions/0030, *Blocking*).
@@ -132,6 +137,10 @@ pub struct NoContacts;
 impl Contacts for NoContacts {
     fn are_contacts<'a>(&'a self, _: &'a Actor, _: &'a Actor) -> RelFuture<'a, bool> {
         Box::pin(async { Ok(false) })
+    }
+
+    fn accepted_at<'a>(&'a self, _: &'a Actor, _: &'a Actor) -> RelFuture<'a, Option<i64>> {
+        Box::pin(async { Ok(None) })
     }
 }
 

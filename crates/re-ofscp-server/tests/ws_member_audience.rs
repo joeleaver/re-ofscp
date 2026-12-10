@@ -13,6 +13,7 @@
 mod common;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::http::StatusCode;
 use common::groups::{
@@ -398,7 +399,9 @@ async fn a_remote_non_member_subscribes_to_exactly_what_it_can_read() {
 #[tokio::test]
 async fn an_unreadable_access_check_tells_only_the_member() {
     // Fail closed: with the database gone, not even the owner's
-    // subscription gets it; the member's own connection still does.
+    // subscription gets it, and it is closed so the owner reconnects and
+    // re-reads rather than miss it unaware (`ws/live.rs`); the member's own
+    // connection is told and stays.
     let w = World::new("public", &[]).await;
     let mut owner = w.watching(&w.alice).await;
     let mut own = connect(&w.env, &w.mia).await;
@@ -417,5 +420,11 @@ async fn an_unreadable_access_check_tells_only_the_member() {
         .await;
     let e = own.event().await;
     assert_eq!(e["type"], "member.updated", "{e}");
-    only_the_message_arrives(&w.env, &w.alice, &w.chan, &mut owner).await;
+    let (code, events) = owner.closed().await;
+    assert_eq!(code, 1013, "{events:?}");
+    assert!(
+        !events.iter().any(|e| e["type"] == "member.updated"),
+        "{events:?}"
+    );
+    assert!(own.silent_for(Duration::from_millis(300)).await);
 }

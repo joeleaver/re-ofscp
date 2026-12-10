@@ -1,8 +1,8 @@
 //! The console's logic that isn't UI: building API requests, reading
 //! problem responses, role gating, form validation, the restricted-session
 //! flow, what an answer does to the session, time windows, the
-//! federation policy form, the known-providers form and the enrollment QR
-//! code.
+//! federation policy form, the known-providers form, the provider icon and
+//! the enrollment QR code.
 //!
 //! Nothing here touches the DOM, the network or a rinch signal, so it
 //! compiles and is unit-tested natively (`cargo test` in `admin-web`),
@@ -13,6 +13,7 @@ pub mod flow;
 pub mod forms;
 pub mod peers;
 pub mod problem;
+pub mod provider;
 pub mod qr;
 pub mod request;
 pub mod roles;

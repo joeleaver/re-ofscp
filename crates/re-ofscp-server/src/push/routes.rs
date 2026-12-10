@@ -4,7 +4,7 @@
 //! | --- | --- | --- |
 //! | `GET /api/push/public-key` | none needed | `200` |
 //! | `POST /api/push/subscribe` | signed, local actor | `201`, `400`, `403`, `409`, `429`, `503` |
-//! | `POST /api/push/unsubscribe` | signed, local actor | `204`, `400` |
+//! | `POST /api/push/unsubscribe` | signed, local actor | `204`, `400`, `503` |
 //!
 //! Remote signers are refused with `403` before anything else (security
 //! requirement 1). Without `VAPID_PRIVATE_KEY` none of these routes exists
@@ -22,6 +22,7 @@ use super::request::{self, Invalid};
 use super::store::class;
 use super::{Push, SubscribeError};
 use crate::AppState;
+use crate::db::DbError;
 use crate::problem::Problem;
 use crate::signing::Authenticated;
 
@@ -29,6 +30,8 @@ use crate::signing::Authenticated;
 pub const BODY_LIMIT: usize = 8 * 1024;
 /// `Retry-After` while the federation policy is not loaded.
 const POLICY_RETRY_SECS: u64 = 5;
+/// `Retry-After` while the database is unavailable or contended.
+const DB_RETRY_SECS: u64 = 1;
 
 /// The push routes: none when Web Push is off.
 pub fn router(push: Option<&std::sync::Arc<Push>>) -> Router<AppState> {
@@ -61,7 +64,18 @@ impl From<SubscribeError> for Problem {
             SubscribeError::Limited(l) => Problem::too_many_requests(l.retry_after),
             SubscribeError::Db(e) => {
                 tracing::error!(error = class(&e), "push subscription operation failed");
-                Problem::internal()
+                match e {
+                    // Busy, or its outcome unknown (as messages answer
+                    // them). Subscribing and unsubscribing may be sent
+                    // again as they are: either leaves the same rows
+                    // whether or not this attempt landed.
+                    DbError::Unavailable(_)
+                    | DbError::Query(_)
+                    | DbError::Decode(_)
+                    | DbError::Contended(_) => Problem::service_unavailable(DB_RETRY_SECS)
+                        .with_detail("storage is unavailable; retry shortly"),
+                    _ => Problem::internal(),
+                }
             }
         }
     }
@@ -107,4 +121,41 @@ pub async fn unsubscribe(
     let endpoint = request::unsubscribe_body(&body)?;
     push(&state)?.unsubscribe(actor, &endpoint).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::{StatusCode, header};
+    use axum::response::IntoResponse as _;
+
+    use super::*;
+
+    fn answer(e: DbError) -> (StatusCode, Option<String>) {
+        let r = Problem::from(SubscribeError::Db(e)).into_response();
+        let retry = r
+            .headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        (r.status(), retry)
+    }
+
+    #[test]
+    fn a_busy_database_or_an_unknown_outcome_is_a_503_to_retry() {
+        for e in [
+            DbError::Unavailable("down".into()),
+            DbError::Query("rejected".into()),
+            DbError::Decode("garbled".into()),
+            DbError::Contended("busy".into()),
+        ] {
+            let want = (StatusCode::SERVICE_UNAVAILABLE, Some("1".to_owned()));
+            assert_eq!(answer(e), want);
+        }
+        for e in [
+            DbError::Conflict("unique".into()),
+            DbError::Vanished("gone".into()),
+        ] {
+            assert_eq!(answer(e), (StatusCode::INTERNAL_SERVER_ERROR, None));
+        }
+    }
 }

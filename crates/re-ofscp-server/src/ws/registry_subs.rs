@@ -8,7 +8,11 @@ use std::sync::Arc;
 
 use re_ofscp_types::Actor;
 
-use super::{AccessChange, ConnId, ConnShared, Ended, Held, Hold, OverCap, Registry, Sub, unindex};
+use super::{
+    AccessChange, ConnId, ConnShared, Ended, Held, Hold, OverCap, Registry, Sub, SubMark, Topics,
+    unindex,
+};
+use crate::messages::DM_PREFIX;
 use crate::ws::protocol::{Close, close};
 
 impl Registry {
@@ -262,6 +266,78 @@ impl Registry {
             .collect()
     }
 
+    /// The mark of this moment in the order subscriptions are made: every
+    /// subscription that exists now is before it, and every one made from
+    /// now on is not (see the parent module).
+    pub fn mark(&self) -> SubMark {
+        SubMark(self.lock().next_generation)
+    }
+
+    /// Close, with `close`, every connection that a
+    /// [`Registry::publish_marked`] of a `kind` event on `topic` at `mark`
+    /// would reach, except those `spare` keeps: for an event that could not
+    /// be delivered and has no replay, so the client reconnects and
+    /// re-reads rather than miss it unaware. A subscription made at or
+    /// after `mark` is newer than the event, so it is left alone.
+    pub fn close_subscribers(
+        &self,
+        topic: &str,
+        kind: &str,
+        mark: SubMark,
+        spare: impl Fn(ConnId) -> bool,
+        close: Close,
+    ) {
+        let topics = [topic.to_owned()];
+        self.close_missed(Topics::These(&topics), kind, mark, |id, _| spare(id), close);
+    }
+
+    /// [`Registry::close_subscribers`] over `topics`, sparing those
+    /// `spare` keeps by connection and actor.
+    pub fn close_missed(
+        &self,
+        topics: Topics<'_>,
+        kind: &str,
+        mark: SubMark,
+        spare: impl Fn(ConnId, Option<&Actor>) -> bool,
+        close: Close,
+    ) {
+        // Looked up once per subscription: `These` can name every channel
+        // of a group (up to `MAX_CHANNELS_PER_GROUP`).
+        let named: Option<HashSet<&str>> = match topics {
+            Topics::These(topics) => Some(topics.iter().map(String::as_str).collect()),
+            Topics::Channels => None,
+        };
+        let names = |t: &str| match &named {
+            Some(named) => named.contains(t),
+            None => !t.starts_with(DM_PREFIX),
+        };
+        let s = self.lock();
+        let ids: HashSet<ConnId> = match &named {
+            Some(named) => named
+                .iter()
+                .filter_map(|t| s.by_topic.get(*t))
+                .flatten()
+                .copied()
+                .collect(),
+            None => s.conns.keys().copied().collect(),
+        };
+        for id in ids {
+            let Some(conn) = s.conns.get(&id) else {
+                continue;
+            };
+            if spare(id, conn.actor.as_ref()) {
+                continue;
+            }
+            let missed = conn
+                .subs
+                .iter()
+                .any(|(t, sub)| names(t) && sub.before(mark) && sub.admits(kind));
+            if missed {
+                conn.shared.close(close);
+            }
+        }
+    }
+
     /// [`Registry::publish`] to those subscribers `admit` lets through, and
     /// `origin`'s own copy to its connection in place of the plain one,
     /// whether or not it is subscribed or admitted (the command that caused
@@ -275,25 +351,80 @@ impl Registry {
         admit: impl Fn(ConnId) -> bool,
         origin: Option<(ConnId, &Arc<str>)>,
     ) {
+        self.publish_where(topic, kind, text, |id, _| admit(id), origin, None);
+    }
+
+    /// [`Registry::publish_to`] every subscriber of `topic`, and to every
+    /// authenticated connection of `actor` besides, subscribed or not: a
+    /// direct conversation's implicit delivery to its recipient (§7.4
+    /// *Real-time*). A connection of `actor` that the topic reached gets
+    /// that one copy, held with its subscription's other events when the
+    /// subscription is held; the rest get theirs at once, all under one
+    /// lock, so none is missed or reached twice.
+    pub fn publish_to_and_actor(
+        &self,
+        topic: &str,
+        kind: &str,
+        text: &Arc<str>,
+        actor: &Actor,
+        origin: Option<(ConnId, &Arc<str>)>,
+    ) {
+        self.publish_where(topic, kind, text, |_, _| true, origin, Some(actor));
+    }
+
+    /// [`Registry::publish_to`], with no origin, of an event that happened
+    /// at `mark`: only subscriptions made before it are offered to `admit`.
+    /// For an event delivered after it happened, so that it never reaches a
+    /// subscription newer than itself, whose client may already have
+    /// re-read a state that includes it but not what followed it.
+    pub fn publish_marked(
+        &self,
+        topic: &str,
+        kind: &str,
+        text: &Arc<str>,
+        mark: SubMark,
+        admit: impl Fn(ConnId) -> bool,
+    ) {
+        self.publish_where(
+            topic,
+            kind,
+            text,
+            |id, sub| sub.before(mark) && admit(id),
+            None,
+            None,
+        );
+    }
+
+    fn publish_where(
+        &self,
+        topic: &str,
+        kind: &str,
+        text: &Arc<str>,
+        admit: impl Fn(ConnId, &Sub) -> bool,
+        origin: Option<(ConnId, &Arc<str>)>,
+        also: Option<&Actor>,
+    ) {
         let mut s = self.lock();
         let s = &mut *s;
         let mut origin_sent = false;
+        // The connections the topic reached, when `also`'s others follow.
+        let mut reached = HashSet::new();
         if let Some(ids) = s.by_topic.get(topic) {
             for id in ids {
                 let own = origin.filter(|(o, _)| o == id).map(|(_, t)| t);
-                if own.is_none() && !admit(*id) {
-                    continue;
-                }
                 let Some(conn) = s.conns.get_mut(id) else {
                     continue;
                 };
                 let Some(sub) = conn.subs.get_mut(topic) else {
                     continue;
                 };
-                if own.is_none() && sub.include.as_ref().is_some_and(|inc| !inc.contains(kind)) {
+                if own.is_none() && !(admit(*id, sub) && sub.admits(kind)) {
                     continue;
                 }
                 origin_sent |= own.is_some();
+                if also.is_some() {
+                    reached.insert(*id);
+                }
                 let text = own.unwrap_or(text);
                 if sub.holds == 0 {
                     conn.shared.deliver(text.clone());
@@ -310,6 +441,27 @@ impl Registry {
             && let Some(conn) = s.conns.get(&id)
         {
             conn.shared.deliver(own.clone());
+            reached.insert(id);
         }
+        let others = also.and_then(|a| s.by_actor.get(a)).into_iter().flatten();
+        for id in others {
+            if !reached.contains(id)
+                && let Some(conn) = s.conns.get(id)
+            {
+                conn.shared.deliver(text.clone());
+            }
+        }
+    }
+}
+
+impl Sub {
+    /// Whether this subscription was made before `mark`.
+    fn before(&self, mark: SubMark) -> bool {
+        self.generation < mark.0
+    }
+
+    /// Whether its `include` filter takes a `kind` event.
+    fn admits(&self, kind: &str) -> bool {
+        self.include.as_ref().is_none_or(|inc| inc.contains(kind))
     }
 }

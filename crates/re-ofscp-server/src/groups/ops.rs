@@ -80,6 +80,16 @@ pub enum GroupError {
     /// (`shares.rs`, docs/decisions/0026). Nothing was read or written.
     #[error("you have too many group changes in progress; retry shortly")]
     OverShare,
+    /// `429` with `Retry-After`: the caller, or its remote provider, has
+    /// made as many group changes lately as its rate allows
+    /// (`edit_rate.rs`). Nothing was read or written.
+    #[error("you are changing groups too often; retry shortly")]
+    RateLimited(crate::ratelimit::Limited),
+    /// `503` with `Retry-After`: the change took too long after claiming
+    /// its avatar's upload (`media::refs::CLAIM_WRITE_SECS`), so it was not
+    /// written. Nothing changed; a retry claims afresh.
+    #[error("the group change took too long; retry it")]
+    Slow,
     /// `503` with `Retry-After`: the database failed, or the task running
     /// the operation did, so what the operation did is unknown. It may have
     /// had its whole effect, may have it later, or none; never half of it
@@ -243,7 +253,7 @@ impl Groups {
         if self.store.owned_count(owner, cap + 1).await? >= cap {
             return Err(GroupError::Forbidden(GROUP_LIMIT));
         }
-        let group = self.store.create_group(owner, &fields, now).await?;
+        let group = self.create_group_row(owner, &fields, now).await?;
         // Checked again after the write, as for channels: a create that
         // finds its owner over the limit takes its group back.
         if self.store.owned_count(owner, cap + 1).await? > cap {
@@ -306,6 +316,9 @@ impl Groups {
             let Some(fields) = model::patch_group(&group, patch)? else {
                 return Ok(group.to_wire());
             };
+            // Checked once the caller may manage the group (§5.5: `403`
+            // before `400`), and claimed before the write.
+            let avatar = self.prepare_avatar(actor, &group, &fields).await?;
             // Only the holder of the claim on the next revision writes it
             // (claims.rs: a guarded update is now compare-and-set, so the claim is
             // belt and braces that could be simplified away).
@@ -318,10 +331,15 @@ impl Groups {
                 lost_claim(attempt).await;
                 continue;
             }
+            if !avatar.claim.fresh(self.now()) {
+                self.store.release(&next, claimed_at).await?;
+                return Err(GroupError::Slow);
+            }
             let guard = self.guard(group_id, vec![News::Group]);
             let written = self.store.update_group(&group, &fields, now).await;
             guard.settle(&written, Option::is_none);
             if let Some(updated) = written? {
+                self.settle_avatar(&group, &fields, &avatar).await;
                 return Ok(updated.to_wire());
             }
             // Wrote nothing: free the revision for the retry (claims.rs).
@@ -345,7 +363,7 @@ impl Groups {
             .await?
             .iter()
             .filter(|c| access::can_read_channel(&g.standing, &policy, &c.policy()))
-            .map(StoredChannel::to_wire)
+            .map(|c| self.channel_wire(c))
             .collect())
     }
 
@@ -361,7 +379,7 @@ impl Groups {
         // just before this call.
         let started = Instant::now();
         self.group_for(actor, group_id, actions::MANAGE).await?;
-        let (kind, fields) = model::new_channel(req)?;
+        let (kind, fields) = model::new_channel(req, self.hosts_calls())?;
         if self.channel_count(group_id).await? >= MAX_CHANNELS_PER_GROUP {
             return Err(GroupError::Forbidden(CHANNEL_LIMIT));
         }
@@ -378,7 +396,7 @@ impl Groups {
             return Err(GroupError::Forbidden(CHANNEL_LIMIT));
         }
         self.confirm_channel(group_id, &channel.id, started).await?;
-        Ok(channel.to_wire())
+        Ok(self.channel_wire(&channel))
     }
 
     /// Make a channel just written `pending` visible, once its group is
@@ -421,11 +439,8 @@ impl Groups {
         group_id: &str,
         channel_id: &str,
     ) -> Result<Channel, GroupError> {
-        Ok(self
-            .read_channel(caller, group_id, channel_id)
-            .await?
-            .1
-            .to_wire())
+        let (_, channel) = self.read_channel(caller, group_id, channel_id).await?;
+        Ok(self.channel_wire(&channel))
     }
 
     /// `PATCH /api/groups/{groupId}/channels/{channelId}`: needs `manage`.
@@ -443,8 +458,8 @@ impl Groups {
             if channel.doc.unreadable {
                 return Err(GroupError::Conflict(UNREADABLE));
             }
-            let Some(fields) = model::patch_channel(&channel, patch)? else {
-                return Ok(channel.to_wire());
+            let Some(fields) = model::patch_channel(&channel, patch, self.hosts_calls())? else {
+                return Ok(self.channel_wire(&channel));
             };
             let next = claims::channel_key(&channel.id, channel.revision.saturating_add(1));
             // The lease runs from the clock at claiming, not from the
@@ -459,7 +474,8 @@ impl Groups {
             let written = self.store.update_channel(&channel, &fields, now).await;
             guard.settle(&written, Option::is_none);
             if let Some(updated) = written? {
-                return Ok(updated.to_wire());
+                self.call_limit_changed(&channel, &updated);
+                return Ok(self.channel_wire(&updated));
             }
             self.store.release(&next, claimed_at).await?;
         }

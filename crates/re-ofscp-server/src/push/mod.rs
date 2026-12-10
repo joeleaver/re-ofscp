@@ -6,12 +6,17 @@
 //! - [`queue`], [`lane`]: pushes waiting to be sent. Offering one never
 //!   waits.
 //! - [`deliver`], [`known`]: sending one to each of its user's subscriptions.
+//! - [`removals`]: deleting dead subscriptions, and trying again when that
+//!   fails.
 //! - [`encrypt`], [`preview`]: what is sent.
 //!
 //! A [`Job`] names a message and holds nothing of it. What a push says is
 //! made just before each send by [`Source::payload`], from what may be read
-//! then (security requirements 5 and 7); the notification feed is the
-//! source (`notifications/push.rs`).
+//! then (security requirements 5 and 7). The notification feed is the
+//! source of channel activity (`notifications/push.rs`), direct
+//! messages of a DM's push (`dms/push.rs`, kind [`DM_KIND`]), and direct
+//! calls of the ring, ring-ended and missed-call pushes (`calls/notices`,
+//! kinds [`CALL_KIND`], [`CALL_ENDED_KIND`], [`MISSED_CALL_KIND`]).
 //!
 //! Endpoints are capability URLs: neither they nor subscriptions' keys
 //! appear in any log, error or `Debug` output.
@@ -22,6 +27,7 @@ pub mod known;
 pub mod lane;
 pub mod preview;
 pub mod queue;
+pub mod removals;
 pub mod request;
 pub mod routes;
 pub mod store;
@@ -40,8 +46,9 @@ use self::encrypt::Recipient;
 use self::known::Nobody;
 use self::lane::Lanes;
 use self::queue::{Hold, Limits, Run};
+use self::removals::Removals;
 use self::request::Endpoint;
-use self::store::{MAX_PER_USER, SubscriptionStore, class};
+use self::store::{MAX_PER_USER, SubscriptionStore};
 use self::vapid::VapidKey;
 use crate::accounts::store::AccountStore;
 use crate::accounts::{Revocation, RevocationListener};
@@ -50,11 +57,15 @@ use crate::outbound::{OutboundClient, OutboundError};
 use crate::ratelimit::{Limited, RateLimiter};
 use crate::signing::Clock;
 
-/// Pushes handled at once, each for a different user of its lane.
+/// Pushes handled at once by the direct and `message` lanes, each for a
+/// different user of its lane ([`Limits::slots`]).
 pub const DRAINERS: usize = 16;
+/// Pushes handled at once by the call lane, on top of [`DRAINERS`]
+/// (`lane.rs`), when [`Limits::slots`] is the default.
+pub const CALL_DRAINERS: usize = lane::quarter(DRAINERS);
 /// Requests to push services at once: a slot for every subscription of
 /// every push being handled, so none waits for one after its checks.
-const MAX_IN_FLIGHT: usize = DRAINERS * MAX_PER_USER;
+const MAX_IN_FLIGHT: usize = (DRAINERS + CALL_DRAINERS) * MAX_PER_USER;
 /// Requests at once to one push service (registrable domain). Most browsers
 /// share a few services, so this is far above the federation's cap.
 const MAX_IN_FLIGHT_PER_SERVICE: usize = 64;
@@ -64,19 +75,56 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Most users whose rates are tracked.
 const RATE_KEYS: usize = 10_000;
 
-/// One push to make: that `owner` has a new entry of `kind` about a message.
+/// The [`Job::kind`] of a DM's push (§10.3 `data.type`).
+pub const DM_KIND: &str = "dm";
+
+/// The [`Job::kind`] of a ring push (§10.3 `data.type` `call`).
+pub const CALL_KIND: &str = "call";
+/// The [`Job::kind`] of a ring-ended push (§10.3 `callEnded`).
+pub const CALL_ENDED_KIND: &str = "callEnded";
+/// The [`Job::kind`] of a missed-call push (§10.3 `missedCall`).
+pub const MISSED_CALL_KIND: &str = "missedCall";
+
+/// Whether `kind` is one of a direct call's pushes.
+pub fn is_call_kind(kind: &str) -> bool {
+    [CALL_KIND, CALL_ENDED_KIND, MISSED_CALL_KIND].contains(&kind)
+}
+
+/// One push to make: that `owner` has a new entry of `kind` about a
+/// message, (kind [`DM_KIND`]) a new DM in their inbox, or (the
+/// [`is_call_kind`] kinds) a direct call ringing them, its ring ending, or
+/// a missed call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Job {
     /// Whose subscriptions it goes to.
     pub owner: Actor,
-    /// The entry's type (§10.1).
+    /// The entry's type (§10.1), [`DM_KIND`], or a call push's kind.
     pub kind: &'static str,
-    /// The message's channel.
+    /// The message's log: its channel, or a DM's (or a call's) `dmId`.
     pub channel_id: String,
-    /// The channel's group.
+    /// The channel's group; `""` for a DM or a call (`messages::DM_GROUP`).
     pub group_id: String,
-    /// The message.
+    /// The message, or for a call push the call's id.
     pub message_id: String,
+}
+
+impl Job {
+    /// Whether no other kind of push may take this one's place in its
+    /// user's full line (`queue.rs`): a ring-ended push, without which a
+    /// phone that rings goes on ringing.
+    pub fn keeps_its_place(&self) -> bool {
+        self.kind == CALL_ENDED_KIND
+    }
+
+    /// Whether this is the ring-ended push of `ring`'s ring push, and so
+    /// worth nothing once that one is dropped.
+    pub fn ends(&self, ring: &Job) -> bool {
+        self.kind == CALL_ENDED_KIND
+            && ring.kind == CALL_KIND
+            && self.owner == ring.owner
+            && self.channel_id == ring.channel_id
+            && self.message_id == ring.message_id
+    }
 }
 
 /// What [`Source::payload`] returns.
@@ -88,6 +136,24 @@ pub trait Source: Send + Sync {
     /// message exists, what it says, and that its user may be told. `None`
     /// (a reason to send nothing) also when that cannot be read.
     fn payload<'a>(&'a self, job: &'a Job) -> PayloadFuture<'a>;
+
+    /// Whether `job` may go to the subscription `subscription`, which
+    /// belongs to the device key `key_id`: read just before each attempt,
+    /// after every other check, with nothing awaited from it to the
+    /// request. Every subscription of the user by default; a ring push
+    /// goes only to those whose device key has no live connection, and a
+    /// ring-ended push only to those that were sent the ring (§10.3).
+    fn admits(&self, _job: &Job, _subscription: &str, _key_id: &str) -> bool {
+        true
+    }
+
+    /// The push service took `job` for `subscription`.
+    fn sent(&self, _job: &Job, _subscription: &str) {}
+
+    /// The `TTL` to send `job` with, in seconds, when not the default.
+    fn ttl(&self, _job: &Job) -> Option<u64> {
+        None
+    }
 }
 
 /// How often pushes are sent and tried.
@@ -101,6 +167,9 @@ pub struct Pace {
     pub deadline: Duration,
     /// Pushes of one lane a user gets at once, and per minute after that.
     pub per_user: (u32, u32),
+    /// The wait before trying again to delete a dead subscription; it
+    /// doubles after each failure ([`removals`]).
+    pub removal_retry: Duration,
 }
 
 impl Default for Pace {
@@ -110,6 +179,7 @@ impl Default for Pace {
             retry_delay: Duration::from_secs(1),
             deadline: Duration::from_secs(20),
             per_user: (10, 20),
+            removal_retry: removals::Bounds::default().first_wait,
         }
     }
 }
@@ -180,6 +250,8 @@ pub struct Push {
     contact: String,
     home: Authority,
     store: Arc<SubscriptionStore>,
+    /// Dead subscriptions whose deletion failed, tried again.
+    removals: Arc<Removals>,
     accounts: AccountStore,
     outbound: OutboundClient,
     clock: Arc<dyn Clock>,
@@ -187,6 +259,11 @@ pub struct Push {
     /// Attached once the feed is built (the feed offers pushes to this, so
     /// it is held weakly).
     source: OnceLock<Weak<dyn Source>>,
+    /// The source of DM pushes ([`DM_KIND`]), attached as `source` is.
+    dm_source: OnceLock<Weak<dyn Source>>,
+    /// The source of direct calls' pushes ([`is_call_kind`]), attached as
+    /// `source` is.
+    call_source: OnceLock<Weak<dyn Source>>,
     lanes: Lanes,
     nobody: Nobody,
     subscribes: RateLimiter,
@@ -220,11 +297,17 @@ impl Push {
                     }
                 })
             });
+            let store = Arc::new(SubscriptionStore::new(parts.db));
+            let bounds = removals::Bounds {
+                first_wait: parts.pace.removal_retry,
+                ..removals::Bounds::default()
+            };
             Self {
                 vapid: parts.vapid,
                 contact: parts.contact,
                 home: parts.home,
-                store: Arc::new(SubscriptionStore::new(parts.db)),
+                removals: Removals::new(store.clone(), bounds),
+                store,
                 accounts: parts.accounts,
                 outbound: parts.outbound.for_user_hosts(
                     &parts.allow_hosts,
@@ -234,6 +317,8 @@ impl Push {
                 clock: parts.clock,
                 pace: parts.pace,
                 source: OnceLock::new(),
+                dm_source: OnceLock::new(),
+                call_source: OnceLock::new(),
                 lanes: Lanes::new(&run, parts.limits, &parts.pace),
                 nobody: Nobody::default(),
                 subscribes: RateLimiter::new(20, 20, RATE_KEYS),
@@ -247,6 +332,34 @@ impl Push {
         if self.source.set(source).is_err() {
             tracing::warn!("web push already has a source; ignoring another");
         }
+    }
+
+    /// Make DM pushes' contents ([`DM_KIND`]) with `source` from now on.
+    /// Attached once; a later call changes nothing.
+    pub fn attach_dms(&self, source: Weak<dyn Source>) {
+        if self.dm_source.set(source).is_err() {
+            tracing::warn!("web push already has a DM source; ignoring another");
+        }
+    }
+
+    /// Make direct calls' pushes' contents ([`is_call_kind`]) with
+    /// `source` from now on. Attached once; a later call changes nothing.
+    pub fn attach_calls(&self, source: Weak<dyn Source>) {
+        if self.call_source.set(source).is_err() {
+            tracing::warn!("web push already has a call source; ignoring another");
+        }
+    }
+
+    /// The source of `job`'s contents.
+    fn source_of(&self, job: &Job) -> Option<Arc<dyn Source>> {
+        let slot = if job.kind == DM_KIND {
+            &self.dm_source
+        } else if is_call_kind(job.kind) {
+            &self.call_source
+        } else {
+            &self.source
+        };
+        slot.get().and_then(Weak::upgrade)
     }
 
     /// The key browsers subscribe with (§10.3).
@@ -268,8 +381,28 @@ impl Push {
     }
 
     /// Start no push until the returned [`Hold`]s are dropped (tests).
-    pub fn hold(&self) -> [Hold; 2] {
+    pub fn hold(&self) -> [Hold; 3] {
         self.lanes.hold()
+    }
+
+    /// Drop every ring push put off until its user's rest ends, and any
+    /// put off from now on, so that [`Self::flush`] waits for none: at
+    /// shutdown, where the rings end with the process
+    /// ([`queue::Queue::stop_delaying`]).
+    pub fn stop_delaying(&self) {
+        self.lanes.stop_delaying();
+    }
+
+    /// Dead subscriptions being deleted (`removals.rs`).
+    pub fn removals(&self) -> &Removals {
+        &self.removals
+    }
+
+    /// Stop trying again to delete dead subscriptions, at shutdown, after
+    /// [`Self::flush`]: their rows are left to the database
+    /// ([`Removals::stop`]).
+    pub fn stop_removing(&self) {
+        self.removals.stop();
     }
 
     /// Wait until every push offered so far has been sent or given up on.
@@ -335,21 +468,15 @@ impl Push {
 }
 
 /// A subscription ends with the device key it was made with
-/// (docs/decisions/0024). Deleting it here is housekeeping, and may fail:
-/// what stops its pushes is that every attempt looks the key up.
+/// (docs/decisions/0024). Deleting it here is housekeeping, tried again
+/// while it fails ([`Removals::revoked`]): what stops its pushes is that
+/// every attempt looks the key up.
 impl RevocationListener for Push {
     fn revoked(&self, r: &Revocation) {
         let Ok(owner) = Actor::new(&r.handle, self.home.clone()) else {
             return;
         };
-        let (store, key_id) = (self.store.clone(), r.key_id.clone());
-        tokio::spawn(async move {
-            if let Err(e) = store.delete_by_key(&owner, key_id.as_deref()).await {
-                tracing::warn!(
-                    error = class(&e),
-                    "deleting a revoked key's push subscriptions failed"
-                );
-            }
-        });
+        let at = unix_ms(self.clock.now());
+        self.removals.revoked(owner, r.key_id.clone(), at);
     }
 }

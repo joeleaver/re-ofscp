@@ -5,37 +5,13 @@
 
 mod common;
 
-use std::io;
-use std::sync::{Arc, Mutex};
-
 use axum::http::StatusCode;
 use common::groups::{create_group, env_with_remotes, id, local, remote, request};
 use common::harness::send;
 use common::invites::{create_invite, token};
 use common::members::group_with_policy;
+use common::web::capture_logs;
 use serde_json::json;
-use tracing::level_filters::LevelFilter;
-
-/// Log output, shared with the subscriber that writes it.
-#[derive(Clone, Default)]
-struct Captured(Arc<Mutex<Vec<u8>>>);
-
-impl io::Write for Captured {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-impl Captured {
-    fn text(&self) -> String {
-        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
-    }
-}
 
 // A current-thread runtime, so the thread-local subscriber sees every
 // span and event the requests make.
@@ -52,16 +28,7 @@ async fn invite_tokens_never_reach_the_logs() {
     .await);
     let t = token(&create_invite(&env, &alice, &g, json!({})).await);
 
-    let logs = Captured::default();
-    let writer = logs.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .json()
-        .with_current_span(true)
-        .with_span_list(true)
-        .with_max_level(LevelFilter::TRACE)
-        .with_writer(move || writer.clone())
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let (logs, _guard) = capture_logs();
 
     let redeem = format!("/api/invites/{t}/redeem");
     let guest = format!("/api/invites/{t}/guest");

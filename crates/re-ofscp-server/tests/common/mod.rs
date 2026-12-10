@@ -3,7 +3,12 @@
 
 pub mod accounts;
 pub mod admin;
+pub mod calls;
+pub mod cloudflare;
 pub mod contacts;
+pub mod direct;
+pub mod direct_push;
+pub mod dms;
 pub mod follows;
 pub mod gated;
 pub mod groups;
@@ -19,6 +24,7 @@ pub mod legacy;
 pub mod lost;
 pub mod mail;
 pub mod media;
+pub mod media_refs;
 pub mod members;
 pub mod messages;
 pub mod my_groups;
@@ -37,6 +43,7 @@ pub mod remote_peer;
 pub mod rhypedb;
 pub mod stall;
 pub mod upgrade;
+pub mod web;
 pub mod ws;
 
 use std::path::PathBuf;

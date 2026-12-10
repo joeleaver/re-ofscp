@@ -8,7 +8,10 @@
 mod common;
 
 use axum::http::StatusCode;
-use common::groups::{Env, Party, call, create_group, env_with_remotes, id, join, local, remote};
+use common::groups::{
+    Env, Party, call, create_group, env_with_remotes, env_without_edit_rate, id, join, local,
+    remote,
+};
 use common::harness::SIGNED_AT;
 use common::legacy;
 use common::members::{
@@ -428,7 +431,8 @@ async fn nicknames_set_during_a_transfer_are_kept() {
 
 #[tokio::test]
 async fn a_transfer_respects_both_parties_limits() {
-    let env = env_with_remotes(&[]).await;
+    // Reaches a limit or races far past the edit rate (decision 0026, *Rates*).
+    let env = env_without_edit_rate(&[]).await;
     let alice = local(&env, "alice").await;
     let bob = local(&env, "bob").await;
     let carol = local(&env, "carol").await;

@@ -117,7 +117,8 @@ pub async fn prefs(env: &Env, by: &Party) -> Vec<Value> {
     out["prefs"].as_array().unwrap().clone()
 }
 
-/// The `counts` object a feed or mark answer carries.
+/// The `counts` object a feed or mark answer carries on a provider that
+/// hosts no calls (no `missedCall`, §10.1).
 pub fn counts(mention: u64, reply: u64, message: u64) -> Value {
     json!({"mention": mention, "reply": reply, "message": message})
 }

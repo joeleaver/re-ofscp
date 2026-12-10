@@ -6,6 +6,8 @@
 //!   [`crate::messages::Notify`] seam).
 //! - [`background`]: the queue of what a create does not wait for.
 //! - [`all_mode`]: the `message` entries that queue's turns make.
+//! - [`missed_call`]: the `missedCall` entries of direct calls (§9.7),
+//!   made by the call layer (`calls/notices`).
 //! - [`push`]: offering new entries to Web Push (§10.3), and what it sends.
 //! - [`store`]: the `Notification` rows and each user's feed positions.
 //! - [`settings`]: the `NotificationSetting` rows.
@@ -17,12 +19,17 @@
 //! requirements 5 and 7): never made, never listed, never counted and never
 //! marked, so nothing tells the user more than the channel would. Nor is an
 //! entry made about a message by an actor the user has blocked
-//! (docs/decisions/0030), of any kind, so it is never pushed either.
+//! (docs/decisions/0030), of any kind, so it is never pushed either. A
+//! `missedCall` entry belongs to no channel: it is made only where the
+//! caller's DM would be delivered to the callee as an accepted
+//! conversation's (docs/decisions/0028, *Direct calls*), and it is always
+//! listed.
 
 mod all_mode;
 pub mod background;
 pub mod create;
 pub mod mentions;
+pub mod missed_call;
 mod push;
 pub mod request;
 pub mod routes;
@@ -30,13 +37,14 @@ pub mod settings;
 pub mod store;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
 use ofscp_core::wire::{
     Notification, NotificationCounts, NotificationKind, NotificationSetting, NotificationSubject,
     NotificationsResponse,
 };
-use ofscp_core::{Actor, Authority, LocalId};
+use ofscp_core::{Actor, Authority, DmId, LocalId};
 
 use crate::accounts::store::AccountStore;
 use crate::db::{Db, DbError};
@@ -94,6 +102,9 @@ pub struct Notifications {
     /// Messages whose `message` entries are still to be made, off the
     /// request path.
     background: Background,
+    /// Whether this provider hosts direct calls, and so counts missed
+    /// calls (§10.1 `counts.missedCall`).
+    missed_calls: AtomicBool,
 }
 
 impl std::fmt::Debug for Notifications {
@@ -135,6 +146,7 @@ impl Notifications {
                 hub: OnceLock::new(),
                 push: OnceLock::new(),
                 background: Background::new(run),
+                missed_calls: AtomicBool::new(false),
             }
         })
     }
@@ -156,6 +168,19 @@ impl Notifications {
         }
         let this: Arc<dyn crate::push::Source> = self.clone();
         push.attach(Arc::downgrade(&this));
+    }
+
+    /// This provider hosts direct calls (§9.7), whose missed calls the
+    /// feed holds: its answers' `counts` carry `missedCall` from now on
+    /// (§10.1), and not only for users who have such entries
+    /// ([`counts`]). Called by the call layer when it is built.
+    pub fn hosts_direct_calls(&self) {
+        self.missed_calls.store(true, Ordering::Relaxed);
+    }
+
+    /// Unseen entries per kind among `entries`.
+    fn counts(&self, entries: &[StoredEntry]) -> NotificationCounts {
+        counts(entries, self.missed_calls.load(Ordering::Relaxed))
     }
 
     /// Wait until every message a create queued so far has had its
@@ -180,15 +205,29 @@ impl Notifications {
         &self.background
     }
 
-    /// `actor`'s entries about channels they can read now.
+    /// `actor`'s entries about channels they can read now, and their
+    /// missed calls.
     async fn visible(&self, actor: &Actor) -> Result<Vec<StoredEntry>, DbError> {
         let entries = self.feed.entries(&actor.to_string()).await?;
-        let channels: BTreeSet<&str> = entries.iter().map(|e| e.channel_id.as_str()).collect();
+        let channels: BTreeSet<&str> = entries
+            .iter()
+            .filter(|e| !e.is_call())
+            .map(|e| e.channel_id.as_str())
+            .collect();
         let ids: Vec<String> = channels.into_iter().map(str::to_owned).collect();
-        let readable = self.groups.readable_among(actor, &ids).await?;
+        let readable = if ids.is_empty() {
+            None
+        } else {
+            Some(self.groups.readable_among(actor, &ids).await?)
+        };
         Ok(entries
             .into_iter()
-            .filter(|e| readable.channels.contains_key(&e.channel_id))
+            .filter(|e| {
+                e.is_call()
+                    || readable
+                        .as_ref()
+                        .is_some_and(|r| r.channels.contains_key(&e.channel_id))
+            })
             .collect())
     }
 
@@ -199,7 +238,7 @@ impl Notifications {
         query: &ListQuery,
     ) -> Result<NotificationsResponse, NotificationError> {
         let mut entries = self.visible(actor).await?;
-        let counts = counts(&entries);
+        let counts = self.counts(&entries);
         entries.retain(|e| {
             query.kind.is_none_or(|k| e.kind == k) && query.before.is_none_or(|b| e.n < b)
         });
@@ -210,7 +249,10 @@ impl Notifications {
         } else {
             None
         };
-        let items = entries.iter().map(to_wire).collect::<Result<_, _>>()?;
+        let items = entries
+            .iter()
+            .map(|e| to_wire(actor, e))
+            .collect::<Result<_, _>>()?;
         Ok(NotificationsResponse {
             items,
             counts,
@@ -240,7 +282,7 @@ impl Notifications {
             .map(|e| e.id.clone())
             .collect();
         if targets.is_empty() {
-            return Ok((0, counts(&entries)));
+            return Ok((0, self.counts(&entries)));
         }
         let changed = self
             .feed
@@ -254,7 +296,7 @@ impl Notifications {
                 *e = now;
             }
         }
-        Ok((affected, counts(&entries)))
+        Ok((affected, self.counts(&entries)))
     }
 
     /// `GET /api/me/notification-settings`.
@@ -305,38 +347,51 @@ impl Notifications {
     }
 }
 
-/// Unseen entries per kind.
-fn counts(entries: &[StoredEntry]) -> NotificationCounts {
+/// Unseen entries per kind. `missedCall` (optional in §10.1) where direct
+/// calls are hosted (`missed_calls`), and wherever `entries` hold one: a
+/// provider that stopped hosting calls still lists the missed calls made
+/// before, and §10.1's `counts` are the unseen entries of each type, so
+/// it counts them too rather than leave them out of the badge.
+fn counts(entries: &[StoredEntry], missed_calls: bool) -> NotificationCounts {
     let unseen = |k: &str| {
         entries
             .iter()
             .filter(|e| e.seen_at == 0 && e.kind == k)
             .count() as u64
     };
+    let any_missed = || entries.iter().any(|e| e.kind == kind::MISSED_CALL);
     NotificationCounts {
         mention: unseen(kind::MENTION),
         reply: unseen(kind::REPLY),
         message: Some(unseen(kind::MESSAGE)),
-        // No missed-call entries exist until direct calls do
-        // (docs/decisions/0028, PR 6), so the optional count is left out.
-        missed_call: None,
+        missed_call: (missed_calls || any_missed()).then(|| unseen(kind::MISSED_CALL)),
     }
 }
 
-/// An entry's wire form.
-fn to_wire(e: &StoredEntry) -> Result<Notification, DbError> {
+/// The wire form of `owner`'s entry `e`.
+fn to_wire(owner: &Actor, e: &StoredEntry) -> Result<Notification, DbError> {
     let bad = |what: &str| DbError::Decode(format!("notification {}: bad {what}", e.id));
     let id = |v: &str, what: &str| LocalId::new(v).map_err(|_| bad(what));
     let set = |unix: i64| (unix > 0).then(|| timefmt::timestamp(unix));
-    Ok(Notification {
-        id: id(&e.id, "id")?,
-        kind: NotificationKind::from(e.kind.as_str()),
-        subject: NotificationSubject::Message {
+    let author = Actor::parse_canonical(&e.author).map_err(|_| bad("author"))?;
+    let subject = if e.is_call() {
+        NotificationSubject::Call {
+            call_id: id(&e.call_id, "call id")?,
+            dm_id: DmId::derive(owner, &author),
+            video: Some(e.video),
+        }
+    } else {
+        NotificationSubject::Message {
             source_message_id: id(&e.message_id, "message id")?,
             channel_id: id(&e.channel_id, "channel id")?,
             group_id: id(&e.group_id, "group id")?,
-        },
-        author: Actor::parse_canonical(&e.author).map_err(|_| bad("author"))?,
+        }
+    };
+    Ok(Notification {
+        id: id(&e.id, "id")?,
+        kind: NotificationKind::from(e.kind.as_str()),
+        subject,
+        author,
         created_at: timefmt::timestamp(e.created_at),
         seen_at: set(e.seen_at),
         read_at: set(e.read_at),
@@ -348,4 +403,37 @@ fn to_wire(e: &StoredEntry) -> Result<Notification, DbError> {
 pub async fn purge_channel(db: &Db, channel_id: &str) -> Result<(), DbError> {
     store::purge_channel(db, channel_id).await?;
     settings::purge_channel(db, channel_id).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(kind: &str, seen_at: i64) -> StoredEntry {
+        StoredEntry {
+            id: "ntf_1".to_owned(),
+            n: 1,
+            kind: kind.to_owned(),
+            message_id: String::new(),
+            channel_id: String::new(),
+            group_id: String::new(),
+            call_id: "call_1".to_owned(),
+            video: false,
+            author: "bob@a.example".to_owned(),
+            created_at: 0,
+            seen_at,
+            read_at: 0,
+        }
+    }
+
+    #[test]
+    fn missed_calls_are_counted_where_hosted_or_held() {
+        let mention = [entry(kind::MENTION, 0)];
+        assert_eq!(counts(&mention, false).missed_call, None);
+        assert_eq!(counts(&mention, true).missed_call, Some(0));
+        // No longer hosted, the entries made before are still counted.
+        let held = [entry(kind::MISSED_CALL, 0), entry(kind::MISSED_CALL, 5)];
+        assert_eq!(counts(&held, false).missed_call, Some(1));
+        assert_eq!(counts(&held[1..], false).missed_call, Some(0));
+    }
 }

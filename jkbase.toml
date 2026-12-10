@@ -27,10 +27,20 @@
 #   jkbase secret set ADMIN_SETUP_TOKEN=$(openssl rand -hex 24)   # remove once an admin exists
 #   jkbase secret set ADMIN_BASE_URL=https://re-ofscp-admin.jkbase.app   # required with
 #     ADMIN_SECRET_KEY; must be that domain
+#   Calls (§9; docs/decisions/0028), off without these. Mesh calls need an
+#   ICE provider (CALLS_TURN_*) and CALLS_ENABLED=true. The forwarding unit
+#   (`sfu`) also needs its switch and its public address, and a jkbase admin
+#   to pin [l4.sfu] below to external UDP port 24000:
+#   jkbase secret set CALLS_SFU_ENABLED=true
+#   jkbase secret set CALLS_SFU_PUBLIC_IP=<the host's public IPv4>
+#   jkbase secret set CALLS_SFU_PUBLIC_PORT=24000   # the pinned external port
+#   Optional: CALLS_SFU_GUEST_PORT (default 24000; must equal guest_port
+#   below), CALLS_SFU_EGRESS_BPS (bytes/s, default 24 MiB/s) and
+#   CALLS_SFU_MONTHLY_BYTES (default 60 GiB).
 #   jkbase deploy
 #
 # The runtime clears the environment: every env var the server reads
-# (see crates/re-ofscp-server/src/config.rs) is supplied as a secret.
+# (see crates/re-ofscp-server/src/config/mod.rs) is supplied as a secret.
 
 [project]
 name = "re-ofscp"
@@ -68,3 +78,18 @@ domain = "re-ofscp-admin"
 "/media/*" = { service = "server", name = "app" }
 # Where the console used to be: the app answers 301 to the console's host.
 "/admin" = { service = "server", name = "app" }
+# Web pages (docs/decisions/0035): sign-up and recovery, and their files.
+# Checked against `web::paths()` by tests/scaffold.rs.
+"/register" = { service = "server", name = "app" }
+"/recover" = { service = "server", name = "app" }
+"/web/*" = { service = "server", name = "app" }
+
+# The calls forwarding unit's media (docs/decisions/0028 "Infrastructure"):
+# jkbase forwards the external UDP port (pinned to 24000 by an admin) to
+# 127.0.0.1:guest_port, where the app binds when CALLS_SFU_ENABLED=true.
+# Checked against the server's default CALLS_SFU_GUEST_PORT by
+# tests/scaffold.rs.
+[l4.sfu]
+proto = "udp"
+guest_port = 24000
+idle_timeout = 60

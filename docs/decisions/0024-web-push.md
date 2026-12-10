@@ -82,8 +82,9 @@ DMs are not built, so nothing pushes them. A push's contents come from a
   exception for it.
 - **A subscription belongs to the device key that signed its latest
   subscribe**, so a lost or logged-out device gets no previews. Revoking the
-  key (or disabling the account) deletes its subscriptions in the background;
-  if that fails, or a subscribe lands just after it, the next push finds the
+  key (or disabling the account) deletes its subscriptions in the background,
+  tried again while it fails (*Dead subscriptions*, below). If a subscribe
+  lands just after it, or the removal is given up, the next push finds the
   key revoked, sends nothing and deletes the row. A client that changes its
   key must subscribe again with the new one, before or after.
 - **Eight subscriptions per user.** One more drops the one subscribed
@@ -92,6 +93,10 @@ DMs are not built, so nothing pushes them. A push's contents come from a
 - 20 subscribes at once per user and 20 a minute after that, then `429`.
 - Unsubscribe deletes the caller's row for the endpoint and answers `204`
   whether or not there was one, so it tells nothing about anyone else's.
+- When the database is unavailable or busy, or a write's outcome is unknown,
+  subscribe and unsubscribe answer `503` with `Retry-After: 1`. Either may
+  be sent again as it is: it leaves the same rows whether or not the failed
+  attempt landed.
 
 ### Queueing (`src/push/queue.rs`)
 
@@ -103,7 +108,8 @@ DMs are not built, so nothing pushes them. A push's contents come from a
   the poster (as 0023's queue is): the feed entry is the record, and the push
   only a hint of it, so past a bound pushes are **dropped**: a user's oldest
   past 16 of theirs, the new one past 8192 in all. Drops are logged at each
-  power of two.
+  power of two. A ring-ended push gives way to no other kind
+  (0028, **Pushes and missed calls**).
 - **Two lanes** (`src/push/lane.rs`), each with its own queue, bounds, rate,
   drainers and rests: mentions and replies, and `message` entries. One
   message makes a `message` entry for every `all`-mode member, so a busy
@@ -118,7 +124,9 @@ DMs are not built, so nothing pushes them. A push's contents come from a
   user who never subscribed usually costs one read in that time, not one per
   message.
 - At most 16 pushes are handled at once (12 and 4), one per user and lane,
-  users taking turns.
+  users taking turns. A third lane, for direct calls' ring and ring-ended
+  pushes, has 4 drainers of its own on top (0028, **Pushes and missed
+  calls**).
 - **A user whose push service took more than a second rests**: for four times
   as long as it took (requests, and the waits its failures caused), that
   user's pushes of that lane whose turn comes are dropped. It does not matter
@@ -128,7 +136,11 @@ DMs are not built, so nothing pushes them. A push's contents come from a
   a drainer of a lane for about a fifth of the time at most. Without a free
   slot a push holds one for 4 s of retry waits and no rest follows; and many such accounts together can still slow
   everyone's pushes (there is no open registration). The price is that their
-  other browsers miss pushes meanwhile.
+  other browsers miss pushes meanwhile. A ring push is put off until the
+  rest ends instead (0028): put-off pushes wait outside the user's line, at
+  most 16 per user (the oldest gives way) and counted toward the 8192, and
+  when their time comes they join the line in the order they were put off,
+  under its rules. A graceful shutdown drops them rather than waiting.
 
 ### Delivery (`src/push/deliver.rs`)
 
@@ -172,6 +184,35 @@ DMs are not built, so nothing pushes them. A push's contents come from a
   bound. A success, or subscribing again, ends that.
   Having no slot or a failed check does not count as its failure; a network
   error does, though it may be ours.
+
+### Dead subscriptions (`src/push/removals.rs`)
+
+- A subscription is dead when its push service answers `404` or `410`, or
+  its device key is revoked (at a push's check, or announced by the
+  accounts). Its row is deleted at once, unless it was subscribed again
+  since it was read (`rev`).
+- **A delete that fails** (the database unavailable, a write conflict) is
+  kept in memory and tried again after 1 s, doubling up to 60 s, ten tries
+  in all. **Meanwhile nothing is pushed to that row**: delivery skips a row
+  whose removal is pending. A row subscribed again since has a new `rev`,
+  so it is neither skipped nor deleted, and the retry that finds it so is
+  done. A revoked key's rows are removed the same way: read as the
+  revocation is announced, each deleted on its own, and the read itself
+  tried again if it fails. When every key of an account stopped verifying
+  (`key_id` none), every read, the first included, takes only the rows
+  last subscribed no later than the revocation, since the user may have
+  signed in and subscribed again before it.
+- At most 4096 removals are kept. One more, one given up on, and those kept
+  at shutdown (after the push queue's drain) are dropped, and logged.
+- **The database stays the truth.** What is kept is per process and lost
+  with it. A row it leaves behind is not lost track of: a dead endpoint
+  answers `410` to the next push (after a restart too), and the cycle
+  starts again; a revoked key's row is never sent to, since every attempt
+  looks the key up, and is deleted by the next push to its user. A row
+  last subscribed in the same millisecond as others of its user can have a
+  later time than the revocation, and an every-key read then leaves it; it
+  is not sent to while its keys do not verify, and the next push to its
+  user deletes it.
 
 ### What a push says (`src/push/preview.rs`, `src/notifications/push.rs`)
 

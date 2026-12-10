@@ -2,7 +2,7 @@
 //! outside `groups/row_write.rs` writes a `Membership` row, except ending a
 //! deleted group's memberships (`groups/ending.rs`) and purging them
 //! (`groups/store.rs`); nothing outside `groups/owner_store.rs` writes a
-//! group's `owner`, except creating the group (`groups/store.rs`). Every
+//! group's `owner`, except creating the group (`groups/store_group_writes.rs`). Every
 //! such write must speak row versions or the group's revision, so one
 //! written anywhere else would break the transfer protocol's invariants.
 //!
@@ -222,7 +222,9 @@ fn only_owner_store_writes_owners() {
         .collect();
     let stray: Vec<_> = others
         .iter()
-        .filter(|(file, text)| !(*file == "groups/store.rs" && text.starts_with("Group.create(")))
+        .filter(|(file, text)| {
+            !(*file == "groups/store_group_writes.rs" && text.starts_with("Group.create("))
+        })
         .collect();
     assert!(
         stray.is_empty(),

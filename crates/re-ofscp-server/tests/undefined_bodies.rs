@@ -7,7 +7,9 @@ mod common;
 use axum::http::StatusCode;
 use common::contacts::{ask, blocks, list as contacts};
 use common::follows::{follow, list as follows, remote_channel};
-use common::groups::{Env, Party, create_group, env_with_remotes, group_body, id, join, local};
+use common::groups::{
+    Env, Party, create_group, env_with_remotes, env_without_edit_rate, group_body, id, join, local,
+};
 use common::invites::{create_invite, redeem, rows_of_group, token};
 use common::members::{group_with_policy, join_http, roster};
 use common::messages::{Chan, call, post, public_channel, raw, text};
@@ -65,7 +67,8 @@ async fn message_and_reaction(env: &Env, by: &Party, chan: &Chan, body: &str) {
 
 #[tokio::test]
 async fn deletes_ignore_an_undefined_body() {
-    let env = env_with_remotes(&[]).await;
+    // Reaches a limit or races far past the edit rate (decision 0026, *Rates*).
+    let env = env_without_edit_rate(&[]).await;
     let alice = local(&env, "alice").await;
     let bob = local(&env, "bob").await;
     let remote = "https://b.example/api/groups/grp_9";

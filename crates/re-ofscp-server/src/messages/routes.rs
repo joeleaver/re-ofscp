@@ -32,7 +32,7 @@ use serde_json::Value;
 use serde_json::value::RawValue;
 
 use super::Created;
-use super::error::{DbOutcome, MessageError, db_outcome};
+use super::error::{DbOutcome, MessageError, Refusal, db_outcome};
 use super::reactions::Added;
 use super::validate::Invalid;
 use crate::AppState;
@@ -58,6 +58,8 @@ impl From<MessageError> for Problem {
             MessageError::Invalid(i) => Problem::bad_request().with_detail(i.0),
             MessageError::BadCursor(c) => Problem::bad_request().with_detail(c.to_string()),
             MessageError::Conflict(d) => Problem::conflict().with_detail(d),
+            MessageError::Refused(Refusal::Refused) => Problem::dm_refused(),
+            MessageError::Refused(Refusal::Pending) => Problem::dm_request_pending(),
             MessageError::Numbering(c) => {
                 tracing::info!(channel = %c, "message operation: channel being numbered");
                 Problem::service_unavailable(super::numbering::RETRY_AFTER_SECS)
@@ -226,7 +228,7 @@ async fn reactions(
 /// (zero-length) body is not checked; any other must match
 /// `reaction-put-request.json`. Of members with the same name the last counts
 /// (decision 0020, *Optional request bodies*), which a derived decode refuses.
-fn reaction_put(body: &[u8]) -> Result<ReactionPut, Invalid> {
+pub(crate) fn reaction_put(body: &[u8]) -> Result<ReactionPut, Invalid> {
     let Some(body) = optional_body::present(body) else {
         return Ok(ReactionPut::default());
     };

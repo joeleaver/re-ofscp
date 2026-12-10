@@ -19,8 +19,11 @@
 //! - `belonging.rs`: every group a user belongs to, read so that none is
 //!   missing while it changes hands.
 //! - `deletion.rs`: deleting a group.
+//! - `avatar.rs`: checking, claiming and releasing a group's avatar (§5.5).
 //! - `detached.rs`: the task, permit and announcing guard every group
 //!   change runs under; `entries.rs`: the public operations, each run so.
+//! - [`calls`]: hosting calls in `call` channels: the live summary and
+//!   the call permissions (§9.4, §9.6).
 //! - `ending.rs`: ending a deleted group's memberships, announcing each to
 //!   the [`MembershipListener`]s, before the purge.
 //!
@@ -31,11 +34,14 @@
 
 pub mod access;
 mod admission;
+mod avatar;
 mod belonging;
+pub mod calls;
 mod claims;
 mod deletion;
 mod detached;
 pub mod discoverable;
+pub mod edit_rate;
 mod ending;
 mod entries;
 mod guest_upgrade;
@@ -75,7 +81,7 @@ pub use detached::MemberEvents;
 pub use member_ops::Updated;
 pub use roster_view::{Listing, MembershipPrivacy};
 
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 use std::time::Duration;
 
 use re_ofscp_types::{Actor, Authority};
@@ -83,6 +89,7 @@ use tokio::sync::{Semaphore, broadcast};
 use tokio_util::task::TaskTracker;
 
 use crate::accounts::AccountStore;
+use crate::calls::live::CallBook;
 use crate::db::{Db, DbError};
 use crate::signing::Clock;
 use store::GroupStore;
@@ -206,6 +213,15 @@ pub struct Groups {
     edits: Arc<Semaphore>,
     /// Each caller's share of [`Self::edits`].
     edit_shares: Arc<shares::Shares>,
+    /// How often each caller may start one of [`Self::edits`]
+    /// (`edit_rate.rs`).
+    edit_rate: Arc<edit_rate::EditRate>,
+    /// The live calls, set once at startup when this provider hosts calls
+    /// (`calls.rs`; §9.1).
+    calls: OnceLock<Arc<CallBook>>,
+    /// The uploads, set once at startup when this provider stores media:
+    /// group avatars are checked and claimed against them (`avatar.rs`).
+    media: OnceLock<Arc<crate::media::Media>>,
 }
 
 impl std::fmt::Debug for Groups {
@@ -238,8 +254,22 @@ impl Groups {
                 shares::MAX_EDITS_PER_ACTOR,
                 shares::MAX_EDITS_PER_PROVIDER,
             )),
+            edit_rate: Arc::new(edit_rate::EditRate::new(
+                home.clone(),
+                edit_rate::EditRates::default(),
+            )),
+            calls: OnceLock::new(),
+            media: OnceLock::new(),
             home,
         }
+    }
+
+    /// These groups, each caller held to `rates` of changes instead of the
+    /// defaults (`edit_rate.rs`). Before the service is shared.
+    #[must_use]
+    pub fn with_edit_rates(mut self, rates: edit_rate::EditRates) -> Self {
+        self.edit_rate = Arc::new(edit_rate::EditRate::new(self.home.clone(), rates));
+        self
     }
 
     /// This provider's authority.

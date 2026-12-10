@@ -4,6 +4,7 @@
 use ofscp_core::wire::Content;
 use ofscp_core::{Actor, Authority};
 
+use super::DM_KIND;
 use crate::notifications::store::kind;
 
 /// Longest preview, counted in UTF-16 code units: never more than 120
@@ -16,12 +17,19 @@ pub fn title(kind: &str, author: &Actor, home: &Authority) -> String {
     let what = match kind {
         kind::MENTION => "mention",
         kind::REPLY => "reply",
+        DM_KIND => "direct message",
         _ => "message",
     };
-    if author.is_local_to(home) {
-        format!("New {what} from {}", author.handle())
+    format!("New {what} from {}", name(author, home))
+}
+
+/// How a push names `actor`: a local one by its handle, a remote one in
+/// full, so it is never taken for a local one (§10.3).
+pub fn name(actor: &Actor, home: &Authority) -> String {
+    if actor.is_local_to(home) {
+        actor.handle().to_owned()
     } else {
-        format!("New {what} from {author}")
+        actor.to_string()
     }
 }
 

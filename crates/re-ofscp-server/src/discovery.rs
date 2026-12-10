@@ -1,9 +1,18 @@
 //! `GET /.well-known/ofscp-provider`, the provider discovery document (§3.1).
 //!
-//! The document depends only on configuration, so it is built and
-//! serialized once at startup, with a strong `ETag` over its exact bytes.
+//! The document depends on configuration, and on the operator's icon
+//! (`provider_icon`), which an admin may change at any time. It is
+//! serialized once at startup, and again whenever the icon changes, with a
+//! strong `ETag` over its exact bytes: the next fetch after a change gets
+//! the new document, and a cache that kept the old one revalidates within
+//! [`CACHE_CONTROL_VALUE`]'s `max-age` and gets it then. Until the stored
+//! icon has been read, the document has no icon and is served
+//! [`UNCONFIRMED_CACHE_CONTROL`], so nobody keeps it.
 //! Capabilities state only what this provider implements today; each one
 //! grows as its feature lands (docs/decisions/0007).
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, PoisonError, RwLock};
 
 use axum::body::Bytes;
 use axum::extract::State;
@@ -28,20 +37,16 @@ pub const PATH: &str = "/.well-known/ofscp-provider";
 /// changed registration mode reaches peers within minutes (as Forumall).
 pub const CACHE_CONTROL_VALUE: &str = "public, max-age=300, must-revalidate";
 
+/// `Cache-Control` while the stored icon has not been read yet (the
+/// database is unreachable): the document may lack an icon it has, so
+/// every use must revalidate.
+pub const UNCONFIRMED_CACHE_CONTROL: &str = "no-cache";
+
 /// The account-recovery path (§4.1.3).
 pub const RECOVER_PATH: &str = "/api/auth/recover";
 
 /// Implementation name in `provider.software`.
 pub const SOFTWARE_NAME: &str = "re-ofscp";
-
-/// Whether §6.9 DM consent is served: advertised as `capabilities.dmConsent`
-/// and, with it, `GET|PUT /api/me/dm-settings` mounted
-/// (`blocks::routes::router`). §6.9 has a provider that does not advertise
-/// it answer those routes `404`, which the router's fallback does while
-/// they are not mounted. Off until DM consent gates DMs and message
-/// requests come with it (docs/decisions/0030, *DM consent*); turning it
-/// on is this one change.
-pub const DM_CONSENT: bool = false;
 
 /// The document for `config`. `recovery` says whether recovery mail can
 /// be sent, which alone puts `recovery_endpoint` in it (§4.1.3,
@@ -75,6 +80,8 @@ pub fn document(
                 registration: Some(config.registration.clone()),
             },
             public_keys: config.provider_key.public_entries(),
+            // The operator's icon, when one is set ([`Discovery::set_icon`]).
+            icon: None,
         },
         // Every capability this provider has an answer for is stated
         // explicitly, even when the answer is "none".
@@ -108,15 +115,18 @@ pub fn document(
                 shares_known_providers: Some(config.share_known_providers),
                 discover_feed: Some(true),
             }),
-            // No calls are hosted yet (docs/decisions/0028): the §9.1
-            // refusals apply.
-            calls: None,
+            // Calls are hosted once the operator switches them on and an ICE
+            // provider is configured (§9.1; `calls::host`), and then only
+            // `mesh` (`CallsConfig::capabilities`; decision 0028,
+            // *Delivery*). Otherwise the §9.1 refusals apply.
+            calls: config.calls.capabilities(),
             // §6.8 blocking is served (docs/decisions/0030): the block
             // routes, the contact refusals at each §6.7 *Blocks* step, the
-            // privacy and notification effects. §6.9 DM consent follows
-            // `DM_CONSENT`, with its routes.
+            // privacy and notification effects. §6.9 DM consent is served
+            // too: the DM gate (`dms::gate`), message requests, the
+            // DM-settings routes and accept and decline (decision 0030).
             blocking: Some(true),
-            dm_consent: DM_CONSENT.then_some(true),
+            dm_consent: Some(true),
         },
         endpoints: None,
     }
@@ -139,13 +149,9 @@ pub struct Published {
 }
 
 impl Published {
-    /// Serialize `config`'s document (see [`document`]).
-    pub fn new(
-        config: &Config,
-        recovery: bool,
-        max_upload_bytes: Option<u64>,
-    ) -> Result<Self, PublishError> {
-        let body = serde_json::to_vec(&document(config, recovery, max_upload_bytes))?;
+    /// Serialize `doc`.
+    fn of(doc: &DiscoveryDocument) -> Result<Self, PublishError> {
+        let body = serde_json::to_vec(doc)?;
         let etag = etag::strong(&body)?;
         Ok(Self {
             body: body.into(),
@@ -164,12 +170,79 @@ impl Published {
     }
 }
 
-/// `GET /.well-known/ofscp-provider`.
+/// The document served: configuration's, with the operator's icon.
+#[derive(Debug)]
+pub struct Discovery {
+    /// The document without an icon.
+    base: DiscoveryDocument,
+    /// What is served now.
+    current: RwLock<Arc<Published>>,
+    /// Whether the stored icon has been read (or set) since startup.
+    icon_known: AtomicBool,
+}
+
+impl Discovery {
+    /// `config`'s document (see [`document`]), with no icon until
+    /// [`Discovery::set_icon`].
+    pub fn new(
+        config: &Config,
+        recovery: bool,
+        max_upload_bytes: Option<u64>,
+    ) -> Result<Self, PublishError> {
+        let base = document(config, recovery, max_upload_bytes);
+        let current = RwLock::new(Arc::new(Published::of(&base)?));
+        Ok(Self {
+            base,
+            current,
+            icon_known: AtomicBool::new(false),
+        })
+    }
+
+    /// Serve `icon` as `provider.icon` from now on (none for `None`), and
+    /// count the icon as known. The caller passes only a stable `https`
+    /// URL of an upload this provider hosts (§3.1; `provider_icon`).
+    pub fn set_icon(&self, icon: Option<&str>) -> Result<(), PublishError> {
+        let mut doc = self.base.clone();
+        doc.provider.icon = icon.map(str::to_owned);
+        let published = Arc::new(Published::of(&doc)?);
+        *self.current.write().unwrap_or_else(PoisonError::into_inner) = published;
+        self.icon_known.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Whether the stored icon has been read since startup.
+    pub fn icon_known(&self) -> bool {
+        self.icon_known.load(Ordering::Acquire)
+    }
+
+    /// What is served now.
+    pub fn current(&self) -> Arc<Published> {
+        self.current
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The JSON bytes served now.
+    pub fn body(&self) -> Bytes {
+        self.current().body.clone()
+    }
+}
+
+/// `GET /.well-known/ofscp-provider`. The first fetch after startup reads
+/// the stored icon, if nothing has yet (`provider_icon`).
 pub async fn get(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let published = &state.discovery;
+    if !state.discovery.icon_known() {
+        state.provider_icon.load_for_discovery().await;
+    }
+    let cache_control = match state.discovery.icon_known() {
+        true => CACHE_CONTROL_VALUE,
+        false => UNCONFIRMED_CACHE_CONTROL,
+    };
+    let published = state.discovery.current();
     etag::json_response(
         &headers,
-        HeaderValue::from_static(CACHE_CONTROL_VALUE),
+        HeaderValue::from_static(cache_control),
         published.etag.clone(),
         published.body.clone(),
     )
@@ -291,19 +364,29 @@ mod tests {
     }
 
     #[test]
-    fn blocking_is_advertised_and_dm_consent_is_not() {
-        let caps = document(&config(&[]), false, None).capabilities;
-        assert_eq!(caps.blocking, Some(true));
-        assert_eq!(caps.dm_consent, DM_CONSENT.then_some(true));
+    fn an_icon_set_is_served_until_removed() {
+        let d = Discovery::new(&config(&[]), false, None).unwrap();
+        assert!(!d.icon_known());
+        let before = d.current().etag().clone();
+        let json = |d: &Discovery| serde_json::from_slice::<serde_json::Value>(&d.body()).unwrap();
+        assert!(json(&d)["provider"].get("icon").is_none());
+        d.set_icon(Some("https://social.example:8443/media/t/icon.png"))
+            .unwrap();
+        assert!(d.icon_known());
+        assert_eq!(
+            json(&d)["provider"]["icon"],
+            "https://social.example:8443/media/t/icon.png"
+        );
+        assert_ne!(d.current().etag(), &before);
+        d.set_icon(None).unwrap();
+        assert!(json(&d)["provider"].get("icon").is_none());
+        assert_eq!(d.current().etag(), &before);
     }
 
-    /// DM consent stays off until DMs and message requests enforce it
-    /// (decision 0030, *DM consent*): advertising it earlier would claim a
-    /// guarantee the server does not keep. The DM-consent work turns
-    /// `DM_CONSENT` on and removes this test with it.
     #[test]
-    #[allow(clippy::assertions_on_constants)]
-    fn dm_consent_stays_off_until_dms_enforce_it() {
-        assert!(!DM_CONSENT);
+    fn blocking_and_dm_consent_are_advertised() {
+        let caps = document(&config(&[]), false, None).capabilities;
+        assert_eq!(caps.blocking, Some(true));
+        assert_eq!(caps.dm_consent, Some(true));
     }
 }

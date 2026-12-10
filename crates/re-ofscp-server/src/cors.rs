@@ -57,6 +57,15 @@ pub const MEDIA_ALLOW_HEADERS: &str = "range";
 pub const MEDIA_EXPOSE_HEADERS: &str =
     "content-length, content-range, accept-ranges, content-disposition, etag, retry-after";
 
+/// `Access-Control-Allow-Methods` of two-step upload URLs (§3.4: the
+/// preflight for an `uploadUrl` MUST allow `PUT`).
+pub const UPLOAD_ALLOW_METHODS: &str = "PUT, OPTIONS";
+/// `Access-Control-Allow-Headers` of two-step upload URLs: every header
+/// the upload needs, which is `content-type` alone.
+pub const UPLOAD_ALLOW_HEADERS: &str = "content-type";
+/// `Access-Control-Expose-Headers` of two-step upload URLs.
+pub const UPLOAD_EXPOSE_HEADERS: &str = "content-type, retry-after";
+
 /// The CORS rules a path follows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scope {
@@ -64,11 +73,20 @@ pub enum Scope {
     Api,
     /// An attachment URL (§3.4, §5.8).
     Media,
+    /// A two-step upload's `uploadUrl` (§3.4, §5.8).
+    Upload,
 }
 
 /// Which CORS rules `path` follows, if any: every `/api/…` and
 /// `/.well-known/ofscp…` path except the admin API, and attachment URLs.
 pub fn scope(path: &str) -> Option<Scope> {
+    let upload = crate::media::presign::PUT_PREFIX;
+    if path
+        .strip_prefix(upload)
+        .is_some_and(|rest| rest.starts_with('/'))
+    {
+        return Some(Scope::Upload);
+    }
     if path.starts_with(crate::media::serve::PREFIX) {
         return Some(Scope::Media);
     }
@@ -118,6 +136,7 @@ fn preflight(scope: Scope) -> Response {
     let (methods, headers) = match scope {
         Scope::Api => (ALLOW_METHODS, ALLOW_HEADERS),
         Scope::Media => (MEDIA_ALLOW_METHODS, MEDIA_ALLOW_HEADERS),
+        Scope::Upload => (UPLOAD_ALLOW_METHODS, UPLOAD_ALLOW_HEADERS),
     };
     h.insert(
         ACCESS_CONTROL_ALLOW_METHODS,
@@ -140,6 +159,7 @@ fn add_response_headers(h: &mut HeaderMap, scope: Scope) {
     let expose = match scope {
         Scope::Api => EXPOSE_HEADERS,
         Scope::Media => MEDIA_EXPOSE_HEADERS,
+        Scope::Upload => UPLOAD_EXPOSE_HEADERS,
     };
     h.insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
     h.insert(
@@ -166,6 +186,10 @@ mod tests {
             assert_eq!(scope(open), Some(Scope::Api), "{open}");
         }
         assert_eq!(scope("/media/tok/a.png"), Some(Scope::Media));
+        assert_eq!(scope("/media/uploads/att_1/tok"), Some(Scope::Upload));
+        // A capability token is never `uploads`, but a name may be.
+        assert_eq!(scope("/media/tok/uploads"), Some(Scope::Media));
+        assert_eq!(scope("/media/uploadsx/a"), Some(Scope::Media));
         for closed in [
             "/api/admin",
             "/api/admin/",

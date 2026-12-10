@@ -7,14 +7,14 @@ mod common;
 use std::time::Duration;
 
 use axum::http::StatusCode;
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as B64;
-use common::groups::Party;
 use common::harness::SIGNED_AT;
 use common::members::kick;
 use common::messages::{call, text};
 use common::notifications::set;
-use common::push::{Browser, PushCast, mention, quick, subscriptions, until, until_subscriptions};
+use common::push::{
+    Browser, PushCast, mention, quick, revoke, second_device, subscriptions, until,
+    until_subscriptions,
+};
 use common::remote_peer::Reply;
 use common::ws::{Client, denying, serve};
 use re_ofscp_server::push::Pace;
@@ -145,35 +145,6 @@ async fn queued_then_rebound_to_another_user() {
     mention(&p, "more").await;
     p.flush().await;
     assert_eq!(p.peer.hits("/sub/a"), 0);
-}
-
-/// Bob signs in on another device: bob, with its key.
-async fn second_device(p: &PushCast) -> Party {
-    let store = &p.cast.env.state.accounts.store;
-    let bob = store.find_user("bob").await.unwrap().unwrap();
-    let key = common::harness::new_key();
-    let public = B64.encode(key.verifying_key().to_bytes());
-    let device = store
-        .add_device_key(
-            &bob,
-            &public,
-            "Ed25519",
-            "Phone",
-            SIGNED_AT.unix_timestamp(),
-        )
-        .await
-        .unwrap();
-    Party {
-        actor: p.cast.bob.actor.clone(),
-        key,
-        key_id: device.key_id,
-    }
-}
-
-async fn revoke(p: &PushCast, by: &Party, key_id: &str) {
-    let path = format!("/api/auth/device-keys/{key_id}");
-    let (s, b) = call(&p.cast.env, Some(by), "DELETE", &path, None).await;
-    assert!(s.is_success(), "{s} {b}");
 }
 
 #[tokio::test]

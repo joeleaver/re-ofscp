@@ -105,6 +105,7 @@ pub fn registry() -> &'static [&'static dyn RekeyStep] {
         &steps_blocks::Blocks,
         &steps_relations::Contacts,
         &steps_relations::DmPrefs,
+        &crate::dms::rekey::DmRows,
         &steps_content::Notifications,
         &steps_personal::PushSubscriptions,
         &steps_media::Media,
@@ -233,13 +234,22 @@ mod tests {
         "GroupClaim",
         "FederationSetting",
         "FederationRule",
+        // The provider's icon; `set_by` names an admin, not an actor.
+        "ProviderIcon",
         // A peer provider; `added_by` names an admin, not an actor.
         "KnownProvider",
+        // Names no actor; a direct conversation's moves with its log
+        // (`dms::relog`).
         "TimelineEvent",
         // An upload's servable object; its upload names the uploader.
         "MediaObject",
+        // A two-step upload's secret; its upload names the uploader.
+        "UploadSlot",
         // Never issued for a guest, which has no password (decision 0033).
         "PasswordReset",
+        // The calls forwarding unit's monthly egress meter; names no one
+        // (decision 0028, *Egress*).
+        "SfuEgressMonth",
     ];
 
     #[test]

@@ -168,6 +168,15 @@ table.data td.actions { white-space: nowrap; text-align: right; }
     word-break: break-all;
 }
 
+.provider-icon {
+    display: block;
+    width: 96px;
+    height: 96px;
+    object-fit: contain;
+    border: 1px solid var(--rinch-color-gray-3);
+    border-radius: var(--rinch-radius-md);
+}
+
 .qr { display: block; width: 220px; height: 220px; image-rendering: pixelated; }
 
 .field-label { font-size: 0.875rem; font-weight: 500; margin-bottom: 4px; display: block; }

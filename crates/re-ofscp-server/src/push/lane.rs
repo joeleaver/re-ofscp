@@ -1,13 +1,20 @@
-//! Two lanes of pushes: one for entries that address their user (mentions
-//! and replies), one for `message` entries, of which a single message can
-//! make one for every `all`-mode member of its channel. Each has its own
-//! queue, drainers, rates and rests, so a flood of the second takes none of
-//! these from the first. A subscription's cooldown and a push service's slots
-//! are common to both (docs/decisions/0024, *Queueing*).
+//! Three lanes of pushes: one for entries that address their user
+//! (mentions, replies, DMs and missed calls), one for `message` entries, of
+//! which a single message can make one for every `all`-mode member of its
+//! channel, and one for a direct call's ring and ring-ended pushes, which
+//! are worth nothing once the ring is over. Each has its own queue,
+//! drainers, rates and rests, so a flood of one takes none of these from
+//! the others. A ring and the ring-ended push that stops it share their
+//! lane, so a user's ring-ended push is handled after their ring push has
+//! been (a user is in at most one turn of a lane at a time). The call
+//! lane's drainers are its own, on top of the others', so rings take none
+//! of the drainers mentions and DMs had before calls. A subscription's
+//! cooldown and a push service's slots are common to all three
+//! (docs/decisions/0024, *Queueing*; 0028, **Pushes and missed calls**).
 
 use super::known::Rests;
 use super::queue::{Hold, Limits, Queue, Run};
-use super::{Job, Pace, RATE_KEYS};
+use super::{CALL_ENDED_KIND, CALL_KIND, Job, Pace, RATE_KEYS};
 use crate::notifications::store::kind;
 use crate::ratelimit::RateLimiter;
 
@@ -22,11 +29,20 @@ pub struct Lane {
 pub struct Lanes {
     direct: Lane,
     message: Lane,
+    call: Lane,
+}
+
+/// The drainers of the `message` lane, and again of the call lane, out of
+/// `slots` ([`Limits::slots`]): a quarter, and at least one. The one rule
+/// for both [`Lanes::new`] and [`CALL_DRAINERS`](super::CALL_DRAINERS).
+pub const fn quarter(slots: usize) -> usize {
+    if slots < 4 { 1 } else { slots / 4 }
 }
 
 impl Lanes {
-    /// Lanes that run `run`, with `limits` (a quarter of its slots for
-    /// `message` entries, the other bounds for each lane) and `pace`.
+    /// Lanes that run `run`, with `limits` (of its slots, a [`quarter`]
+    /// for `message` entries and the rest for the direct lane; a quarter
+    /// again for rings; the other bounds for each lane) and `pace`.
     pub fn new(run: &Run, limits: Limits, pace: &Pace) -> Self {
         let (burst, per_minute) = pace.per_user;
         let lane = |slots| Lane {
@@ -34,30 +50,45 @@ impl Lanes {
             sends: RateLimiter::new(burst, per_minute, RATE_KEYS),
             rests: Rests::default(),
         };
-        let few = (limits.slots / 4).max(1);
+        let few = quarter(limits.slots);
         Self {
             direct: lane(limits.slots.saturating_sub(few).max(1)),
             message: lane(few),
+            call: lane(few),
         }
     }
 
     /// `job`'s lane.
     pub fn of(&self, job: &Job) -> &Lane {
-        if job.kind == kind::MESSAGE {
-            &self.message
-        } else {
-            &self.direct
+        match job.kind {
+            kind::MESSAGE => &self.message,
+            CALL_KIND | CALL_ENDED_KIND => &self.call,
+            _ => &self.direct,
         }
     }
 
     /// Pushes queued or being sent.
     pub fn unfinished(&self) -> usize {
-        self.direct.queue.unfinished() + self.message.queue.unfinished()
+        self.direct.queue.unfinished()
+            + self.message.queue.unfinished()
+            + self.call.queue.unfinished()
     }
 
     /// Start no push until the returned holds are dropped (tests).
-    pub fn hold(&self) -> [Hold; 2] {
-        [self.direct.queue.hold(), self.message.queue.hold()]
+    pub fn hold(&self) -> [Hold; 3] {
+        [
+            self.direct.queue.hold(),
+            self.message.queue.hold(),
+            self.call.queue.hold(),
+        ]
+    }
+
+    /// Drop every push put off and any put off from now on
+    /// ([`Queue::stop_delaying`]): at shutdown.
+    pub fn stop_delaying(&self) {
+        self.direct.queue.stop_delaying();
+        self.message.queue.stop_delaying();
+        self.call.queue.stop_delaying();
     }
 
     /// Wait until every push offered so far has been sent or given up on.
@@ -65,6 +96,7 @@ impl Lanes {
     pub async fn flush(&self) {
         self.direct.queue.flush().await;
         self.message.queue.flush().await;
+        self.call.queue.flush().await;
     }
 }
 
@@ -123,7 +155,7 @@ mod tests {
     #[tokio::test]
     async fn the_lanes_share_out_the_slots() {
         let run: Run = Arc::new(|_| Box::pin(std::future::ready(())));
-        for (slots, want) in [(16, (12, 4)), (4, (3, 1)), (1, (1, 1))] {
+        for (slots, want) in [(16, (12, 4, 4)), (4, (3, 1, 1)), (1, (1, 1, 1))] {
             let limits = Limits {
                 slots,
                 ..Limits::default()
@@ -132,6 +164,7 @@ mod tests {
             let got = (
                 l.direct.queue.limits().slots,
                 l.message.queue.limits().slots,
+                l.call.queue.limits().slots,
             );
             assert_eq!(got, want);
         }

@@ -13,6 +13,14 @@
 //! An add also checks for the tombstone under that lock (decision 0017),
 //! so an add racing a delete never stores a reaction, nor answers one,
 //! after the delete's `message.deleted`.
+//!
+//! Across processes that lock orders nothing. There an add takes the
+//! reaction counter only from a live message, and reads the message again
+//! once the reaction is written, taking the reaction back if it is now a
+//! tombstone. The tests stand in "the other process" with a second set of
+//! message operations (its own locks) on the same database, and force its
+//! delete between two of the add's statements through a proxy that holds
+//! the add's queries (`common::gated`).
 
 mod common;
 
@@ -20,10 +28,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::http::StatusCode;
+use common::gated::Gated;
 use common::groups::{
     Env, Party, create_channel, create_group, env_with_remotes, group_body, id, join, local,
 };
 use common::messages::{Chan, call};
+use ofscp_core::LocalId;
+use re_ofscp_server::db::Db;
 use re_ofscp_server::messages::fanout::FanoutFuture;
 use re_ofscp_server::messages::model::StoredMessage;
 use re_ofscp_server::messages::uploads::NoUploads;
@@ -103,9 +114,24 @@ impl Notify for Quiet {
     }
 }
 
+/// The message operations of one provider process over `db`: its own
+/// channel locks, and a fan-out recording what it delivers.
+fn process(env: &Env, db: Arc<Db>) -> (Arc<Messages>, Arc<Recorder>) {
+    let rec = Arc::new(Recorder::default());
+    let messages = Arc::new(Messages::new(
+        db,
+        env.state.groups.clone(),
+        Arc::new(NoUploads),
+        rec.clone(),
+        Arc::new(Quiet),
+        env.clock.clone(),
+    ));
+    (messages, rec)
+}
+
 struct World {
-    /// Held, not read: dropping it stops the database under `messages`.
-    _env: Env,
+    /// Dropping it stops the database under `messages`.
+    env: Env,
     mia: Party,
     chan: Chan,
     message: String,
@@ -134,17 +160,9 @@ impl World {
             let (s, _) = call(&env, Some(&mia), "PUT", &path, Some(json!({}))).await;
             assert_eq!(s, StatusCode::CREATED);
         }
-        let rec = Arc::new(Recorder::default());
-        let messages = Arc::new(Messages::new(
-            env.state.db.clone(),
-            env.state.groups.clone(),
-            Arc::new(NoUploads),
-            rec.clone(),
-            Arc::new(Quiet),
-            env.clock.clone(),
-        ));
+        let (messages, rec) = process(&env, env.state.db.clone());
         Self {
-            _env: env,
+            env,
             mia,
             chan,
             message,
@@ -183,7 +201,17 @@ impl World {
         key: &'static str,
         origin: Option<Origin>,
     ) -> tokio::task::JoinHandle<Result<Added, MessageError>> {
-        let (messages, mia) = (self.messages.clone(), self.mia.id());
+        self.try_add_in(self.messages.clone(), key, origin)
+    }
+
+    /// [`Self::try_add`], through `messages`.
+    fn try_add_in(
+        &self,
+        messages: Arc<Messages>,
+        key: &'static str,
+        origin: Option<Origin>,
+    ) -> tokio::task::JoinHandle<Result<Added, MessageError>> {
+        let mia = self.mia.id();
         let (g, c, m) = (
             self.chan.g.clone(),
             self.chan.c.clone(),
@@ -314,4 +342,85 @@ async fn an_add_that_read_the_message_before_its_delete_is_refused() {
         w.rec.log(),
         ["deliver reaction.added star", "deliver message.deleted "]
     );
+}
+
+impl World {
+    /// Whether mia holds reaction `key` on the message, as stored.
+    async fn stored(&self, key: &str) -> bool {
+        let m = LocalId::new(&self.message).unwrap();
+        self.messages
+            .store()
+            .reaction(&m, &self.mia.id(), key)
+            .await
+            .unwrap()
+            .is_some()
+    }
+
+    /// mia adds `heart` in another process, whose query containing
+    /// `needle` is held while this process (`self.messages`) deletes the
+    /// message: the add must be refused, store nothing and announce
+    /// nothing, and the delete stands alone. `taken` is how many reaction
+    /// positions the message has handed out by then.
+    async fn add_held_at_while_deleted(&self, needle: &'static str, taken: i64) {
+        let mut gated = Gated::new(&self.env, needle).await;
+        let (there, there_rec) = process(&self.env, gated.db.clone());
+        let add = self.try_add_in(there, "heart", Some(World::origin("x1")));
+        let held = gated.held().await;
+        assert!(held.text().contains(needle), "{}", held.text());
+        gated.hold(None);
+        assert!(matches!(self.delete().await.unwrap(), Deleted::Now));
+        drop(held);
+        let refused = add.await.unwrap();
+        assert!(
+            matches!(refused, Err(MessageError::NotFound(_))),
+            "an add the delete overtook took a reaction: {refused:?}"
+        );
+        assert!(
+            !self.stored("heart").await,
+            "a reaction added after the delete stayed on the tombstone"
+        );
+        assert_eq!(there_rec.log(), Vec::<String>::new());
+        assert_eq!(self.rec.log(), ["deliver message.deleted "]);
+        let now = self.messages.store().message(&self.chan.c, &self.message);
+        let now = now.await.unwrap().unwrap();
+        assert!(now.is_deleted());
+        assert_eq!(now.reaction_seq, taken, "reaction positions handed out");
+    }
+}
+
+#[tokio::test]
+async fn a_delete_in_another_process_before_the_counter_is_taken_refuses_the_add() {
+    let w = World::new(false).await;
+    // The add read the live message; the delete lands before its
+    // compare-and-set on the reaction counter, which then fails: a
+    // tombstone hands out no reaction position.
+    w.add_held_at_while_deleted("update({ reaction_seq", 0)
+        .await;
+}
+
+#[tokio::test]
+async fn a_delete_in_another_process_before_the_reaction_is_written_takes_it_back() {
+    let w = World::new(false).await;
+    // The add took its position; the delete lands before the reaction is
+    // written, so only the add's second read of the message can see it.
+    // The position stays taken, as a removed reaction's does.
+    w.add_held_at_while_deleted("Reaction.create(", 1).await;
+}
+
+#[tokio::test]
+async fn a_reaction_announced_before_a_delete_in_another_process_stays() {
+    let w = World::new(false).await;
+    // The add has read the message again and is announcing the reaction:
+    // the reaction preceded the delete, and a tombstone keeps those
+    // (decision 0017).
+    let (there, there_rec) = process(&w.env, w.env.state.db.clone());
+    let release = there_rec.hold_next();
+    let add = w.try_add_in(there, "heart", None);
+    there_rec.entered.notified().await;
+    assert!(matches!(w.delete().await.unwrap(), Deleted::Now));
+    release.send(()).unwrap();
+    assert!(matches!(add.await.unwrap(), Ok(Added::New(_))));
+    assert!(w.stored("heart").await);
+    assert_eq!(there_rec.log(), ["deliver reaction.added heart"]);
+    assert_eq!(w.rec.log(), ["deliver message.deleted "]);
 }

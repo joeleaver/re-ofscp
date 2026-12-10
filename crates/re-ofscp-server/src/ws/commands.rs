@@ -32,6 +32,7 @@ use super::protocol::{self, ACCESS_REVOKED, Command, ErrorEvent as _, MAX_ID_LEN
 use super::registry::{ConnId, ConnShared, Ended, OverCap};
 use super::seams::TopicAccess;
 use super::typing::Typing;
+use crate::calls::{CALL_COMMANDS, Sender};
 
 /// An authenticated connection, as its commands see it.
 pub struct Session {
@@ -48,10 +49,13 @@ pub struct Session {
 /// Run `commands` in order until the connection ends, expiring typing
 /// indicators ([`super::typing`]) as their deadlines pass.
 pub async fn run(session: Session, mut commands: mpsc::Receiver<Command>) {
-    let mut typing = session
-        .hub
-        .messages()
-        .map(|m| Typing::new(m.clone(), session.actor.clone()));
+    let mut typing = session.hub.messages().map(|m| {
+        Typing::new(
+            m.clone(),
+            Arc::downgrade(&session.hub),
+            session.actor.clone(),
+        )
+    });
     loop {
         let deadline = typing.as_ref().and_then(Typing::next_deadline);
         let cmd = tokio::select! {
@@ -72,6 +76,16 @@ pub async fn run(session: Session, mut commands: mpsc::Receiver<Command>) {
             kind if PRESENCE_COMMANDS.contains(&kind) => session.presence_command(&cmd).await,
             kind if MESSAGE_COMMANDS.contains(&kind) => {
                 session.message_command(&cmd, typing.as_mut()).await;
+            }
+            // §9.3: the reader admits `call.*` only when calls are hosted.
+            kind if CALL_COMMANDS.contains(&kind) => {
+                if let Some(calls) = session.hub.calls() {
+                    let from = Sender {
+                        actor: &session.actor,
+                        conn: session.id,
+                    };
+                    calls.command(from, &cmd).await;
+                }
             }
             _ => {}
         }
@@ -257,8 +271,7 @@ impl Session {
 
     /// Decide one topic of a `subscribe`, resuming after `cursor` if given.
     async fn decide(&self, topic: &str, cursor: Option<&str>) -> Verdict {
-        let seams = &self.hub.seams;
-        match seams.topics.check(&self.actor, topic).await {
+        match self.hub.topic_access(&self.actor, topic).await {
             Ok(TopicAccess::Readable) => {}
             Ok(TopicAccess::Unreadable) => return Verdict::Refused,
             Err(e) => {
@@ -272,7 +285,7 @@ impl Session {
                 truncated: false,
             };
         };
-        match seams.timeline.replay(&self.actor, topic, cursor).await {
+        match self.hub.topic_replay(&self.actor, topic, cursor).await {
             Ok(r) => Verdict::Granted {
                 replay: r.events,
                 truncated: r.truncated,

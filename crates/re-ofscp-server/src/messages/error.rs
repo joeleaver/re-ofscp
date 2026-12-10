@@ -37,6 +37,23 @@ pub enum MessageError {
     /// The database failed: answered as [`db_outcome`] says.
     #[error(transparent)]
     Db(#[from] DbError),
+    /// `403`: the recipient's consent refuses the change ([`WriteGate`],
+    /// §6.9; only a direct conversation's writes are gated).
+    ///
+    /// [`WriteGate`]: super::WriteGate
+    #[error("refused by the recipient's consent")]
+    Refused(Refusal),
+}
+
+/// Which consent refusal a gated write met (§6.9), each answered the same
+/// whichever rule caused it (§6.8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// `dm_refused`: the actor's next DM would be refused.
+    Refused,
+    /// `dm_request_pending`: the actor's next DM would be a message
+    /// request.
+    Pending,
 }
 
 /// What a database error leaves of a message operation, which decides its
@@ -82,7 +99,10 @@ impl From<GroupError> for MessageError {
             // No message operation changes a group or takes a group permit
             // (they only read groups), so none can meet these; were one to,
             // it would be too many changes at once: `503`.
-            GroupError::Busy | GroupError::OverShare => Self::Db(DbError::Contended(e.to_string())),
+            GroupError::Busy
+            | GroupError::OverShare
+            | GroupError::RateLimited(_)
+            | GroupError::Slow => Self::Db(DbError::Contended(e.to_string())),
             GroupError::Unknown(e) => Self::Unknown(e),
         }
     }

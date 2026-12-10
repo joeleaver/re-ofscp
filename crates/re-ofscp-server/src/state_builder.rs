@@ -2,6 +2,7 @@
 //! and the errors [`AppStateBuilder::build`] can return.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::accounts::Accounts;
 use crate::admin::{AdminSecrets, Admins};
@@ -21,9 +22,9 @@ use crate::signing::{Clock, KeyResolver, SystemClock, Verifier};
 use crate::ws::live::HubFanout;
 use crate::ws::{GroupTopics, Hub, Seams, WsConfig};
 use crate::{
-    AppState, Config, MAX_SKEW_SECS, accounts, blocks, contacts, discover, discovery, follows,
-    mail, media, my_groups, notifications, outbound, peers, push, read_markers, registrable,
-    upgrade, ws,
+    AppState, Config, MAX_SKEW_SECS, accounts, blocks, calls, contacts, discover, discovery, dms,
+    follows, mail, media, my_groups, notifications, outbound, peers, provider_icon, push,
+    read_markers, registrable, upgrade, ws,
 };
 
 /// Why [`AppStateBuilder::build`] failed.
@@ -41,6 +42,8 @@ pub enum BuildError {
     NoRuntime,
     #[error("setting up the media object store: {0}")]
     Media(#[from] media::s3::S3BuildError),
+    #[error("setting up calls: {0}")]
+    Calls(#[from] calls::host::SetupError),
 }
 
 /// Builds an [`AppState`]. Defaults: the wall clock, local keys from the
@@ -66,10 +69,16 @@ pub struct AppStateBuilder {
     ws_seams: Option<Seams>,
     uploads: Option<Arc<dyn Uploads>>,
     media_store: Option<Arc<dyn media::store::ObjectStore>>,
+    poster: Option<Option<Arc<dyn media::poster::PosterDecoder>>>,
     group_list_backlog: usize,
+    group_edit_rates: crate::groups::edit_rate::EditRates,
     push_pace: push::Pace,
     push_limits: push::queue::Limits,
     push_allow_hosts: Vec<re_ofscp_types::Authority>,
+    call_grace: Duration,
+    call_ring: Option<Duration>,
+    sfu_bind: Option<std::net::SocketAddr>,
+    cloudflare_client: Option<outbound::service::ServiceClient>,
     mail_sender: Option<Arc<dyn mail::MailSender>>,
 }
 
@@ -153,8 +162,9 @@ impl AppStateBuilder {
         self
     }
 
-    /// Check message attachments' local media ids against `uploads`
-    /// instead of knowing none (§5.8).
+    /// Check message attachments' local media ids against `uploads`, and
+    /// record their references there, instead of the provider's own
+    /// media (or none, without it) (§5.8).
     #[must_use]
     pub fn uploads(mut self, uploads: Arc<dyn Uploads>) -> Self {
         self.uploads = Some(uploads);
@@ -169,6 +179,18 @@ impl AppStateBuilder {
         self
     }
 
+    /// Make videos' poster frames with `decoder`, or make none (`None`),
+    /// instead of running this process's own executable as the worker
+    /// (tests, whose executable is the test harness).
+    #[must_use]
+    pub fn poster_decoder(
+        mut self,
+        decoder: Option<Arc<dyn media::poster::PosterDecoder>>,
+    ) -> Self {
+        self.poster = Some(decoder);
+        self
+    }
+
     /// Hold at most `max` distinct hosted-membership changes waiting to
     /// become `groups.updated` (default [`my_groups::events::PENDING_MAX`]).
     /// A change that does not fit closes its member's connections (`1013`,
@@ -176,6 +198,15 @@ impl AppStateBuilder {
     #[must_use]
     pub fn group_list_backlog(mut self, max: usize) -> Self {
         self.group_list_backlog = max;
+        self
+    }
+
+    /// Hold each caller to `rates` of group changes (default
+    /// [`crate::groups::edit_rate::EditRates::default`]): tests whose subject is
+    /// another limit loosen them to reach it at once.
+    #[must_use]
+    pub fn group_edit_rates(mut self, rates: crate::groups::edit_rate::EditRates) -> Self {
+        self.group_edit_rates = rates;
         self
     }
 
@@ -193,6 +224,43 @@ impl AppStateBuilder {
     #[must_use]
     pub fn push_allow_hosts(mut self, hosts: Vec<re_ofscp_types::Authority>) -> Self {
         self.push_allow_hosts = hosts;
+        self
+    }
+
+    /// Keep a dropped call participant suspended for `grace` instead of
+    /// [`calls::DEFAULT_GRACE`] (§9.3; tests).
+    #[must_use]
+    pub fn call_grace(mut self, grace: Duration) -> Self {
+        self.call_grace = grace;
+        self
+    }
+
+    /// Ring direct calls for `after` instead of the advertised
+    /// `ringSeconds` (§9.7; tests). Building fails unless `after` is above
+    /// zero and within `ringSeconds`.
+    #[must_use]
+    pub fn call_ring(mut self, after: Duration) -> Self {
+        self.call_ring = Some(after);
+        self
+    }
+
+    /// Host channel calls in `sfu`, with the forwarding unit's media socket
+    /// bound at `bind` (port 0 picks one), when calls are hosted at all,
+    /// whether or not `CALLS_SFU_ENABLED` is set. A test seam: it changes
+    /// where the unit binds and that it runs, never what discovery says
+    /// (docs/decisions/0028, *Delivery*). Nothing in production sets it.
+    #[must_use]
+    pub fn sfu_topology(mut self, bind: std::net::SocketAddr) -> Self {
+        self.sfu_bind = Some(bind);
+        self
+    }
+
+    /// Reach Cloudflare's TURN API through `client` instead of its real
+    /// origin, when the configuration names Cloudflare as the ICE provider
+    /// (tests, against a local stand-in; docs/decisions/0028).
+    #[must_use]
+    pub fn cloudflare_client(mut self, client: outbound::service::ServiceClient) -> Self {
+        self.cloudflare_client = Some(client);
         self
     }
 
@@ -274,7 +342,7 @@ impl AppStateBuilder {
             mail_sender,
             self.clock.clone(),
         ));
-        let discovery = Arc::new(discovery::Published::new(
+        let discovery = Arc::new(discovery::Discovery::new(
             &config,
             recovery.enabled(),
             upload_limit,
@@ -289,11 +357,10 @@ impl AppStateBuilder {
                 setup_token: config.admin_setup_token.as_ref().map(|t| t.0.clone()),
             },
         ));
-        let groups = Arc::new(Groups::new(
-            config.domain.clone(),
-            db.clone(),
-            self.clock.clone(),
-        ));
+        let groups = Arc::new(
+            Groups::new(config.domain.clone(), db.clone(), self.clock.clone())
+                .with_edit_rates(self.group_edit_rates),
+        );
         let block_list = Arc::new(blocks::BlockList::new(
             blocks::store::BlockStore::new(db.clone()),
             contacts::store::PairStore::new(db.clone()),
@@ -320,6 +387,16 @@ impl AppStateBuilder {
         let keys: Arc<dyn KeyResolver> = self.keys.unwrap_or_else(|| accounts.keys.clone());
         let clock = self.clock.clone();
         let push_clock = self.clock.clone();
+        let calls_clock = self.clock.clone();
+        let dms_clock = self.clock.clone();
+        // This binary, run again as a worker, unless told otherwise
+        // (docs/decisions/0039).
+        let poster = match self.poster {
+            Some(poster) => poster,
+            None if media_store.is_some() => media::poster::ProcessPoster::this_binary()
+                .map(|p| Arc::new(p) as Arc<dyn media::poster::PosterDecoder>),
+            None => None,
+        };
         let media = media_store.map(|store| {
             Arc::new(media::Media::new(
                 config.domain.clone(),
@@ -327,8 +404,18 @@ impl AppStateBuilder {
                 store,
                 db.clone(),
                 self.clock.clone(),
+                poster.clone(),
             ))
         });
+        if let Some(m) = &media {
+            groups.host_media(m.clone());
+        }
+        let provider_icon = Arc::new(provider_icon::ProviderIcon::new(
+            db.clone(),
+            media.clone(),
+            discovery.clone(),
+            self.clock.clone(),
+        ));
         // Every remote signer that verifies teaches the list its provider.
         let known = peers::KnownProviders::new(
             db.clone(),
@@ -364,7 +451,10 @@ impl AppStateBuilder {
         let messages = Arc::new(Messages::new(
             db.clone(),
             groups.clone(),
-            self.uploads.unwrap_or_else(|| Arc::new(NoUploads)),
+            self.uploads.unwrap_or_else(|| match &media {
+                Some(m) => Arc::new(media::HostedUploads::new(m.clone())),
+                None => Arc::new(NoUploads),
+            }),
             fanout.clone(),
             notifications.clone(),
             clock,
@@ -382,6 +472,26 @@ impl AppStateBuilder {
         ));
         fanout.attach(&ws);
         notifications.attach(&ws);
+        let dms = Arc::new(dms::Dms::new(dms::Parts {
+            home: config.domain.clone(),
+            db: db.clone(),
+            accounts: accounts.store.clone(),
+            messages: messages.clone(),
+            rel: relationships.clone(),
+            policy: federation.policy().clone(),
+            hub: ws.clone(),
+            clock: dms_clock,
+        }));
+        // Implicit delivery (§7.4 *Real-time*): `dm.message` reaches the
+        // recipient's connections without a subscription.
+        let pairs: Arc<dyn ws::live::DmPairs> = dms.clone();
+        fanout.attach_dms(&pairs);
+        // `dmId` subscriptions, their resume, and DM typing (§7.4).
+        let topics: Arc<dyn ws::dm_topics::DmTopics> = dms.clone();
+        ws.attach_dms(&topics);
+        // Becoming contacts is consent (§6.9).
+        let consent: Arc<dyn contacts::BecameContacts> = dms.clone();
+        contact_book.attach(&consent);
         let push = config.vapid.clone().map(|vapid| {
             push::Push::new(push::Parts {
                 vapid,
@@ -398,6 +508,7 @@ impl AppStateBuilder {
         });
         if let Some(push) = &push {
             notifications.attach_push(push);
+            dms.attach_push(push);
             accounts.on_revocation(push.clone());
         }
         accounts.on_revocation(ws.clone());
@@ -408,6 +519,24 @@ impl AppStateBuilder {
         groups.on_membership(hub_presence.clone());
         // Subscriptions whose access a group change revokes end at once.
         ws::follow_groups(&runtime, &ws, &groups);
+        let calls = calls::host::host(calls::host::Parts {
+            config: &config.calls,
+            grace: self.call_grace,
+            ring: self.call_ring,
+            ring_gate: {
+                let gate: Arc<dyn calls::ringing::RingGate> = dms.clone();
+                Arc::downgrade(&gate)
+            },
+            feed: &notifications,
+            push: push.as_ref(),
+            sfu_bind: self.sfu_bind,
+            db: &db,
+            cloudflare_client: self.cloudflare_client,
+            groups: &groups,
+            ws: &ws,
+            clock: calls_clock,
+            runtime: &runtime,
+        })?;
         // Hosted membership changes reach the member's group list (§5.7).
         my_groups::events::follow(&runtime, &ws, &groups, self.group_list_backlog);
         let my_groups = Arc::new(my_groups::MyGroups::new(
@@ -424,6 +553,7 @@ impl AppStateBuilder {
         let read_markers = Arc::new(read_markers::ReadMarkers::new(
             read_markers::store::MarkerStore::new(db.clone()),
             groups.clone(),
+            dms.clone(),
             messages.clone(),
             ws.clone(),
         ));
@@ -461,11 +591,13 @@ impl AppStateBuilder {
             messages,
             verifier,
             discovery,
+            provider_icon,
             federation,
             profiles,
             my_groups,
             follows,
             contacts: contact_book,
+            dms,
             blocks: block_list,
             dm_settings,
             read_markers,
@@ -476,6 +608,7 @@ impl AppStateBuilder {
             media,
             peers: known,
             discover,
+            calls,
         })
     }
 }
@@ -498,10 +631,16 @@ impl AppState {
             ws_seams: None,
             uploads: None,
             media_store: None,
+            poster: None,
             group_list_backlog: my_groups::events::PENDING_MAX,
+            group_edit_rates: crate::groups::edit_rate::EditRates::default(),
             push_pace: push::Pace::default(),
             push_limits: push::queue::Limits::default(),
             push_allow_hosts: Vec::new(),
+            call_grace: calls::DEFAULT_GRACE,
+            call_ring: None,
+            sfu_bind: None,
+            cloudflare_client: None,
             mail_sender: None,
         }
     }

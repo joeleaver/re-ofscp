@@ -6,7 +6,8 @@ mod common;
 
 use axum::http::StatusCode;
 use common::groups::{
-    Env, call, create_channel, create_group, env_with_remotes, group_body, id, local, request,
+    Env, call, create_channel, create_group, env_with_remotes, env_without_edit_rate, group_body,
+    id, local, request,
 };
 use common::harness::{SIGNED_AT, send};
 use common::members::{activate_row, mark_deleting, write_row};
@@ -27,7 +28,7 @@ fn now() -> i64 {
 /// before confirming it leaves it.
 async fn pending_channel(env: &Env, gid: &str) -> String {
     let req: ChannelCreateRequest = serde_json::from_value(json!({"type": "text"})).unwrap();
-    let (kind, fields) = model::new_channel(req).unwrap();
+    let (kind, fields) = model::new_channel(req, false).unwrap();
     let store = &env.state.groups.store;
     store
         .create_channel(gid, kind, &fields, now())
@@ -38,7 +39,8 @@ async fn pending_channel(env: &Env, gid: &str) -> String {
 
 #[tokio::test]
 async fn concurrent_creates_at_the_limit_never_pass_it() {
-    let env = env().await;
+    // Reaches a limit or races far past the edit rate (decision 0026, *Rates*).
+    let env = env_without_edit_rate(&[]).await;
     let alice = local(&env, "alice").await;
     let gid = id(&create_group(&env, &alice, group_body("G", "group")).await);
     let path = format!("/api/groups/{gid}/channels");
@@ -82,7 +84,8 @@ async fn concurrent_creates_at_the_limit_never_pass_it() {
 async fn deleted_channels_never_make_room_past_the_limit() {
     // The channel count is a limited index scan; deleted rows must not
     // count toward its limit (rhypedb #61, fixed in 7b78190; decision 0014).
-    let env = env().await;
+    // Reaches a limit or races far past the edit rate (decision 0026, *Rates*).
+    let env = env_without_edit_rate(&[]).await;
     let alice = local(&env, "alice").await;
     let gid = id(&create_group(&env, &alice, group_body("G", "group")).await);
     let path = format!("/api/groups/{gid}/channels");
@@ -108,7 +111,8 @@ async fn deleted_channels_never_make_room_past_the_limit() {
 
 #[tokio::test]
 async fn an_owner_holds_a_bounded_number_of_groups() {
-    let env = env().await;
+    // Reaches a limit or races far past the edit rate (decision 0026, *Rates*).
+    let env = env_without_edit_rate(&[]).await;
     let alice = local(&env, "alice").await;
     let mut last = String::new();
     for i in 0..MAX_GROUPS_PER_OWNER {

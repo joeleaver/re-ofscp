@@ -12,7 +12,7 @@ pub const OCTET_STREAM: &str = "application/octet-stream";
 /// `image/*` preview clients show in place of the file). Vector images
 /// (SVG) and exotic image types are refused: a thumbnail exists to be
 /// drawn by any client.
-const THUMBNAIL_TYPES: [&str; 5] = [
+pub const THUMBNAIL_TYPES: [&str; 5] = [
     "image/png",
     "image/jpeg",
     "image/gif",
@@ -28,7 +28,7 @@ pub fn shown_inline(mime: &str) -> bool {
 }
 
 /// The type the bytes' signature shows, if known.
-fn sniffed(bytes: &[u8]) -> Option<&'static str> {
+pub(super) fn sniffed(bytes: &[u8]) -> Option<&'static str> {
     infer::get(bytes).map(|t| t.mime_type())
 }
 

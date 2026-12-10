@@ -10,6 +10,7 @@
 //! outlives its group, whatever a writer's timing.
 
 use std::future::Future;
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use re_ofscp_types::Actor;
@@ -17,7 +18,7 @@ use re_ofscp_types::groups::{ChannelType, JoinPolicy, Tier};
 use serde::Deserialize;
 
 use super::model::{
-    ChannelDoc, ChannelFields, GroupDoc, GroupFields, PendingTransfer, StoredChannel, StoredGroup,
+    ChannelDoc, ChannelFields, GroupDoc, PendingTransfer, StoredChannel, StoredGroup,
 };
 use crate::db::doc::{json, new_id};
 use crate::db::lookup::lookup;
@@ -45,6 +46,8 @@ pub(super) struct GroupRow {
     pub group_id: String,
     owner: String,
     name: String,
+    #[serde(default)]
+    avatar: Option<String>,
     tier: String,
     join_policy: String,
     revision: i64,
@@ -88,6 +91,7 @@ impl GroupRow {
             owner_since: self.owner_since,
             id: self.group_id,
             name: self.name,
+            avatar: self.avatar,
             revision: self.revision,
             created_at: self.created_at,
             updated_at: self.updated_at,
@@ -103,6 +107,9 @@ struct ChannelRow {
     tier: String,
     revision: i64,
     doc: String,
+    /// Absent (or `null`) for no limit.
+    #[serde(default)]
+    call_limit: Option<i64>,
     created_at: String,
     updated_at: String,
 }
@@ -122,6 +129,15 @@ impl ChannelRow {
             kind: ChannelType::parse(&self.kind).ok_or_else(|| bad("kind"))?,
             tier: Tier::parse(&self.tier).ok_or_else(|| bad("tier"))?,
             doc: ChannelDoc::from_stored(&self.channel_id, &self.doc),
+            call_limit: match self.call_limit {
+                None => None,
+                Some(n) => Some(
+                    u32::try_from(n)
+                        .ok()
+                        .and_then(NonZeroU32::new)
+                        .ok_or_else(|| bad("call_limit"))?,
+                ),
+            },
             id: self.channel_id,
             group_id: self.group_id,
             revision: self.revision,
@@ -217,49 +233,6 @@ impl GroupStore {
         Self { db }
     }
 
-    /// Create an active group owned by `owner`. One statement: the group
-    /// exists, with its owner, or it does not.
-    pub async fn create_group(
-        &self,
-        owner: &Actor,
-        fields: &GroupFields,
-        now: i64,
-    ) -> Result<StoredGroup, DbError> {
-        // A random 128-bit id colliding is astronomically unlikely; @unique
-        // makes it harmless and one retry covers it.
-        for _ in 0..2 {
-            let q = Ql::new("Group.create({ group_id: ")
-                .str(&new_id("grp_")?)
-                .raw(", owner: ")
-                .actor(&owner.to_string())
-                .raw(", name: ")
-                .str(&fields.name)
-                .raw(", tier: ")
-                .str(fields.tier.as_str())
-                .raw(", join_policy: ")
-                .str(fields.join_policy.as_str())
-                .raw(", status: ")
-                .str(status::ACTIVE)
-                .raw(", revision: 0, doc: ")
-                .str(&json(&fields.doc)?)
-                .raw(", created_at: ")
-                .unix_seconds(now)
-                .raw(", updated_at: ")
-                .unix_seconds(now)
-                // Explicit, so that a transfer can guard on it
-                // (`owner_store.rs`).
-                .raw(", owner_display_name: null })");
-            match self.db.write_one::<GroupRow>(&q).await {
-                Ok(row) => return row.data.decode(),
-                Err(DbError::Conflict(_)) => continue,
-                Err(e) => return Err(e),
-            }
-        }
-        Err(DbError::Query(
-            "could not allocate a unique group id".to_owned(),
-        ))
-    }
-
     /// The active group `group_id`, if any.
     pub async fn group(&self, group_id: &str) -> Result<Option<StoredGroup>, DbError> {
         let q = Ql::new("Group.filter(.group_id == ")
@@ -338,40 +311,6 @@ impl GroupStore {
         Ok(self.db.fetch::<serde::de::IgnoredAny>(&q).await?.len())
     }
 
-    /// Write `fields` to `group` as its next revision. The caller must
-    /// hold that revision's claim (claims.rs): the filter on the old
-    /// revision is compare-and-set per object (rhypedb #59), so it refuses a
-    /// stale read even if a claim was taken over.
-    /// `None` when the revision moved on or the group is gone or being
-    /// deleted.
-    pub async fn update_group(
-        &self,
-        group: &StoredGroup,
-        fields: &GroupFields,
-        now: i64,
-    ) -> Result<Option<StoredGroup>, DbError> {
-        let q = Ql::new("Group.filter(.group_id == ")
-            .str(&group.id)
-            .raw(" && .status == ")
-            .str(status::ACTIVE)
-            .raw(" && .revision == ")
-            .int(group.revision)
-            .raw(").update({ name: ")
-            .str(&fields.name)
-            .raw(", tier: ")
-            .str(fields.tier.as_str())
-            .raw(", join_policy: ")
-            .str(fields.join_policy.as_str())
-            .raw(", revision: ")
-            .int(group.revision.saturating_add(1))
-            .raw(", doc: ")
-            .str(&json(&fields.doc)?)
-            .raw(", updated_at: ")
-            .unix_seconds(now)
-            .raw(" })");
-        decode_updated(self.guarded_write(&q).await?, GroupRow::decode)
-    }
-
     /// Remove a group being deleted: close its channels' message logs
     /// (the messages sweeper purges them, decision 0017), then remove its
     /// channels, memberships (pending, active or leaving), join requests and
@@ -437,7 +376,8 @@ impl GroupStore {
                 .raw(", status: ")
                 .str(status::PENDING)
                 .raw(", revision: 0, doc: ")
-                .str(&json(&fields.doc)?)
+                .str(&json(&fields.doc)?);
+            let q = with_call_limit(q, fields.call_limit, false)
                 .raw(", created_at: ")
                 .unix_seconds(now)
                 .raw(", updated_at: ")
@@ -616,7 +556,8 @@ impl GroupStore {
             .raw(", revision: ")
             .int(channel.revision.saturating_add(1))
             .raw(", doc: ")
-            .str(&json(&fields.doc)?)
+            .str(&json(&fields.doc)?);
+        let q = with_call_limit(q, fields.call_limit, channel.call_limit.is_some())
             .raw(", updated_at: ")
             .unix_seconds(now)
             .raw(" })");
@@ -638,36 +579,24 @@ impl GroupStore {
     }
 }
 
+/// Append `, call_limit: …` to a channel write when it matters: when a limit
+/// is set, or when `clearing` one that is stored. Absent means no limit
+/// (§9.6), so other writes leave the column unnamed, and still apply to a
+/// database whose schema predates it.
+fn with_call_limit(q: Ql, limit: Option<NonZeroU32>, clearing: bool) -> Ql {
+    match limit {
+        Some(n) => q.raw(", call_limit: ").uint(u64::from(n.get())),
+        None if clearing => q.raw(", call_limit: null"),
+        None => q,
+    }
+}
+
 #[path = "store_discoverable.rs"]
 mod discoverable;
 
+#[path = "store_group_writes.rs"]
+mod group_writes;
+
 #[cfg(test)]
-mod tests {
-    use std::cell::Cell;
-
-    use super::*;
-
-    /// `read_whole` over `n` rows starting at `first`: the rows it returned
-    /// and how many reads it took.
-    async fn whole(n: usize, first: usize) -> (usize, usize) {
-        let reads = Cell::new(0);
-        let rows = read_whole(first, |cap| {
-            reads.set(reads.get() + 1);
-            async move { Ok::<_, DbError>((0..n.min(cap)).collect::<Vec<_>>()) }
-        })
-        .await
-        .unwrap();
-        (rows.len(), reads.get())
-    }
-
-    #[tokio::test]
-    async fn a_whole_read_returns_every_row_however_many() {
-        assert_eq!(whole(0, 101).await, (0, 1));
-        assert_eq!(whole(100, 101).await, (100, 1));
-        // Exactly the cap: the full read may hide more, so read again.
-        assert_eq!(whole(101, 101).await, (101, 2));
-        assert_eq!(whole(102, 101).await, (102, 2));
-        assert_eq!(whole(1_000, 101).await, (1_000, 5));
-        assert_eq!(whole(3, 0).await, (3, 3));
-    }
-}
+#[path = "store_tests.rs"]
+mod tests;

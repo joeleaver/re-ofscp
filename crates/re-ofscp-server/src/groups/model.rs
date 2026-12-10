@@ -6,12 +6,14 @@
 //! description or topic, permission map, role catalogue, tags, metadata) is
 //! one JSON document column, written and read whole (docs/decisions/0014).
 
+use std::num::NonZeroU32;
+
 use re_ofscp_types::Actor;
 use re_ofscp_types::groups::{
     Channel, ChannelCreateRequest, ChannelType, ChannelUpdateRequest, Group, GroupCreateRequest,
     GroupUpdateRequest, JoinPolicy, MetadataObject, PermissionMap, RoleDefinition, Tier,
 };
-use re_ofscp_types::wire::CallSummary;
+use re_ofscp_types::wire::{CallSummary, Patch};
 use serde::{Deserialize, Serialize};
 
 use super::access::{self, ChannelPolicy, GroupPolicy, actions, effective_permissions};
@@ -81,6 +83,9 @@ pub struct StoredGroup {
     pub owner: Actor,
     /// Name.
     pub name: String,
+    /// The avatar URL as stored, if any. Only an `https` one is ever
+    /// returned ([`Self::avatar`]).
+    pub avatar: Option<String>,
     /// Tier.
     pub tier: Tier,
     /// Stored join policy.
@@ -129,12 +134,20 @@ impl StoredGroup {
         )
     }
 
+    /// The avatar this provider returns for the group: the stored one if it
+    /// is an `https` URL, else none (§5.5 MUST NOT return a non-`https`
+    /// one).
+    pub fn avatar(&self) -> Option<&str> {
+        self.avatar.as_deref().filter(|a| validate::is_https_url(a))
+    }
+
     /// The canonical `Group` object (§5.2).
     pub fn to_wire(&self) -> Group {
         Group {
             id: self.id.clone(),
             name: self.name.clone(),
             description: self.doc.description.clone(),
+            avatar: self.avatar().map(str::to_owned),
             owner: self.owner.to_string(),
             join_policy: self.join_policy,
             tier: self.tier,
@@ -153,12 +166,49 @@ impl StoredGroup {
 pub struct GroupFields {
     /// Name.
     pub name: String,
+    /// Avatar URL, if any (`https`; whether it may be set is checked
+    /// against the media, `avatar.rs`).
+    pub avatar: Option<String>,
     /// Tier.
     pub tier: Tier,
     /// Join policy.
     pub join_policy: JoinPolicy,
     /// Document fields.
     pub doc: GroupDoc,
+}
+
+impl GroupFields {
+    /// The avatar these fields set that `group` (as read) does not return:
+    /// a change, which `avatar.rs` checks (§5.5). `None` when the avatar is
+    /// kept, cleared, or set to the very value returned.
+    pub fn new_avatar(&self, group: Option<&StoredGroup>) -> Option<&str> {
+        let current = group.and_then(StoredGroup::avatar);
+        self.avatar.as_deref().filter(|a| Some(*a) != current)
+    }
+
+    /// Whether writing these fields over `group` changes its stored
+    /// avatar, so the uploads it held are to be rechecked.
+    pub fn changes_avatar(&self, group: &StoredGroup) -> bool {
+        self.avatar != group.avatar
+    }
+}
+
+/// An avatar in a request: it must be an `https` URL (§5.5 MUST), in
+/// canonical form and at most [`validate::MAX_AVATAR_BYTES`] long.
+fn avatar(url: &str) -> Result<(), Invalid> {
+    if url.len() > validate::MAX_AVATAR_BYTES {
+        return Err(Invalid(format!(
+            "avatar is limited to {} bytes",
+            validate::MAX_AVATAR_BYTES
+        )));
+    }
+    if validate::is_https_url(url) {
+        Ok(())
+    } else {
+        Err(Invalid(
+            "avatar must be an https URL in canonical form".to_owned(),
+        ))
+    }
 }
 
 fn check_group_doc(doc: &GroupDoc) -> Result<(), Invalid> {
@@ -183,8 +233,12 @@ pub fn new_group(req: GroupCreateRequest) -> Result<GroupFields, Invalid> {
         unreadable: false,
     };
     check_group_doc(&doc)?;
+    if let Some(url) = &req.avatar {
+        avatar(url)?;
+    }
     Ok(GroupFields {
         name: req.name,
+        avatar: req.avatar,
         tier: req.tier.unwrap_or(DEFAULT_GROUP_TIER),
         join_policy: req.join_policy.unwrap_or(DEFAULT_JOIN_POLICY),
         doc,
@@ -199,6 +253,9 @@ pub fn patch_group(
 ) -> Result<Option<GroupFields>, Invalid> {
     let mut next = GroupFields {
         name: group.name.clone(),
+        // A stored avatar that is not `https` is never returned, and is
+        // cleared by the next write (§5.5 SHOULD).
+        avatar: group.avatar().map(str::to_owned),
         tier: group.tier,
         join_policy: group.join_policy,
         doc: group.doc.clone(),
@@ -209,6 +266,16 @@ pub fn patch_group(
     }
     if let Some(d) = &patch.description {
         next.doc.description = Some(d.clone());
+    }
+    match &patch.avatar {
+        Patch::Keep => {}
+        Patch::Clear => next.avatar = None,
+        // The avatar returned, sent back: no change, and no check (§5.5).
+        Patch::Set(url) if Some(url.as_str()) == group.avatar() => {}
+        Patch::Set(url) => {
+            avatar(url)?;
+            next.avatar = Some(url.clone());
+        }
     }
     if let Some(t) = patch.tier {
         next.tier = t;
@@ -227,6 +294,7 @@ pub fn patch_group(
     }
     check_group_doc(&next.doc)?;
     let unchanged = next.name == group.name
+        && next.avatar == group.avatar
         && next.tier == group.tier
         && next.join_policy == group.join_policy
         && next.doc == group.doc;
@@ -291,6 +359,9 @@ pub struct StoredChannel {
     pub revision: i64,
     /// The JSON-document fields.
     pub doc: ChannelDoc,
+    /// The most participants its call may hold (`call` channels only,
+    /// §9.6); `None` for no limit.
+    pub call_limit: Option<NonZeroU32>,
     /// RFC 3339 creation time.
     pub created_at: String,
     /// RFC 3339 time of the last change.
@@ -306,7 +377,9 @@ impl StoredChannel {
         }
     }
 
-    /// The canonical `Channel` object (§5.2).
+    /// The canonical `Channel` object (§5.2), its `call` summary inactive.
+    /// A provider that hosts calls replaces the summary with its live one
+    /// (`Groups::channel_wire`, §9.2).
     pub fn to_wire(&self) -> Channel {
         Channel {
             id: self.id.clone(),
@@ -317,12 +390,7 @@ impl StoredChannel {
             topic: self.doc.topic.clone(),
             tags: self.doc.tags.clone(),
             permissions: self.doc.permissions.clone(),
-            // No call channel can be created or limited yet, so none has a
-            // limit (docs/decisions/0028).
-            call_limit: None,
-            // This provider hosts no calls yet (§9.1, docs/decisions/0028),
-            // so a `call` channel, which only an earlier release could have
-            // created, never has one.
+            call_limit: self.call_limit,
             call: (self.kind == ChannelType::Call).then(CallSummary::inactive),
             created_at: self.created_at.clone(),
             updated_at: self.updated_at.clone(),
@@ -338,6 +406,8 @@ pub struct ChannelFields {
     pub tier: Tier,
     /// Document fields.
     pub doc: ChannelDoc,
+    /// The call limit (`call` channels only, §9.6).
+    pub call_limit: Option<NonZeroU32>,
 }
 
 fn check_channel_doc(doc: &ChannelDoc) -> Result<(), Invalid> {
@@ -369,12 +439,16 @@ pub const NO_CALL_LIMIT: &str =
     "this provider hosts no calls, so a channel's `callLimit` cannot be set";
 
 /// A new channel's type and fields, defaults applied. A `call` channel is
-/// refused while this provider hosts no calls (§9.1).
-pub fn new_channel(req: ChannelCreateRequest) -> Result<(ChannelType, ChannelFields), Invalid> {
-    if req.kind == ChannelType::Call {
+/// refused unless this provider hosts calls (`hosts_calls`, §9.1), and
+/// `callLimit` is refused on a `text` channel (§5.5).
+pub fn new_channel(
+    req: ChannelCreateRequest,
+    hosts_calls: bool,
+) -> Result<(ChannelType, ChannelFields), Invalid> {
+    if req.kind == ChannelType::Call && !hosts_calls {
         return Err(Invalid(NO_CALLS.to_owned()));
     }
-    if req.call_limit.is_some() {
+    if req.kind != ChannelType::Call && req.call_limit.is_some() {
         return Err(Invalid(TEXT_CALL_LIMIT.to_owned()));
     }
     let doc = ChannelDoc {
@@ -391,33 +465,44 @@ pub fn new_channel(req: ChannelCreateRequest) -> Result<(ChannelType, ChannelFie
         ChannelFields {
             tier: req.tier.unwrap_or(DEFAULT_CHANNEL_TIER),
             doc,
+            call_limit: req.call_limit,
         },
     ))
 }
 
 /// `channel` with `patch` applied, or `None` when it changes nothing.
 /// `type` may be repeated unchanged; a different one is refused (§5.2).
+/// `callLimit` is refused on a `text` channel, and on a `call` channel
+/// unless this provider hosts calls (`hosts_calls`); `null` clears it
+/// (§5.5, §9.6).
 pub fn patch_channel(
     channel: &StoredChannel,
     patch: &ChannelUpdateRequest,
+    hosts_calls: bool,
 ) -> Result<Option<ChannelFields>, Invalid> {
     if patch.kind.is_some_and(|k| k != channel.kind) {
         return Err(Invalid("a channel's `type` cannot be changed".to_owned()));
     }
-    // The member is refused whatever its value, `null` included (§5.5).
-    if !patch.call_limit.is_keep() {
-        return Err(Invalid(
-            match channel.kind {
-                ChannelType::Call => NO_CALL_LIMIT,
-                _ => TEXT_CALL_LIMIT,
-            }
-            .to_owned(),
-        ));
+    // Where it is refused, it is refused whatever its value, `null`
+    // included (§5.5).
+    let limit_refused = match channel.kind {
+        ChannelType::Call if hosts_calls => None,
+        ChannelType::Call => Some(NO_CALL_LIMIT),
+        _ => Some(TEXT_CALL_LIMIT),
+    };
+    if let Some(why) = limit_refused.filter(|_| !patch.call_limit.is_keep()) {
+        return Err(Invalid(why.to_owned()));
     }
     let mut next = ChannelFields {
         tier: channel.tier,
         doc: channel.doc.clone(),
+        call_limit: channel.call_limit,
     };
+    match patch.call_limit {
+        Patch::Keep => {}
+        Patch::Clear => next.call_limit = None,
+        Patch::Set(n) => next.call_limit = Some(n),
+    }
     if let Some(n) = &patch.name {
         next.doc.name = Some(n.clone());
     }
@@ -437,163 +522,12 @@ pub fn patch_channel(
         next.doc.metadata = m.clone().into();
     }
     check_channel_doc(&next.doc)?;
-    let unchanged = next.tier == channel.tier && next.doc == channel.doc;
+    let unchanged = next.tier == channel.tier
+        && next.doc == channel.doc
+        && next.call_limit == channel.call_limit;
     Ok((!unchanged).then_some(next))
 }
 
 #[cfg(test)]
-mod tests {
-    use std::num::NonZeroU32;
-
-    use re_ofscp_types::wire::Patch;
-
-    use super::*;
-
-    fn stored() -> StoredGroup {
-        let f = new_group(GroupCreateRequest {
-            name: "Dev Guild".into(),
-            ..Default::default()
-        })
-        .unwrap();
-        StoredGroup {
-            id: "grp_x".into(),
-            owner: Actor::parse_canonical("alice@providera.com").unwrap(),
-            name: f.name,
-            tier: f.tier,
-            join_policy: f.join_policy,
-            revision: 0,
-            doc: f.doc,
-            created_at: "2026-01-01T12:00:00Z".into(),
-            updated_at: "2026-01-01T12:00:00Z".into(),
-            owner_display_name: None,
-            owner_joined_at: None,
-            owner_since: None,
-            transfer: None,
-        }
-    }
-
-    #[test]
-    fn defaults_are_private_and_invite_with_effective_permissions() {
-        let g = stored().to_wire();
-        assert_eq!(g.tier, Tier::Private);
-        assert_eq!(g.join_policy, JoinPolicy::Invite);
-        assert_eq!(g.permissions["post"], vec!["admin", "member"]);
-        assert_eq!(g.permissions["manage"], vec!["admin"]);
-        assert!(g.description.is_none());
-    }
-
-    #[test]
-    fn patches_change_only_what_they_name() {
-        let g = stored();
-        assert_eq!(patch_group(&g, &GroupUpdateRequest::default()), Ok(None));
-        let same = GroupUpdateRequest {
-            name: Some("Dev Guild".into()),
-            ..Default::default()
-        };
-        assert_eq!(patch_group(&g, &same), Ok(None));
-        let p = GroupUpdateRequest {
-            tier: Some(Tier::Public),
-            description: Some("d".into()),
-            ..Default::default()
-        };
-        let next = patch_group(&g, &p).unwrap().unwrap();
-        assert_eq!(next.tier, Tier::Public);
-        assert_eq!(next.name, "Dev Guild");
-        assert_eq!(next.join_policy, JoinPolicy::Invite);
-        assert_eq!(next.doc.description.as_deref(), Some("d"));
-        let blank = GroupUpdateRequest {
-            name: Some(" ".into()),
-            ..Default::default()
-        };
-        assert!(patch_group(&g, &blank).is_err());
-    }
-
-    #[test]
-    fn a_channel_type_is_immutable() {
-        let (kind, f) = new_channel(ChannelCreateRequest {
-            name: Some("general".into()),
-            kind: ChannelType::Text,
-            tier: None,
-            topic: None,
-            tags: None,
-            permissions: None,
-            call_limit: None,
-            metadata: None,
-        })
-        .unwrap();
-        assert_eq!(f.tier, DEFAULT_CHANNEL_TIER);
-        let c = StoredChannel {
-            id: "chn_x".into(),
-            group_id: "grp_x".into(),
-            kind,
-            tier: f.tier,
-            revision: 0,
-            doc: f.doc,
-            created_at: String::new(),
-            updated_at: String::new(),
-        };
-        let same = ChannelUpdateRequest {
-            kind: Some(ChannelType::Text),
-            ..Default::default()
-        };
-        assert_eq!(patch_channel(&c, &same), Ok(None));
-        let other = ChannelUpdateRequest {
-            kind: Some(ChannelType::Call),
-            ..Default::default()
-        };
-        assert!(patch_channel(&c, &other).is_err());
-        assert_eq!(c.to_wire().call, None, "a text channel has no summary");
-        for call_limit in [Patch::Clear, Patch::Set(NonZeroU32::MIN)] {
-            let limit = ChannelUpdateRequest {
-                call_limit,
-                ..Default::default()
-            };
-            let refused = Err(Invalid(TEXT_CALL_LIMIT.to_owned()));
-            assert_eq!(patch_channel(&c, &limit), refused);
-        }
-    }
-
-    #[test]
-    fn a_call_channel_is_refused_and_a_stored_one_reads_as_inactive() {
-        let req = ChannelCreateRequest {
-            name: None,
-            kind: ChannelType::Call,
-            tier: None,
-            topic: None,
-            tags: None,
-            permissions: None,
-            call_limit: None,
-            metadata: None,
-        };
-        assert_eq!(new_channel(req), Err(Invalid(NO_CALLS.to_owned())));
-        let stored = StoredChannel {
-            id: "chn_v".into(),
-            group_id: "grp_x".into(),
-            kind: ChannelType::Call,
-            tier: Tier::Private,
-            revision: 0,
-            doc: ChannelDoc::default(),
-            created_at: String::new(),
-            updated_at: String::new(),
-        };
-        assert_eq!(stored.to_wire().call, Some(CallSummary::inactive()));
-        let limit = ChannelUpdateRequest {
-            call_limit: Patch::Set(NonZeroU32::MIN),
-            ..Default::default()
-        };
-        let refused = Err(Invalid(NO_CALL_LIMIT.to_owned()));
-        assert_eq!(patch_channel(&stored, &limit), refused);
-        let text_with_limit = ChannelCreateRequest {
-            name: None,
-            kind: ChannelType::Text,
-            tier: None,
-            topic: None,
-            tags: None,
-            permissions: None,
-            call_limit: Some(NonZeroU32::MIN),
-            metadata: None,
-        };
-        let refused = Err(Invalid(TEXT_CALL_LIMIT.to_owned()));
-        assert_eq!(new_channel(text_with_limit), refused);
-    }
-}
+#[path = "model_tests.rs"]
+mod tests;

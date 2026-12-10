@@ -9,7 +9,7 @@
 //!   `numbering.rs`: numbering channels from before them.
 //! * `validate.rs`, `sanitize.rs`: checking bodies before storing them.
 //! * `scope.rs`: which log a message belongs to, a channel's or a direct
-//!   conversation's (docs/decisions/0029).
+//!   conversation's (docs/decisions/0036).
 //! * `scoped.rs`, `scoped_write.rs`, `scoped_reactions.rs`,
 //!   `scoped_read.rs`: the log of one scope, with no access checks:
 //!   writes, reactions, reads and replay, shared by every scope.
@@ -44,12 +44,15 @@ pub mod ordinals;
 pub mod pager;
 mod reactions;
 mod rekey;
+mod relog;
+mod relog_walk;
 pub mod routes;
 pub mod sanitize;
 pub mod scope;
 mod scoped;
 mod scoped_reactions;
 mod scoped_read;
+mod scoped_replies;
 mod scoped_write;
 pub mod store;
 mod store_reactions;
@@ -59,15 +62,16 @@ mod typing;
 pub mod uploads;
 pub mod validate;
 
-pub use error::{DbOutcome, MessageError, db_outcome};
+pub use error::{DbOutcome, MessageError, Refusal, db_outcome};
 pub use fanout::{Fanout, Live, Origin};
 use locks::ChannelLocks;
 pub use notify::{Notify, NotifyFuture};
-pub use reactions::Added;
-pub use scope::{DM_GROUP, Scope};
+pub use reactions::{Added, check_new_key, check_put};
+pub use relog::{RelogStop, Relogged};
+pub use scope::{DM_GROUP, DM_PREFIX, Scope};
 pub use scoped::{Draft, Parent, ScopedLog};
 pub use scoped_read::{ReplayKind, Replayed};
-pub use scoped_write::{Created, Deleted};
+pub use scoped_write::{AfterWrite, Created, Deleted, WriteGate};
 use store::MessageStore;
 pub use timeline::{MAX_REPLAY, MessageTimeline};
 use uploads::Uploads;
@@ -151,6 +155,11 @@ impl Messages {
         &self.store
     }
 
+    /// The uploads attachments are checked against (§5.8).
+    pub fn uploads(&self) -> &dyn Uploads {
+        self.uploads.as_ref()
+    }
+
     /// Now, in unix seconds.
     fn now(&self) -> i64 {
         self.clock.now().unix_timestamp()
@@ -158,7 +167,8 @@ impl Messages {
 
     /// One sweeper pass at `now` (unix seconds): purge the rows of deleted
     /// channels (their logs closed), authors' tallies, readers' markers and
-    /// notification entries and settings included, and a [`PURGE_GRACE`]
+    /// notification entries and settings included, telling the media
+    /// sweeper to recheck the uploads they held, and a [`PURGE_GRACE`]
     /// later purge them again and drop the log. Returns how many logs it
     /// handled.
     pub async fn sweep(&self, now: i64) -> Result<usize, DbError> {
@@ -170,6 +180,10 @@ impl Messages {
             let full = batch.len() == SWEEP_BATCH;
             for closed in batch {
                 self.store.purge_channel(&closed.channel_id).await?;
+                // The uploads its messages and reactions held are rechecked
+                // (§5.8 *Revocation*: reaping ends their references); the
+                // second purge tells the sweeper again.
+                self.uploads.release_scope(&closed.channel_id, now).await?;
                 // Readers' markers there go too (decision 0022); a marker
                 // write racing the first purge is caught by the second.
                 crate::read_markers::store::MarkerStore::purge_scope(db, &closed.channel_id)

@@ -4,12 +4,13 @@
 //! history does. At most one reaction per (message, author, key) (§7.1):
 //! the `@unique` `key` column enforces it.
 
+use std::collections::HashMap;
+
 use ofscp_core::{Actor, LocalId};
 use serde::Deserialize;
 
 use super::model::StoredReaction;
 use super::store::{MessageStore, position, position_n};
-use crate::db::doc::new_id;
 use crate::db::lookup::lookup;
 use crate::db::{DbError, Ql};
 use crate::timefmt;
@@ -53,6 +54,9 @@ fn reaction_key(message_id: &LocalId, author: &Actor, key: &str) -> String {
 /// A reaction about to be written.
 #[derive(Debug, Clone)]
 pub struct NewReaction<'a> {
+    /// Its id (`rct_…`), minted before it is written so that an upload its
+    /// image references can be claimed for it first.
+    pub id: &'a str,
     /// The message it is on.
     pub message_id: &'a LocalId,
     /// The message's channel.
@@ -97,7 +101,7 @@ impl MessageStore {
             .raw(", rpos: ")
             .str(&position(r.message_id.as_str(), r.n))
             .raw(", reaction_id: ")
-            .str(&new_id("rct_")?)
+            .str(r.id)
             .raw(", message_id: ")
             .str(r.message_id.as_str())
             .raw(", channel_id: ")
@@ -118,28 +122,64 @@ impl MessageStore {
         self.db.write_one::<ReactionRow>(&q).await?.data.decode()
     }
 
-    /// Remove `author`'s reaction `key` on `message_id`. Whether there was
-    /// one.
+    /// Delete reaction `id`, as [`MessageStore::reaction`] found it.
     ///
-    /// rhypedb's `delete` reports nothing about what it removed, so the row
-    /// is read first and then deleted by its id. Callers hold the
-    /// channel's lock, so within this process one of two concurrent
-    /// removes finds the row; across processes both may, and both report
-    /// a removal (the `reaction.removed` they fan out is idempotent).
-    pub async fn remove_reaction(
-        &self,
-        message_id: &LocalId,
-        author: &Actor,
-        key: &str,
-    ) -> Result<bool, DbError> {
-        let Some(existing) = self.reaction(message_id, author, key).await? else {
-            return Ok(false);
-        };
+    /// rhypedb's `delete` reports nothing about what it removed, so the
+    /// caller reads the row first and then deletes it by its id. Callers
+    /// hold the channel's lock, so within this process one of two
+    /// concurrent removes finds the row; across processes both may, and
+    /// both report a removal (the `reaction.removed` they fan out is
+    /// idempotent).
+    pub async fn delete_reaction(&self, id: &LocalId) -> Result<(), DbError> {
         let q = Ql::new("Reaction.filter(.reaction_id == ")
-            .str(existing.id.as_str())
+            .str(id.as_str())
             .raw(").delete()");
-        self.db.write_one_object(&q).await?;
-        Ok(true)
+        self.db.write_one_object(&q).await.map(|_| ())
+    }
+
+    /// The reactions of each of `messages` (id and `reaction_seq`) that has
+    /// at most `cap` of them, by message id, in no particular order. A
+    /// message with none, or with more than `cap`, is left out. Bounded:
+    /// a message whose counter is at most `cap` is read by its positions,
+    /// all such together in batched point lookups; one past it by an
+    /// indexed read of at most `cap + 1` rows.
+    pub async fn reactions_of(
+        &self,
+        messages: &[(LocalId, i64)],
+        cap: usize,
+    ) -> Result<HashMap<LocalId, Vec<StoredReaction>>, DbError> {
+        let limit = i64::try_from(cap).unwrap_or(i64::MAX);
+        let mut keys = Vec::new();
+        let mut out: HashMap<LocalId, Vec<StoredReaction>> = HashMap::new();
+        for (id, seq) in messages {
+            if *seq <= 0 {
+                continue;
+            }
+            if *seq <= limit {
+                keys.extend((1..=*seq).map(|n| position(id.as_str(), n)));
+                continue;
+            }
+            let q = Ql::new("Reaction.filter(.message_id == ")
+                .str(id.as_str())
+                .raw(").limit(")
+                .uint(u64::try_from(cap).unwrap_or(u64::MAX).saturating_add(1))
+                .raw(")");
+            let rows = self.db.fetch::<ReactionRow>(&q).await?;
+            if !rows.is_empty() && rows.len() <= cap {
+                let found = rows
+                    .into_iter()
+                    .map(|r| r.data.decode())
+                    .collect::<Result<Vec<_>, _>>()?;
+                out.insert(id.clone(), found);
+            }
+        }
+        let rows: Vec<ReactionRow> =
+            lookup(&self.db, "Reaction.filter(", ".rpos == ", &keys).await?;
+        for row in rows {
+            let r = row.decode()?;
+            out.entry(r.message_id.clone()).or_default().push(r);
+        }
+        Ok(out)
     }
 
     /// The reactions at positions `ns` of `message_id`.

@@ -5,8 +5,18 @@ use tracing_subscriber::EnvFilter;
 /// How long startup waits for the replay ledger and the federation policy
 /// before serving (both keep retrying in the background after that).
 const STARTUP_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn main() -> anyhow::Result<()> {
+    // Run again as the poster-frame worker (docs/decisions/0039), this
+    // binary is that and nothing else: no runtime, logging or config.
+    if let Some(status) = re_ofscp_server::media::poster::worker::run_if_asked() {
+        std::process::exit(status);
+    }
+    serve()
+}
+
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn serve() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .json()
@@ -84,7 +94,32 @@ async fn main() -> anyhow::Result<()> {
             }
         }
     };
-    let ((), load_policy) = tokio::join!(wait_replay, load_policy);
+    // Rows from media PR 1 are made whole before anything uses an upload
+    // as a reference (docs/decisions/0029 *Upgrading from PR 1 data*).
+    // Requests that need them wait for it briefly and answer 503 while it
+    // has not run; the sweeper retries a failed run, backing off
+    // (media/ready.rs, which logs how a run went). Serving waits for it
+    // too, up to STARTUP_WAIT, while it runs on in its own task.
+    let backfill_media = state
+        .media
+        .clone()
+        .map(|media| tokio::spawn(async move { media.run_backfill().await }));
+    let wait_media = async {
+        let Some(task) = backfill_media else { return };
+        match tokio::time::timeout_at(deadline, task).await {
+            Ok(Ok(_)) => {}
+            // A panic in the task leaves the backfill pending, uncounted:
+            // the next use of the media runs it again.
+            Ok(Err(e)) => tracing::error!(
+                error = %e,
+                "making uploads from media PR 1 whole panicked; its next use retries it"
+            ),
+            Err(_) => {
+                tracing::warn!("uploads from media PR 1 not made whole yet; serving while it runs");
+            }
+        }
+    };
+    let ((), load_policy, ()) = tokio::join!(wait_replay, load_policy, wait_media);
     if state.admins.enabled() {
         tracing::info!("admin console enabled");
         if state.config.admin_origin.loopback_http {
@@ -119,6 +154,8 @@ async fn main() -> anyhow::Result<()> {
             .sweep_guests_forever(std::sync::Arc::new(re_ofscp_server::signing::SystemClock)),
     );
     let sweep_messages = tokio::spawn(state.messages.clone().sweep_forever());
+    // Uploads nothing references any more (docs/decisions/0029).
+    let sweep_media = state.media.clone().map(|m| tokio::spawn(m.sweep_forever()));
     // Media usage corrected from the uploads (docs/decisions/0029 *Quota*).
     let recount_media = state
         .media
@@ -140,6 +177,10 @@ async fn main() -> anyhow::Result<()> {
     let ws_recheck = tokio::spawn(state.ws.clone().recheck_forever());
     // Known providers' discovery feeds (docs/decisions/0034).
     let peer_feeds = tokio::spawn(state.discover.feeds().clone().refresh_forever());
+    // The forwarding unit's monthly egress meter: restored, then written
+    // every few seconds (docs/decisions/0028, *Monthly quota*).
+    let calls = state.calls.clone();
+    let sfu_meter = calls.clone().map(|c| tokio::spawn(c.meter_forever()));
     let hub = state.ws.clone();
     let groups = state.groups.clone();
     let notifications = state.notifications.clone();
@@ -159,6 +200,22 @@ async fn main() -> anyhow::Result<()> {
         hub.shutdown().await;
     });
     let (ended, began) = shutdown::serve(server.into_future(), began_rx).await;
+    // What the forwarding unit sent since the meter's last write, on every
+    // way out, the server's failure included: those bytes count toward the
+    // month whatever ended the process.
+    if let Some(task) = sfu_meter {
+        task.abort();
+    }
+    if let Some(calls) = &calls {
+        let flush = async {
+            if let Err(e) = calls.flush_meter().await {
+                tracing::warn!(error = %e, "writing the sfu egress meter at shutdown failed");
+            }
+        };
+        if !shutdown::wait(began, shutdown::SFU_METER, flush).await {
+            tracing::warn!("shutting down with the sfu egress meter not written");
+        }
+    }
     ended?;
     // Joins and redemptions whose requests are gone (docs/decisions/0020):
     // each is announced or taken back.
@@ -177,6 +234,14 @@ async fn main() -> anyhow::Result<()> {
             "shutting down with messages whose `message` notification entries were not made"
         );
     }
+    // The `missedCall` entries of rings that ended as the server stopped
+    // (docs/decisions/0028), within the same bound; their pushes are
+    // flushed with the others below.
+    if let Some(calls) = &calls
+        && !shutdown::wait(began, shutdown::NOTIFICATIONS, calls.flush_notices()).await
+    {
+        tracing::warn!("shutting down with missedCall entries not made");
+    }
     // Recovery mail for requests already answered `202` (docs/decisions/0033),
     // given a bounded time; what is not sent is counted here.
     if !shutdown::wait(began, shutdown::MAIL, recovery.idle()).await {
@@ -186,14 +251,20 @@ async fn main() -> anyhow::Result<()> {
         );
     }
     // The pushes those entries and earlier ones are still owed
-    // (docs/decisions/0024), likewise.
-    if let Some(push) = push
-        && !shutdown::wait(began, shutdown::PUSHES, push.flush()).await
-    {
-        tracing::warn!(
-            pushes = push.unfinished(),
-            "shutting down with pushes not sent"
-        );
+    // (docs/decisions/0024), likewise. Ring pushes put off until their
+    // callee's rest ends are dropped rather than waited for: their rings
+    // end with the process.
+    if let Some(push) = push {
+        push.stop_delaying();
+        if !shutdown::wait(began, shutdown::PUSHES, push.flush()).await {
+            tracing::warn!(
+                pushes = push.unfinished(),
+                "shutting down with pushes not sent"
+            );
+        }
+        // Dead subscriptions whose deletion failed are left to the
+        // database: a dead endpoint answers `410` again to the next push.
+        push.stop_removing();
     }
     // The fence's last round: the queues just flushed wrote rows naming
     // guests, and the notes of those writes live only in memory. Its
@@ -213,6 +284,9 @@ async fn main() -> anyhow::Result<()> {
     sweep_groups.abort();
     sweep_guests.abort();
     sweep_messages.abort();
+    if let Some(task) = sweep_media {
+        task.abort();
+    }
     if let Some(task) = recount_media {
         task.abort();
     }

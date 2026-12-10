@@ -216,6 +216,9 @@ async fn a_target_is_recorded_and_makes_a_remote_upload() {
     .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     assert!(body.get("target").is_none());
+    // A remote upload's `url` is stable: no `expiresAt` (§5.8).
+    assert!(body.get("expiresAt").is_none(), "{body}");
+    assert!(body["url"].is_string(), "{body}");
     let rows = upload_rows(&env, &alice.actor).await;
     assert_eq!(rows[0]["target"], "providerb.com");
     assert_eq!(rows[0]["local"], false);
@@ -372,10 +375,10 @@ async fn without_storage_uploads_are_503_and_no_limit_is_advertised() {
     let alice = local(&env, "alice").await;
     let (status, body) = upload(&env, Some(&alice), &[file("file", "a", "text/plain", b"x")]).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-    let doc: Value = serde_json::from_slice(env.state.discovery.body()).unwrap();
+    let doc: Value = serde_json::from_slice(&env.state.discovery.body()).unwrap();
     assert!(doc["capabilities"].get("limits").is_none());
     let (env, _) = media_env(&[("MEDIA_MAX_UPLOAD_BYTES", "12345")]).await;
-    let doc: Value = serde_json::from_slice(env.state.discovery.body()).unwrap();
+    let doc: Value = serde_json::from_slice(&env.state.discovery.body()).unwrap();
     assert_eq!(doc["capabilities"]["limits"]["maxUploadBytes"], 12345);
     common::schema("provider-discovery.json")
         .validate(&doc)

@@ -34,9 +34,16 @@ pub mod kind {
     pub const REPLY: &str = "reply";
     /// A new message where the user's mode is `all`.
     pub const MESSAGE: &str = "message";
+    /// A direct call to the user that rang out or was cancelled (§9.7).
+    pub const MISSED_CALL: &str = "missedCall";
 }
 
-/// A stored entry.
+/// A stored entry: about a channel message, or (kind
+/// [`kind::MISSED_CALL`]) about a direct call, whose message fields are
+/// empty and whose call fields are set. A call's `dmId` is not stored: it
+/// is derived from the entry's owner (the callee) and author (the
+/// caller), so it follows them through a guest upgrade, which re-keys
+/// both (§4.8.1).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct StoredEntry {
     /// `ntf_…`.
@@ -51,7 +58,13 @@ pub struct StoredEntry {
     pub channel_id: String,
     /// The channel's group.
     pub group_id: String,
-    /// The message's canonical author.
+    /// The call that made it (absent from rows written before calls).
+    #[serde(default)]
+    pub call_id: String,
+    /// Whether that call was a video call.
+    #[serde(default)]
+    pub video: bool,
+    /// The message's canonical author, or the caller.
     pub author: String,
     /// Unix seconds.
     pub created_at: i64,
@@ -61,6 +74,43 @@ pub struct StoredEntry {
     pub read_at: i64,
 }
 
+impl StoredEntry {
+    /// Whether it is about a direct call rather than a channel message.
+    pub fn is_call(&self) -> bool {
+        self.kind == kind::MISSED_CALL
+    }
+
+    /// What made it: its message, or its call.
+    pub fn source_id(&self) -> &str {
+        if self.is_call() {
+            &self.call_id
+        } else {
+            &self.message_id
+        }
+    }
+}
+
+/// What a new entry is about.
+#[derive(Debug, Clone)]
+pub enum NewSubject<'a> {
+    /// A channel message.
+    Message {
+        /// The message.
+        message_id: &'a str,
+        /// Its channel.
+        channel_id: &'a str,
+        /// The channel's group.
+        group_id: &'a str,
+    },
+    /// A direct call (kind [`kind::MISSED_CALL`]).
+    Call {
+        /// The call.
+        call_id: &'a str,
+        /// Whether it was a video call.
+        video: bool,
+    },
+}
+
 /// A new entry, before it has a position.
 #[derive(Debug, Clone)]
 pub struct NewEntry<'a> {
@@ -68,16 +118,23 @@ pub struct NewEntry<'a> {
     pub owner: &'a str,
     /// One of [`kind`].
     pub kind: &'static str,
-    /// The message that made it.
-    pub message_id: &'a str,
-    /// That message's channel.
-    pub channel_id: &'a str,
-    /// The channel's group.
-    pub group_id: &'a str,
-    /// The message's canonical author.
+    /// What made it.
+    pub subject: NewSubject<'a>,
+    /// The message's canonical author, or the caller.
     pub author: &'a str,
     /// Unix seconds.
     pub now: i64,
+}
+
+impl NewEntry<'_> {
+    /// What made it: its message, or its call. At most one entry per owner
+    /// per source (the ids' prefixes keep the two apart).
+    fn source_id(&self) -> &str {
+        match &self.subject {
+            NewSubject::Message { message_id, .. } => message_id,
+            NewSubject::Call { call_id, .. } => call_id,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -90,10 +147,10 @@ struct OwnerRow {
     owner: String,
 }
 
-/// An entry's `@unique` `source_key`: at most one per owner per message.
-/// A canonical actor holds no space.
-fn source_key(owner: &str, message_id: &str) -> String {
-    format!("{owner} {message_id}")
+/// An entry's `@unique` `source_key`: at most one per owner per message
+/// (or call). A canonical actor holds no space.
+fn source_key(owner: &str, source_id: &str) -> String {
+    format!("{owner} {source_id}")
 }
 
 /// What [`FeedStore::mark`] sets.
@@ -178,14 +235,23 @@ impl FeedStore {
 
     /// Store `entry` at the next position of its owner's feed, and prune
     /// what falls out of the kept window. `None` if the owner already has
-    /// an entry for that message (at most one per user per message).
+    /// an entry for that message or call (at most one per user per
+    /// source).
     pub async fn insert(&self, entry: &NewEntry<'_>) -> Result<Option<StoredEntry>, DbError> {
         let n = self.take(entry.owner).await?;
         let id = crate::db::doc::new_id("ntf_")?;
+        let (message_id, channel_id, group_id, call_id, video) = match &entry.subject {
+            NewSubject::Message {
+                message_id,
+                channel_id,
+                group_id,
+            } => (*message_id, *channel_id, *group_id, "", false),
+            NewSubject::Call { call_id, video } => ("", "", "", *call_id, *video),
+        };
         let q = Ql::new("Notification.create({ id: ")
             .str(&id)
             .raw(", source_key: ")
-            .str(&source_key(entry.owner, entry.message_id))
+            .str(&source_key(entry.owner, entry.source_id()))
             .raw(", owner: ")
             .actor(entry.owner)
             .raw(", n: ")
@@ -193,11 +259,15 @@ impl FeedStore {
             .raw(", kind: ")
             .str(entry.kind)
             .raw(", message_id: ")
-            .str(entry.message_id)
+            .str(message_id)
             .raw(", channel_id: ")
-            .str(entry.channel_id)
+            .str(channel_id)
             .raw(", group_id: ")
-            .str(entry.group_id)
+            .str(group_id)
+            .raw(", call_id: ")
+            .str(call_id)
+            .raw(", video: ")
+            .bool(video)
             .raw(", author: ")
             .actor(entry.author)
             .raw(", created_at: ")
@@ -242,6 +312,19 @@ impl FeedStore {
         Ok(rows.into_iter().map(|r| r.owner).collect())
     }
 
+    /// Whether `owner` still has the entry `id` in their kept window.
+    pub async fn has(&self, owner: &str, id: &str) -> Result<bool, DbError> {
+        let last = self.last(owner).await?;
+        let q = Ql::new("Notification.filter(.id == ")
+            .str(id)
+            .raw(" && .owner == ")
+            .str(owner)
+            .raw(" && .n > ")
+            .int(last.saturating_sub(FEED_CAP))
+            .raw(").limit(1)");
+        Ok(!self.db.fetch::<OwnerRow>(&q).await?.is_empty())
+    }
+
     /// Every entry in `owner`'s kept window, in no particular order.
     pub async fn entries(&self, owner: &str) -> Result<Vec<StoredEntry>, DbError> {
         let last = self.last(owner).await?;
@@ -279,7 +362,7 @@ impl FeedStore {
                 .raw(").update({ owner: ")
                 .str(to)
                 .raw(", source_key: ")
-                .str(&source_key(to, &e.message_id))
+                .str(&source_key(to, e.source_id()))
                 .raw(", n: ")
                 .int(n)
                 .raw(" })");

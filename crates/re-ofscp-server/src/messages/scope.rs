@@ -1,5 +1,5 @@
 //! Which log a message belongs to: a channel's timeline, or a direct
-//! conversation's (docs/decisions/0029, "A conversation is a log scope").
+//! conversation's (docs/decisions/0036, "A conversation is a log scope").
 //!
 //! Both are logs in the same tables (`ChannelLog`, `Message`,
 //! `TimelineEvent`, `Reaction`, `MessageTally`), keyed by the column
@@ -13,6 +13,10 @@ use ofscp_core::{DmId, LocalId};
 
 /// The `group_id` column of a DM log's rows: no group has an empty id.
 pub const DM_GROUP: &str = "";
+
+/// The prefix of every `dmId` (§7.4); no channel or other local id the
+/// provider issues starts with it.
+pub const DM_PREFIX: &str = "dm_";
 
 /// The log a message, reaction or timeline event belongs to.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
