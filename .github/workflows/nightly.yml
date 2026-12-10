@@ -8,11 +8,17 @@ name: Nightly
 # (scripts/ci-test.sh); these are the exhaustive table of one operation in
 # the gap and the wide samples of the larger tables.
 #
+# Each table is split into shards, one job each: the test runs the shard
+# that `PROTOCOL_SHARD=<index>/<count>` names (`Shard` in
+# crates/re-ofscp-server/tests/common/protocol_table.rs). The shards of a
+# count are disjoint and together are the whole table, so the nightly runs
+# every run of each table exactly once.
+#
 # Scheduled runs test the tip of the default branch (`develop`). Run one by
 # hand on any branch from the Actions tab or with
 # `gh workflow run nightly.yml --ref <branch>`. A release (a deploy) waits
 # for the latest nightly on the commit it ships, or an older one with no
-# change to the server since, to have passed.
+# change to the server since, to have passed: every shard job must succeed.
 #
 # No job here may be named `landing` (scripts/check-landing-status.sh).
 on:
@@ -35,26 +41,68 @@ env:
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
-  stall-tables:
+  # The shard jobs, one per (table, shard), from each table's shard count,
+  # so a count changes in one place and no shard can be left out.
+  #
+  # How the counts were chosen. A job's time grows faster than its number
+  # of runs: every run leaves its groups and memberships in the job's one
+  # database, and the per-owner and per-actor lookups (for example
+  # `Group.filter(.owner == X && .status == "active")`) cost more as the
+  # active rows grow, because rhypedb intersects the two indexed equalities
+  # by reading both whole. So halving a job's runs cuts its time by about
+  # 2.8x to 4.5x (measured). The first nightly (run 48405848658) ran
+  # `two_stalls_and_one_whole_sample` whole in 5 h 03 m of test time; the
+  # other three were still running at the 330-minute limit. Local timings of
+  # 1/16 and 1/8 shards (1/16 and 1/4 for the exhaustive table), times 4
+  # (a hosted runner took 3.5x as long as the local machine on the two-stall
+  # table and 4.1x on the landing samples), give these counts, each shard
+  # expected to take 55 to 85 minutes of test time:
+  #   one_stall_one_in_the_gap_exhaustive  71,068 runs  3 shards  ~75 min
+  #   one_stall_two_in_the_gap_wide_sample 100,000 runs 4 shards  ~70 min
+  #   one_stall_three_in_the_gap_sample    100,000 runs 7 shards  ~55 min
+  #   two_stalls_and_one_whole_sample      60,000 runs  2 shards  ~85 min
+  # Each test prints its pace every 1,000 runs; resize from those lines.
+  plan:
     runs-on: ubuntu-latest
-    # The landing run's samples (17,000 runs of these tables) take about
-    # 9 minutes on a hosted runner, so the 100,000-run tables should take
-    # about an hour each. The limit leaves room for that estimate to be
-    # well off, under GitHub's 6-hour job limit.
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
+    steps:
+      - id: plan
+        shell: bash
+        run: |
+          set -euo pipefail
+          tables='
+          protocol_one_stall one_stall_one_in_the_gap_exhaustive 3
+          protocol_one_stall one_stall_two_in_the_gap_wide_sample 4
+          protocol_one_stall one_stall_three_in_the_gap_sample 7
+          protocol_two_stalls two_stalls_and_one_whole_sample 2
+          '
+          shards=$(
+            while read -r suite test count; do
+              [ -n "$suite" ] || continue
+              for ((i = 1; i <= count; i++)); do
+                jq -nc --arg suite "$suite" --arg test "$test" --arg shard "$i/$count" \
+                  '{suite: $suite, test: $test, shard: $shard}'
+              done
+            done <<< "$tables" | jq -sc .
+          )
+          echo "$shards" | jq .
+          echo "shards=$shards" >> "$GITHUB_OUTPUT"
+
+  stall-tables:
+    needs: plan
+    # No `name:` with an expression: scripts/check-landing-status.sh cannot
+    # tell what one would come to, so it refuses it. GitHub names each job
+    # `stall-tables (<suite>, <test>, <shard>)`.
+    runs-on: ubuntu-latest
+    # Each shard is sized to take about an hour (see plan); the limit, under
+    # GitHub's 6-hour job limit, is a ceiling for an estimate that is off.
     timeout-minutes: 330
     strategy:
-      # Every table reports, even when another fails.
+      # Every shard reports, even when another fails.
       fail-fast: false
       matrix:
-        include:
-          - suite: protocol_one_stall
-            test: one_stall_one_in_the_gap_exhaustive
-          - suite: protocol_one_stall
-            test: one_stall_two_in_the_gap_wide_sample
-          - suite: protocol_one_stall
-            test: one_stall_three_in_the_gap_sample
-          - suite: protocol_two_stalls
-            test: two_stalls_and_one_whole_sample
+        include: ${{ fromJSON(needs.plan.outputs.shards) }}
     steps:
       - uses: actions/checkout@v4
       # Disk room, toolchain, build cache, ../ofscp and rhypedb-server.
@@ -64,3 +112,5 @@ jobs:
       - run: >-
           cargo test -p re-ofscp-server --test ${{ matrix.suite }}
           -- --ignored --exact ${{ matrix.test }} --nocapture
+        env:
+          PROTOCOL_SHARD: ${{ matrix.shard }}

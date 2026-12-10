@@ -5,13 +5,15 @@
 //!
 //! The table is every gate of X by every gate of Y by both orders, from
 //! each start (`common/protocol.rs`), X and Y each an operation of the
-//! table but the sweeper: about 350,000 layouts (the count is printed).
+//! table but the sweeper: 98,996 layouts as of 2026-12-09, and 5,642,772
+//! with one whole operation besides (the counts are printed).
 //!
 //! - [`two_stalls`] (CI): no whole operation besides; a fixed sample of
 //!   [`SAMPLE`] layouts drawn by splitmix64 from [`SEED`].
 //! - [`two_stalls_and_one_whole_sample`] (by name; nightly): one whole operation
 //!   (or the sweeper) before Y is held, while both are held, or between
-//!   the two ends; [`WIDE_SAMPLE`] layouts of that table.
+//!   the two ends; [`WIDE_SAMPLE`] layouts of that table, or one shard
+//!   of them when `PROTOCOL_SHARD` is `<index>/<count>` ([`Shard`]).
 //!
 //! Y's gates are counted on Y alone; with X held first Y may end sooner.
 //! Such a layout runs with Y whole and is counted, and the count printed.
@@ -24,7 +26,7 @@ use std::time::Instant;
 
 use common::protocol::{CATALOGUE, How, Log, Op, Start, World, holdable};
 use common::protocol_judge::{judge, unstuck};
-use common::protocol_table::{AT_ONCE, Gate, Tally, gates_of, sample, to_gate};
+use common::protocol_table::{AT_ONCE, Gate, Shard, Tally, expect_size, gates_of, sample, to_gate};
 use common::stall::{Gates, Reached, stall};
 use futures_util::StreamExt as _;
 
@@ -33,6 +35,10 @@ const SEED: u64 = 0x0f5c_0002;
 const SAMPLE: usize = 7_000;
 /// Layouts of the sample with a whole operation (by name).
 const WIDE_SAMPLE: usize = 60_000;
+/// The table's layouts with no whole operation besides (as of 2026-12-09).
+const LAYOUTS: usize = 98_996;
+/// The table's layouts with one whole operation besides (as of 2026-12-10).
+const WIDE_LAYOUTS: usize = 5_642_772;
 
 /// Where a whole operation runs: before Y is held, while both are, or
 /// between the two ends.
@@ -182,7 +188,14 @@ async fn run(world: &World, gates: &Gates, l: Layout, tally: &Tally, y_past: &At
     }
 }
 
-async fn suite(name: &str, wholes: Vec<Option<(Place, Op)>>, budget: usize, seed: u64) {
+/// `budget` layouts of the table with `wholes`, drawn from `seed`; of
+/// those, `shard`'s. The table must come to `layouts` ([`expect_size`]).
+async fn suite(
+    name: &str,
+    wholes: Vec<Option<(Place, Op)>>,
+    (budget, seed): (usize, u64),
+    (shard, layouts): (Shard, usize),
+) {
     let began = Instant::now();
     let world = World::new().await;
     let gates = Gates::default();
@@ -192,14 +205,24 @@ async fn suite(name: &str, wholes: Vec<Option<(Place, Op)>>, budget: usize, seed
         by_start.push(gates_of(&world, &gates, &[start], &ops).await);
     }
     let table = Table { by_start, wholes };
+    expect_size(name, table.len(), layouts);
     let picked = sample(table.len(), budget, seed);
-    eprintln!("{name}: {} layouts; running {}", table.len(), picked.len());
+    let of = picked.len();
+    let picked = shard.take(picked);
+    let running = picked.len();
+    eprintln!(
+        "{name}: {} layouts; {of} picked, running {running} ({shard})",
+        table.len()
+    );
     let (tally, y_past) = (Tally::default(), AtomicUsize::new(0));
     futures_util::stream::iter(picked)
         .for_each_concurrent(AT_ONCE, |i| {
             let (world, gates, tally, y_past) = (&world, &gates, &tally, &y_past);
             let l = table.layout(i);
-            async move { run(world, gates, l, tally, y_past).await }
+            async move {
+                run(world, gates, l, tally, y_past).await;
+                tally.done_one(name, running, began);
+            }
         })
         .await;
     eprintln!(
@@ -211,7 +234,13 @@ async fn suite(name: &str, wholes: Vec<Option<(Place, Op)>>, budget: usize, seed
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn two_stalls() {
-    suite("two stalls", vec![None], SAMPLE, SEED).await;
+    suite(
+        "two stalls",
+        vec![None],
+        (SAMPLE, SEED),
+        (Shard::WHOLE, LAYOUTS),
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
@@ -221,5 +250,7 @@ async fn two_stalls_and_one_whole_sample() {
         .into_iter()
         .flat_map(|p| CATALOGUE.iter().map(move |&op| Some((p, op))))
         .collect();
-    suite("two stalls and one whole", wholes, WIDE_SAMPLE, SEED ^ 1).await;
+    let name = "two stalls and one whole";
+    let shard = (Shard::from_env(), WIDE_LAYOUTS);
+    suite(name, wholes, (WIDE_SAMPLE, SEED ^ 1), shard).await;
 }
