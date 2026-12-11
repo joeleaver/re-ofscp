@@ -150,8 +150,8 @@ The candidates are one query, `Channel.filter(.tier == "discoverable" &&
 limit counts only rows that qualify.
 
 `Channel.tier` is deliberately **not** `@indexed`. At the pinned rhypedb
-(b33eed5, and still at 18824bf), adding `@indexed` to a field of a populated type indexes only
-rows written afterwards; it does not backfill (`rhypedb-server`'s
+(b33eed5, and still at 18824bf), adding `@indexed` to a field of a
+populated type indexes only rows written afterwards; it does not backfill (`rhypedb-server`'s
 `POST /admin/reload` notes say so, and only `@fulltext` backfills). An
 indexed filter would then miss every channel made discoverable before the
 deploy. `tests/schema_upgrade.rs` seeds such a channel under the previous
