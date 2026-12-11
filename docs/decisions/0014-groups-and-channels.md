@@ -141,10 +141,10 @@ it sends.
 This section was written against rhypedb c73cc88, where filtered writes
 were not compare-and-set: `X.filter(p).update(...)` evaluated `p` on a
 snapshot, then wrote each matching object in its own transaction, which
-did not re-check `p`. Since rhypedb 7b78190 (#59; kept by b33eed5 and by
-b7679c9, the current pin), a guarded write re-checks `p` on each object
-inside that object's write transaction and skips objects that no longer
-match (decision 0012, "Update"). The claims below stay correct under
+did not re-check `p`. Since rhypedb 7b78190 (#59; kept by b33eed5, by
+b7679c9 and by 18824bf, the current pin), a guarded write re-checks `p`
+on each object inside that object's write transaction and skips objects
+that no longer match (decision 0012, "Update"). The claims below stay correct under
 that, and are kept until they are simplified in their own change; where
 compare-and-set closes a gap they left, that is noted. The rule, per
 guard:

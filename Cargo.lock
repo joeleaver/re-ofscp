@@ -3005,7 +3005,7 @@ dependencies = [
 [[package]]
 name = "rhypedb-client"
 version = "0.3.1"
-source = "git+https://github.com/joeleaver/rhypedb?rev=b7679c9a43fbc42ae06f3dc01149acc2011e33e6#b7679c9a43fbc42ae06f3dc01149acc2011e33e6"
+source = "git+https://github.com/joeleaver/rhypedb?rev=18824bf0ae612f6f036c46451a8f1e4e515e3a94#18824bf0ae612f6f036c46451a8f1e4e515e3a94"
 dependencies = [
  "rhypedb-subscribe",
  "rhypedb-wire",
@@ -3020,7 +3020,7 @@ dependencies = [
 [[package]]
 name = "rhypedb-schema"
 version = "0.3.1"
-source = "git+https://github.com/joeleaver/rhypedb?rev=b7679c9a43fbc42ae06f3dc01149acc2011e33e6#b7679c9a43fbc42ae06f3dc01149acc2011e33e6"
+source = "git+https://github.com/joeleaver/rhypedb?rev=18824bf0ae612f6f036c46451a8f1e4e515e3a94#18824bf0ae612f6f036c46451a8f1e4e515e3a94"
 dependencies = [
  "thiserror",
 ]
@@ -3028,7 +3028,7 @@ dependencies = [
 [[package]]
 name = "rhypedb-subscribe"
 version = "0.3.1"
-source = "git+https://github.com/joeleaver/rhypedb?rev=b7679c9a43fbc42ae06f3dc01149acc2011e33e6#b7679c9a43fbc42ae06f3dc01149acc2011e33e6"
+source = "git+https://github.com/joeleaver/rhypedb?rev=18824bf0ae612f6f036c46451a8f1e4e515e3a94#18824bf0ae612f6f036c46451a8f1e4e515e3a94"
 dependencies = [
  "parking_lot",
  "serde",
@@ -3038,7 +3038,7 @@ dependencies = [
 [[package]]
 name = "rhypedb-wire"
 version = "0.3.1"
-source = "git+https://github.com/joeleaver/rhypedb?rev=b7679c9a43fbc42ae06f3dc01149acc2011e33e6#b7679c9a43fbc42ae06f3dc01149acc2011e33e6"
+source = "git+https://github.com/joeleaver/rhypedb?rev=18824bf0ae612f6f036c46451a8f1e4e515e3a94#18824bf0ae612f6f036c46451a8f1e4e515e3a94"
 dependencies = [
  "base64 0.22.1",
  "bytes",

@@ -11,9 +11,10 @@
 
 The context below describes rhypedb c73cc88. rhypedb 7b78190 changed
 it; it was pinned here and rolled out to production on 2026-11-26. Later
-pins keep these changes: b33eed5 (2026-12-02), and the current pin,
-b7679c9 (rhypedb v0.3.1, what production's platform rhypedb runs), pinned
-on 2026-12-08:
+pins keep these changes: b33eed5 (2026-12-02), b7679c9 (rhypedb v0.3.1,
+2026-12-08), and the current pin, 18824bf (2026-12-10; rhypedb#117, an
+indexed AND reads only its smallest index range), which production's
+platform rhypedb runs:
 
 - **#59: guarded writes are compare-and-set, per object.** A write after
   a filter re-evaluates the filter on each object inside that object's
