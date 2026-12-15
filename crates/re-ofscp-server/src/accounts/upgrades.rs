@@ -178,56 +178,6 @@ impl AccountStore {
         )
     }
 
-    /// Begin re-keying the frozen guest `guest`: a compare-and-set of its
-    /// status from [`status::UPGRADING`] to [`status::REKEYING`], after
-    /// which no write that stores the guest, or writes into a conversation
-    /// with it, commits (`db::guest_guard`; docs/decisions/0040). Whether
-    /// the guest is re-keying now (by this call or before); `false` if it
-    /// is neither frozen nor re-keying (gone, say).
-    pub async fn begin_rekeying(&self, guest: &str) -> Result<bool, StoreError> {
-        self.move_status(guest, status::UPGRADING, status::REKEYING)
-            .await
-    }
-
-    /// Step the guest `guest` back from [`status::REKEYING`] to
-    /// [`status::UPGRADING`], for an upgrade yielding to another
-    /// (decision 0040, *Why two statuses*). Whether it is frozen now.
-    pub async fn step_back_rekeying(&self, guest: &str) -> Result<bool, StoreError> {
-        self.move_status(guest, status::REKEYING, status::UPGRADING)
-            .await
-    }
-
-    /// Move the guest `guest`'s status from `from` to `to` (a guarded
-    /// write, retried while contended): whether it holds `to` now.
-    async fn move_status(&self, guest: &str, from: &str, to: &str) -> Result<bool, StoreError> {
-        let q = Ql::new("User.filter(.handle == ")
-            .str(guest)
-            .raw(" && .guest == true && .status == ")
-            .str(from)
-            .raw(").update({ status: ")
-            .str(to)
-            .raw(" })");
-        if !self
-            .db
-            .write_one_object(&q)
-            .await?
-            .into_objects()
-            .is_empty()
-        {
-            return Ok(true);
-        }
-        let read = Ql::new("User.filter(.handle == ")
-            .str(guest)
-            .raw(" && .guest == true)");
-        Ok(self
-            .db
-            .fetch::<StatusRow>(&read)
-            .await?
-            .into_iter()
-            .next()
-            .is_some_and(|r| r.data.status == to))
-    }
-
     /// Undo [`Self::freeze_guest`] for an upgrade refused before re-keying
     /// began. A guest disabled meanwhile stays disabled.
     pub async fn unfreeze_guest(&self, guest: &str) -> Result<(), StoreError> {

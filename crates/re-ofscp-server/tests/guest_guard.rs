@@ -138,8 +138,9 @@ async fn two_guests_upgraded_at_once_with_a_block_between_them_both_finish() {
         merge(&env, &one, "bob", PASSWORD),
         merge(&env, &two, "carol", PASSWORD),
     );
-    // One may have stepped back for the other (`503`); the sweeper then
-    // finishes it.
+    // Re-keying is serialized (decision 0040): the second waits at the
+    // lease while the first's pass runs, and one held past its wait
+    // answers `503` and is finished by the sweeper.
     for (s, p) in [&a, &b] {
         assert!(
             *s == StatusCode::OK || *s == StatusCode::SERVICE_UNAVAILABLE,
@@ -163,6 +164,10 @@ async fn two_guests_upgraded_at_once_with_a_block_between_them_both_finish() {
             .unwrap();
         assert_eq!(t.target, target);
     }
+    assert_eq!(
+        common::upgrade::lease_holder(&env).await,
+        Some(String::new())
+    );
 }
 
 #[tokio::test]

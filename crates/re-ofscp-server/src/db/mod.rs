@@ -26,6 +26,7 @@ pub mod key_range;
 pub mod lookup;
 pub mod ql;
 pub mod stored_json;
+pub mod txn;
 pub mod unreadable;
 
 use std::sync::Arc;

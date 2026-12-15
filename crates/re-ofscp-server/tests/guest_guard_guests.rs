@@ -300,6 +300,10 @@ async fn held_mid_move(needle: fn(&str) -> String) {
     // The other guest's upgrade cannot begin re-keying meanwhile.
     let (s, p) = claim_as(&env, &two, "dora").await;
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{p}");
+    assert_eq!(
+        common::upgrade::lease_holder(&env).await.as_deref(),
+        Some(handle_of(&one))
+    );
     drop(held);
     let (s, body, _, _) = merging.await.unwrap();
     assert_eq!(s, StatusCode::OK, "{body}");

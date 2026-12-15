@@ -76,10 +76,11 @@ a `GuestUpgrade` row (unique on the guest's handle):
    claims of one handle cannot both win; registration treats it as taken.
 3. **Redeeming** (claim on an `"invite"` provider): the invite use is
    recorded under the claimed handle.
-4. **Rekeying**: the guest's status moves from `upgrading` to `rekeying`
-   (a compare-and-set), after which no write that stores the guest
-   commits (decision 0040); then every step of the registry (below)
-   runs once.
+4. **Rekeying**: the guest takes the provider's re-keying lease and its
+   status moves from `upgrading` to `rekeying`, in one transaction, after
+   which no write that stores the guest commits (decision 0040); then
+   every step of the registry (below) runs once. Only one guest is
+   re-keyed at a time (decision 0040, *Re-keying is serialized*).
 5. **Finishing**: the guest's tombstone (`UpgradedGuest`) is written,
    then the claimed account becomes active (taking the guest's profile,
    creation time and disabled state), or the merged guest is deleted,

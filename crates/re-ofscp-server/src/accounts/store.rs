@@ -41,10 +41,11 @@ pub mod status {
     /// A guest whose upgrade has begun re-keying its records
     /// (docs/decisions/0040): refused whatever [`UPGRADING`] refuses, and
     /// also every write that stores the guest or writes into a
-    /// conversation with it (`db::guest_guard`). An upgrade that yields to
-    /// another steps back to [`UPGRADING`] (decision 0040, *Why two
-    /// statuses*); otherwise the account is deleted when the upgrade
-    /// finishes.
+    /// conversation with it (`db::guest_guard`). Set together with the
+    /// re-keying lease, which only one guest holds at a time (decision
+    /// 0040, *Re-keying is serialized*); an upgrade whose pass fails steps
+    /// back to [`UPGRADING`] with the lease, and otherwise the account is
+    /// deleted when the upgrade finishes.
     pub const REKEYING: &str = "rekeying";
 
     /// Whether `status` is a guest's being upgraded, frozen

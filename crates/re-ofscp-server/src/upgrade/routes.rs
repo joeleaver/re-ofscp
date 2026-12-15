@@ -18,8 +18,8 @@ use crate::problem::Problem;
 use crate::secret_body::SecretBody;
 use crate::signing::Authenticated;
 
-/// The `Retry-After` of an upgrade that yielded to another guest's
-/// (docs/decisions/0040, *Why two statuses*).
+/// The `Retry-After` of an upgrade that waits for another guest's
+/// re-keying (docs/decisions/0040, *Re-keying is serialized*).
 const CONTENDED_RETRY_SECS: u64 = 1;
 
 /// Largest body either endpoint accepts.

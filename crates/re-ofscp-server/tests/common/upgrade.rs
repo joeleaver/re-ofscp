@@ -230,3 +230,26 @@ pub fn merge_record(guest: &str, target: &str, stage: Stage) -> record::Record {
         invite_hash: None,
     }
 }
+
+/// The re-keying lease's holder (docs/decisions/0040, *Re-keying is
+/// serialized*): `None` before its first use, `""` when free.
+pub async fn lease_holder(env: &Env) -> Option<String> {
+    let q = re_ofscp_server::db::Ql::new("RekeyLease.filter(.key == \"rekey\")");
+    let rows = env.state.db.fetch::<Value>(&q).await.unwrap();
+    rows.first()
+        .map(|r| r.data["holder"].as_str().unwrap().to_owned())
+}
+
+/// Make the re-keying lease `holder`'s, as a run that took it and died
+/// leaves it.
+pub async fn set_lease_holder(env: &Env, holder: &str) {
+    use re_ofscp_server::db::Ql;
+    if lease_holder(env).await.is_none() {
+        let q = Ql::new("RekeyLease.create({ key: \"rekey\", holder: \"\", since: 0 })");
+        env.state.db.execute(&q).await.unwrap();
+    }
+    let q = Ql::new("RekeyLease.filter(.key == \"rekey\").update({ holder: ")
+        .str(holder)
+        .raw(" })");
+    env.state.db.execute(&q).await.unwrap();
+}

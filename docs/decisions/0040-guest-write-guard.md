@@ -89,21 +89,75 @@ guests). Were a frozen guest's rows refused, two guests with a row in
 common, frozen at once, would each refuse the other's step for good. With
 the guard at `rekeying`, a step may write rows naming a guest that is
 frozen but not yet re-keying (its own pass comes later and reads them),
-and the only refusal one upgrade can meet from another is a guest
-re-keying at the same moment:
+and the only refusal one upgrade could meet from another is a guest
+re-keying at the same moment. The lease below rules that out.
 
-- **Upgrades yield in handle order.** A step refused because another
-  guest H is re-keying ends its run as contended. If H's handle sorts
-  after its own guest's, it is retried after a short pause; if before, the
-  upgrade first steps its guest back from `rekeying` to `upgrading` (a
-  compare-and-set), so H's steps can write rows naming it, and it resumes
-  later, from a full pass again. Of any set of upgrades blocking one
-  another, the one with the smallest handle never steps back, so it
-  finishes.
-- Stepping back is safe: rows written while the guest is only frozen are
-  read by its next pass, and a frozen guest still cannot sign.
 - `rekeying` refuses what `upgrading` refuses: signing, logging in, and
   a disable (the admin API's `409`, the sweeper's skip).
+
+### Re-keying is serialized
+
+**The invariant:** no two guests are `rekeying` at once, provider-wide.
+
+A first version let two passes run at once and made one yield to the
+other in handle order, stepping back to `upgrading` when refused. That
+breaks for two guests in one conversation. Moving a conversation's log
+(0036, `messages::relog`) takes many writes, and only the same move can
+finish a half-done one. If the other guest begins re-keying in the middle
+of it, its own pass finds the logs part way through and moves them again
+under another `dmId`, leaving positions and rows under an old name. No
+guard catches that: each of the writes is allowed when it is made.
+
+**How it holds.** One `RekeyLease` row (`key` = "rekey", made on first
+use; a unique-key race on create means someone else made it) names the
+guest whose pass holds it (`upgrade/lease.rs`). An upgrade begins
+re-keying with one transaction (`db::Db::transaction`) of point writes:
+the lease moved from the holder it read to its guest, and the guest's
+status moved from `upgrading` (or `rekeying`, on resume) to `rekeying`.
+Both commit or neither does. The lease is free when its holder is "", is
+the guest itself, or is a guest not re-keying:
+
+- a holder whose row's status is not `rekeying`, checked inside the same
+  transaction by a guard on that row (`.status != "rekeying"`), so a
+  holder that begins re-keying again meanwhile keeps it;
+- a holder with no row and no upgrade record (finished). A finished
+  guest's handle is never reused, and its record is deleted only after
+  its last pass, so its absence is final.
+
+A holder that is re-keying, or has no row but still has a record (an
+older release's settling record in its last pass), holds it. A run that
+finds it held waits a little (doubling pauses, about 3 seconds in all),
+then leaves its guest `upgrading` (stepping back one an older release
+left `rekeying`) and ends `Contended` (`503`, `Retry-After`). A retry or
+the sweeper resumes it.
+
+**Giving it back.** Wherever a guest leaves `rekeying`, the lease goes
+with it:
+
+- a pass that fails steps the guest back to `upgrading` and frees the
+  lease in one transaction, and the resumed run takes it again for a full
+  pass;
+- a finished upgrade deletes the guest's row, then its record. That
+  leaves the lease free by the rule above, and the run then sets the
+  holder to "" to tidy it.
+
+**Crashes.** A run that dies while re-keying leaves its guest `rekeying`
+and the lease its own. No other guest is re-keyed until the sweeper
+resumes it (`RESUME_AFTER_SECS`), and the resumed run takes the lease
+again, since it names its own guest.
+
+**Cost.** Passes queue up provider-wide. A pass is short: one read and a
+few writes per row that names the guest. A guest has few such rows, and
+upgrades are rare. A crashed pass holds up the others until the sweeper
+resumes it.
+
+With the lease, a step's write is never refused because another guest is
+re-keying. A step refused for a row naming a guest whose upgrade has
+since finished (or one that an older release's process is still
+re-keying, during a deploy) steps back and ends `Contended`, and the
+resumed full pass reads that row under its new name. A step refused for
+its own guest declares what it does not store, which is a bug: it is
+`Internal`.
 
 ## Which writes are guarded
 
@@ -119,7 +173,13 @@ re-keying at the same moment:
   conversation's `dmId`. A `dmId` is a one-way hash, so no check can find
   the guest in the text; the DM layer, which resolves both participants
   before writing, declares the local guest with `Ql::guarded_on`, which
-  guards a write without saying it stores the guest.
+  guards a write without saying it stores the guest. That includes an
+  upgrade's own move of a conversation's log (`Messages::relog`): its
+  writes into either log (the new log's create, each held and placed
+  message, each reaction and upload use, each read marker, the rebuilt
+  log's tallies) are guarded on the conversation's other participant.
+  Under the lease (*Re-keying is serialized*) these never refuse during a
+  pass. They keep this rule true for any writer.
 - **Not writes that only select a guest's rows.** An update or delete
   that names the guest only in its filter (a read marker moved forward, a
   tally, presence, a prune) stores no name: before the pass it changes a
@@ -135,8 +195,17 @@ re-keying at the same moment:
   that stores a guest is a `create`, a `get(id)` write, or an update of the
   one object a `@unique` field selects, built with `Ql::update_one`: the
   database reads its id, then sends `T.get(id).filter(<same filter>)
-  .update(…)` after the guard. An object that no longer matches is not
-  written, as the filtered update would skip it.
+  .update(…)` after the guard. An object that no longer matches, or was
+  deleted after its id was read, is not written, as the filtered update
+  would skip it (rhypedb answers a filtered write to a missing object as
+  a guard rejection). The upgrade's re-keying writes follow the same
+  rule, since they name the target and may name another local guest: a
+  contact pair, a held message's keys or a read marker is an `update_one`
+  on its `@unique` key, with its compare-and-set (`rev`, `pos`, `n`)
+  kept in the filter. Debug builds assert that any write declaring a
+  guest (`Ql::names`, `Ql::actor`, `Ql::guarded_on`) has this shape,
+  whether or not the guest is local or live, so a site that names a
+  guest only on some calls fails every test that runs it.
 
 The guest's `User` id is cached by handle (bounded). Ids are never reused,
 and a stale id fails the guard, after which the guest is looked up again.
@@ -172,7 +241,8 @@ reads afresh and meets the state the upgrade left:
   entry whose write failed, so one can be lost only for a message sent in
   the moments before its author's or recipient's upgrade; a tally or a usage count is recomputed by the
   next run, which reads the moved rows.
-- **The upgrade's own steps:** *Why two statuses*.
+- **The upgrade's own steps:** *Why two statuses* and *Re-keying is
+  serialized*.
 
 ## Cost
 
@@ -205,7 +275,14 @@ tombstoned handle.
 
 ## Schema
 
-No field is added. `UpgradedGuest.watch_due` (indexed) and `watch_every`
+One type is added, `RekeyLease` (*Re-keying is serialized*). It is a new
+type with no rows, so a deploy has nothing to backfill and no existing
+row lacks a field (0034). The row is made by the first upgrade to begin
+re-keying. During the deploy, a process of the older release re-keys
+without the lease. Until it stops, a pass of each may overlap, as before
+this decision.
+
+No field is added to an existing type. `UpgradedGuest.watch_due` (indexed) and `watch_every`
 are no longer written or read. Dropping a field needs rhypedb's schema
 shrink, which is off by default (a deploy that drops one crash-loops on
 jkbase), so they stay in `schema.rhype`, marked retired, until a deliberate
@@ -214,7 +291,9 @@ shrink.
 ## Moving from the fence
 
 - **Records left settling** by the previous release are given one
-  registry pass and deleted by the sweeper, as before.
+  registry pass, under the lease, and deleted by the sweeper. Their
+  guest is gone, so their lease is held while the record exists and
+  freed when it is deleted (or by the run, if the pass fails).
 - **Writes the previous release left in flight.** A write the old process
   sent unguarded and gave up on can still be applied after the new one
   starts. If it names a guest whose upgrade then finishes before it lands,
@@ -224,6 +303,14 @@ shrink.
   no one can sign as the guest, and its handle is never given out again.
 
 ## Residual cases
+
+- **Numbering a conversation's log in the background.** Numbering that
+  is not part of an upgrade's move (`Messages::number`, run by requests
+  and the sweeper) does not know a conversation's participants, so the
+  tally it creates is not guarded. If it reads a log under a guest's old
+  `dmId` just before that guest's pass moves it, it can create a tally
+  there afterwards. A tally holds only counts, and the next numbering of
+  the new log rebuilds its own.
 
 - **A guest not yet made.** A write naming a guest handle that has no row
   goes unguarded. A guest's handle is random and made by the provider, so

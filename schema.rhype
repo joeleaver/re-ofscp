@@ -867,6 +867,22 @@ type UpgradedGuest {
     watch_every: i64
 }
 
+// The provider's one re-keying lease (docs/decisions/0040, *Re-keying is
+// serialized*): no two guests are re-keyed at once. One row, `key` =
+// "rekey", made on first use. A guest's upgrade takes it in the same
+// transaction that sets the guest's status to "rekeying", and gives it
+// back in the one that steps the guest back. It is free when `holder` is
+// "", or names a guest that is not re-keying (its row's status is not
+// "rekeying"; with no row, it has no upgrade record left). A new type with
+// no rows: nothing to backfill.
+type RekeyLease {
+    key: String @unique
+    // The handle of the guest whose re-keying holds it, or "".
+    holder: String
+    // When it was last taken, in unix seconds (for operators).
+    since: i64
+}
+
 // ---- Media (spec §5.8; docs/decisions/0029) ----
 
 // An upload (§5.8, docs/decisions/0029). `doc` is the hosted `Attachment`

@@ -215,12 +215,14 @@ mod tests {
     /// Types that name no actor or local handle, or that name one as
     /// history or under another identity, and are left as they are
     /// (docs/decisions/0032, *What is not re-keyed*). `User` is the
-    /// upgrade's own (`run.rs`); `GuestUpgrade` is its record and
-    /// `UpgradedGuest` what it leaves (`tombstone.rs`).
+    /// upgrade's own (`run.rs`); `GuestUpgrade` is its record,
+    /// `UpgradedGuest` what it leaves (`tombstone.rs`), and `RekeyLease`
+    /// names the guest being re-keyed (`lease.rs`).
     const LEFT_AS_THEY_ARE: &[&str] = &[
         "User",
         "GuestUpgrade",
         "UpgradedGuest",
+        "RekeyLease",
         "RegistrationInvite",
         "InviteRedemption",
         "AccountSettlement",

@@ -12,6 +12,8 @@
 //! * `claim.rs`, `merge.rs`: the requests and their order of checks.
 //! * `run.rs`: the stages: freeze the guest, reserve and redeem (a claim),
 //!   re-key, finish.
+//! * `lease.rs`: the re-keying lease, which serializes re-keying passes
+//!   provider-wide.
 //! * `rekey.rs`: the registry of per-table re-keying steps, and the
 //!   `steps_*.rs` files that make it up.
 //! * `tombstone.rs`: what a finished upgrade leaves, for good.
@@ -25,6 +27,7 @@
 
 pub mod actor_fields;
 mod claim;
+mod lease;
 mod merge;
 pub mod record;
 pub mod rekey;
@@ -95,10 +98,10 @@ pub enum UpgradeError {
     /// Password hashing is saturated: `503`.
     #[error("password hashing is saturated")]
     Busy,
-    /// Re-keying met another guest's upgrade re-keying at the same moment
-    /// and yielded to it (docs/decisions/0040, *Why two statuses*): `503`
-    /// with `Retry-After`. The upgrade is resumed by a retry, or later by
-    /// the sweeper.
+    /// Another guest is being re-keyed, and holds the re-keying lease
+    /// (docs/decisions/0040, *Re-keying is serialized*), or a pass met a
+    /// row it must read again later: `503` with `Retry-After`. The upgrade
+    /// is resumed by a retry, or later by the sweeper.
     #[error("another guest upgrade is in the way; retry shortly")]
     Contended,
     /// Storage failed: `500`. The upgrade, if it began, is resumed later.
@@ -197,7 +200,7 @@ impl Upgrades {
                 tracing::warn!(error = %e, guest, "resuming a guest upgrade failed");
                 false
             }
-            // Yielded to another upgrade: resumed on a later sweep.
+            // Waiting for another guest's re-keying: a later sweep.
             Err(UpgradeError::Contended) => false,
             // Refused (and undone) before re-keying began.
             Err(_) => true,
