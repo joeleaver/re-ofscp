@@ -77,7 +77,10 @@ impl Gated {
                 tokio::spawn(forward(client, server, gate.clone(), tx.clone()));
             }
         });
-        let db = Arc::new(Db::new(DbConfig::new(addr.clone())));
+        let db = Arc::new(Db::new(DbConfig::new(
+            addr.clone(),
+            env.state.config.domain.clone(),
+        )));
         let groups = Arc::new(Groups::new(
             env.state.config.domain.clone(),
             db.clone(),

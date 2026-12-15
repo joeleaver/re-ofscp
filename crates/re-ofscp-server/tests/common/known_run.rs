@@ -73,7 +73,10 @@ impl Run {
     pub fn over(&self, proxy: &Proxy) -> Arc<Groups> {
         Arc::new(Groups::new(
             self.world.env.state.config.domain.clone(),
-            Arc::new(Db::new(DbConfig::new(proxy.addr()))),
+            Arc::new(Db::new(DbConfig::new(
+                proxy.addr(),
+                self.world.env.state.config.domain.clone(),
+            ))),
             self.world.env.clock.clone(),
         ))
     }

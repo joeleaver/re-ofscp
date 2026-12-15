@@ -10,7 +10,9 @@ use axum::http::StatusCode;
 use common::groups::{call, env_with_remotes, join, local};
 use common::members::roster;
 use common::read_markers::scopes;
-use common::upgrade::{PASSWORD, account, guest_of, handle_of, merge, say, setup, stage, timeline};
+use common::upgrade::{
+    PASSWORD, account, guest_of, handle_of, merge, say, setup, stage, timeline, unguarded,
+};
 use re_ofscp_server::accounts::Disabled;
 use re_ofscp_server::db::Ql;
 use re_ofscp_server::upgrade::record::{self, Kind, Record, Refusal, Stage};
@@ -224,7 +226,7 @@ async fn a_write_that_lands_after_rekeying_is_moved_when_the_merge_settles() {
         .raw(", n: 1, own: 0, updated_at: ")
         .unix_seconds(env.state.verifier.now())
         .raw(" })");
-    env.state.db.execute(&late).await.unwrap();
+    unguarded(&env, &late).await;
     let settled = env.state.verifier.now() + RESUME_AFTER_SECS + 1;
     assert_eq!(
         Upgrades::resume_stale(&env.state, settled).await.unwrap(),

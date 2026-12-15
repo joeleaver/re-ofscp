@@ -138,11 +138,11 @@ async fn a_merge_hands_a_guest_owners_group_to_the_target_as_its_next_revision()
 /// Make the guest the owner of `g`, as data might say (none can be here,
 /// decision 0031).
 async fn make_guest_owner(env: &Env, g: &str, guest: &str) {
-    let q = Ql::new("Group.filter(.group_id == ")
-        .str(g)
-        .raw(").update({ owner: ")
-        .actor(guest)
-        .raw(" })");
+    let q = Ql::update_one(
+        "Group",
+        Ql::new(".group_id == ").str(g),
+        Ql::new("owner: ").actor(guest),
+    );
     env.state.db.execute(&q).await.unwrap();
 }
 

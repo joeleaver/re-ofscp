@@ -181,3 +181,16 @@ pub async fn stage(env: &Env, guest: &str) -> Option<Stage> {
 pub fn handle_of(p: &Party) -> &str {
     p.actor.split_once('@').unwrap().0
 }
+
+/// Apply `q`, a write naming a guest, as a release before
+/// docs/decisions/0040 did: unguarded, straight to the database, its names
+/// noted for the fence. Such a write may still land once the guest is
+/// re-keyed, which the fence, the settling pass and the watch then handle;
+/// this release's own writes are refused instead (tests/guest_guard.rs).
+pub async fn unguarded(env: &Env, q: &re_ofscp_server::db::Ql) {
+    let client = rhypedb_client::AsyncClient::connect(env.state.config.rhypedb_addr.as_str())
+        .await
+        .unwrap();
+    client.query(q.as_str()).await.unwrap();
+    env.state.db.named().note(q.named());
+}

@@ -13,7 +13,7 @@ use axum::http::StatusCode;
 use common::accounts::restarted;
 use common::groups::{Env, Party, join};
 use common::messages::Chan;
-use common::upgrade::{PASSWORD, account, handle_of, merge, say, setup, stage};
+use common::upgrade::{PASSWORD, account, handle_of, merge, say, setup, stage, unguarded};
 use re_ofscp_server::db::Ql;
 use re_ofscp_server::upgrade::record::{self, Created, Kind, Record, Stage};
 use re_ofscp_server::upgrade::{RESUME_AFTER_SECS, Upgrades};
@@ -61,11 +61,7 @@ async fn merged() -> (Env, Party, Party, Chan, String) {
 /// settling.
 async fn fenced_write(env: &Env, guest: &Party, chan: &Chan, m: &str) {
     let now = env.state.verifier.now();
-    env.state
-        .db
-        .execute(&marker(&guest.actor, &chan.c, m, now))
-        .await
-        .unwrap();
+    unguarded(env, &marker(&guest.actor, &chan.c, m, now)).await;
     assert_eq!(Upgrades::fence_pending(&env.state).await.unwrap(), 1);
     assert_eq!(markers_of(env, &guest.actor).await, 0);
     assert_eq!(stage(env, handle_of(guest)).await, Some(Stage::Settling));
@@ -76,11 +72,7 @@ async fn fenced_write(env: &Env, guest: &Party, chan: &Chan, m: &str) {
 /// applied it afterwards, or the process holding the note died.
 async fn unnoted_write(env: &Env, guest: &Party, scope: &str, m: &str) {
     let now = env.state.verifier.now();
-    env.state
-        .db
-        .execute(&marker(&guest.actor, scope, m, now))
-        .await
-        .unwrap();
+    unguarded(env, &marker(&guest.actor, scope, m, now)).await;
     env.state.db.named().take(usize::MAX).handled();
     assert_eq!(markers_of(env, &guest.actor).await, 1);
 }
@@ -173,11 +165,7 @@ async fn the_shutdown_fences_what_the_flushed_queues_noted() {
     let (env, guest, bob, chan, g1) = merged().await;
     // A queued job, flushed at shutdown, writes a row naming the guest.
     let now = env.state.verifier.now();
-    env.state
-        .db
-        .execute(&marker(&guest.actor, &chan.c, &g1, now))
-        .await
-        .unwrap();
+    unguarded(&env, &marker(&guest.actor, &chan.c, &g1, now)).await;
     Upgrades::fence_at_shutdown(&env.state).await;
     assert_eq!(markers_of(&env, &guest.actor).await, 0);
     assert_eq!(markers_of(&env, &bob.actor).await, 1);

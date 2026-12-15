@@ -13,7 +13,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use common::accounts::EnvOptions;
-use common::upgrade::{PASSWORD, account, handle_of, merge, say, setup, setup_with, stage};
+use common::upgrade::{
+    PASSWORD, account, handle_of, merge, say, setup, setup_with, stage, unguarded,
+};
 use re_ofscp_server::accounts::Disabled;
 use re_ofscp_server::db::Ql;
 use re_ofscp_server::notifications::background::Job;
@@ -237,7 +239,7 @@ async fn a_write_naming_the_guest_after_its_upgrade_settled_is_re_keyed_by_the_f
 
     // A request verified as the guest long before writes its marker now.
     let late = late_marker(&guest.actor, &chan.c, &g1, env.state.verifier.now());
-    env.state.db.execute(&late).await.unwrap();
+    unguarded(&env, &late).await;
     assert_eq!(Upgrades::fence_pending(&env.state).await.unwrap(), 1);
 
     let left = Ql::new("ReadMarker.filter(.owner == ")

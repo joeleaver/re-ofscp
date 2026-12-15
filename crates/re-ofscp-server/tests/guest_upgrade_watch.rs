@@ -11,7 +11,7 @@ mod common;
 use axum::http::StatusCode;
 use common::accounts::restarted;
 use common::groups::{Env, Party, join};
-use common::upgrade::{PASSWORD, account, handle_of, merge, say, setup, stage};
+use common::upgrade::{PASSWORD, account, handle_of, merge, say, setup, stage, unguarded};
 use re_ofscp_server::AppState;
 use re_ofscp_server::db::Ql;
 use re_ofscp_server::upgrade::tombstone::{self, WATCH_FIRST_SECS, WATCH_MAX_SECS, Watched};
@@ -43,11 +43,7 @@ async fn markers_of(env: &Env, owner: &str) -> usize {
 /// afterwards, or the process holding the note died.
 async fn unnoted_write(env: &Env, owner: &str, scope: &str) {
     let now = env.state.verifier.now();
-    env.state
-        .db
-        .execute(&marker(owner, scope, now))
-        .await
-        .unwrap();
+    unguarded(env, &marker(owner, scope, now)).await;
     env.state.db.named().take(usize::MAX).handled();
     assert_eq!(markers_of(env, owner).await, 1);
 }
@@ -148,11 +144,7 @@ async fn the_fence_starts_the_watch_over() {
     // and the write may still land later): the fence re-keys it and puts
     // the next watch pass close again.
     let now = env.state.verifier.now();
-    env.state
-        .db
-        .execute(&marker(&guest.actor, "chn_fenced", now))
-        .await
-        .unwrap();
+    unguarded(&env, &marker(&guest.actor, "chn_fenced", now)).await;
     assert_eq!(Upgrades::fence_pending(&env.state).await.unwrap(), 1);
     assert_eq!(markers_of(&env, &bob.actor).await, 1);
     let after = watch_of(&env.state, g).await;

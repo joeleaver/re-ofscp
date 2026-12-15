@@ -27,6 +27,7 @@ impl Statement {
     /// Whether it writes something.
     fn writes(&self) -> bool {
         self.text.contains(".update(")
+            || self.text.contains(".update_one(")
             || self.text.contains(".delete()")
             || self.text.contains(".create(")
     }
@@ -147,15 +148,34 @@ fn statements() -> (Vec<Statement>, Tables) {
             .to_string_lossy()
             .replace('\\', "/");
         for statement in statements_of(&code) {
+            // `Ql::update_one("T", filter, set)` names its table as an
+            // argument (docs/decisions/0040); judge it as `T.update_one(…)`.
+            if let Some(at) = statement.find("Ql::update_one(\"") {
+                let statement = &statement[at + "Ql::update_one(\"".len()..];
+                let table = &statement[..statement.find('"').unwrap_or(0)];
+                tables.push((file.clone(), table.to_owned()));
+                found.push(Statement {
+                    file: file.clone(),
+                    table: Some(table.to_owned()),
+                    text: format!("{table}.update_one({})", literals(statement)),
+                });
+                continue;
+            }
             let named = statement.find("Ql::new(\"");
             let Some(start) = named.or_else(|| chain_start(statement)) else {
                 continue;
             };
             let statement = &statement[start..];
-            let table = named.map(|_| {
+            // A query starts with its table; a fragment (an `update_one`
+            // filter or set, `", owner: "`) names none, and is judged by
+            // its file's tables as a chain is.
+            let table = named.and_then(|_| {
                 let named = &statement["Ql::new(\"".len()..];
                 let end = named.find(['.', '"', '(']).unwrap_or(named.len());
-                named[..end].to_owned()
+                let table = &named[..end];
+                table
+                    .starts_with(|c: char| c.is_ascii_uppercase())
+                    .then(|| table.to_owned())
             });
             if let Some(t) = &table {
                 tables.push((file.clone(), t.clone()));

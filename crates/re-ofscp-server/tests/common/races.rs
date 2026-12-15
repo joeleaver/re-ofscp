@@ -11,9 +11,14 @@ use super::rhypedb::RhypeServer;
 /// Concurrent attempts per race.
 pub const RACERS: usize = 32;
 
+/// The provider the clients of [`db`] serve.
+pub fn local() -> re_ofscp_types::Authority {
+    re_ofscp_types::Authority::parse_canonical("providera.com").unwrap()
+}
+
 /// A client over `server`.
 pub fn db(server: &RhypeServer) -> Arc<Db> {
-    Arc::new(Db::new(DbConfig::new(server.tcp_addr())))
+    Arc::new(Db::new(DbConfig::new(server.tcp_addr(), local())))
 }
 
 /// Run `f(0..RACERS)` as concurrent tasks; their results, in order.
