@@ -231,9 +231,9 @@ fn actors_from(json: &str) -> Result<Vec<Actor>, DbError> {
         .collect()
 }
 
-/// `q`, declaring that it stores each of `actors` ([`Ql::names`]), so a
-/// guest put on a list after its upgrade re-keyed the lists is re-keyed
-/// again (docs/decisions/0032, *Writes that land late*).
+/// `q`, declaring that it stores each of `actors` ([`Ql::names`]), so the
+/// write is guarded on each local guest among them and refused once that
+/// guest's re-keying has begun (docs/decisions/0040).
 fn naming_all(q: Ql, actors: &[Actor]) -> Ql {
     actors.iter().fold(q, |q, a| q.names(&a.to_string()))
 }

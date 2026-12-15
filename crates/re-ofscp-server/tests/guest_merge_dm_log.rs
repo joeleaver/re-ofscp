@@ -15,12 +15,9 @@ use common::groups::{Env, Party};
 use common::harness::SIGNED_AT;
 use common::read_markers::{mark, scopes, unread};
 use common::upgrade::{PASSWORD, account, merge, setup};
-use re_ofscp_server::db::Ql;
-use re_ofscp_server::dms::relog::leftovers;
-use re_ofscp_server::messages::Scope;
-use re_ofscp_server::upgrade::record::Kind;
-use re_ofscp_server::upgrade::rekey::Rekey;
-use re_ofscp_types::wire::ReactionPut;
+use re_ofscp_server::db::{DbError, Ql};
+use re_ofscp_server::messages::{Draft, Scope, validate};
+use re_ofscp_types::wire::{MessageCreate, ReactionPut};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -257,7 +254,7 @@ async fn a_dm_racing_the_merge_is_moved_or_refused() {
 }
 
 #[tokio::test]
-async fn a_late_row_is_found_where_the_target_holds_no_entry() {
+async fn a_late_write_into_the_merged_guests_conversation_is_refused() {
     let (env, _alice, _chan, guest) = setup().await;
     let bob = account(&env, "bob").await;
     let carol = account(&env, "carol").await;
@@ -271,31 +268,55 @@ async fn a_late_row_is_found_where_the_target_holds_no_entry() {
     let new = dm(&carol, &bob);
     assert_eq!(history(&env, &bob, &new).await, [g1.clone(), b1.clone()]);
 
-    // The target no longer holds an entry for the conversation, and a
-    // row lands under the old `dmId` late, at a position its log handed
-    // out before it was fenced.
-    let store = env.state.dms.store();
-    let new_id = ofscp_core::DmId::parse(&new).unwrap();
-    let entry = store.entry(&carol.id(), &new_id).await.unwrap().unwrap();
-    store.delete_entry(&entry).await.unwrap();
-    let late = Ql::new("Message.filter(.message_id == ")
-        .str(&b1)
-        .raw(").update({ channel_id: ")
-        .str(&old)
-        .raw(", pos: ")
-        .str(&format!("{old}:2"))
-        .raw(", seq: 2 })");
-    env.state.db.write_one_object(&late).await.unwrap();
-    assert_eq!(rows_under(&env, &old).await, 1);
-
-    // The next pass finds it by the target's pair with the counterparty.
-    let r = Rekey {
-        state: &env.state,
-        kind: Kind::Merge,
-        guest: guest.id(),
-        target: carol.id(),
+    // Writes into the old conversation, by requests of bob's that
+    // resolved both participants before the merge, land late. A message
+    // finds the old log `rekeyed` and is refused (0036, *Fencing*).
+    let (g, b) = (guest.id(), bob.id());
+    let body = json!({"content": {"mime": "text/plain", "text": "late"}});
+    let head = validate::head(&body).unwrap();
+    let req: MessageCreate = serde_json::from_value(body).unwrap();
+    let doc = validate::new_doc(&head.kind, &req, Vec::new()).unwrap();
+    let draft = Draft {
+        actor: &b,
+        kind: &head.kind,
+        client_message_id: None,
+        parent: None,
+        doc: &doc,
     };
-    leftovers(&r).await.unwrap();
+    let scope = Scope::dm(ofscp_core::DmId::parse(&old).unwrap());
+    let guarded = [g.to_string(), b.to_string()];
+    let written = env
+        .state
+        .messages
+        .in_scope_guarded(&scope, &guarded)
+        .create(&draft, None)
+        .await;
+    assert!(written.is_err(), "{written:?}");
+    // A write keyed by the old `dmId` that takes no log position (bob's
+    // read marker there), guarded on the guest as the DM layer guards
+    // every write into a conversation with one (docs/decisions/0040), is
+    // refused by the guest's guard. So nothing is left under the old
+    // `dmId` for a later pass to find (the leftover-log search of
+    // decision 0036 is retired).
+    let marker = Ql::new("ReadMarker.create({ key: ")
+        .str(&format!("{} {old}", bob.actor))
+        .raw(", owner: ")
+        .actor(&bob.actor)
+        .raw(", scope_id: ")
+        .str(&old)
+        .raw(", message_id: ")
+        .str(&b1)
+        .raw(", n: 2, own: 1, updated_at: 0 })")
+        .guarded_on(&guest.actor);
+    let refused = env.state.db.execute(&marker).await;
+    assert!(
+        matches!(&refused, Err(DbError::GuestUpgraded { target, .. }) if target == "carol"),
+        "{refused:?}"
+    );
+    let left = Ql::new("ReadMarker.filter(.scope_id == ")
+        .str(&old)
+        .raw(")");
+    assert!(env.state.db.fetch::<Value>(&left).await.unwrap().is_empty());
     assert_eq!(rows_under(&env, &old).await, 0);
     assert_eq!(history(&env, &bob, &new).await, [g1, b1]);
 }

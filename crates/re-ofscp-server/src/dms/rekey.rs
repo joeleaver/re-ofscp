@@ -23,15 +23,11 @@
 //!   record of the last message received, at that message's position in
 //!   the moved log; where the target's entry stands, it keeps the later
 //!   of the two records.
-//! - Logs left under an old `dmId` by writes that landed late are moved
-//!   at the end of every pass ([`super::relog::leftovers`]), and so are
-//!   the guest's messages such a write left there
-//!   (`Messages::move_author`).
 
 use futures_util::future::BoxFuture;
 use ofscp_core::{Actor, DmId};
 
-use super::relog::{Fate, leftovers, move_conversation};
+use super::relog::{Fate, move_conversation};
 use super::store::{Consent, Entry, Written};
 use crate::db::DbError;
 use crate::upgrade::rekey::{BATCH, Rekey, RekeyStep};
@@ -52,11 +48,6 @@ impl RekeyStep for DmRows {
         Box::pin(async move {
             pairs(r).await?;
             entries(r).await?;
-            leftovers(r).await?;
-            let messages = &r.state.messages;
-            for channel in messages.channels_of_author(&r.guest).await? {
-                messages.move_author(&channel, &r.guest, &r.target).await?;
-            }
             Ok(())
         })
     }

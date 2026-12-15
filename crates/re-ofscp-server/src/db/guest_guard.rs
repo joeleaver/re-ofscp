@@ -243,13 +243,13 @@ impl Db {
             };
             if guards.is_empty() {
                 // Every guest is absent (never made): unguarded.
-                return self.send(&statement, q.named()).await.map(|r| match kind {
+                return self.send(&statement).await.map(|r| match kind {
                     Statement::UpdateOne => QueryResult::Objects(r.into_objects()),
                     Statement::Point => r,
                 });
             }
             let text = Ql::transaction(&guards, &statement);
-            match self.send(&text, q.named()).await {
+            match self.send(&text).await {
                 Ok(QueryResult::Transaction(t)) => {
                     let result = t.results.into_iter().nth(guards.len());
                     return Ok(answer(result, &kind));

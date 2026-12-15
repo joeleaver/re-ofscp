@@ -24,7 +24,6 @@ pub mod doc;
 pub mod guest_guard;
 pub mod key_range;
 pub mod lookup;
-pub mod named;
 pub mod ql;
 pub mod stored_json;
 pub mod unreadable;
@@ -265,8 +264,6 @@ pub struct Db {
     config: DbConfig,
     slots: Vec<Mutex<Option<Pooled>>>,
     next: AtomicUsize,
-    /// The guest actors applied writes named ([`named`]).
-    named: Arc<named::Named>,
     /// The local guests' ids, for their writes' guards ([`guest_guard`]).
     guests: guest_guard::GuestGuard,
 }
@@ -290,7 +287,6 @@ impl Db {
             config,
             slots,
             next: AtomicUsize::new(0),
-            named: Arc::default(),
             guests,
         }
     }
@@ -299,12 +295,6 @@ impl Db {
     /// ([`guest_guard`]).
     pub fn local(&self) -> &Authority {
         &self.config.local
-    }
-
-    /// The guest actors applied writes named, for the guest upgrade's
-    /// fence ([`named`]).
-    pub fn named(&self) -> &Arc<named::Named> {
-        &self.named
     }
 
     /// A connection from the next slot: reused if fresh (pinged first if it
@@ -398,20 +388,19 @@ impl Db {
             .guests
             .local_guests(q.named().iter().chain(q.guarded()));
         if guests.is_empty() {
-            self.send(q.as_str(), q.named()).await
+            self.send(q.as_str()).await
         } else {
             // Boxed: the guarded write reads through this function too.
             Box::pin(self.guarded(q, &guests)).await
         }
     }
 
-    /// Send `text` once, noting `names` for the fence ([`named`]). The
-    /// round trip runs in its own task, so a caller that is cancelled (a
+    /// Send `text` once. The round trip runs in its own task, so a caller that is cancelled (a
     /// timeout, a disconnected HTTP client) cannot abandon a half-finished
     /// exchange and poison the connection for the next query. A connection
     /// found already closed is replaced and the query sent once more, even
     /// for a write: nothing was sent on it.
-    async fn send(&self, text: &str, names: &[String]) -> Result<QueryResult, DbError> {
+    async fn send(&self, text: &str) -> Result<QueryResult, DbError> {
         let (mut slot, mut client) = self.client().await?;
         for attempt in 0..2 {
             if attempt > 0 {
@@ -421,20 +410,7 @@ impl Db {
             }
             let text = text.to_owned();
             let task_client = client.clone();
-            // Noted in the round trip's own task, once it is over, so a
-            // cancelled caller cannot skip it ([`named`]). A failed write
-            // is noted too (one that broke mid-exchange may have applied);
-            // only a closed connection sent nothing.
-            let names = names.to_vec();
-            let named = self.named.clone();
-            let outcome = tokio::spawn(async move {
-                let r = task_client.query(&text).await;
-                if !matches!(r, Err(ClientError::Closed)) {
-                    named.note(&names);
-                }
-                r
-            })
-            .await;
+            let outcome = tokio::spawn(async move { task_client.query(&text).await }).await;
             let result = match outcome {
                 Ok(r) => r,
                 Err(join) => {

@@ -183,14 +183,50 @@ pub fn handle_of(p: &Party) -> &str {
 }
 
 /// Apply `q`, a write naming a guest, as a release before
-/// docs/decisions/0040 did: unguarded, straight to the database, its names
-/// noted for the fence. Such a write may still land once the guest is
-/// re-keyed, which the fence, the settling pass and the watch then handle;
-/// this release's own writes are refused instead (tests/guest_guard.rs).
+/// docs/decisions/0040 did: unguarded, straight to the database. This
+/// release's own writes are guarded, and refused once the guest's
+/// re-keying has begun (tests/guest_guard.rs).
 pub async fn unguarded(env: &Env, q: &re_ofscp_server::db::Ql) {
     let client = rhypedb_client::AsyncClient::connect(env.state.config.rhypedb_addr.as_str())
         .await
         .unwrap();
     client.query(q.as_str()).await.unwrap();
-    env.state.db.named().note(q.named());
+}
+
+/// A read marker of `owner` in `scope` at message `m`, written the way the
+/// read-marker store writes one: declaring the actor it stores, so this
+/// release guards it on a local guest.
+pub fn marker(owner: &str, scope: &str, m: &str, now: i64) -> re_ofscp_server::db::Ql {
+    re_ofscp_server::db::Ql::new("ReadMarker.create({ key: ")
+        .str(&format!("{owner} {scope}"))
+        .raw(", owner: ")
+        .actor(owner)
+        .raw(", scope_id: ")
+        .str(scope)
+        .raw(", message_id: ")
+        .str(m)
+        .raw(", n: 1, own: 0, updated_at: ")
+        .unix_seconds(now)
+        .raw(" })")
+}
+
+/// How many read markers `owner` holds.
+pub async fn markers_of(env: &Env, owner: &str) -> usize {
+    let q = re_ofscp_server::db::Ql::new("ReadMarker.filter(.owner == ")
+        .str(owner)
+        .raw(")");
+    env.state.db.fetch::<Value>(&q).await.unwrap().len()
+}
+
+/// A merge record of `guest` into `target` at `stage`.
+pub fn merge_record(guest: &str, target: &str, stage: Stage) -> record::Record {
+    record::Record {
+        guest: guest.to_owned(),
+        kind: record::Kind::Merge,
+        target: target.to_owned(),
+        stage,
+        password_hash: String::new(),
+        display_name: None,
+        invite_hash: None,
+    }
 }

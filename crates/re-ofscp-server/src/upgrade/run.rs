@@ -21,16 +21,12 @@
 //!    handle order ([`rekey`]; decision 0040, *Why two statuses*).
 //! 6. **Finishing**: the guest's tombstone is written (what it became,
 //!    kept for good: `tombstone.rs`); a claim's reservation becomes the
-//!    account, keeping the guest's profile; the guest row is deleted.
-//! 7. **Settling**: the registry runs once more, by the sweeper once the
-//!    record has been idle for [`super::RESUME_AFTER_SECS`], and the
-//!    record is deleted ([`settle`]). Writes that land under the guest's
-//!    name later still are re-keyed by the fence (`fence.rs`), which runs
-//!    a pass at once ([`settle_pass`]) and leaves the record settling, so
-//!    the sweeper runs one more once it is idle again. And however late a
-//!    write lands (one whose round trip failed may be applied at any time
-//!    after), the guest's watch (`watch.rs`) re-keys it: a pass from the
-//!    tombstone ([`watch_pass`]) at growing intervals, for good.
+//!    account, keeping the guest's profile; the guest row is deleted; and
+//!    the record is deleted. Nothing lands under the guest's name after
+//!    the pass, so nothing follows it (decision 0040).
+//!
+//! A record an older release left **settling** (decision 0040, *Moving
+//! from the fence*) is given one registry pass and deleted ([`settle`]).
 //!
 //! A refusal (only before re-keying) is first recorded as the record's
 //! stage, then undone: the reservation released, the guest thawed, and the
@@ -44,7 +40,7 @@ use re_ofscp_types::Actor;
 use super::UpgradeError;
 use super::record::{self, Created, Kind, Record, Refusal, Stage};
 use super::rekey::{Rekey, registry};
-use super::tombstone::{self, Tombstone};
+use super::tombstone;
 use crate::AppState;
 use crate::accounts::upgrades::Freeze;
 use crate::db::DbError;
@@ -147,8 +143,8 @@ pub(super) async fn start(
     Err(UpgradeError::InProgress)
 }
 
-/// Carry `rec` to its end: `Ok` once the upgrade finished (it is then
-/// settling), or the error it was refused with (and undone). `Internal`
+/// Carry `rec` to its end: `Ok` once the upgrade finished (its record is
+/// then deleted), or the error it was refused with (and undone). `Internal`
 /// leaves it to be resumed.
 pub(super) async fn drive(state: &AppState, rec: &mut Record) -> Result<(), UpgradeError> {
     let accounts = &state.accounts;
@@ -205,9 +201,10 @@ pub(super) async fn drive(state: &AppState, rec: &mut Record) -> Result<(), Upgr
             }
             Stage::Finishing => {
                 finish(state, rec).await?;
-                Stage::Settling
+                record::delete(&state.db, &rec.guest).await?;
+                return Ok(());
             }
-            Stage::Settling => return Ok(()),
+            Stage::Settling => return settle(state, rec).await,
             Stage::Refused(why) => {
                 undo(state, rec).await?;
                 return Err(why.into());
@@ -242,21 +239,11 @@ async fn move_on(
 
 /// The re-keying context of `rec`.
 fn context<'a>(state: &'a AppState, rec: &Record) -> Result<Rekey<'a>, UpgradeError> {
-    context_of(state, rec.kind, &rec.guest, &rec.target)
-}
-
-/// The re-keying context of `guest`'s upgrade (`kind`) to `target`.
-fn context_of<'a>(
-    state: &'a AppState,
-    kind: Kind,
-    guest: &str,
-    target: &str,
-) -> Result<Rekey<'a>, UpgradeError> {
     Ok(Rekey {
         state,
-        kind,
-        guest: actor(state, guest)?,
-        target: actor(state, target)?,
+        kind: rec.kind,
+        guest: actor(state, &rec.guest)?,
+        target: actor(state, &rec.target)?,
     })
 }
 
@@ -353,8 +340,9 @@ async fn rekey(state: &AppState, rec: &Record) -> Result<(), UpgradeError> {
     Err(UpgradeError::Contended)
 }
 
-/// Stage 6. The tombstone comes first, so the fence can resolve a write
-/// that names the guest from the moment its row is gone.
+/// Stage 6. The tombstone comes first, so a write refused by the guest's
+/// guard can name what it became from the moment its row is gone
+/// (`DbError::GuestUpgraded`).
 async fn finish(state: &AppState, rec: &Record) -> Result<(), UpgradeError> {
     let accounts = &state.accounts;
     let now = state.verifier.now();
@@ -376,41 +364,14 @@ async fn finish(state: &AppState, rec: &Record) -> Result<(), UpgradeError> {
     Ok(())
 }
 
-/// Stage 7, the sweeper's final pass over a settling record nobody has
-/// worked on since `cutoff`: run the registry once more, re-keying what
-/// landed under the guest's name since the last pass, and delete the
-/// record. Whether it ended: one worked on since `cutoff` (a fence owed it
-/// a pass, [`record::owe_pass`]) is left for a later sweep, and so is one
-/// owed a pass while this one ran (the delete is conditional on its
-/// revision). It waits for nothing: what lands later still is the fence's
-/// (docs/decisions/0032, *Writes that land late*).
-pub(super) async fn settle(
-    state: &AppState,
-    rec: &Record,
-    cutoff: i64,
-) -> Result<bool, UpgradeError> {
-    let db = &state.db;
-    let Some(fresh) = record::freshness(db, &rec.guest).await? else {
-        return Ok(false);
-    };
-    if fresh.updated_at > cutoff {
-        return Ok(false);
-    }
-    run_registry(&context(state, rec)?, 1).await?;
-    record::delete_settled(db, &rec.guest, &fresh.rev).await?;
-    Ok(record::get(db, &rec.guest).await?.is_none())
-}
-
-/// One registry pass over a settling upgrade, keeping its record: the
-/// fence's pass after a write it saw (`fence.rs`).
-pub(super) async fn settle_pass(state: &AppState, rec: &Record) -> Result<(), UpgradeError> {
-    Ok(run_registry(&context(state, rec)?, 1).await?)
-}
-
-/// One registry pass over a finished upgrade, from its tombstone: the
-/// watch's pass (`watch.rs`).
-pub(super) async fn watch_pass(state: &AppState, t: &Tombstone) -> Result<(), UpgradeError> {
-    Ok(run_registry(&context_of(state, t.kind, &t.guest, &t.target)?, 1).await?)
+/// A record an older release left settling: its one remaining registry
+/// pass, then its deletion (decision 0040, *Moving from the fence*). The
+/// guest is gone by then, so its guard refuses every write naming it, and
+/// this pass moves whatever that release let commit before.
+async fn settle(state: &AppState, rec: &Record) -> Result<(), UpgradeError> {
+    run_registry(&context(state, rec)?, PASSES).await?;
+    record::delete(&state.db, &rec.guest).await?;
+    Ok(())
 }
 
 /// Undo an upgrade whose refusal is recorded, the record last: a crash
@@ -430,8 +391,8 @@ async fn undo(state: &AppState, rec: &Record) -> Result<(), UpgradeError> {
     Ok(())
 }
 
-/// The record vanished under a run: another run settled it (the guest row
-/// is gone) or undid its refusal.
+/// The record vanished under a run: another run finished it (the guest
+/// row is gone) or undid its refusal.
 async fn ended_elsewhere(state: &AppState, rec: &Record) -> Result<(), UpgradeError> {
     let guest = state.accounts.store.find_user(&rec.guest).await?;
     if guest.is_some_and(|g| g.is_guest()) {

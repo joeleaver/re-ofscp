@@ -19,8 +19,6 @@
 //! A transaction takes only point writes, so such a write must be one
 //! (`T.create(..)`, or `T.get(id)` and a write), or an update of the one
 //! object a `@unique` field selects, built with [`Ql::update_one`].
-//! (Until the fence is retired, the database also notes the guest actors a
-//! write stored once it is over: [`super::named`].)
 
 use std::fmt::Write as _;
 

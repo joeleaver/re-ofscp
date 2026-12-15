@@ -10,8 +10,7 @@
 
 use serde::Deserialize;
 
-use crate::db::{Db, DbError, Ql, doc};
-use crate::timefmt;
+use crate::db::{Db, DbError, Ql};
 
 /// Which upgrade (§4.8.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,11 +67,10 @@ pub enum Stage {
     Rekeying,
     /// Making the account that is left, and deleting the guest.
     Finishing,
-    /// Finished: one more registry pass is due, for writes that landed
-    /// under the guest's name after re-keying (`run::settle`). The sweeper
-    /// runs it once the record has been idle for
-    /// [`super::RESUME_AFTER_SECS`]; the fence runs it at once for a late
-    /// write it saw.
+    /// Left only by a release before docs/decisions/0040, whose finished
+    /// upgrades kept their record for a later registry pass. Such a record
+    /// gets that one pass and is deleted (decision 0040, *Moving from the
+    /// fence*); this release never writes the stage.
     Settling,
     /// Refused before re-keying began, and being undone. Written before
     /// anything is undone, so a crash part-way through the undoing never
@@ -189,10 +187,8 @@ pub enum Created {
     Existing(Record),
 }
 
-/// Write `r`, unless the guest already has an upgrade in flight. The
-/// record gets a fresh revision, so a final pass that read an earlier
-/// record of the guest's (deleted since, and this one made by a fence)
-/// cannot delete this one ([`delete_settled`]).
+/// Write `r`, unless the guest already has an upgrade in flight. (`rev`,
+/// retired by decision 0040, is no longer written.)
 pub async fn create(db: &Db, r: &Record, now: i64) -> Result<Created, DbError> {
     let q = Ql::new("GuestUpgrade.create({ guest: ")
         .str(&r.guest)
@@ -208,8 +204,6 @@ pub async fn create(db: &Db, r: &Record, now: i64) -> Result<Created, DbError> {
         .str(r.display_name.as_deref().unwrap_or(""))
         .raw(", invite_hash: ")
         .str(r.invite_hash.as_deref().unwrap_or(""))
-        .raw(", rev: ")
-        .str(&doc::new_id("rev_")?)
         .raw(", started_at: ")
         .unix_seconds(now)
         .raw(", updated_at: ")
@@ -271,119 +265,24 @@ pub async fn touch(db: &Db, guest: &str, now: i64) -> Result<(), DbError> {
     db.write_one_object(&q).await.map(drop)
 }
 
-/// Delete `guest`'s record: its refusal was undone.
+/// Delete `guest`'s record: its upgrade finished, or its refusal was
+/// undone.
 pub async fn delete(db: &Db, guest: &str) -> Result<(), DbError> {
     db.execute(&by_guest(guest).raw(").delete()")).await
 }
 
-/// When a settling record was last worked on, and its revision: what the
-/// sweeper's final pass reads before it begins (`run::settle`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Freshness {
-    /// Fresh for every record written ([`create`]), and replaced whenever
-    /// the fence owes the record another pass ([`owe_pass`]). Empty only
-    /// on a record an earlier release wrote.
-    pub rev: String,
-    /// Unix seconds.
-    pub updated_at: i64,
-}
-
-#[derive(Deserialize)]
-struct FreshnessRow {
-    #[serde(default)]
-    rev: Option<String>,
-    updated_at: String,
-}
-
-/// `guest`'s record's [`Freshness`], if it has one.
-pub async fn freshness(db: &Db, guest: &str) -> Result<Option<Freshness>, DbError> {
-    let Some(row) = db
-        .fetch::<FreshnessRow>(&by_guest(guest).raw(")"))
-        .await?
-        .into_iter()
-        .next()
-    else {
-        return Ok(None);
-    };
-    let updated_at = timefmt::unix(&row.data.updated_at)
-        .ok_or_else(|| DbError::Decode(format!("guest upgrade of {guest}: bad updated_at")))?;
-    Ok(Some(Freshness {
-        rev: row.data.rev.unwrap_or_default(),
-        updated_at,
-    }))
-}
-
-/// Record at `now` that `guest`'s settling record is owed one more pass
-/// once idle: a fresh revision, so a final pass that began before this
-/// leaves the record for the next ([`delete_settled`]). `false` if the
-/// record is gone.
-pub async fn owe_pass(db: &Db, guest: &str, now: i64) -> Result<bool, DbError> {
-    let q = by_guest(guest)
-        .raw(").update({ rev: ")
-        .str(&doc::new_id("rev_")?)
-        .raw(", updated_at: ")
-        .unix_seconds(now)
-        .raw(" })");
-    Ok(!db.write_one_object(&q).await?.into_objects().is_empty())
-}
-
-/// Delete `guest`'s settled record, unless the fence has owed it another
-/// pass since `rev` was read ([`owe_pass`]).
-pub async fn delete_settled(db: &Db, guest: &str, rev: &str) -> Result<(), DbError> {
-    let q = by_guest(guest)
-        .raw(" && .rev == ")
-        .str(rev)
-        .raw(").delete()");
-    db.execute(&q).await
-}
-
-/// Which records [`stale`] reads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Pending {
-    /// Upgrades not yet finished (and refusals not yet undone): resumed.
-    Unfinished,
-    /// Finished upgrades waiting for their settling pass.
-    Settling,
-}
-
-/// Up to `limit` records of `which` nobody has worked on since `cutoff`:
-/// what the sweeper resumes. Each record the sweeper takes is touched
-/// first, so one that does not end leaves the window for
-/// [`super::RESUME_AFTER_SECS`] and the next batch reaches others.
-pub async fn stale(
-    db: &Db,
-    which: Pending,
-    cutoff: i64,
-    limit: usize,
-) -> Result<Vec<Record>, DbError> {
+/// Up to `limit` records nobody has worked on since `cutoff`: what the
+/// sweeper resumes (an older release's settling records among them). Each
+/// record the sweeper takes is touched first, so one that does not end
+/// leaves the window for [`super::RESUME_AFTER_SECS`] and the next batch
+/// reaches others.
+pub async fn stale(db: &Db, cutoff: i64, limit: usize) -> Result<Vec<Record>, DbError> {
     let q = Ql::new("GuestUpgrade.filter(.updated_at <= ")
         .unix_seconds(cutoff)
-        .raw(match which {
-            Pending::Unfinished => " && .stage != ",
-            Pending::Settling => " && .stage == ",
-        })
-        .str(Stage::Settling.as_str())
         .raw(").limit(")
         .uint(limit as u64)
         .raw(")");
     db.fetch::<Row>(&q)
-        .await?
-        .into_iter()
-        .map(|r| r.data.decode())
-        .collect()
-}
-
-/// The upgrades in flight of any of `guests` (handles, at most a few
-/// hundred).
-pub async fn find_many(db: &Db, guests: &[String]) -> Result<Vec<Record>, DbError> {
-    let Some((first, rest)) = guests.split_first() else {
-        return Ok(Vec::new());
-    };
-    let mut q = by_guest(first);
-    for g in rest {
-        q = q.raw(" || .guest == ").str(g);
-    }
-    db.fetch::<Row>(&q.raw(")"))
         .await?
         .into_iter()
         .map(|r| r.data.decode())

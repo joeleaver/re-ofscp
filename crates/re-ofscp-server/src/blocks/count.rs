@@ -183,9 +183,9 @@ impl BlockCounts {
     }
 
     /// Delete `owner`'s count: a guest's, once every block of its has
-    /// moved to the account it became (decision 0032). A write that lands
-    /// for the guest later makes it again, and the fence's next pass
-    /// deletes that too.
+    /// moved to the account it became (decision 0032). No write makes it
+    /// again: once re-keying has begun, the guest's guard refuses one
+    /// (decision 0040).
     pub async fn forget(&self, owner: &Actor) -> Result<(), DbError> {
         let q = count_of(owner).raw(").delete()");
         self.db.write_one_object(&q).await.map(|_| ())

@@ -106,7 +106,7 @@ async fn a_claim_turns_the_guest_into_a_full_account_with_its_records() {
     // The guest account is gone, and nothing is left in flight.
     let store = &env.state.accounts.store;
     assert!(store.find_user(handle(&guest)).await.unwrap().is_none());
-    assert_eq!(stage(&env, handle(&guest)).await, Some(Stage::Settling));
+    assert_eq!(stage(&env, handle(&guest)).await, None);
 }
 
 #[tokio::test]
@@ -295,7 +295,7 @@ async fn a_claim_that_stopped_part_way_is_finished_by_the_sweeper() {
     assert_eq!(Upgrades::resume_stale(&env.state, now).await.unwrap(), 0);
     let later = now + RESUME_AFTER_SECS + 1;
     assert_eq!(Upgrades::resume_stale(&env.state, later).await.unwrap(), 1);
-    assert_eq!(stage(&env, handle(&guest)).await, Some(Stage::Settling));
+    assert_eq!(stage(&env, handle(&guest)).await, None);
     let ada = signing_as(&guest, "ada@providera.com");
     let (s, me) = call(&env, Some(&ada), "GET", "/api/me", None).await;
     assert_eq!(s, StatusCode::OK, "{me}");

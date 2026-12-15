@@ -19,7 +19,6 @@ use common::upgrade::{
 use common::{assert_valid, schema};
 use re_ofscp_server::db::Ql;
 use re_ofscp_server::push::store::SubscriptionStore;
-use re_ofscp_server::upgrade::record::Stage;
 use re_ofscp_types::Actor;
 use serde_json::json;
 
@@ -72,7 +71,7 @@ async fn a_merge_folds_the_guest_into_the_target_whose_records_win() {
     );
     let store = &env.state.accounts.store;
     assert!(store.find_user(handle(&guest)).await.unwrap().is_none());
-    assert_eq!(stage(&env, handle(&guest)).await, Some(Stage::Settling));
+    assert_eq!(stage(&env, handle(&guest)).await, None);
 
     // bob's membership won (role `member`), and the guest's is gone.
     let members = roster(&env, &alice, &chan.g).await;

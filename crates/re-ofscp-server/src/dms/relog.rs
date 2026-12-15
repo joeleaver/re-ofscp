@@ -14,21 +14,16 @@
 //! owner whose marker changed is told with `read.updated` (§7.7), as a
 //! merge's channel markers are.
 //!
-//! **Late writes.** The old log is never opened again (`relog.rs`); a row
-//! that still lands under the old `dmId` is moved by a later pass of the
-//! upgrade's registry (the fence's or the watch's, decision 0032). The
-//! conversation records naming the guest may be gone by then, so every
-//! pass also looks for logs left under the `dmId` the guest had with each
-//! of the target's counterparties, by its entries and its pairs
-//! ([`leftovers`]). Merging such a row rebuilds the target's log once
-//! more, so its cursors change generation again (`messages::relog`).
+//! **Late writes.** The old log is never opened again (`relog.rs`), and
+//! no row lands under the old `dmId` once re-keying has begun: every write
+//! into a conversation with a local guest is guarded on it
+//! (docs/decisions/0040, which retired the leftover-log search of 0036).
 
 use std::collections::BTreeMap;
 
 use ofscp_core::{Actor, DmId};
 use serde::Deserialize;
 
-use crate::db::lookup::lookup;
 use crate::db::{DbError, Ql};
 use crate::messages::Relogged;
 use crate::messages::numbering::InlineBudget;
@@ -54,59 +49,6 @@ pub async fn move_conversation(r: &Rekey<'_>, old: &DmId, fate: Fate<'_>) -> Res
         markers(r, old, new).await?;
         refresh_entries(r, new, other).await?;
         messages.relogged(old.as_str()).await?;
-    }
-    Ok(())
-}
-
-#[derive(Deserialize)]
-struct LogKey {
-    channel_id: String,
-}
-
-/// Every conversation the guest had with one of the target's
-/// counterparties, or with the target itself, whose old log is still
-/// stored: moved (or dropped) again, so a row that landed there late
-/// follows (module docs).
-///
-/// The counterparties are read from the target's pairs as well as its
-/// entries. The pairs step re-keys each of the guest's pairs to the
-/// target as it moves its log, and a send records its conversation's pair
-/// before it writes to the log (`send.rs`), so every conversation
-/// the guest had is among them, including one that left the target no
-/// entry (one whose entry was deleted, or never written for it).
-pub async fn leftovers(r: &Rekey<'_>) -> Result<(), DbError> {
-    let mut peers: BTreeMap<String, Actor> = BTreeMap::new();
-    for e in r.state.dms.store().entries(&r.target).await? {
-        peers.insert(e.peer.to_string(), e.peer);
-    }
-    let target = r.target.to_string();
-    for (_, a, b) in r.state.dms.store().pairs_of(&r.target).await? {
-        let peer = if a == target { b } else { a };
-        if let Ok(actor) = Actor::parse_canonical(&peer) {
-            peers.insert(peer, actor);
-        }
-    }
-    let mut olds: BTreeMap<String, Option<(DmId, Actor)>> = BTreeMap::new();
-    olds.insert(DmId::derive(&r.guest, &r.target).to_string(), None);
-    for peer in peers.into_values() {
-        if peer != r.guest && peer != r.target {
-            let new = DmId::derive(&r.target, &peer);
-            olds.insert(DmId::derive(&r.guest, &peer).to_string(), Some((new, peer)));
-        }
-    }
-    let keys: Vec<String> = olds.keys().cloned().collect();
-    let found: Vec<LogKey> = lookup(r.db(), "ChannelLog.filter(", ".channel_id == ", &keys).await?;
-    for log in found {
-        let Some(new) = olds.get(&log.channel_id) else {
-            continue;
-        };
-        let old = DmId::parse(&log.channel_id)
-            .map_err(|_| DbError::Decode(format!("dm log key {:?}", log.channel_id)))?;
-        let fate = match new {
-            Some((new, other)) => Fate::Moved(new, other),
-            None => Fate::Dropped,
-        };
-        move_conversation(r, &old, fate).await?;
     }
     Ok(())
 }
