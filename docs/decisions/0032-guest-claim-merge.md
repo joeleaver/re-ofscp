@@ -64,9 +64,10 @@ is unfrozen and the next sweep revokes it.
 
 ### A durable upgrade, resumed after a crash
 
-rhypedb has no multi-object transactions, so an upgrade is a sequence of
-idempotent steps recorded in a `GuestUpgrade` row (unique on the guest's
-handle):
+An upgrade re-keys far more rows than one rhypedb transaction holds (a
+transaction is a list of point writes; decision 0040 uses them for each
+guest write), so an upgrade is a sequence of idempotent steps recorded in
+a `GuestUpgrade` row (unique on the guest's handle):
 
 1. **Starting** (merge only): nothing yet, but the guest is frozen.
    Like the next two stages it can still be refused.
@@ -75,18 +76,26 @@ handle):
    claims of one handle cannot both win; registration treats it as taken.
 3. **Redeeming** (claim on an `"invite"` provider): the invite use is
    recorded under the claimed handle.
-4. **Rekeying**: every step of the registry (below), twice.
+4. **Rekeying**: the guest's status moves from `upgrading` to `rekeying`
+   (a compare-and-set), after which no write that stores the guest
+   commits (decision 0040); then every step of the registry (below)
+   runs once.
 5. **Finishing**: the guest's tombstone (`UpgradedGuest`) is written,
    then the claimed account becomes active (taking the guest's profile,
-   creation time and disabled state), or the merged guest is deleted. The
-   request answers here.
-6. **Settling**: the record stays for one more registry pass (below),
-   then is deleted. The tombstone stays for good, and so do its watch
-   passes (*Writes that land late*).
+   creation time and disabled state), or the merged guest is deleted,
+   and the record is deleted. The request answers here. The tombstone
+   stays for good.
+
+(A sixth stage, **settling**, kept the record for later registry passes
+over writes that landed late. Decision 0040 retired it: a record an
+older release left settling gets one registry pass and is deleted.)
 
 Before any step the guest is frozen: its status becomes `upgrading`, so
 it cannot sign, its keys are dropped from the verifier's cache and its
-WebSocket tokens are revoked. Stages 1 and 2 can still be refused (the
+WebSocket tokens are revoked. Freezing stops the guest's own requests;
+it does not refuse writes naming it, which may still commit until
+re-keying begins (stage 4), and the single pass reads them (decision
+0040, *Why two statuses*). Stages 1 and 2 can still be refused (the
 handle taken by a live registration, the invite used up, the guest
 disabled meanwhile): a refusal releases the reservation, unfreezes the
 guest and deletes the record. The refusal is first written as the
@@ -102,167 +111,52 @@ in flight gets `409`. `Upgrades::sweep_forever`, started by `main`,
 resumes every record idle for more than two minutes. A frozen guest
 cannot retry by itself, so after a crash the sweeper finishes for it.
 
-The sweeper reads unfinished upgrades and settling ones apart, the
-unfinished first, a batch of each per pass, and touches each record it
-takes before working on it. So no number of settling records can keep a
-crashed upgrade from being resumed, and a record whose attempt fails
+The sweeper reads a batch of idle records per pass and touches each
+record it takes before working on it. So a record whose attempt fails
 leaves the two-minute window, letting the next pass reach the others
 (rhypedb at our pinned commit cannot order by `updated_at`, so the touch
-is what makes the batches fair).
+is what makes the batches fair). Records an older release left settling
+are among them, each ended by its one pass.
 
 ### Writes that land late
 
-A request already past its signature check when the freeze began, a
-WebSocket command already running, or a notification job that read a
-membership before the re-keying, can write a row naming the guest after
-both passes, or after the guest is gone. Nothing an upgrade can wait for
-bounds this: a notification queue that is never empty on a busy provider
-(waiting for it to drain may never end), a request on another node. So
-correctness does not wait. Late writes resolve through a **fence** at
-the store layer:
+*Superseded by decision 0040.* A request already past its signature
+check when the freeze began, a WebSocket command already running, or a
+notification job that read a membership before the re-keying, can send
+a write naming the guest after re-keying begins, and a write whose round
+trip failed may be applied by the database at any later time (0040
+explains why nothing bounds that). This decision first chased such
+writes: a fence re-keyed every write it saw name an upgraded guest, a
+settling pass followed each upgrade, and a watch ran a registry pass per
+upgraded guest at growing intervals, for good. Decision 0040 guards the
+write itself instead, in a transaction on the guest's `User` row, so no
+such write commits once re-keying has begun, and deletes the fence, the
+settling stage and the watch.
+
+What stays from here:
 
 - **Every write that stores an actor declares it** (`Ql::actor`, or
-  `Ql::names` for actors inside a JSON list, such as privacy lists). The
-  database notes the guest actors a write declared once its round trip
-  is over, in the task that ran it, so a caller cancelled mid-write
-  cannot skip the note (`db::named`). A write whose round trip failed
-  is noted too (other than one on a connection found closed, which sent
-  nothing): it may still have been applied. The rekey registry's tables
-  are the ones whose writes declare: a new table that names actors adds
-  a step and declares its writes. **Nothing in a query's type says which
-  literals are stored**, so builds with debug assertions (every test
-  run) check each write before it is sent (`db::declared::check`). The
-  check goes by field, not by text: `upgrade/actor_fields.rs` lists, per
-  covered table, the fields that hold actors and where in the value they
-  are (the whole value, given words of a space-joined key, or a JSON
-  list). Every guest a write stores in one of those fields, outside its
-  `filter(…)` clauses, must be declared, or the write panics. What a user
-  wrote (a message body, a reaction's name) is never in an actor field,
-  so text such as "hi guest_bob" is never taken for a guest. Unit tests
-  keep the list true to `schema.rhype` (every field named exists) and to
-  the registry (every covered table has its fields). A store that forgets
-  a declaration fails every test that drives that write.
-- **The fence** (`upgrade/fence.rs`, `Upgrades::fence_forever`, started
-  by `main`) takes the notes in batches and looks the local guests up:
-  one with an upgrade in flight, or a tombstone, gets one more registry
-  pass under its turn. Because the note is made after the write, the
-  look-up comes after it: either the upgrade had not begun when the
-  write landed, and its own passes re-key the row, or the fence finds it
-  and its pass comes after the write. An upgrade still in flight is
-  driven on (its passes come after the write). A settling one is marked
-  owed another pass (a fresh `rev`, and touched) before the fence's own
-  pass; a finished one, whose record is gone, is given a fresh
-  `Settling` record first. **Either way the record is left settling**,
-  never deleted by the fence, so the sweeper runs one more pass once it
-  has been idle for `RESUME_AFTER_SECS` (below). A write noted because
-  its round trip failed may be applied after both: the watch (below)
-  re-keys it whenever it lands.
-- **Notes taken are handed out as a guard** (`db::named::Taken`) that
-  puts back what was not handled when it is dropped: a fence stopped
-  part-way loses no note.
+  `Ql::names` for actors inside a JSON list, such as privacy lists); a
+  declared local guest now guards the write (0040). **Nothing in a
+  query's type says which literals are stored**, so builds with debug
+  assertions (every test run) check each write before it is sent
+  (`db::declared::check`). The check goes by field, not by text:
+  `upgrade/actor_fields.rs` lists, per covered table, the fields that
+  hold actors and where in the value they are (the whole value, given
+  words of a space-joined key, or a JSON list). Every guest a write
+  stores in one of those fields, outside its `filter(…)` clauses, must
+  be declared, and (since 0040) every guest declared must be stored, or
+  the write panics. What a user wrote (a message body, a reaction's
+  name) is never in an actor field, so text such as "hi guest_bob" is
+  never taken for a guest. Unit tests keep the list true to
+  `schema.rhype` (every field named exists) and to the registry (every
+  covered table has its fields). A store that forgets a declaration
+  fails every test that drives that write.
 - **The tombstone** (`UpgradedGuest`, written before the guest's row is
   deleted) maps the guest to the account it became, for good, so a write
-  however late still resolves, and carries the guest's watch schedule.
-  No new guest is ever given a tombstoned handle.
-
-Two alternatives were set aside. Refusing or rewriting the write at
-write time needs a look-up before every write that names a guest, on
-every hot path; and a write rewritten to the target skips the target's
-own rules (its follow cap, a clashing reaction), which the re-keying
-steps already apply. Re-keying after the write reuses those steps.
-
-**The settling pass** remains, for promptness: the sweeper runs one
-registry pass once a settling record has been idle for
-`RESUME_AFTER_SECS` (two minutes), and deletes it. The final pass reads
-the record's `rev` and when it was last touched first: one touched since
-the sweep's cutoff is left for a later sweep, and the delete is
-conditional on `rev` (every record written gets a fresh one), so a fence on another node that owed the record a
-pass while the final one ran keeps it for one more.
-
-**No interval bounds a late write.** A write whose round trip ended
-without an answer (the client gave up after `db::QUERY_TIMEOUT`, the
-connection broke, or the process died holding it) may still be applied,
-and nothing tells the provider when. In rhypedb at our pinned commit
-(`rhypedb-server` `run_query`), a query read from a connection first
-waits for one of the execution slots (one per core, at least two), for
-as long as they are busy; only then does the query governor's
-wall-clock budget (`RHYPEDB_MAX_QUERY_MS`) start, and the commit (the
-commit lock, the WAL sync) comes after its last check. The connection's
-loop runs the query inline and notices a closed socket only when it
-next reads or writes, so closing the connection cancels nothing. A
-2-vCPU database whose two slots are held by slow queries can apply a
-write naming a guest minutes after its caller gave up, after every pass
-an upgrade could time. So nothing here assumes a bound. An earlier
-version did: it required the database's budget as a secret
-(`DB_QUERY_BUDGET_MS`) and timed the final pass from it, which the slot
-wait and the commit both escape; that secret is gone.
-
-**The watch** (`upgrade/watch.rs`) is what makes a late write always
-repaired. Every tombstone carries a schedule, `watch_due` and
-`watch_every`: its first pass is due `WATCH_FIRST_SECS` (two minutes)
-after the upgrade finished, each pass doubles the interval up to
-`WATCH_MAX_SECS` (a week), and the schedule never ends. A pass is one run
-of the registry from the tombstone. So a row stored under an upgraded
-guest's name, whenever its write lands, is re-keyed by the next pass
-after it, at most a week later, whatever the database's load. And the
-fence, which sees writes whose round trip failed too (they are noted
-when it ends), starts the guest's schedule over before its own pass
-(`tombstone::rewatch`), so a write that may still land soon gets passes
-two, four, eight minutes later rather than a week.
-
-- **Processes and restarts:** the schedule is in the database, not in
-  memory. A sweep reads due tombstones (`watch_due <= now`, indexed) and
-  takes each by compare-and-set on `watch_due` (`tombstone::claim`),
-  which also puts it off by `WATCH_FIRST_SECS`: two processes never both
-  double one schedule, and a process that dies mid-pass leaves the pass
-  due again two minutes later. The pass runs under the guest's turn;
-  passes are idempotent, so two that overlap anyway converge. The next
-  interval is written by compare-and-set on the claimed value, so a
-  fence's reset meanwhile stands.
-- **Notes a crash lost:** a write whose note died with its process, and
-  which lands after the last settling pass, is re-keyed by the
-  schedule's next pass. Without the watch nothing would re-key it until
-  some later write naming that guest was fenced, which, the guest being
-  gone, might never happen; no write-ahead note is needed.
-- **An upgrade still finishing** (its tombstone is written at the start
-  of stage 5, *Finishing*) is left to its own run: the pass is put off
-  two minutes. A settling one is finished and gets the pass.
-- **Tombstones from before the watch** have no schedule. rhypedb's
-  filters match no absent field, not even `== null`, so the sweeper reads
-  the whole `UpgradedGuest` table once per process start, in ranges of
-  `guest` (`db::key_range`), and gives each such row a schedule due at
-  once (`Upgrades::watch_unwatched`). A tombstone an older binary writes
-  after that read would stay unwatched until the next start; jkbase
-  drains the old process before starting the new one, so none does.
-- **A shutdown** still flushes the queues whose jobs write rows naming
-  guests (joins, notifications, pushes), then stops the fence's task
-  (its taken notes go back) and runs one last fence round, within
-  `shutdown::FENCE` (`Upgrades::fence_at_shutdown`), so what the flushed
-  jobs wrote is re-keyed at once rather than by the schedule.
-
-Set aside:
-
-- **A guard in the write itself**, failing a write that stores a guest
-  once the guest is upgraded. rhypedb's atomic checks are per object: a
-  filtered `update` or `delete` re-checks the written object's own
-  fields, and security rules can read linked objects, but a `create`
-  sees only its own fields. Most rows naming a guest are created, so no
-  query can refuse one for the state of another row.
-- **Counting each process's writes in flight** and waiting for them to
-  end. A write abandoned on a closed connection is still run by the
-  server (above), and one sent by a process that died is counted
-  nowhere, so the count reaching zero says nothing.
-- **Watching the database's change feed** (subscriptions) for rows
-  naming upgraded guests. It is complete only with a rescan after every
-  gap (start, reconnect, `SubLagged`), which costs what a round of watch
-  passes does, and it streams every write of every covered table to the
-  provider.
-- **Ending a guest's watch.** Retiring a schedule would need to know that
-  no write naming the guest can still be applied, which the database
-  cannot say. Proposed for rhypedb: a per-query deadline that starts when
-  the query is read from the connection and is checked under the commit
-  lock, so a write past it is never applied. With that, a guest's watch
-  could end once its deadline after the last write naming it has passed.
+  refused after the upgrade can name it (`GuestUpgraded`), and no new
+  guest is ever given a tombstoned handle. Its `watch_due` and
+  `watch_every` fields are retired (0040, *Schema*).
 
 **Connections.** Re-keying, and finishing again, close the guest's
 WebSocket connections (`Hub::revoke_actor`), which moves the access
@@ -320,7 +214,7 @@ one, and an ownership moves as the group's next revision, so a transfer
 prepared against the guest's row or the group as it was meets a version
 it never read and stops. The contact and block stores likewise re-key a row under its `rev` and give
 it a new one. Every write of a table that stores a guest declares it
-(`Ql::actor`/`Ql::names`), for the fence above.
+(`Ql::actor`/`Ql::names`), which guards it on the guest (decision 0040).
 
 Left as they are: the accounts' own rows (`User`, `GuestUpgrade`), the
 registration and settlement records (`RegistrationInvite`,
@@ -470,7 +364,7 @@ something.
   `leaving` is deleted by `delete_leaving` and the round starts over.
 - A write known to have missed starts its round over from a fresh read;
   32 of them in one run end it with `Contended`, and the upgrade
-  resumes later (the sweeper, or the fence's next round). So does a
+  resumes later (a retry, or the sweeper). So does a
   target's join still being recorded. A round that stamped a row, or
   deleted a dead row of the target's, starts over too but is no miss:
   neither write can repeat without end. A write whose outcome is unknown
@@ -488,21 +382,14 @@ so §5.7 can tell a claimed account from one of its own guests.
 
 - A guest whose upgrade crashed cannot sign until the sweeper finishes
   it, up to about three minutes later.
-- An upgrade's record lives on two minutes after the request answers,
-  for the settling pass, and two minutes after any fence pass for a late
-  write. A second claim or merge by the same guest is
-  impossible meanwhile (it no longer exists as a guest).
+- An upgrade's record is deleted when it finishes (decision 0040). A
+  second claim or merge by the same guest is impossible afterwards (it
+  no longer exists as a guest).
 - Every upgraded guest leaves a small `UpgradedGuest` row for good, and
-  its watch runs for good: about a dozen passes in the first week, then
-  one a week. A pass that finds nothing costs the registry's reads (a few
-  dozen indexed queries), so a provider with N upgraded guests pays about
-  N such passes a week. The sweeper runs at most 20 passes a minute,
-  longest-due first, so past that a pass comes later but none is starved.
-- A row stored under an upgraded guest's name after every pass is
-  re-keyed by the watch's next one: within minutes when the fence saw its
-  write, at most a week later when nothing did.
-- A write that names a guest costs one note, and the fence one batched
-  look-up of the guests noted; only an upgraded guest's costs a pass.
+  nothing else: no later pass runs for it (decision 0040).
+- A write naming a guest refused once its re-keying has begun answers
+  `503` with `Retry-After`; its cost and the other consequences of the
+  guard are in decision 0040.
 - An admin disabling a guest merged or claimed meanwhile gets `404`;
   one being upgraded, `409`.
 - An upgrade holds a per-guest lock in memory. Two nodes could run one

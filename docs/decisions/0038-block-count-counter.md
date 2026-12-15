@@ -93,9 +93,9 @@ One `BlockCount` row per account (`owner` `@unique`, `count`, `rev`),
   that did not move. A block of the guest that is dropped (its owner
   already blocks the target, or it is the target's own) is marked and
   deleted, and its owner's count lowered. A row an unblock has marked is
-  deleted, never moved. The guest's count is deleted last; a write that
-  lands for the guest afterwards is caught by the fence, whose pass runs
-  the step again.
+  deleted, never moved. The guest's count is deleted last; no write for
+  the guest lands afterwards, since its guard refuses any once re-keying
+  has begun (decision 0040).
 
 ## Reconcile
 

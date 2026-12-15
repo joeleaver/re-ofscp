@@ -478,15 +478,17 @@ names the guest, the only time a counterparty may change (§7.4). The
   - **Fencing.** Both logs leave `open` (`moving`, then `merging`) for
     the move, so no write takes a position in either meanwhile. The old
     log ends `rekeyed` and is never opened again: a write under the old
-    `dmId` is refused, or taken back if it raced the fence. Rows that land
-    there anyway (a reaction, or a writer that died before taking its
-    write back) are found by the upgrade's later passes (decision 0032,
-    *Writes that land late*), which move such a log again, looking under
-    the old `dmId` of each of the target's counterparties, found by the
-    target's entries and by its pairs (a conversation can leave the
-    target a pair and no entry). Such a move merges the late rows into
-    the target's log, which rebuilds it once more: it takes a new
-    generation again, and cursors issued since the first move are
+    `dmId` is refused, or taken back if it raced the fence. Every write
+    into a conversation with a local guest is also guarded on the guest
+    (decision 0040), so none commits under the old `dmId` once the
+    guest's re-keying has begun, and the single registry pass moves
+    everything there. (The upgrade's later passes once searched for logs
+    left under each old `dmId` of the target's counterparties, by its
+    entries and pairs, and moved them again; decision 0040 retired that
+    search, `dms::relog::leftovers`, with the passes.) A move run again
+    on a `rekeyed` log, as a resumed pass may, merges whatever it finds
+    there into the target's log, which rebuilds it once more: it takes a
+    new generation again, and cursors issued since the first move are
     truncated too.
   - **Crashes.** Each step is idempotent and the log rows' states say
     which comes next, so a move stopped anywhere is finished by running
