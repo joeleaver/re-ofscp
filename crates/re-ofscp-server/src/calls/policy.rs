@@ -16,7 +16,9 @@ pub const MAX_GRACE: Duration = Duration::from_secs(30);
 pub const DEFAULT_GRACE: Duration = Duration::from_secs(15);
 
 /// The fewest participants a topology may be capped at: a call is between
-/// at least two people (`call.json` requires `maxParticipants >= 2`).
+/// at least two people (`provider-discovery.json` requires a topology's
+/// `maxParticipants >= 2`, §9.1). A call's own `limits` may go lower, to a
+/// channel's `callLimit` of 1 (§9.2), which this does not bound.
 const MIN_PARTICIPANTS: u32 = 2;
 
 /// The machine's configuration, checked once when it is built.
