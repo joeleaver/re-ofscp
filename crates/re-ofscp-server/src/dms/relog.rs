@@ -45,8 +45,12 @@ pub async fn move_conversation(r: &Rekey<'_>, old: &DmId, fate: Fate<'_>) -> Res
     let Fate::Moved(new, other) = fate else {
         return messages.drop_log(old.as_str()).await;
     };
-    if messages.relog(old.as_str(), new.as_str()).await? == Relogged::Settling {
-        markers(r, old, new).await?;
+    // The counterparty may be a local guest too: every write that puts a
+    // row into either log is guarded on it (docs/decisions/0040, *Which
+    // writes are guarded*).
+    let guarded = [other.to_string()];
+    if messages.relog(old.as_str(), new.as_str(), &guarded).await? == Relogged::Settling {
+        markers(r, old, new, &guarded).await?;
         refresh_entries(r, new, other).await?;
         messages.relogged(old.as_str()).await?;
     }
@@ -71,8 +75,11 @@ struct Placed {
     n: i64,
 }
 
-/// Re-key the read markers of `old` to `new` (module docs).
-async fn markers(r: &Rekey<'_>, old: &DmId, new: &DmId) -> Result<(), DbError> {
+/// Re-key the read markers of `old` to `new` (module docs). Each write
+/// is an update of the one marker its `@unique` key selects, under the
+/// version read, guarded on `guarded` (`Ql::update_one`): its owner, or
+/// the conversation's other participant, may be a local guest.
+async fn markers(r: &Rekey<'_>, old: &DmId, new: &DmId, guarded: &[String]) -> Result<(), DbError> {
     let db = r.db();
     let mut by_owner: BTreeMap<String, Vec<Placed>> = BTreeMap::new();
     for scope in [old, new] {
@@ -113,30 +120,31 @@ async fn markers(r: &Rekey<'_>, old: &DmId, new: &DmId) -> Result<(), DbError> {
             .find(|p| p.row.scope_id == new.as_str())
             .or_else(|| (keep.row.scope_id == new.as_str()).then_some(&keep));
         let write = match target {
-            Some(t) => Ql::new("ReadMarker.filter(.key == ")
-                .str(&key)
-                .raw(" && .n == ")
-                .int(t.row.n)
-                .raw(").update({ message_id: ")
-                .str(&keep.row.message_id)
-                .raw(", n: ")
-                .int(keep.n)
-                .raw(", own: ")
-                .int(own)
-                .raw(" })"),
-            None => Ql::new("ReadMarker.filter(.key == ")
-                .str(&keep.row.key)
-                .raw(").update({ key: ")
-                .names(&owner)
-                .str(&key)
-                .raw(", scope_id: ")
-                .str(new.as_str())
-                .raw(", n: ")
-                .int(keep.n)
-                .raw(", own: ")
-                .int(own)
-                .raw(" })"),
-        };
+            Some(t) => Ql::update_one(
+                "ReadMarker",
+                Ql::new(".key == ").str(&key).raw(" && .n == ").int(t.row.n),
+                Ql::new("message_id: ")
+                    .str(&keep.row.message_id)
+                    .raw(", n: ")
+                    .int(keep.n)
+                    .raw(", own: ")
+                    .int(own),
+            ),
+            None => Ql::update_one(
+                "ReadMarker",
+                Ql::new(".key == ").str(&keep.row.key),
+                Ql::new("key: ")
+                    .names(&owner)
+                    .str(&key)
+                    .raw(", scope_id: ")
+                    .str(new.as_str())
+                    .raw(", n: ")
+                    .int(keep.n)
+                    .raw(", own: ")
+                    .int(own),
+            ),
+        }
+        .guarded_on_all(guarded);
         if changed && db.write_one_object(&write).await?.into_objects().is_empty() {
             return Err(DbError::Contended(format!(
                 "read marker {key}: moved while its conversation was re-keyed"

@@ -384,6 +384,17 @@ impl Db {
         // Every write declares exactly the guests it stores ([`declared`]).
         #[cfg(debug_assertions)]
         declared::check(q, crate::upgrade::actor_fields::all());
+        // Every write that declares a guest, local or not, live or not,
+        // has the one shape a guarded transaction takes: a write site that
+        // names a remote or a not-yet-made guest names a local, live one
+        // on another call, so it is held to that shape on every call.
+        debug_assert!(
+            (q.named().is_empty() && q.guarded().is_empty())
+                || q.is_point_write()
+                || q.is_update_one(),
+            "a write that declares a guest is not a point write or Ql::update_one: {}",
+            q.as_str()
+        );
         let guests = self
             .guests
             .local_guests(q.named().iter().chain(q.guarded()));

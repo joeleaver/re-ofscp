@@ -111,8 +111,15 @@ pub async fn give_back(db: &Db, channel_id: &str, author: &str, n: i64) -> Resul
 }
 
 /// Set `author`'s tally in `channel_id` to `count`, whatever it was:
-/// numbering a channel's existing messages (`numbering.rs`). Idempotent.
-pub async fn set(db: &Db, channel_id: &str, author: &str, count: i64) -> Result<(), DbError> {
+/// numbering a channel's existing messages (`numbering.rs`). A first
+/// tally's create is guarded on `guarded` (`Ql::guarded_on`). Idempotent.
+pub async fn set(
+    db: &Db,
+    channel_id: &str,
+    author: &str,
+    count: i64,
+    guarded: &[String],
+) -> Result<(), DbError> {
     for _ in 0..ATTEMPTS {
         let q = by_key(channel_id, author).raw(")");
         match db.fetch::<TallyRow>(&q).await?.into_iter().next() {
@@ -125,6 +132,7 @@ pub async fn set(db: &Db, channel_id: &str, author: &str, count: i64) -> Result<
             None => {
                 let q = Ql::new("MessageTally.create({ key: ")
                     .names(author)
+                    .guarded_on_all(guarded)
                     .str(&key(channel_id, author))
                     .raw(", channel_id: ")
                     .str(channel_id)

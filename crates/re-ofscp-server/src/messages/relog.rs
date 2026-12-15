@@ -124,6 +124,18 @@ struct MovingMessage {
     foreign_parent: Option<String>,
 }
 
+/// The tables of a log's rows that hold no position: the table, its
+/// filter on the log's key, and the update that moves a row to another.
+const LOOSE: [(&str, &str, &str); 2] = [
+    ("Reaction", ".channel_id == ", "channel_id: "),
+    ("UploadUse", ".scope == ", "scope: "),
+];
+
+#[derive(Deserialize)]
+struct KeyRow {
+    key: String,
+}
+
 #[derive(Deserialize)]
 struct MovingEvent {
     seq: i64,
@@ -164,37 +176,52 @@ pub enum Relogged {
 }
 
 impl Messages {
-    /// Move the log of `old` into `new`'s (module docs).
-    pub async fn relog(&self, old: &str, new: &str) -> Result<Relogged, DbError> {
+    /// Move the log of `old` into `new`'s (module docs). `guarded` are the
+    /// conversation's other participants (all but the guest being
+    /// upgraded): every write that puts a row into either log is guarded
+    /// on them (`Ql::guarded_on`; docs/decisions/0040, *Which writes are
+    /// guarded*).
+    pub async fn relog(
+        &self,
+        old: &str,
+        new: &str,
+        guarded: &[String],
+    ) -> Result<Relogged, DbError> {
         let (lo, hi) = if old < new { (old, new) } else { (new, old) };
         let _w1 = self.locks.lock(lo).await;
         let _w2 = self.locks.lock(hi).await;
         let settling = {
             let _n1 = self.numbering.lock(lo).await;
             let _n2 = self.numbering.lock(hi).await;
-            self.relog_locked(old, new, None)
+            self.relog_locked(old, new, guarded, None)
                 .await?
                 .unwrap_or(Relogged::Nothing)
         };
         if settling == Relogged::Settling {
-            self.number(new).await?;
+            self.number_guarded(new, guarded).await?;
         }
         // Rows that take no position, landed under the old `dmId` late.
-        self.move_loose(old, new).await?;
+        self.move_loose(old, new, guarded).await?;
         Ok(settling)
     }
 
     /// Run [`Messages::relog`] up to `stop` and leave the move there, as
     /// a crash at that point would (for crash tests: running the move again
     /// finishes it).
-    pub async fn relog_until(&self, old: &str, new: &str, stop: RelogStop) -> Result<(), DbError> {
+    pub async fn relog_until(
+        &self,
+        old: &str,
+        new: &str,
+        guarded: &[String],
+        stop: RelogStop,
+    ) -> Result<(), DbError> {
         let (lo, hi) = if old < new { (old, new) } else { (new, old) };
         let _w1 = self.locks.lock(lo).await;
         let _w2 = self.locks.lock(hi).await;
         let _n1 = self.numbering.lock(lo).await;
         let _n2 = self.numbering.lock(hi).await;
         let stop = (stop != RelogStop::Settling).then_some(stop);
-        self.relog_locked(old, new, stop).await.map(drop)
+        self.relog_locked(old, new, guarded, stop).await.map(drop)
     }
 
     /// The steps of [`Messages::relog`] under both logs' locks: `None`
@@ -203,6 +230,7 @@ impl Messages {
         &self,
         old: &str,
         new: &str,
+        guarded: &[String],
         stop: Option<RelogStop>,
     ) -> Result<Option<Relogged>, DbError> {
         let db = self.store.db();
@@ -210,7 +238,7 @@ impl Messages {
         if let Some((s, _)) = &new_state
             && s == state::MERGING
         {
-            return self.merge_and_settle(old, new, stop).await;
+            return self.merge_and_settle(old, new, guarded, stop).await;
         }
         match log::raw_state(db, old).await? {
             None => return Ok(Some(Relogged::Nothing)),
@@ -234,7 +262,7 @@ impl Messages {
             }
         }
         match new_state {
-            None => log::create_in(db, new, state::MOVING).await?,
+            None => log::create_in(db, new, state::MOVING, guarded).await?,
             Some((s, _)) if s == state::OPEN => {
                 let fenced = self.fence(new, state::MOVING).await?;
                 moved_on(fenced, new, state::OPEN)?;
@@ -251,14 +279,14 @@ impl Messages {
         }
         let a = self.last_of(new).await?;
         let b = self.last_of(old).await?;
-        self.hold_side(new, new, TARGET, a).await?;
+        self.hold_side((new, new), TARGET, a, guarded).await?;
         if stop == Some(RelogStop::TargetHeld) {
             return Ok(None);
         }
-        self.hold_side(old, new, MOVED, b).await?;
+        self.hold_side((old, new), MOVED, b, guarded).await?;
         let set = log::set_state(db, new, state::MOVING, 0, state::MERGING).await?;
         moved_on(set, new, state::MOVING)?;
-        self.merge_and_settle(old, new, stop).await
+        self.merge_and_settle(old, new, guarded, stop).await
     }
 
     /// Steps 2 and 3 (module docs).
@@ -266,6 +294,7 @@ impl Messages {
         &self,
         old: &str,
         new: &str,
+        guarded: &[String],
         stop: Option<RelogStop>,
     ) -> Result<Option<Relogged>, DbError> {
         let db = self.store.db();
@@ -276,11 +305,11 @@ impl Messages {
             Some(RelogStop::Placed(n)) => Some(n),
             _ => None,
         };
-        let last = self.walk(new, a, b, limit).await?;
+        let last = self.walk((new, guarded), a, b, limit).await?;
         if limit.is_some() {
             return Ok(None);
         }
-        self.move_loose(old, new).await?;
+        self.move_loose(old, new, guarded).await?;
         let tallies = Ql::new("MessageTally.filter(.channel_id == ")
             .str(old)
             .raw(").delete()");
@@ -435,27 +464,49 @@ impl Messages {
     }
 
     /// Rows of `old` that hold no position (reactions and upload uses)
-    /// follow it to `new`.
-    async fn move_loose(&self, old: &str, new: &str) -> Result<(), DbError> {
+    /// follow it to `new`, one at a time: each is an update of the one row
+    /// its `@unique` key selects, guarded on `guarded` (`Ql::update_one`).
+    async fn move_loose(&self, old: &str, new: &str, guarded: &[String]) -> Result<(), DbError> {
         let db = self.store.db();
-        let q = Ql::new("Reaction.filter(.channel_id == ")
-            .str(old)
-            .raw(").update({ channel_id: ")
-            .str(new)
-            .raw(" })");
-        db.execute(&q).await?;
-        let q = Ql::new("UploadUse.filter(.scope == ")
-            .str(old)
-            .raw(").update({ scope: ")
-            .str(new)
-            .raw(" })");
-        db.execute(&q).await
+        for (table, scope, set) in LOOSE {
+            loop {
+                let read = Ql::new(table)
+                    .raw(".filter(")
+                    .append(&Ql::new(scope).str(old))
+                    .raw(").limit(")
+                    .int(BATCH)
+                    .raw(")");
+                let rows = db.fetch::<KeyRow>(&read).await?;
+                if rows.is_empty() {
+                    break;
+                }
+                stream::iter(rows)
+                    .map(|row| async move {
+                        let filter = Ql::new(".key == ")
+                            .str(&row.data.key)
+                            .append(&Ql::new(" && ").raw(scope).str(old));
+                        let q = Ql::update_one(table, filter, Ql::new(set).str(new))
+                            .guarded_on_all(guarded);
+                        db.write_one_object(&q).await.map(drop)
+                    })
+                    .buffer_unordered(WRITES)
+                    .try_collect::<Vec<()>>()
+                    .await?;
+            }
+        }
+        Ok(())
     }
 
     /// Step 1 for one side: every message at positions `1..=last` of
-    /// `from` moves to its placeholder of side `tag` in `new`, and every
-    /// timeline event there is deleted.
-    async fn hold_side(&self, from: &str, new: &str, tag: char, last: i64) -> Result<(), DbError> {
+    /// `from` moves to its placeholder of side `tag` in `new`, guarded on
+    /// `guarded`, and every timeline event there is deleted.
+    async fn hold_side(
+        &self,
+        (from, new): (&str, &str),
+        tag: char,
+        last: i64,
+        guarded: &[String],
+    ) -> Result<(), DbError> {
         let db = self.store.db();
         let mut start = 1;
         while start <= last {
@@ -464,7 +515,7 @@ impl Messages {
             let messages: Vec<MovingMessage> =
                 lookup(db, "Message.filter(", ".pos == ", &keys).await?;
             stream::iter(messages)
-                .map(|m| self.hold_message(from, new, tag, m))
+                .map(|m| self.hold_message((from, new), tag, m, guarded))
                 .buffer_unordered(WRITES)
                 .try_collect::<Vec<()>>()
                 .await?;
@@ -488,13 +539,16 @@ impl Messages {
     }
 
     /// Step 1 for one message: its placeholder position and author
-    /// ordinal, and its keys re-keyed to `new`.
+    /// ordinal, and its keys re-keyed to `new`. Its keys store its author,
+    /// who may be a local guest, and it moves into a conversation with
+    /// `guarded`: an update of the one row its `@unique` id selects, while
+    /// it still holds the position read (`Ql::update_one`).
     async fn hold_message(
         &self,
-        from: &str,
-        new: &str,
+        (from, new): (&str, &str),
         tag: char,
         m: MovingMessage,
+        guarded: &[String],
     ) -> Result<(), DbError> {
         let db = self.store.db();
         let id = m.message_id.as_str();
@@ -508,11 +562,11 @@ impl Messages {
                 .map(|rest| format!("{new} {rest}"))
         });
         let write = |client_key: &str| {
-            let q = Ql::new("Message.filter(.message_id == ")
+            let filter = Ql::new(".message_id == ")
                 .str(id)
                 .raw(" && .pos == ")
-                .str(&position(from, m.seq))
-                .raw(").update({ channel_id: ")
+                .str(&position(from, m.seq));
+            let set = Ql::new("channel_id: ")
                 .str(new)
                 .raw(", pos: ")
                 .str(&placeholder(new, tag, m.seq))
@@ -522,10 +576,11 @@ impl Messages {
                 .raw(", author_n: -1, apos: ")
                 .names(&m.author)
                 .str(&held_apos(new, &m.author, id));
-            match &foreign {
-                Some(f) => q.raw(", foreign_parent: ").str(f).raw(" })"),
-                None => q.raw(" })"),
-            }
+            let set = match &foreign {
+                Some(f) => set.raw(", foreign_parent: ").str(f),
+                None => set,
+            };
+            Ql::update_one("Message", filter, set).guarded_on_all(guarded)
         };
         match db.write_one_object(&write(&client_key)).await {
             Ok(_) => Ok(()),

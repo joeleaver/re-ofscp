@@ -319,11 +319,15 @@ impl PairStore {
             pair.requester.as_str()
         };
         let rev = doc::new_id("rev_")?;
-        let q = Ql::new("ContactPair.filter(.key == ")
+        // The other party may be a local guest: an update of the one row
+        // the `@unique` key selects, its `rev` kept as the compare-and-set
+        // (`Ql::update_one`; docs/decisions/0040, *Which writes are
+        // guarded*).
+        let filter = Ql::new(".key == ")
             .str(&pair.key)
             .raw(" && .rev == ")
-            .str(&pair.rev)
-            .raw(").update({ key: ")
+            .str(&pair.rev);
+        let set = Ql::new("key: ")
             .str(&format!("{lo} {hi}"))
             .raw(", a: ")
             .actor(lo)
@@ -332,8 +336,8 @@ impl PairStore {
             .raw(", requester: ")
             .actor(requester)
             .raw(", rev: ")
-            .str(&rev)
-            .raw(" })");
+            .str(&rev);
+        let q = Ql::update_one("ContactPair", filter, set);
         match self.db.write_one_object_as::<PairRow>(&q).await {
             Ok(rows) => Ok(rows
                 .into_iter()

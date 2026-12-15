@@ -106,6 +106,9 @@ pub struct Numbering {
     dirty: BTreeSet<String>,
     /// Positions read, over every scan (tests).
     positions_read: i64,
+    /// What its writes into the channel are guarded on (`Ql::guarded_on`):
+    /// a direct conversation's local guests, where the caller knows them.
+    guarded: Vec<String>,
 }
 
 impl Numbering {
@@ -118,6 +121,17 @@ impl Numbering {
             tallies: BTreeMap::new(),
             dirty: BTreeSet::new(),
             positions_read: 0,
+            guarded: Vec::new(),
+        }
+    }
+
+    /// [`Numbering::new`], its writes guarded on `guarded`
+    /// (`Ql::guarded_on`): a direct conversation's other participants, for
+    /// the log a guest upgrade rebuilt (`relog.rs`).
+    pub fn guarded(channel_id: &str, guarded: &[String]) -> Self {
+        Self {
+            guarded: guarded.to_vec(),
+            ..Self::new(channel_id)
         }
     }
 
@@ -147,8 +161,9 @@ impl Numbering {
                 }
             }
             let channel_id = self.channel_id.as_str();
+            let guarded = self.guarded.as_slice();
             stream::iter(writes)
-                .map(|(row, n, author_n)| set_ordinals(db, channel_id, row, n, author_n))
+                .map(|(row, n, author_n)| set_ordinals(db, (channel_id, guarded), row, n, author_n))
                 .buffer_unordered(WRITES)
                 .try_collect::<Vec<()>>()
                 .await?;
@@ -165,7 +180,7 @@ impl Numbering {
     pub async fn finish(&mut self, db: &Db) -> Result<bool, DbError> {
         for author in std::mem::take(&mut self.dirty) {
             let count = self.tallies.get(&author).copied().unwrap_or(0);
-            tally::set(db, &self.channel_id, &author, count).await?;
+            tally::set(db, &self.channel_id, &author, count, &self.guarded).await?;
         }
         log::mark_counted(db, &self.channel_id, self.through, self.n).await
     }
@@ -176,23 +191,26 @@ impl Numbering {
     }
 }
 
-/// Give `row`'s message the ordinals `n` and `author_n`.
+/// Give `row`'s message the ordinals `n` and `author_n`. Its `apos`
+/// stores the author, who may be a local guest: an update of the one row
+/// the `@unique` id selects (`Ql::update_one`; docs/decisions/0040),
+/// guarded on `guarded` too.
 async fn set_ordinals(
     db: &Db,
-    channel_id: &str,
+    (channel_id, guarded): (&str, &[String]),
     row: OrdinalRow,
     n: i64,
     author_n: i64,
 ) -> Result<(), DbError> {
-    let q = Ql::new("Message.filter(.message_id == ")
-        .str(&row.message_id)
-        .raw(").update({ n: ")
+    let filter = Ql::new(".message_id == ").str(&row.message_id);
+    let set = Ql::new("n: ")
         .int(n)
         .raw(", author_n: ")
         .int(author_n)
         .raw(", apos: ")
-        .str(&author_position(channel_id, &row.author, author_n))
-        .raw(" })");
+        .names(&row.author)
+        .str(&author_position(channel_id, &row.author, author_n));
+    let q = Ql::update_one("Message", filter, set).guarded_on_all(guarded);
     db.write_one_object(&q).await.map(|_| ())
 }
 
@@ -282,9 +300,19 @@ impl Messages {
     /// under its numbering lock. Returns whether this call numbered it
     /// (`false`: it was numbered already, or is gone).
     pub async fn number(&self, channel_id: &str) -> Result<bool, DbError> {
+        self.number_guarded(channel_id, &[]).await
+    }
+
+    /// [`Messages::number`], its writes guarded on `guarded`
+    /// ([`Numbering::guarded`]).
+    pub async fn number_guarded(
+        &self,
+        channel_id: &str,
+        guarded: &[String],
+    ) -> Result<bool, DbError> {
         let db = self.store.db();
         let _turn = self.numbering.lock(channel_id).await;
-        let mut run = Numbering::new(channel_id);
+        let mut run = Numbering::guarded(channel_id, guarded);
         for _ in 0..ATTEMPTS {
             let Some(counts) = log::read_counts(db, channel_id).await? else {
                 // Deleted meanwhile: nothing to count.

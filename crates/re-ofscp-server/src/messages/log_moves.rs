@@ -69,9 +69,16 @@ pub async fn set_state(
 }
 
 /// Create the log of the direct conversation `dm_id` in state `state`,
-/// empty, if it has none (`relog.rs`).
-pub async fn create_in(db: &Db, dm_id: &str, state: &str) -> Result<(), DbError> {
+/// empty, if it has none (`relog.rs`), guarded on `guarded`
+/// (`Ql::guarded_on`): the conversation's local guests.
+pub async fn create_in(
+    db: &Db,
+    dm_id: &str,
+    state: &str,
+    guarded: &[String],
+) -> Result<(), DbError> {
     let q = Ql::new("ChannelLog.create({ channel_id: ")
+        .guarded_on_all(guarded)
         .str(dm_id)
         .raw(", group_id: ")
         .str(DM_GROUP)
