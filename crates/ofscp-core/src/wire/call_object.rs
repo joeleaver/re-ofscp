@@ -143,7 +143,9 @@ impl From<&CallScope> for CallScopeIds {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CallLimits {
-    /// The most participants at once (at least 2).
+    /// The most participants at once: at least 1, since a channel's
+    /// `callLimit` may be 1 (§9.2, lost-conn/ofscp#80). A topology's own
+    /// caps ([`TopologyCaps`](super::TopologyCaps)) are at least 2.
     pub max_participants: u32,
     /// The most camera and screen tracks being sent at once.
     pub max_video_tracks: u32,

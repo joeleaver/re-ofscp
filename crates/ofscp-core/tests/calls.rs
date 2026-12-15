@@ -44,6 +44,23 @@ fn a_ringing_channel_call_is_refused() {
     assert!(serde_json::from_value::<Call>(instance).is_ok());
 }
 
+/// A call's `limits.maxParticipants` may be 1, from a channel's
+/// `callLimit` of 1 (§9.2, lost-conn/ofscp#80): the schema and the type both
+/// take it, though a topology's caps stay at least 2.
+#[test]
+fn a_call_limited_to_one_participant_is_read() {
+    let text = read("call-call-limit-1.sample.json");
+    let instance: Value = serde_json::from_str(&text).unwrap();
+    let call_schema = json!({
+        "$id": "https://example.invalid/ofscp/schemas/v0.1/call-object.json",
+        "$ref": "./defs/calls.json#/$defs/Call"
+    });
+    let errors = errors_against("Call", &call_schema, &instance);
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
+    let call: Call = serde_json::from_str(&text).unwrap();
+    assert_eq!(call.limits.max_participants, 1);
+}
+
 /// A moderation update sets at least one of its two fields (§9.6).
 #[test]
 fn an_empty_moderation_update_is_refused() {
