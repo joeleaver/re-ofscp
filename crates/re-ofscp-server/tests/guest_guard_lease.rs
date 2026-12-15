@@ -1,6 +1,7 @@
 //! The re-keying lease (docs/decisions/0040, *Re-keying is serialized*):
-//! a run that died re-keying keeps it until its upgrade is resumed, which
-//! takes it again; and a lease whose holder is not re-keying is free.
+//! a run that died re-keying or finishing keeps it until its upgrade is
+//! resumed; a pass that fails gives it back; and a lease whose holder is
+//! not re-keying is free.
 
 mod common;
 
@@ -12,7 +13,7 @@ use common::upgrade::{
 };
 use re_ofscp_server::accounts::store::status;
 use re_ofscp_server::db::Ql;
-use re_ofscp_server::upgrade::record::{self, Created, Stage};
+use re_ofscp_server::upgrade::record::{self, Created, Kind, Stage};
 use re_ofscp_server::upgrade::{RESUME_AFTER_SECS, Upgrades, tombstone};
 use serde_json::Value;
 
@@ -109,4 +110,79 @@ async fn a_lease_whose_holder_has_a_record_but_no_row_is_held() {
     let (s, p) = merge(&env, &one, "bob", PASSWORD).await;
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{p}");
     assert_eq!(status_of(&env, handle_of(&one)).await, status::UPGRADING);
+}
+
+/// Leave `guest` as an upgrade into `target` that finished leaves it,
+/// without its pass: its tombstone written and its row deleted. Rows that
+/// name it are left behind, as a pass that never ran leaves them.
+async fn finished_without_a_pass(env: &Env, guest: &str, target: &str) {
+    let now = env.state.verifier.now();
+    tombstone::create(&env.state.db, guest, Kind::Merge, target, now)
+        .await
+        .unwrap();
+    let q = Ql::new("User.filter(.handle == ")
+        .str(guest)
+        .raw(" && .guest == true).delete()");
+    env.state.db.execute(&q).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_pass_that_fails_steps_back_and_gives_the_lease_back() {
+    let (env, alice, _chan, one) = setup().await;
+    let (_chan2, two) = guest_of(&env, &alice).await;
+    let _bob = account(&env, "bob").await;
+    let _carol = account(&env, "carol").await;
+    // `one` blocks `two`, and `two` is gone (upgraded into carol) with the
+    // block still naming it: `one`'s pass is refused moving that block.
+    common::dms::block_of(&env, &one, &two).await;
+    finished_without_a_pass(&env, handle_of(&two), "carol").await;
+    let (s, p) = merge(&env, &one, "bob", PASSWORD).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{p}");
+    // The guest is frozen again, not re-keying, and the lease is free.
+    assert_eq!(status_of(&env, handle_of(&one)).await, status::UPGRADING);
+    assert_eq!(stage(&env, handle_of(&one)).await, Some(Stage::Rekeying));
+    assert_eq!(lease_holder(&env).await, Some(String::new()));
+    // So another guest's upgrade takes it at once.
+    let (_chan3, three) = guest_of(&env, &alice).await;
+    let _dave = account(&env, "dave").await;
+    let (s, p) = merge(&env, &three, "dave", PASSWORD).await;
+    assert_eq!(s, StatusCode::OK, "{p}");
+    assert_eq!(target_of(&env, handle_of(&three)).await, "dave");
+    assert_eq!(lease_holder(&env).await, Some(String::new()));
+}
+
+#[tokio::test]
+async fn a_run_that_died_finishing_holds_the_lease_until_it_is_resumed() {
+    let (env, alice, _chan, one) = setup().await;
+    let (_chan2, two) = guest_of(&env, &alice).await;
+    let _bob = account(&env, "bob").await;
+    let _carol = account(&env, "carol").await;
+    // `two`'s upgrade died finishing: its pass ran and its row is deleted,
+    // but its record is still there, and so is its hold on the lease.
+    let now = env.state.verifier.now();
+    let rec = merge_record(handle_of(&two), "carol", Stage::Finishing);
+    let created = record::create(&env.state.db, &rec, now).await.unwrap();
+    assert!(matches!(created, Created::New), "{created:?}");
+    set_lease_holder(&env, handle_of(&two)).await;
+    finished_without_a_pass(&env, handle_of(&two), "carol").await;
+    // No other guest is re-keyed meanwhile.
+    let (s, p) = merge(&env, &one, "bob", PASSWORD).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{p}");
+    assert_eq!(status_of(&env, handle_of(&one)).await, status::UPGRADING);
+    assert_eq!(lease_holder(&env).await.as_deref(), Some(handle_of(&two)));
+    // The sweeper finishes `two`, which frees the lease, and `one` then
+    // takes it and finishes.
+    let later = env.state.verifier.now() + RESUME_AFTER_SECS + 1;
+    for _ in 0..3 {
+        if stage(&env, handle_of(&one)).await.is_none()
+            && stage(&env, handle_of(&two)).await.is_none()
+        {
+            break;
+        }
+        Upgrades::resume_stale(&env.state, later).await.unwrap();
+    }
+    assert_eq!(stage(&env, handle_of(&two)).await, None);
+    assert_eq!(stage(&env, handle_of(&one)).await, None);
+    assert_eq!(target_of(&env, handle_of(&one)).await, "bob");
+    assert_eq!(lease_holder(&env).await, Some(String::new()));
 }

@@ -138,15 +138,22 @@ async fn two_guests_upgraded_at_once_with_a_block_between_them_both_finish() {
         merge(&env, &one, "bob", PASSWORD),
         merge(&env, &two, "carol", PASSWORD),
     );
-    // Re-keying is serialized (decision 0040): the second waits at the
-    // lease while the first's pass runs, and one held past its wait
-    // answers `503` and is finished by the sweeper.
+    // Re-keying is serialized (decision 0040): the first to take the lease
+    // finishes, and the second waits at the lease while that pass runs.
+    // Whether the second finishes too or answers `503` (to be finished by
+    // the sweeper) depends on whether the pass fits its wait, about 3
+    // seconds, which depends on the machine's load; the lease's own tests
+    // (tests/guest_guard_lease.rs) pin down each outcome.
     for (s, p) in [&a, &b] {
         assert!(
             *s == StatusCode::OK || *s == StatusCode::SERVICE_UNAVAILABLE,
             "{s} {p}"
         );
     }
+    assert!(
+        a.0 == StatusCode::OK || b.0 == StatusCode::OK,
+        "neither finished: {a:?} {b:?}"
+    );
     let later = env.state.verifier.now() + RESUME_AFTER_SECS + 1;
     for _ in 0..3 {
         if stage(&env, handle_of(&one)).await.is_none()

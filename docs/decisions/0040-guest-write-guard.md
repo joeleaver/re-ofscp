@@ -113,8 +113,12 @@ use; a unique-key race on create means someone else made it) names the
 guest whose pass holds it (`upgrade/lease.rs`). An upgrade begins
 re-keying with one transaction (`db::Db::transaction`) of point writes:
 the lease moved from the holder it read to its guest, and the guest's
-status moved from `upgrading` (or `rekeying`, on resume) to `rekeying`.
-Both commit or neither does. The lease is free when its holder is "", is
+status moved from `upgrading` to `rekeying`. Both commit or neither
+does. A resumed run whose guest is still `rekeying` holds the lease
+already and takes it again without a write. So a guest is `rekeying`
+only while it holds the lease. (No released build has the status: the
+release before this one used the fence, and its records are
+`settling`.) The lease is free when its holder is "", is
 the guest itself, or is a guest not re-keying:
 
 - a holder whose row's status is not `rekeying`, checked inside the same
@@ -127,9 +131,9 @@ the guest itself, or is a guest not re-keying:
 A holder that is re-keying, or has no row but still has a record (an
 older release's settling record in its last pass), holds it. A run that
 finds it held waits a little (doubling pauses, about 3 seconds in all),
-then leaves its guest `upgrading` (stepping back one an older release
-left `rekeying`) and ends `Contended` (`503`, `Retry-After`). A retry or
-the sweeper resumes it.
+then ends `Contended` (`503`, `Retry-After`), its guest still
+`upgrading`: a take that finds the lease held writes nothing. A retry
+or the sweeper resumes it.
 
 **Giving it back.** Wherever a guest leaves `rekeying`, the lease goes
 with it:
@@ -144,20 +148,26 @@ with it:
 **Crashes.** A run that dies while re-keying leaves its guest `rekeying`
 and the lease its own. No other guest is re-keyed until the sweeper
 resumes it (`RESUME_AFTER_SECS`), and the resumed run takes the lease
-again, since it names its own guest.
+again, since it names its own guest. A run that dies while finishing,
+after deleting the guest's row but before deleting its record, holds the
+lease the same way (no row, a record) until the resumed run finishes
+and deletes the record.
 
 **Cost.** Passes queue up provider-wide. A pass is short: one read and a
 few writes per row that names the guest. A guest has few such rows, and
 upgrades are rare. A crashed pass holds up the others until the sweeper
-resumes it.
+resumes it, and a holder whose resumed runs keep failing (in finishing,
+say) stalls every upgrade on the provider. So a take that finds the
+lease held longer than `HELD_TOO_LONG_SECS` (300 seconds, well past a
+crashed run's resume, at most about 180) logs a warning naming the
+holder and how long it has held the lease (from the lease's `since`).
 
 With the lease, a step's write is never refused because another guest is
-re-keying. A step refused for a row naming a guest whose upgrade has
-since finished (or one that an older release's process is still
-re-keying, during a deploy) steps back and ends `Contended`, and the
-resumed full pass reads that row under its new name. A step refused for
-its own guest declares what it does not store, which is a bug: it is
-`Internal`.
+re-keying; a refusal of that kind would be a bug, and is `Internal`. A
+step refused for a row naming a guest whose upgrade has since finished
+steps back and ends `Contended`, and the resumed full pass reads that
+row under its new name. A step refused for its own guest declares what
+it does not store, which is a bug too: it is `Internal`.
 
 ## Which writes are guarded
 

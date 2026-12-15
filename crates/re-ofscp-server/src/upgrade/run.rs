@@ -64,18 +64,21 @@ impl From<DbError> for PassFailure {
 }
 
 /// What the upgrade of `guest` answers for a pass that stopped with `f`. A
-/// step refused by a guard is never refused by another guest re-keying
-/// (decision 0040, *Re-keying is serialized*), but it may be refused for a
-/// row that names a guest whose upgrade has since finished, or that an
-/// older release's process is still re-keying: the upgrade is resumed
-/// later, from a full pass, which reads such a row under its new name. A
-/// step refused for this upgrade's own guest declares what it does not
-/// store: a bug.
+/// step may be refused for a row that names another guest whose upgrade
+/// has since finished: the upgrade is resumed later, from a full pass,
+/// which reads such a row under its new name. A step is never refused
+/// because another guest is re-keying, since only the lease's holder is
+/// (decision 0040, *Re-keying is serialized*), so such a refusal is a
+/// bug, as is a step refused for this upgrade's own guest (it declares
+/// what it does not store).
 fn pass_error(guest: &str, f: PassFailure) -> UpgradeError {
     match f {
-        PassFailure::Guest(
-            DbError::GuestUpgrading(other) | DbError::GuestUpgraded { guest: other, .. },
-        ) if other != guest => UpgradeError::Contended,
+        PassFailure::Guest(DbError::GuestUpgraded { guest: other, .. }) if other != guest => {
+            UpgradeError::Contended
+        }
+        PassFailure::Guest(e @ DbError::GuestUpgrading(_)) => UpgradeError::Internal(format!(
+            "re-keying {guest} under the lease: a step was refused by a guest re-keying: {e}"
+        )),
         PassFailure::Guest(e) => UpgradeError::Internal(format!(
             "re-keying {guest}: a step was refused by its own guard: {e}"
         )),
@@ -280,9 +283,9 @@ async fn run_registry(r: &Rekey<'_>) -> Result<(), PassFailure> {
 /// resume), close the guest's connections, then run the registry.
 ///
 /// A lease another guest's re-keying holds is waited for a short while;
-/// still held, the guest stays (or, left `rekeying` by an older release,
-/// steps back to) `upgrading`, and the run ends contended, to be resumed by
-/// a retry or the sweeper. A pass that fails steps the guest back and
+/// still held, the guest stays `upgrading` (a take that finds it held
+/// moves nothing), and the run ends contended, to be resumed by a retry or
+/// the sweeper. A pass that fails steps the guest back and
 /// gives the lease back in one transaction, so the next guest's pass is
 /// not held up by one that may not resume for a while; the resumed run
 /// takes the lease again, from a full pass. The lease stays the guest's
@@ -304,9 +307,6 @@ async fn rekey(state: &AppState, rec: &Record) -> Result<(), UpgradeError> {
         took => took,
     };
     if let Take::Held(holder) = took {
-        lease::step_back(db, &rec.guest, now)
-            .await
-            .map_err(lease_error)?;
         tracing::info!(guest = %rec.guest, %holder, "a guest upgrade waits for another's re-keying");
         return Err(UpgradeError::Contended);
     }
@@ -418,14 +418,19 @@ mod tests {
     }
 
     #[test]
-    fn a_step_refused_for_another_guest_is_contended() {
-        let upgrading = DbError::GuestUpgrading("guest_a".to_owned());
-        assert!(matches!(guest(upgrading), UpgradeError::Contended));
+    fn a_step_refused_for_another_finished_guest_is_contended() {
         let finished = DbError::GuestUpgraded {
             guest: "guest_a".to_owned(),
             target: "bob".to_owned(),
         };
         assert!(matches!(guest(finished), UpgradeError::Contended));
+    }
+
+    #[test]
+    fn a_step_refused_by_another_guest_re_keying_is_a_bug() {
+        // Only the lease's holder is re-keying (decision 0040).
+        let upgrading = DbError::GuestUpgrading("guest_a".to_owned());
+        assert!(matches!(guest(upgrading), UpgradeError::Internal(_)));
     }
 
     #[test]

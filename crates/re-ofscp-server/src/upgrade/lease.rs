@@ -21,7 +21,19 @@
 //! **Crashes.** A run that dies while re-keying leaves its guest
 //! `rekeying` and the lease its own: no other guest is re-keyed until the
 //! sweeper resumes it (`Upgrades::resume_stale`), and the resumed run
-//! takes the lease again, since it names its guest.
+//! takes the lease again, since it names its guest. One that dies while
+//! finishing (its row deleted, its record not yet) holds it the same way
+//! until the resumed run deletes the record.
+//!
+//! Every guest is `rekeying` only while it holds the lease: a take moves
+//! both at once, and a take never moves the lease from a guest that is
+//! `rekeying`. (No released build has the status: the release before
+//! this one used a fence, and its records are `settling`.)
+//!
+//! **Stuck.** Every upgrade waits behind the holder, so a take that finds
+//! the lease held longer than [`HELD_TOO_LONG_SECS`] logs a warning
+//! naming it: a holder whose resumed runs keep failing stalls upgrades
+//! provider-wide.
 
 use std::time::Duration;
 
@@ -47,9 +59,36 @@ const WAITS: u32 = 6;
 /// The first pause while the lease is held.
 const WAIT_PAUSE: Duration = Duration::from_millis(50);
 
+/// How long a holder may hold the lease before a take that finds it held
+/// warns, in seconds. A run that died is resumed after
+/// `RESUME_AFTER_SECS` (120) plus up to a `SWEEP_INTERVAL` (60), and its
+/// pass is short; held five minutes, its resumed runs are failing.
+pub const HELD_TOO_LONG_SECS: i64 = 300;
+
 #[derive(Deserialize)]
 struct LeaseRow {
     holder: String,
+    /// When the holder took it, in unix seconds (0 before its first take).
+    since: i64,
+}
+
+/// How long `lease`, found held at `now`, has been held, if that is longer
+/// than [`HELD_TOO_LONG_SECS`]. A lease never taken (`since` 0) has no age.
+fn held_too_long(lease: &LeaseRow, now: i64) -> Option<i64> {
+    let held = now.saturating_sub(lease.since);
+    (lease.since > 0 && held > HELD_TOO_LONG_SECS).then_some(held)
+}
+
+/// Warn if `lease`, found held at `now`, has been held too long
+/// ([`held_too_long`]): every guest upgrade waits behind its holder.
+fn warn_if_stuck(lease: &LeaseRow, now: i64) {
+    if let Some(held) = held_too_long(lease, now) {
+        tracing::warn!(
+            holder = %lease.holder,
+            held_secs = held,
+            "the re-keying lease has been held too long: every guest upgrade waits behind it"
+        );
+    }
 }
 
 #[derive(Deserialize)]
@@ -145,16 +184,19 @@ pub async fn take(db: &Db, guest: &str, now: i64) -> Result<Take, DbError> {
         let Some(me) = guest_row(db, guest).await? else {
             return Ok(Take::Gone);
         };
-        let holder = lease.data.holder;
-        let Some(mut statements) = from_holder(db, &holder, guest).await? else {
+        let Some(mut statements) = from_holder(db, &lease.data.holder, guest).await? else {
+            if waits == 0 {
+                warn_if_stuck(&lease.data, now);
+            }
             if waits == WAITS {
-                return Ok(Take::Held(holder));
+                return Ok(Take::Held(lease.data.holder));
             }
             waits += 1;
             tokio::time::sleep(pause).await;
             pause = pause.saturating_mul(2);
             continue;
         };
+        let holder = lease.data.holder;
         if holder == guest && me.data.status == status::REKEYING {
             return Ok(Take::Taken);
         }
@@ -162,11 +204,9 @@ pub async fn take(db: &Db, guest: &str, now: i64) -> Result<Take, DbError> {
         statements.push(
             Ql::new("User.get(")
                 .uint(me.id)
-                .raw(").filter(.guest == true && (.status == ")
+                .raw(").filter(.guest == true && .status == ")
                 .str(status::UPGRADING)
-                .raw(" || .status == ")
-                .str(status::REKEYING)
-                .raw(")).update({ status: ")
+                .raw(").update({ status: ")
                 .str(status::REKEYING)
                 .raw(" })"),
         );
@@ -192,11 +232,11 @@ pub async fn take(db: &Db, guest: &str, now: i64) -> Result<Take, DbError> {
 /// lease held by a guest re-keying is waited for, a short while.
 pub async fn take_settling(db: &Db, guest: &str, now: i64) -> Result<Take, DbError> {
     let mut pause = WAIT_PAUSE;
-    for _ in 0..=WAITS {
+    for wait in 0..=WAITS {
         let lease = lease(db).await?;
-        let holder = lease.data.holder;
-        match from_holder(db, &holder, guest).await? {
+        match from_holder(db, &lease.data.holder, guest).await? {
             Some(mut statements) => {
+                let holder = lease.data.holder;
                 if holder == guest {
                     return Ok(Take::Taken);
                 }
@@ -208,6 +248,9 @@ pub async fn take_settling(db: &Db, guest: &str, now: i64) -> Result<Take, DbErr
                 }
             }
             None => {
+                if wait == 0 {
+                    warn_if_stuck(&lease.data, now);
+                }
                 tokio::time::sleep(pause).await;
                 pause = pause.saturating_mul(2);
             }
@@ -218,9 +261,10 @@ pub async fn take_settling(db: &Db, guest: &str, now: i64) -> Result<Take, DbErr
 
 /// Step the guest `guest` back from `rekeying` to `upgrading` and give
 /// the lease back, in one transaction: an upgrade whose pass failed, to be
-/// resumed later from a full pass. Whether the guest is frozen now (not
-/// re-keying). A lease that is not the guest's is left alone.
-pub async fn step_back(db: &Db, guest: &str, now: i64) -> Result<bool, DbError> {
+/// resumed later from a full pass. A guest not `rekeying` (or with no row)
+/// is left as it is, and so is a lease that is not the guest's: the
+/// caller gives a lease back without a status to move with [`release`].
+pub async fn step_back(db: &Db, guest: &str, now: i64) -> Result<(), DbError> {
     for _ in 0..ATTEMPTS {
         let lease = lease(db).await?;
         let mine = lease.data.holder == guest;
@@ -235,21 +279,13 @@ pub async fn step_back(db: &Db, guest: &str, now: i64) -> Result<bool, DbError> 
                     .str(status::UPGRADING)
                     .raw(" })"),
             ),
-            Some(me) => {
-                if mine {
-                    release(db, guest).await?;
-                }
-                return Ok(status::is_upgrading(&me.data.status));
-            }
-            None => {
-                return Ok(false);
-            }
+            Some(_) | None => return Ok(()),
         }
         if mine {
             statements.push(move_lease(lease.id, guest, "", now));
         }
         match db.transaction(&statements).await {
-            Ok(Txn::Committed) => return Ok(true),
+            Ok(Txn::Committed) => return Ok(()),
             Ok(Txn::Refused(_)) | Err(DbError::Contended(_)) => {}
             Err(e) => return Err(e),
         }
@@ -271,4 +307,29 @@ pub async fn release(db: &Db, guest: &str) -> Result<(), DbError> {
     db.transaction(&[move_lease(lease.id, guest, "", 0)])
         .await
         .map(drop)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn held(since: i64) -> LeaseRow {
+        LeaseRow {
+            holder: "guest_a".to_owned(),
+            since,
+        }
+    }
+
+    #[test]
+    fn a_lease_held_past_the_threshold_is_too_long() {
+        let now = 1_000_000;
+        assert_eq!(held_too_long(&held(now - HELD_TOO_LONG_SECS), now), None);
+        let over = now - HELD_TOO_LONG_SECS - 1;
+        assert_eq!(
+            held_too_long(&held(over), now),
+            Some(HELD_TOO_LONG_SECS + 1)
+        );
+        // Never taken: no age to report.
+        assert_eq!(held_too_long(&held(0), now), None);
+    }
 }
