@@ -11,9 +11,14 @@
 //! 4. **Redeeming** (claim, when the registration mode asked for an
 //!    invite): the invite is redeemed for the new handle; spent on another
 //!    handle meanwhile means `403 invite_required`, refused.
-//! 5. **Rekeying**: the guest's WebSocket connections close with `4003`,
-//!    and every step of the registry runs, twice: the second pass picks up
-//!    what a request verified before the freeze wrote during the first.
+//! 5. **Rekeying**: the guest's status moves from `upgrading` to
+//!    `rekeying` (a compare-and-set), after which no write that stores the
+//!    guest or writes into a conversation with it commits
+//!    (`db::guest_guard`; docs/decisions/0040); the guest's WebSocket
+//!    connections close with `4003`; and every step of the registry runs
+//!    once, reading every row such a write committed. A step refused
+//!    because another guest is re-keying at the same moment yields in
+//!    handle order ([`rekey`]; decision 0040, *Why two statuses*).
 //! 6. **Finishing**: the guest's tombstone is written (what it became,
 //!    kept for good: `tombstone.rs`); a claim's reservation becomes the
 //!    account, keeping the guest's profile; the guest row is deleted.
@@ -32,6 +37,8 @@
 //! record deleted. A run that finds the refusal recorded only finishes the
 //! undoing, so a refused upgrade never completes later.
 
+use std::time::Duration;
+
 use re_ofscp_types::Actor;
 
 use super::UpgradeError;
@@ -40,9 +47,50 @@ use super::rekey::{Rekey, registry};
 use super::tombstone::{self, Tombstone};
 use crate::AppState;
 use crate::accounts::upgrades::Freeze;
+use crate::db::DbError;
 
-/// Passes over the registry while re-keying.
-const PASSES: usize = 2;
+/// Passes over the registry while re-keying: one, since every row it must
+/// move committed before re-keying began (docs/decisions/0040).
+const PASSES: usize = 1;
+
+/// Runs of the registry, in all, while its steps keep being refused by a
+/// guest that sorts after this upgrade's (which steps back for this one),
+/// before the run ends contended ([`rekey`]).
+const YIELD_RUNS: u32 = 6;
+
+/// The pause before the first re-run of a contended registry run; it
+/// doubles with each.
+const YIELD_PAUSE: Duration = Duration::from_millis(20);
+
+/// Why a registry run stopped.
+enum RunFailure {
+    /// A step's write was refused by a guest's guard
+    /// ([`DbError::is_guest_refusal`]).
+    Guest(DbError),
+    /// Anything else.
+    Upgrade(UpgradeError),
+}
+
+impl From<UpgradeError> for RunFailure {
+    fn from(e: UpgradeError) -> Self {
+        Self::Upgrade(e)
+    }
+}
+
+impl From<DbError> for RunFailure {
+    fn from(e: DbError) -> Self {
+        Self::Upgrade(e.into())
+    }
+}
+
+impl From<RunFailure> for UpgradeError {
+    fn from(f: RunFailure) -> Self {
+        match f {
+            RunFailure::Guest(e) => Self::Internal(format!("re-keying: {e}")),
+            RunFailure::Upgrade(e) => e,
+        }
+    }
+}
 
 impl From<Refusal> for UpgradeError {
     fn from(r: Refusal) -> Self {
@@ -85,7 +133,9 @@ pub(super) async fn start(
             Some(e) if same(&e) => e,
             Some(mut e) if matches!(e.stage, Stage::Refused(_)) => {
                 match drive(state, &mut e).await {
-                    Err(UpgradeError::Internal(m)) => return Err(UpgradeError::Internal(m)),
+                    Err(e @ (UpgradeError::Internal(_) | UpgradeError::Contended)) => {
+                        return Err(e);
+                    }
                     _ => continue,
                 }
             }
@@ -211,24 +261,96 @@ fn context_of<'a>(
 }
 
 /// Run every step of the registry `passes` times.
-async fn run_registry(r: &Rekey<'_>, passes: usize) -> Result<(), UpgradeError> {
+async fn run_registry(r: &Rekey<'_>, passes: usize) -> Result<(), RunFailure> {
     let guest = r.guest.handle();
     for _ in 0..passes {
         for step in registry() {
             record::touch(&r.state.db, guest, r.state.verifier.now()).await?;
             step.run(r).await.map_err(|e| {
-                UpgradeError::Internal(format!("re-keying {:?}: {e}", step.tables()))
+                if e.is_guest_refusal() {
+                    RunFailure::Guest(e)
+                } else {
+                    RunFailure::Upgrade(UpgradeError::Internal(format!(
+                        "re-keying {:?}: {e}",
+                        step.tables()
+                    )))
+                }
             })?;
         }
     }
     Ok(())
 }
 
-/// Stage 5: close the guest's connections, then run the registry.
+/// What a re-keying run refused by a guest's guard does next (decision
+/// 0040, *Why two statuses*).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Yield {
+    /// Run again after a pause: the other guest sorts after this one and
+    /// steps back for it, or finished (a re-read finds its rows moved).
+    Retry,
+    /// Step back from re-keying and end the run contended: the other guest
+    /// sorts before this one.
+    StepBack,
+}
+
+/// What the upgrade of `guest` does when a step was refused by `e`.
+fn yield_to(guest: &str, e: &DbError) -> Result<Yield, UpgradeError> {
+    match e {
+        DbError::GuestUpgrading(other) if other.as_str() > guest => Ok(Yield::Retry),
+        DbError::GuestUpgrading(other) if other.as_str() < guest => Ok(Yield::StepBack),
+        // A row the step read named a guest whose upgrade has since
+        // finished: a fresh pass reads it under the target's name.
+        DbError::GuestUpgraded { guest: other, .. } if other != guest => Ok(Yield::Retry),
+        // A step refused for this upgrade's own guest declares what it
+        // does not store: a bug.
+        _ => Err(UpgradeError::Internal(format!(
+            "re-keying {guest}: a step was refused by its own guard: {e}"
+        ))),
+    }
+}
+
+/// Stage 5: begin re-keying (the guest's status `upgrading` → `rekeying`,
+/// idempotent on resume), close the guest's connections, then run the
+/// registry. A step refused because another guest H is re-keying at the
+/// same moment ends the run as contended: if H sorts after this guest, the
+/// run is retried after a short pause (H steps back for this one); if
+/// before, this guest steps back to `upgrading` first, so H's steps can
+/// write rows naming it, and the upgrade is resumed later, from a full
+/// pass. Of any set of upgrades blocking one another, the one with the
+/// smallest handle never steps back, so it finishes.
 async fn rekey(state: &AppState, rec: &Record) -> Result<(), UpgradeError> {
     let r = context(state, rec)?;
-    state.ws.revoke_actor(&r.guest);
-    run_registry(&r, PASSES).await
+    let store = &state.accounts.store;
+    let mut pause = YIELD_PAUSE;
+    for run in 0..YIELD_RUNS {
+        // `false` only for a guest deleted meanwhile: nothing then
+        // writes under its name, and re-keying only goes forward.
+        store.begin_rekeying(&rec.guest).await?;
+        if run == 0 {
+            state.ws.revoke_actor(&r.guest);
+        }
+        let refused = match run_registry(&r, PASSES).await {
+            Ok(()) => return Ok(()),
+            Err(RunFailure::Guest(e)) => e,
+            Err(RunFailure::Upgrade(e)) => return Err(e),
+        };
+        match yield_to(&rec.guest, &refused)? {
+            Yield::Retry => {
+                tokio::time::sleep(pause).await;
+                pause = pause.saturating_mul(2);
+            }
+            Yield::StepBack => {
+                store.step_back_rekeying(&rec.guest).await?;
+                tracing::info!(
+                    guest = %rec.guest,
+                    error = refused.kind(),
+                    "a guest upgrade stepped back for another"
+                );
+                return Err(UpgradeError::Contended);
+            }
+        }
+    }
+    Err(UpgradeError::Contended)
 }
 
 /// Stage 6. The tombstone comes first, so the fence can resolve a write
@@ -282,13 +404,13 @@ pub(super) async fn settle(
 /// One registry pass over a settling upgrade, keeping its record: the
 /// fence's pass after a write it saw (`fence.rs`).
 pub(super) async fn settle_pass(state: &AppState, rec: &Record) -> Result<(), UpgradeError> {
-    run_registry(&context(state, rec)?, 1).await
+    Ok(run_registry(&context(state, rec)?, 1).await?)
 }
 
 /// One registry pass over a finished upgrade, from its tombstone: the
 /// watch's pass (`watch.rs`).
 pub(super) async fn watch_pass(state: &AppState, t: &Tombstone) -> Result<(), UpgradeError> {
-    run_registry(&context_of(state, t.kind, &t.guest, &t.target)?, 1).await
+    Ok(run_registry(&context_of(state, t.kind, &t.guest, &t.target)?, 1).await?)
 }
 
 /// Undo an upgrade whose refusal is recorded, the record last: a crash
@@ -319,5 +441,37 @@ async fn ended_elsewhere(state: &AppState, rec: &Record) -> Result<(), UpgradeEr
         )))
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn upgrading(h: &str) -> DbError {
+        DbError::GuestUpgrading(h.to_owned())
+    }
+
+    #[test]
+    fn upgrades_yield_in_handle_order() {
+        assert_eq!(
+            yield_to("guest_b", &upgrading("guest_c")).ok(),
+            Some(Yield::Retry)
+        );
+        assert_eq!(
+            yield_to("guest_b", &upgrading("guest_a")).ok(),
+            Some(Yield::StepBack)
+        );
+        let finished = DbError::GuestUpgraded {
+            guest: "guest_a".to_owned(),
+            target: "bob".to_owned(),
+        };
+        assert_eq!(yield_to("guest_b", &finished).ok(), Some(Yield::Retry));
+    }
+
+    #[test]
+    fn a_step_refused_by_its_own_guest_is_a_bug() {
+        assert!(yield_to("guest_b", &upgrading("guest_b")).is_err());
+        assert!(yield_to("guest_b", &DbError::Contended("x".to_owned())).is_err());
     }
 }

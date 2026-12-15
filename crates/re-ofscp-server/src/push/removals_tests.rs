@@ -160,7 +160,10 @@ fn the_kept_removals_are_bounded_and_stop_at_shutdown() {
 /// tried again and given up on; a shutdown drops what is kept.
 #[tokio::test]
 async fn a_delete_that_keeps_failing_is_retried_then_given_up() {
-    let db = Arc::new(Db::new(DbConfig::new("127.0.0.1:9")));
+    let db = Arc::new(Db::new(DbConfig::new(
+        "127.0.0.1:9",
+        ofscp_core::Authority::parse_canonical("providera.com").unwrap(),
+    )));
     let store = Arc::new(SubscriptionStore::new(db));
     let removals = Removals::new(
         store,

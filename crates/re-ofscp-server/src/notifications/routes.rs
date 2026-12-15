@@ -47,7 +47,12 @@ impl From<NotificationError> for Problem {
     }
 }
 
+/// A storage error: `503` for a guest's guard refusing a write
+/// (docs/decisions/0040), else `500`.
 fn internal(e: DbError) -> Problem {
+    if let Some(p) = Problem::guest_refusal(&e) {
+        return p;
+    }
     tracing::error!(error = %e, "notification operation failed");
     Problem::internal()
 }

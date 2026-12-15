@@ -33,6 +33,7 @@ use super::avatar::{self, AvatarClaim};
 use super::validate::{self, Invalid};
 use super::{SetPresenceError, StoredProfile, render_privacy, user_ref};
 use crate::AppState;
+use crate::db::DbError;
 use crate::media::refs::STALE_SECS;
 use crate::object_body::Object;
 use crate::privacy::Viewer;
@@ -43,6 +44,12 @@ use crate::signing::{Authenticated, MaybeAuthenticated};
 /// room for two full actor lists (§6.6) with metadata, far below the
 /// signed-body cap.
 pub const PROFILE_BODY_LIMIT: usize = 256 * 1024;
+
+/// A storage error of a write: `503` for a guest's guard refusing it
+/// (docs/decisions/0040), else `500`.
+fn db_problem(e: DbError) -> Problem {
+    Problem::guest_refusal(&e).unwrap_or_else(|| internal(e))
+}
 
 fn internal(e: impl std::fmt::Display) -> Problem {
     tracing::error!(error = %e, "profile operation failed");
@@ -123,7 +130,7 @@ pub async fn update_profile(
         .store
         .update_profile(actor.handle(), &changes, now)
         .await
-        .map_err(internal)?
+        .map_err(db_problem)?
         .ok_or_else(|| Problem::unauthorized().with_detail("this account is not active"))?;
     if changes_avatar && let Err(e) = avatar::release(media, actor.handle(), &claim, now).await {
         // Already told to recheck shortly: only the removal is delayed.
@@ -145,7 +152,7 @@ pub async fn set_presence(
     match state.profiles.set_presence(actor, &update, now).await {
         Ok(presence) => Ok(Json(presence)),
         Err(SetPresenceError::Invalid(e)) => Err(bad_request(e)),
-        Err(SetPresenceError::Db(e)) => Err(internal(e)),
+        Err(SetPresenceError::Db(e)) => Err(db_problem(e)),
     }
 }
 
@@ -184,7 +191,7 @@ pub async fn update_privacy(
         if let Some(privacy) = store
             .update_privacy(actor.handle(), &changes, &current, now)
             .await
-            .map_err(internal)?
+            .map_err(db_problem)?
         {
             // Who may see the caller's presence may have changed: live
             // subscribers get what they may see now (§7.5).

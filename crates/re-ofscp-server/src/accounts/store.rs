@@ -38,6 +38,20 @@ pub mod status {
     /// The account is deleted when the upgrade finishes, or set back to
     /// [`ACTIVE`] if the upgrade is refused before re-keying begins.
     pub const UPGRADING: &str = "upgrading";
+    /// A guest whose upgrade has begun re-keying its records
+    /// (docs/decisions/0040): refused whatever [`UPGRADING`] refuses, and
+    /// also every write that stores the guest or writes into a
+    /// conversation with it (`db::guest_guard`). An upgrade that yields to
+    /// another steps back to [`UPGRADING`] (decision 0040, *Why two
+    /// statuses*); otherwise the account is deleted when the upgrade
+    /// finishes.
+    pub const REKEYING: &str = "rekeying";
+
+    /// Whether `status` is a guest's being upgraded, frozen
+    /// ([`UPGRADING`]) or re-keying ([`REKEYING`]).
+    pub fn is_upgrading(status: &str) -> bool {
+        status == UPGRADING || status == REKEYING
+    }
 }
 
 /// An account.
@@ -52,7 +66,7 @@ pub struct User {
     /// Argon2id PHC string.
     pub password_hash: String,
     /// [`status::ACTIVE`], [`status::DISABLED`] or, for a guest being
-    /// upgraded, [`status::UPGRADING`].
+    /// upgraded, [`status::UPGRADING`] or [`status::REKEYING`].
     pub status: String,
     /// Set for a guest account (§4.8): its binding and expiry.
     pub guest: Option<GuestBinding>,
@@ -436,14 +450,17 @@ impl AccountStore {
     }
 
     /// Disable an account (or confirm it disabled). While it is a guest
-    /// being upgraded ([`status::UPGRADING`]) nothing changes: the upgrade
-    /// decides what becomes of it, and a disable must not be lost under it
-    /// (docs/decisions/0032, *Expired guests may upgrade*).
+    /// being upgraded ([`status::UPGRADING`] or [`status::REKEYING`])
+    /// nothing changes: the upgrade decides what becomes of it, and a
+    /// disable must not be lost under it (docs/decisions/0032, *Expired
+    /// guests may upgrade*).
     pub async fn disable(&self, user: &User) -> Result<Disabled, StoreError> {
         let q = Ql::new("User.filter(.handle == ")
             .str(&user.handle)
             .raw(" && .status != ")
             .str(status::UPGRADING)
+            .raw(" && .status != ")
+            .str(status::REKEYING)
             .raw(").update({ status: ")
             .str(status::DISABLED)
             .raw(" })");

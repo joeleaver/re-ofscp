@@ -316,14 +316,21 @@ fn new_counts(q: Ql) -> Ql {
         .raw(", message_count: 0, pending_id: \"\", pending_author: \"\", pending_parent: \"\" })")
 }
 
-/// Create the open log of `channel_id` if it has none. Returns the log as
-/// it then stands (a concurrent creator, or a close, may have won).
-pub async fn open(db: &Db, group_id: &str, channel_id: &str) -> Result<LogState, DbError> {
+/// Create the open log of `channel_id` if it has none, the create guarded
+/// on `guarded` (`Ql::guarded_on`). Returns the log as it then stands (a
+/// concurrent creator, or a close, may have won).
+pub async fn open(
+    db: &Db,
+    group_id: &str,
+    channel_id: &str,
+    guarded: &[String],
+) -> Result<LogState, DbError> {
     match read(db, channel_id).await? {
         LogState::Absent => {}
         other => return Ok(other),
     }
     let q = Ql::new("ChannelLog.create({ channel_id: ")
+        .guarded_on_all(guarded)
         .str(channel_id)
         .raw(", group_id: ")
         .str(group_id)
@@ -378,7 +385,14 @@ pub async fn take(db: &Db, channel_id: &str) -> Result<Option<Mark>, DbError> {
 /// the log. The caller then writes the message and settles the create: it
 /// clears the pending create ([`clear_pending`]) once the message is
 /// written, or gives the ordinal back ([`give_back`]) when it is not.
-pub async fn take_create(db: &Db, channel_id: &str, p: &Pending) -> Result<CreateTake, DbError> {
+///
+/// The take is guarded on `guarded` (`Ql::guarded_on`).
+pub async fn take_create(
+    db: &Db,
+    channel_id: &str,
+    p: &Pending,
+    guarded: &[String],
+) -> Result<CreateTake, DbError> {
     for _ in 0..TAKE_ATTEMPTS {
         let Some(c) = read_counts(db, channel_id).await? else {
             return Ok(CreateTake::Closed);
@@ -387,7 +401,10 @@ pub async fn take_create(db: &Db, channel_id: &str, p: &Pending) -> Result<Creat
             return Ok(CreateTake::Unsettled);
         };
         let (seq, n) = (c.last_seq.saturating_add(1), count.saturating_add(1));
-        let q = by_channel(channel_id)
+        // An update of the one log the `@unique` channel id selects, so
+        // that one storing a guest author can be guarded (`Ql::update_one`).
+        let filter = Ql::new(".channel_id == ")
+            .str(channel_id)
             .raw(" && .state == ")
             .str(state::OPEN)
             .raw(" && .counted == ")
@@ -395,8 +412,8 @@ pub async fn take_create(db: &Db, channel_id: &str, p: &Pending) -> Result<Creat
             .raw(" && .pending_id == \"\" && .last_seq == ")
             .int(c.last_seq)
             .raw(" && .message_count == ")
-            .int(count)
-            .raw(").update({ last_seq: ")
+            .int(count);
+        let set = Ql::new("last_seq: ")
             .int(seq)
             .raw(", message_count: ")
             .int(n)
@@ -405,8 +422,8 @@ pub async fn take_create(db: &Db, channel_id: &str, p: &Pending) -> Result<Creat
             .raw(", pending_author: ")
             .actor(&p.author)
             .raw(", pending_parent: ")
-            .str(p.parent.as_deref().unwrap_or(""))
-            .raw(" })");
+            .str(p.parent.as_deref().unwrap_or(""));
+        let q = Ql::update_one("ChannelLog", filter, set).guarded_on_all(guarded);
         if let Some(row) = db
             .write_one_object_as::<LogRow>(&q)
             .await?

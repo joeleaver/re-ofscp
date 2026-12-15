@@ -190,7 +190,7 @@ impl ScopedLog<'_> {
             .await?
             .ok_or_else(upload_gone)?;
         let db = m.store.db();
-        let (mark, n) = match log::take_create(db, key, &pending).await? {
+        let (mark, n) = match log::take_create(db, key, &pending, self.guarded).await? {
             log::CreateTake::Taken { seq, n, generation } => (Mark { seq, generation }, n),
             log::CreateTake::Closed => return Err(self.gone()),
             log::CreateTake::Unsettled => return Err(foreign_pending(key)),
@@ -227,7 +227,7 @@ impl ScopedLog<'_> {
         claim: Claim,
     ) -> Result<Created, MessageError> {
         let (actor, key, store) = (draft.actor, self.scope.log_key(), &self.messages.store);
-        let author_n = tally::take(store.db(), key, &pending.author).await?;
+        let author_n = tally::take(store.db(), key, &pending.author, self.guarded).await?;
         let reply = match &draft.parent {
             Some(Parent::InLog(p)) => Some((
                 &p.id,
@@ -260,6 +260,7 @@ impl ScopedLog<'_> {
             doc: draft.doc,
             now,
             edit_until: edit_window(draft.kind).map(|w| now.saturating_add(w.as_secs() as i64)),
+            guarded: self.guarded,
         };
         if !claim.fresh(now) {
             return Err(claim_stale());
@@ -471,7 +472,14 @@ impl ScopedLog<'_> {
     ) -> Result<(), MessageError> {
         let (store, key) = (&self.messages.store, self.scope.log_key());
         store
-            .insert_event(key, self.scope.group_key(), seq, kind, &message.id, now)
+            .insert_event(
+                (key, self.scope.group_key()),
+                self.guarded,
+                seq,
+                kind,
+                &message.id,
+                now,
+            )
             .await?;
         if !self.still_open().await? {
             store.remove_event(key, seq).await?;

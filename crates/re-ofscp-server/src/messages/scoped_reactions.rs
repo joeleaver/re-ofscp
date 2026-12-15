@@ -113,6 +113,7 @@ impl ScopedLog<'_> {
             unicode: put.unicode.as_deref(),
             image: put.image.as_deref(),
             now,
+            guarded: self.guarded,
         };
         let reaction = match m.store.insert_reaction(&new).await {
             Ok(r) => r,

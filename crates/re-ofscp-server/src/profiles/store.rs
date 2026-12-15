@@ -413,6 +413,11 @@ impl ProfileStore {
     /// The first save creates the row from `seen` (the defaults). `None`
     /// if a concurrent first save created it meanwhile: re-read,
     /// re-validate and call again.
+    ///
+    /// A list naming a local guest that has been claimed or merged names
+    /// the account it became instead ([`super::privacy_lists`]), and a
+    /// write naming one being re-keyed is refused
+    /// ([`DbError::GuestUpgrading`]; docs/decisions/0040).
     pub async fn update_privacy(
         &self,
         handle: &str,
@@ -420,10 +425,9 @@ impl ProfileStore {
         seen: &StoredPrivacy,
         now: i64,
     ) -> Result<Option<StoredPrivacy>, DbError> {
-        let mut q = Ql::new("PrivacySettings.filter(.handle == ")
-            .str(handle)
-            .raw(").update({ updated_at: ")
-            .unix_seconds(now);
+        let changes =
+            &super::privacy_lists::resolve(&self.db, changes, &seen.allow, &seen.deny).await?;
+        let mut q = Ql::new("updated_at: ").unix_seconds(now);
         if let Some(v) = changes.presence {
             q = q.raw(", presence_visibility: ").str(v.as_str());
         }
@@ -446,7 +450,9 @@ impl ProfileStore {
         if let Some(metadata) = &changes.metadata {
             q = q.raw(", metadata: ").str(&metadata_json(metadata));
         }
-        let q = q.raw(" })");
+        // An update of the one row the `@unique` handle selects, so that
+        // one storing a guest can be guarded (`Ql::update_one`).
+        let q = Ql::update_one("PrivacySettings", Ql::new(".handle == ").str(handle), q);
         if let Some(row) = self.db.write_one_object_as::<PrivacyRow>(&q).await?.pop() {
             return row.data.into_privacy(handle).map(Some);
         }

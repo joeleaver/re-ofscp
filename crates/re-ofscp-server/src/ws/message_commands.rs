@@ -96,6 +96,13 @@ fn ws_error(e: MessageError) -> WsError {
                 tracing::warn!(error = %e, "message command: contended");
                 WsError::service_unavailable("the channel is busy; retry", 1)
             }
+            DbOutcome::GuestUpgrading => {
+                tracing::info!(error = e.kind(), "message command: a guest is upgrading");
+                WsError::service_unavailable(
+                    "an account this command names is being upgraded; retry",
+                    crate::problem::GUEST_UPGRADE_RETRY_SECS,
+                )
+            }
             DbOutcome::Failed => {
                 tracing::error!(error = %e, "message command failed");
                 WsError::internal("internal error")

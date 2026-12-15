@@ -114,11 +114,13 @@ impl MarkerStore {
     }
 
     /// Move `owner`'s marker in `scope` to `at`, only forward, at `now`
-    /// (unix seconds).
+    /// (unix seconds). A first marker's create is guarded on `guarded`
+    /// (`MarkerScope::guarded`); moving one only selects it.
     pub async fn advance(
         &self,
         owner: &Actor,
         scope: &str,
+        guarded: &[String],
         at: &MarkPoint,
         now: i64,
     ) -> Result<Advanced, DbError> {
@@ -155,6 +157,7 @@ impl MarkerStore {
                 }
                 None => {
                     let q = Ql::new("ReadMarker.create({ key: ")
+                        .guarded_on_all(guarded)
                         .str(&key(owner, scope))
                         .raw(", owner: ")
                         .actor(&owner.to_string())

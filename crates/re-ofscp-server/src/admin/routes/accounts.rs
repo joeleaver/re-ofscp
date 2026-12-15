@@ -189,6 +189,11 @@ pub async fn disable_account(
             entry.failed("no such account").await;
             Err(Problem::not_found().with_detail("no such account"))
         }
+        // A write naming a guest being re-keyed (docs/decisions/0040).
+        Err(StoreError::Db(e)) if e.is_guest_refusal() => {
+            entry.failed("a guest account is being upgraded").await;
+            Err(Problem::guest_upgrading())
+        }
         Err(e) => {
             entry.failed(SERVER_ERROR).await;
             Err(internal(e))

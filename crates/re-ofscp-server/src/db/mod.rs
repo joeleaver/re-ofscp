@@ -14,9 +14,14 @@
 //! found *already* closed (nothing was sent on it) is replaced and the query
 //! sent once more, for writes too. Every round trip runs in its own task, so
 //! a cancelled caller cannot poison a connection.
+//!
+//! A write that stores a local guest, or writes into a conversation with
+//! one, is sent in a transaction guarded on the guest not being re-keyed by
+//! its upgrade ([`guest_guard`]; docs/decisions/0040).
 
 pub mod declared;
 pub mod doc;
+pub mod guest_guard;
 pub mod key_range;
 pub mod lookup;
 pub mod named;
@@ -28,6 +33,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use re_ofscp_types::Authority;
 use rhypedb_client::{AsyncClient, ClientConfig, Error as ClientError, QueryResult, Row};
 use serde::de::DeserializeOwned;
 use tokio::sync::Mutex;
@@ -89,6 +95,22 @@ pub enum DbError {
     /// The result did not have the expected shape or field types.
     #[error("unexpected result: {0}")]
     Decode(String),
+    /// The write stores or depends on a local guest (this handle) whose
+    /// upgrade (§4.8.1) is re-keying it ([`guest_guard`]). Nothing was
+    /// written. Retried shortly, the write meets the state the upgrade
+    /// left: usually [`DbError::GuestUpgraded`].
+    #[error("guest {0} is being claimed or merged")]
+    GuestUpgrading(String),
+    /// The write stores or depends on a local guest that was claimed or
+    /// merged into `target` (a handle) ([`guest_guard`]). Nothing was
+    /// written, and no write will ever store the guest again.
+    #[error("guest {guest} was claimed or merged")]
+    GuestUpgraded {
+        /// The guest's handle.
+        guest: String,
+        /// The account it became or was merged into.
+        target: String,
+    },
 }
 
 impl DbError {
@@ -102,6 +124,8 @@ impl DbError {
             Self::Vanished(_) => "vanished",
             Self::Query(_) => "query rejected",
             Self::Decode(_) => "unexpected result",
+            Self::GuestUpgrading(_) => "guest being upgraded",
+            Self::GuestUpgraded { .. } => "guest upgraded",
         }
     }
 
@@ -132,6 +156,14 @@ impl DbError {
         }
     }
 
+    /// Whether this is a guest's guard refusing the write
+    /// ([`DbError::GuestUpgrading`], [`DbError::GuestUpgraded`]): nothing was
+    /// written, and a request answers `503` with `Retry-After`
+    /// (docs/decisions/0040, *What a refused write answers*).
+    pub fn is_guest_refusal(&self) -> bool {
+        matches!(self, Self::GuestUpgrading(_) | Self::GuestUpgraded { .. })
+    }
+
     /// Whether the connection should be discarded.
     fn breaks_connection(&self) -> bool {
         matches!(self, Self::Unavailable(_))
@@ -157,8 +189,10 @@ pub enum Rekeyed<T> {
 ///
 /// Only the server's own reports prove that: a violated `@unique`
 /// ([`DbError::Conflict`]), a write conflict that aborted the statement
-/// ([`DbError::Contended`]) and an object gone before a point write
-/// ([`DbError::Vanished`]). Every other error after sending leaves the
+/// ([`DbError::Contended`]), an object gone before a point write
+/// ([`DbError::Vanished`]) and a guest's guard that refused the write
+/// ([`DbError::GuestUpgrading`], [`DbError::GuestUpgraded`]: the whole
+/// transaction aborted). Every other error after sending leaves the
 /// outcome unknown: the statement may have been applied, may be applied at
 /// any later time, or never. That is so of [`DbError::Unavailable`] (the
 /// connection broke, perhaps after the commit), of [`DbError::Query`] (it
@@ -170,15 +204,19 @@ pub enum Rekeyed<T> {
 /// `Contended` those before the conflicting one may have been written.
 pub fn had_no_effect(e: &DbError) -> bool {
     match e {
-        DbError::Conflict(_) | DbError::Contended(_) | DbError::Vanished(_) => true,
+        DbError::Conflict(_)
+        | DbError::Contended(_)
+        | DbError::Vanished(_)
+        | DbError::GuestUpgrading(_)
+        | DbError::GuestUpgraded { .. } => true,
         DbError::Unavailable(_) | DbError::Query(_) | DbError::Decode(_) => false,
     }
 }
 
 /// The bound on each query round trip by default ([`DbConfig::new`]).
 /// A write that runs past it fails on the client, but the server may still
-/// apply it, at any later time (the guest upgrade's watch is there for
-/// that: `upgrade/watch.rs`).
+/// apply it, at any later time: a write that names a local guest is
+/// guarded for that ([`guest_guard`]).
 pub const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Connection settings.
@@ -196,18 +234,22 @@ pub struct DbConfig {
     /// so a database restart while the app was quiet does not cost the next
     /// query (which, for a write, is not retried).
     pub liveness_after: Duration,
+    /// This provider's authority: the guests whose writes are guarded
+    /// ([`guest_guard`]) are its own.
+    pub local: Authority,
 }
 
 impl DbConfig {
-    /// Defaults for `addr`: 4 connections, 2 s connect, 10 s per query,
-    /// liveness ping after 5 s idle.
-    pub fn new(addr: impl Into<String>) -> Self {
+    /// Defaults for `addr`, for the provider `local`: 4 connections, 2 s
+    /// connect, 10 s per query, liveness ping after 5 s idle.
+    pub fn new(addr: impl Into<String>, local: Authority) -> Self {
         Self {
             addr: addr.into(),
             pool_size: 4,
             connect_timeout: Duration::from_secs(2),
             query_timeout: QUERY_TIMEOUT,
             liveness_after: Duration::from_secs(5),
+            local,
         }
     }
 }
@@ -225,6 +267,8 @@ pub struct Db {
     next: AtomicUsize,
     /// The guest actors applied writes named ([`named`]).
     named: Arc<named::Named>,
+    /// The local guests' ids, for their writes' guards ([`guest_guard`]).
+    guests: guest_guard::GuestGuard,
 }
 
 impl std::fmt::Debug for Db {
@@ -241,12 +285,20 @@ impl Db {
         let slots = (0..config.pool_size.max(1))
             .map(|_| Mutex::new(None))
             .collect();
+        let guests = guest_guard::GuestGuard::new(config.local.clone());
         Self {
             config,
             slots,
             next: AtomicUsize::new(0),
             named: Arc::default(),
+            guests,
         }
+    }
+
+    /// This provider's authority, whose guests' writes are guarded
+    /// ([`guest_guard`]).
+    pub fn local(&self) -> &Authority {
+        &self.config.local
     }
 
     /// The guest actors applied writes named, for the guest upgrade's
@@ -336,16 +388,30 @@ impl Db {
         self.clear_others(slot).await;
     }
 
-    /// Send `q` once. The round trip runs in its own task, so a caller that
-    /// is cancelled (a timeout, a disconnected HTTP client) cannot abandon a
-    /// half-finished exchange and poison the connection for the next query.
-    /// A connection found already closed is replaced and the query sent
-    /// once more, even for a write: nothing was sent on it.
+    /// Send `q` once: as it is, or, if it stores or depends on a local
+    /// guest, in a transaction guarded on that guest ([`guest_guard`]).
     async fn query_once(&self, q: &Ql) -> Result<QueryResult, DbError> {
-        // Every write that stores a guest declares it, or the fence cannot
-        // see it land late ([`declared`]).
+        // Every write declares exactly the guests it stores ([`declared`]).
         #[cfg(debug_assertions)]
         declared::check(q, crate::upgrade::actor_fields::all());
+        let guests = self
+            .guests
+            .local_guests(q.named().iter().chain(q.guarded()));
+        if guests.is_empty() {
+            self.send(q.as_str(), q.named()).await
+        } else {
+            // Boxed: the guarded write reads through this function too.
+            Box::pin(self.guarded(q, &guests)).await
+        }
+    }
+
+    /// Send `text` once, noting `names` for the fence ([`named`]). The
+    /// round trip runs in its own task, so a caller that is cancelled (a
+    /// timeout, a disconnected HTTP client) cannot abandon a half-finished
+    /// exchange and poison the connection for the next query. A connection
+    /// found already closed is replaced and the query sent once more, even
+    /// for a write: nothing was sent on it.
+    async fn send(&self, text: &str, names: &[String]) -> Result<QueryResult, DbError> {
         let (mut slot, mut client) = self.client().await?;
         for attempt in 0..2 {
             if attempt > 0 {
@@ -353,13 +419,13 @@ impl Db {
                 // which might be latched closed too.
                 (slot, client) = self.client_at(slot).await?;
             }
-            let text = q.as_str().to_owned();
+            let text = text.to_owned();
             let task_client = client.clone();
             // Noted in the round trip's own task, once it is over, so a
             // cancelled caller cannot skip it ([`named`]). A failed write
             // is noted too (one that broke mid-exchange may have applied);
             // only a closed connection sent nothing.
-            let names = q.named().to_vec();
+            let names = names.to_vec();
             let named = self.named.clone();
             let outcome = tokio::spawn(async move {
                 let r = task_client.query(&text).await;
@@ -556,6 +622,18 @@ mod tests {
     #[test]
     fn a_point_write_to_a_gone_object_had_no_effect() {
         assert!(had_no_effect(&DbError::Vanished(e("object not found"))));
+    }
+
+    #[test]
+    fn a_guests_guard_refusing_had_no_effect() {
+        assert!(had_no_effect(&DbError::GuestUpgrading(e("guest_ab"))));
+        let upgraded = DbError::GuestUpgraded {
+            guest: e("guest_ab"),
+            target: e("bob"),
+        };
+        assert!(had_no_effect(&upgraded));
+        assert!(upgraded.is_guest_refusal());
+        assert!(!DbError::Contended(e("x")).is_guest_refusal());
     }
 
     #[test]

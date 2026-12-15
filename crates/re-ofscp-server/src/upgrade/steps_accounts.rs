@@ -141,23 +141,25 @@ async fn lists(r: &Rekey<'_>) -> Result<(), DbError> {
             let (allow, deny) = replaced(&row.allow_list, &row.deny_list, &from, &to)?;
             // Compare-and-set on both lists as read: a concurrent change is
             // read again on the next pass. The lists may name other guests,
-            // which the write declares as every write of them does.
-            let q = allow
-                .iter()
-                .chain(&deny)
-                .fold(Ql::new("PrivacySettings.filter(.handle == "), |q, a| {
-                    q.names(a)
-                })
+            // which the write declares as every write of them does, so it
+            // is an update of the one row the `@unique` handle selects
+            // (`Ql::update_one`): a guest among them being re-keyed at the
+            // same moment refuses it (docs/decisions/0040, *Why two
+            // statuses*).
+            let filter = Ql::new(".handle == ")
                 .str(&row.handle)
                 .raw(" && .allow_list == ")
                 .str(&row.allow_list)
                 .raw(" && .deny_list == ")
-                .str(&row.deny_list)
-                .raw(").update({ allow_list: ")
+                .str(&row.deny_list);
+            let set = allow
+                .iter()
+                .chain(&deny)
+                .fold(Ql::new("allow_list: "), |q, a| q.names(a))
                 .str(&json(&allow)?)
                 .raw(", deny_list: ")
-                .str(&json(&deny)?)
-                .raw(" })");
+                .str(&json(&deny)?);
+            let q = Ql::update_one("PrivacySettings", filter, set);
             r.db().write_one_object(&q).await?;
         }
     }

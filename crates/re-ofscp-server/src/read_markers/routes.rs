@@ -38,6 +38,7 @@ impl From<MarkerError> for Problem {
                 tracing::warn!(error = %e, "read marker operation: retryable");
                 Problem::service_unavailable(1)
             }
+            MarkerError::Db(e) if e.is_guest_refusal() => Problem::guest_upgrading(),
             MarkerError::Numbering(c) => {
                 tracing::info!(channel = %c, "read marker operation: channel being numbered");
                 Problem::service_unavailable(numbering::RETRY_AFTER_SECS)

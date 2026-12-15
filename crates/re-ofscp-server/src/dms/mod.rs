@@ -73,6 +73,15 @@ pub mod store;
 use participants::Participants;
 use store::{DmStore, Entry, Written};
 
+/// What a write into the conversation of `a` and `b` is guarded on: both
+/// participants, canonical. The database guards those that are this
+/// provider's guests, so a write into a conversation whose guest is being
+/// re-keyed is refused rather than left under the old `dmId`
+/// (docs/decisions/0040, *Which writes are guarded*).
+pub(crate) fn guarded(a: &Actor, b: &Actor) -> [String; 2] {
+    [a.to_string(), b.to_string()]
+}
+
 /// Writes (sends, pointers, accept and decline) one actor may make at
 /// once, and per minute.
 const PER_ACTOR_BURST: u32 = 60;

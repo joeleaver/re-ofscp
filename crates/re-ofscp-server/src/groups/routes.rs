@@ -66,6 +66,7 @@ impl From<GroupError> for Problem {
                 .with_detail(GroupError::RateLimited(l).to_string()),
             // Never `500`: the operation may have had its whole effect, may
             // have it later, or none (decision 0014, "Outcomes").
+            GroupError::Unknown(e) if e.is_guest_refusal() => Problem::guest_upgrading(),
             GroupError::Unknown(e) => {
                 tracing::error!(error = %e, "group operation's outcome is unknown");
                 Problem::service_unavailable(UNKNOWN_RETRY_SECS)

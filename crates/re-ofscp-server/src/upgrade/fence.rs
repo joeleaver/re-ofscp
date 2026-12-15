@@ -171,7 +171,7 @@ async fn resettle(state: &AppState, guest: &str) -> Result<(), UpgradeError> {
             }
             Some(mut rec) => {
                 return match run::drive(state, &mut rec).await {
-                    Err(UpgradeError::Internal(m)) => Err(UpgradeError::Internal(m)),
+                    Err(e @ (UpgradeError::Internal(_) | UpgradeError::Contended)) => Err(e),
                     // Finished (settling: its passes ran after the write,
                     // and its final one is the sweeper's), or refused and
                     // undone.

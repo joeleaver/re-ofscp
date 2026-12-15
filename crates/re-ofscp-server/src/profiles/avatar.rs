@@ -20,7 +20,12 @@ use crate::problem::Problem;
 /// long after its claim.
 const RETRY_AFTER_SECS: u64 = 1;
 
-fn internal(e: impl std::fmt::Display) -> Problem {
+/// A storage error: `503` for a guest's guard refusing a write
+/// (docs/decisions/0040), else `500`.
+fn internal(e: crate::db::DbError) -> Problem {
+    if let Some(p) = Problem::guest_refusal(&e) {
+        return p;
+    }
     tracing::error!(error = %e, "setting an avatar failed");
     Problem::internal()
 }

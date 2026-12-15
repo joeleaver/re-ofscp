@@ -51,6 +51,7 @@ impl From<BlockError> for Problem {
         let p = match e {
             BlockError::SelfBlock => Problem::bad_request(),
             BlockError::Limit | BlockError::Contended => Problem::conflict(),
+            BlockError::Db(e) if e.is_guest_refusal() => return Problem::guest_upgrading(),
             BlockError::Db(_) => {
                 tracing::error!(error = %detail, "block operation failed");
                 return Problem::internal();
@@ -78,6 +79,12 @@ async fn hosted(state: &AppState, actor: &Actor) -> Result<bool, Problem> {
 fn internal(e: impl std::fmt::Display) -> Problem {
     tracing::error!(error = %e, "blocks or dm settings operation failed");
     Problem::internal()
+}
+
+/// A DM-settings store error: `503` for a guest's guard refusing it
+/// (docs/decisions/0040), else `500`.
+fn settings_problem(e: crate::db::DbError) -> Problem {
+    Problem::guest_refusal(&e).unwrap_or_else(|| internal(e))
 }
 
 /// `GET /api/me/blocks`.
@@ -160,6 +167,6 @@ pub async fn put_dm_settings(
         .dm_settings
         .put(owner, prefs, now)
         .await
-        .map_err(internal)?;
+        .map_err(settings_problem)?;
     Ok(Json(prefs.to_wire()))
 }

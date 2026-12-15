@@ -34,6 +34,7 @@ impl From<FollowError> for Problem {
             FollowError::PolicyUnknown => Problem::service_unavailable(POLICY_RETRY_SECS),
             FollowError::NotFound => Problem::not_found(),
             FollowError::Limit | FollowError::Contended => Problem::conflict(),
+            FollowError::Db(e) if e.is_guest_refusal() => return Problem::guest_upgrading(),
             FollowError::TooMany(_) | FollowError::Db(_) => {
                 tracing::error!(error = %detail, "follow operation failed");
                 return Problem::internal();

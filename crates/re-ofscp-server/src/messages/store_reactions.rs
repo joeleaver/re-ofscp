@@ -75,6 +75,8 @@ pub struct NewReaction<'a> {
     pub image: Option<&'a str>,
     /// Now (unix seconds).
     pub now: i64,
+    /// What its create is guarded on (`Ql::guarded_on`; `ScopedLog`).
+    pub guarded: &'a [String],
 }
 
 impl MessageStore {
@@ -97,6 +99,7 @@ impl MessageStore {
     /// Write a reaction. `Conflict` when the author already holds it.
     pub async fn insert_reaction(&self, r: &NewReaction<'_>) -> Result<StoredReaction, DbError> {
         let q = Ql::new("Reaction.create({ key: ")
+            .guarded_on_all(r.guarded)
             .str(&reaction_key(r.message_id, r.author, r.key))
             .raw(", rpos: ")
             .str(&position(r.message_id.as_str(), r.n))
