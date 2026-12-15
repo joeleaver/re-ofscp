@@ -22,7 +22,8 @@ use crate::timefmt;
 /// What freezing a guest found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Freeze {
-    /// The guest is frozen ([`status::UPGRADING`]), by this call or before.
+    /// The guest is frozen ([`status::UPGRADING`]), by this call or before,
+    /// or already re-keying ([`status::REKEYING`]).
     Frozen,
     /// The guest was disabled (revoked): it can no longer be upgraded.
     Disabled,
@@ -171,7 +172,7 @@ impl AccountStore {
         Ok(
             match self.db.fetch::<StatusRow>(&read).await?.into_iter().next() {
                 None => Freeze::Gone,
-                Some(r) if r.data.status == status::UPGRADING => Freeze::Frozen,
+                Some(r) if status::is_upgrading(&r.data.status) => Freeze::Frozen,
                 Some(_) => Freeze::Disabled,
             },
         )

@@ -47,7 +47,10 @@ impl Proxies {
             Some(p) => p,
             None => {
                 let proxy = Proxy::new(&world.env.state.config.rhypedb_addr).await;
-                let db = Arc::new(Db::new(DbConfig::new(proxy.addr())));
+                let db = Arc::new(Db::new(DbConfig::new(
+                    proxy.addr(),
+                    world.env.state.config.domain.clone(),
+                )));
                 (proxy, db)
             }
         }

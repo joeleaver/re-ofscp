@@ -65,6 +65,10 @@ pub enum DbOutcome {
     Unknown,
     /// Other writers kept winning: `503` with `Retry-After`.
     Busy,
+    /// A guest's guard refused it: an account it names is being, or has
+    /// been, claimed or merged (docs/decisions/0040). Nothing was written:
+    /// `503` with `Retry-After`, and a retry meets the upgrade's result.
+    GuestUpgrading,
     /// Known to have had no effect ([`crate::db::had_no_effect`]), and not
     /// to be cured by retrying: `500`.
     Failed,
@@ -76,6 +80,7 @@ pub fn db_outcome(e: &DbError) -> DbOutcome {
     match e {
         DbError::Unavailable(_) | DbError::Query(_) | DbError::Decode(_) => DbOutcome::Unknown,
         DbError::Contended(_) => DbOutcome::Busy,
+        DbError::GuestUpgrading(_) | DbError::GuestUpgraded { .. } => DbOutcome::GuestUpgrading,
         DbError::Conflict(_) | DbError::Vanished(_) => DbOutcome::Failed,
     }
 }

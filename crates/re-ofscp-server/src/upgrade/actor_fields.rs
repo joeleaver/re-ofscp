@@ -1,5 +1,5 @@
 //! The fields that hold actors or local handles, per table the re-keying
-//! registry covers (docs/decisions/0032, *Writes that land late*).
+//! registry covers (docs/decisions/0032; the guard of decision 0040).
 //!
 //! Debug builds hold every write to these fields to its declarations
 //! ([`crate::db::declared`]). The tests below keep this list true to

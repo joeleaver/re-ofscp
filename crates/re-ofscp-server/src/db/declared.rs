@@ -1,15 +1,18 @@
-//! Holding writes to their actor declarations (docs/decisions/0032,
-//! *Writes that land late*).
+//! Holding writes to their actor declarations (docs/decisions/0040,
+//! *Which writes are guarded*).
 //!
 //! A write that stores a guest's actor or handle must declare it
-//! ([`super::Ql::actor`], [`super::Ql::names`]), or the fence never sees a
-//! write that lands after the guest was upgraded. Nothing in the type of a
-//! query says which of its literals are stored, so builds with debug
-//! assertions (every test run) check each write before it is sent
-//! ([`check`]): every guest held by a field that the schema says holds
-//! actors ([`ActorField`], listed per table by
-//! [`crate::upgrade::actor_fields`]) must be declared. A write that forgets
-//! fails every test that makes it.
+//! ([`super::Ql::actor`], [`super::Ql::names`]), or it is not guarded, and
+//! can land under the guest's name after its upgrade re-keyed it
+//! ([`super::guest_guard`]). And a write must declare *only* what it
+//! stores: a declaration guards the write, and a needless guard refuses it
+//! while the guest is being re-keyed. Nothing in the type of a query says
+//! which of its literals are stored, so builds with debug assertions
+//! (every test run) check each write before it is sent ([`check`]): the
+//! guests held by fields that the schema says hold actors
+//! ([`ActorField`], listed per table by [`crate::upgrade::actor_fields`])
+//! must be exactly those declared, by handle. A write that forgets one, or
+//! declares one it does not store, fails every test that makes it.
 //!
 //! The check goes by field, not by text: what a user wrote (a message body,
 //! a display name, a reaction's name) is never in an actor field, so "hi
@@ -60,7 +63,8 @@ impl Holds {
 }
 
 /// Panic if `q` stores a guest in a field of `fields` without declaring it
-/// ([`undeclared`]).
+/// ([`undeclared`]), or declares a guest that no field of `fields` it
+/// writes stores ([`overdeclared`]).
 pub fn check(q: &super::Ql, fields: &[ActorField]) {
     let missing = undeclared(q.as_str(), q.named(), fields);
     assert!(
@@ -68,6 +72,46 @@ pub fn check(q: &super::Ql, fields: &[ActorField]) {
         "a write stores {missing:?} without declaring it (Ql::actor or Ql::names): {}",
         q.as_str()
     );
+    let extra = overdeclared(q.as_str(), q.named(), fields);
+    assert!(
+        extra.is_empty(),
+        "a write declares {extra:?} without storing it in an actor field \
+         (use Ql::str in a filter, or Ql::guarded_on): {}",
+        q.as_str()
+    );
+}
+
+/// The guests of `declared` that `text`, a query, stores in no field of
+/// `fields`, compared by handle. Every declaration of a read, a delete, or
+/// a write to a table with no actor fields is one.
+pub fn overdeclared(text: &str, declared: &[String], fields: &[ActorField]) -> Vec<String> {
+    let stored: Vec<String> = stored_actors(text, fields);
+    declared
+        .iter()
+        .filter(|d| !stored.iter().any(|s| handle(s) == handle(d)))
+        .cloned()
+        .collect()
+}
+
+/// Every actor `text`, a query, stores in a field of `fields`: nothing
+/// for a read, a delete, or a write to a table with no actor fields.
+fn stored_actors(text: &str, fields: &[ActorField]) -> Vec<String> {
+    let table = text.split(['.', '(']).next().unwrap_or("");
+    let fields: Vec<&ActorField> = fields.iter().filter(|f| f.table == table).collect();
+    if fields.is_empty() || !(text.contains(".create(") || text.contains(".update(")) {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = Vec::new();
+    for (name, value) in stored_fields(text) {
+        for f in fields.iter().filter(|f| f.field == name) {
+            for actor in f.holds.actors(&value) {
+                if !out.contains(&actor) {
+                    out.push(actor);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// The guests (canonical actors or local handles) that `text`, a query,
@@ -79,24 +123,14 @@ pub fn check(q: &super::Ql, fields: &[ActorField]) {
 /// a filter compares is not stored). A guest is declared if `declared`
 /// names its handle, as an actor or as a handle.
 pub fn undeclared(text: &str, declared: &[String], fields: &[ActorField]) -> Vec<String> {
-    let table = text.split(['.', '(']).next().unwrap_or("");
-    let fields: Vec<&ActorField> = fields.iter().filter(|f| f.table == table).collect();
-    if fields.is_empty() || !(text.contains(".create(") || text.contains(".update(")) {
-        return Vec::new();
-    }
     let declared: Vec<&str> = declared.iter().map(|d| handle(d)).collect();
-    let mut out: Vec<String> = Vec::new();
-    for (name, value) in stored_fields(text) {
-        for f in fields.iter().filter(|f| f.field == name) {
-            for actor in f.holds.actors(&value) {
-                let h = handle(&actor);
-                if h.starts_with(GUEST_PREFIX) && !declared.contains(&h) && !out.contains(&actor) {
-                    out.push(actor);
-                }
-            }
-        }
-    }
-    out
+    stored_actors(text, fields)
+        .into_iter()
+        .filter(|a| {
+            let h = handle(a);
+            h.starts_with(GUEST_PREFIX) && !declared.contains(&h)
+        })
+        .collect()
 }
 
 /// The handle of an actor (`handle@domain`), or a handle as it is.
@@ -223,6 +257,63 @@ mod tests {
         // After a filter, what an update sets is stored.
         let set = r#"Block.filter(.key == "k").update({ owner: "guest_ef" })"#;
         assert_eq!(undeclared(set, &[], FIELDS), ["guest_ef"]);
+    }
+
+    #[test]
+    fn a_declared_guest_must_be_stored() {
+        let stored =
+            r#"Block.create({ owner: "bob@p.example", key: "bob@p.example guest_ab@p.example" })"#;
+        assert!(overdeclared(stored, &names(&["guest_ab@p.example"]), FIELDS).is_empty());
+        // By handle, as an actor or as a handle.
+        assert!(overdeclared(stored, &names(&["guest_ab"]), FIELDS).is_empty());
+        assert_eq!(
+            overdeclared(stored, &names(&["guest_cd@p.example"]), FIELDS),
+            ["guest_cd@p.example"]
+        );
+        // Named only in a filter, deleted, read, or a table with no actor
+        // fields: stored nowhere.
+        let filtered = r#"Block.filter(.owner == "guest_ab").update({ rev: "r2" })"#;
+        assert_eq!(
+            overdeclared(filtered, &names(&["guest_ab"]), FIELDS),
+            ["guest_ab"]
+        );
+        let deleted = r#"Block.filter(.owner == "guest_ab").delete()"#;
+        assert_eq!(
+            overdeclared(deleted, &names(&["guest_ab"]), FIELDS),
+            ["guest_ab"]
+        );
+        let other = r#"GuestUpgrade.create({ guest: "guest_ab" })"#;
+        assert_eq!(
+            overdeclared(other, &names(&["guest_ab"]), FIELDS),
+            ["guest_ab"]
+        );
+        // In a field that holds no actors (a message body).
+        let body = r#"Message.create({ author: "bob@p.example", doc: "guest_ab" })"#;
+        assert_eq!(
+            overdeclared(body, &names(&["guest_ab"]), FIELDS),
+            ["guest_ab"]
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "without storing it")]
+    fn a_guest_declared_in_a_filter_fails_the_check() {
+        let q = Ql::new("Block.filter(.owner == ")
+            .actor("guest_x@p.example")
+            .raw(").update({ rev: ")
+            .str("r2")
+            .raw(" })");
+        check(&q, FIELDS);
+    }
+
+    #[test]
+    fn an_update_of_one_object_declares_what_it_sets() {
+        let q = Ql::update_one(
+            "Block",
+            Ql::new(".key == ").str("k"),
+            Ql::new("owner: ").actor("guest_x@p.example"),
+        );
+        check(&q, FIELDS);
     }
 
     #[test]

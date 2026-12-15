@@ -59,6 +59,7 @@ impl From<ContactError> for Problem {
                 Problem::conflict()
             }
             ContactError::RateLimited(l) => Problem::too_many_requests(l.retry_after),
+            ContactError::Db(e) if e.is_guest_refusal() => return Problem::guest_upgrading(),
             ContactError::TooMany(_) | ContactError::Db(_) | ContactError::Rel(_) => {
                 tracing::error!(error = %detail, "contact operation failed");
                 return Problem::internal();

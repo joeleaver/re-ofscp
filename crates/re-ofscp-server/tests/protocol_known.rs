@@ -241,7 +241,10 @@ async fn a_late_delete_ends_nothing_once_the_group_was_handed_on() {
     proxy.lose("status: \"deleting\"", Loss::Late);
     let groups = Arc::new(Groups::new(
         run.world.env.state.config.domain.clone(),
-        Arc::new(Db::new(DbConfig::new(proxy.addr()))),
+        Arc::new(Db::new(DbConfig::new(
+            proxy.addr(),
+            run.world.env.state.config.domain.clone(),
+        ))),
         run.world.env.clock.clone(),
     ));
     let began = run.log.tick();

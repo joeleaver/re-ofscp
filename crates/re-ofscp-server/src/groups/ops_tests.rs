@@ -27,7 +27,10 @@ fn unreachable() -> Groups {
     Groups::new(
         Authority::parse_canonical("providera.com").unwrap(),
         // Port 9 (discard): refused at once.
-        Arc::new(Db::new(DbConfig::new("127.0.0.1:9"))),
+        Arc::new(Db::new(DbConfig::new(
+            "127.0.0.1:9",
+            Authority::parse_canonical("providera.com").unwrap(),
+        ))),
         Arc::new(SystemClock),
     )
 }

@@ -85,15 +85,33 @@ pub fn foreign_parent_key(log_key: &str, provider: &Authority, id: &str) -> Stri
 pub struct ScopedLog<'a> {
     pub(super) messages: &'a Messages,
     pub(super) scope: &'a Scope,
+    /// The actors every write that adds a row to the log is guarded on
+    /// (`Ql::guarded_on`): a DM's participants, of which the database
+    /// guards the local guests (docs/decisions/0040, *Which writes are
+    /// guarded*). A `dmId` is a one-way hash, so nothing in a write's text
+    /// names them.
+    pub(super) guarded: &'a [String],
 }
 
 impl Messages {
     /// The log of `scope`, for a caller that has authorized what it does
     /// there (see [`ScopedLog`]).
     pub fn in_scope<'a>(&'a self, scope: &'a Scope) -> ScopedLog<'a> {
+        self.in_scope_guarded(scope, &[])
+    }
+
+    /// The log of `scope`, its writes guarded on `guarded` (canonical
+    /// actors; see [`ScopedLog`]). The DM layer passes a conversation's
+    /// two participants.
+    pub fn in_scope_guarded<'a>(
+        &'a self,
+        scope: &'a Scope,
+        guarded: &'a [String],
+    ) -> ScopedLog<'a> {
         ScopedLog {
             messages: self,
             scope,
+            guarded,
         }
     }
 }
@@ -147,7 +165,7 @@ impl ScopedLog<'_> {
             log::LogState::Absent => {}
         }
         if !matches!(
-            log::open(db, self.scope.group_key(), key).await?,
+            log::open(db, self.scope.group_key(), key, self.guarded).await?,
             log::LogState::Open { .. }
         ) {
             return Err(self.gone());

@@ -111,13 +111,15 @@ pub async fn commit(
     transfer_id: &str,
     now: i64,
 ) -> Option<StoredGroup> {
-    let q = Ql::new("Group.filter(.group_id == ")
+    // An update of the one group the `@unique` id selects, as every write
+    // storing a guest is (docs/decisions/0040).
+    let filter = Ql::new(".group_id == ")
         .str(&group.id)
         .raw(" && .status == \"active\" && .revision == ")
         .int(group.revision)
         .raw(" && .owner == ")
-        .str(&group.owner.to_string())
-        .raw(").update({ owner: ")
+        .str(&group.owner.to_string());
+    let set = Ql::new("owner: ")
         .str(&to.to_string())
         .raw(", transfer_from: ")
         .actor(&group.owner.to_string())
@@ -131,7 +133,8 @@ pub async fn commit(
         .unix_seconds(now)
         .raw(", updated_at: ")
         .unix_seconds(now)
-        .raw(", owner_display_name: null })");
+        .raw(", owner_display_name: null");
+    let q = Ql::update_one("Group", filter, set);
     let wrote = match env.state.db.write_one_object(&q).await {
         Ok(written) => !written.into_objects().is_empty(),
         Err(e) if re_ofscp_server::db::had_no_effect(&e) => false,

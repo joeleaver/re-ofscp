@@ -11,21 +11,26 @@
 //! 4. **Redeeming** (claim, when the registration mode asked for an
 //!    invite): the invite is redeemed for the new handle; spent on another
 //!    handle meanwhile means `403 invite_required`, refused.
-//! 5. **Rekeying**: the guest's WebSocket connections close with `4003`,
-//!    and every step of the registry runs, twice: the second pass picks up
-//!    what a request verified before the freeze wrote during the first.
+//! 5. **Rekeying**: the guest takes the provider's re-keying lease and its
+//!    status moves from `upgrading` to `rekeying`, in one transaction
+//!    (`lease.rs`), after which no write that stores the guest or writes
+//!    into a conversation with it commits (`db::guest_guard`;
+//!    docs/decisions/0040); the guest's WebSocket connections close with
+//!    `4003`; and every step of the registry runs once, reading every row
+//!    such a write committed. No two guests are re-keyed at once (decision
+//!    0040, *Re-keying is serialized*), so no step meets another guest's
+//!    refusal; a run that finds the lease held waits a little, then ends
+//!    contended ([`rekey`]).
 //! 6. **Finishing**: the guest's tombstone is written (what it became,
 //!    kept for good: `tombstone.rs`); a claim's reservation becomes the
-//!    account, keeping the guest's profile; the guest row is deleted.
-//! 7. **Settling**: the registry runs once more, by the sweeper once the
-//!    record has been idle for [`super::RESUME_AFTER_SECS`], and the
-//!    record is deleted ([`settle`]). Writes that land under the guest's
-//!    name later still are re-keyed by the fence (`fence.rs`), which runs
-//!    a pass at once ([`settle_pass`]) and leaves the record settling, so
-//!    the sweeper runs one more once it is idle again. And however late a
-//!    write lands (one whose round trip failed may be applied at any time
-//!    after), the guest's watch (`watch.rs`) re-keys it: a pass from the
-//!    tombstone ([`watch_pass`]) at growing intervals, for good.
+//!    account, keeping the guest's profile; the guest row is deleted; and
+//!    the record is deleted, then the lease given back. Nothing lands under
+//!    the guest's name after the pass, so nothing follows it (decision
+//!    0040).
+//!
+//! A record an older release left **settling** (decision 0040, *Moving
+//! from the fence*) is given one registry pass, under the lease, and
+//! deleted ([`settle`]).
 //!
 //! A refusal (only before re-keying) is first recorded as the record's
 //! stage, then undone: the reservation released, the guest thawed, and the
@@ -35,14 +40,59 @@
 use re_ofscp_types::Actor;
 
 use super::UpgradeError;
+use super::lease::{self, Take};
 use super::record::{self, Created, Kind, Record, Refusal, Stage};
 use super::rekey::{Rekey, registry};
-use super::tombstone::{self, Tombstone};
+use super::tombstone;
 use crate::AppState;
 use crate::accounts::upgrades::Freeze;
+use crate::db::DbError;
 
-/// Passes over the registry while re-keying.
-const PASSES: usize = 2;
+/// Why a registry pass stopped.
+enum PassFailure {
+    /// A step's write was refused by a guest's guard
+    /// ([`DbError::is_guest_refusal`]).
+    Guest(DbError),
+    /// Anything else.
+    Upgrade(UpgradeError),
+}
+
+impl From<DbError> for PassFailure {
+    fn from(e: DbError) -> Self {
+        Self::Upgrade(e.into())
+    }
+}
+
+/// What the upgrade of `guest` answers for a pass that stopped with `f`. A
+/// step may be refused for a row that names another guest whose upgrade
+/// has since finished: the upgrade is resumed later, from a full pass,
+/// which reads such a row under its new name. A step is never refused
+/// because another guest is re-keying, since only the lease's holder is
+/// (decision 0040, *Re-keying is serialized*), so such a refusal is a
+/// bug, as is a step refused for this upgrade's own guest (it declares
+/// what it does not store).
+fn pass_error(guest: &str, f: PassFailure) -> UpgradeError {
+    match f {
+        PassFailure::Guest(DbError::GuestUpgraded { guest: other, .. }) if other != guest => {
+            UpgradeError::Contended
+        }
+        PassFailure::Guest(e @ DbError::GuestUpgrading(_)) => UpgradeError::Internal(format!(
+            "re-keying {guest} under the lease: a step was refused by a guest re-keying: {e}"
+        )),
+        PassFailure::Guest(e) => UpgradeError::Internal(format!(
+            "re-keying {guest}: a step was refused by its own guard: {e}"
+        )),
+        PassFailure::Upgrade(e) => e,
+    }
+}
+
+/// A lease operation's error: contention is the upgrade's to retry.
+fn lease_error(e: DbError) -> UpgradeError {
+    match e {
+        DbError::Contended(_) => UpgradeError::Contended,
+        e => e.into(),
+    }
+}
 
 impl From<Refusal> for UpgradeError {
     fn from(r: Refusal) -> Self {
@@ -85,7 +135,9 @@ pub(super) async fn start(
             Some(e) if same(&e) => e,
             Some(mut e) if matches!(e.stage, Stage::Refused(_)) => {
                 match drive(state, &mut e).await {
-                    Err(UpgradeError::Internal(m)) => return Err(UpgradeError::Internal(m)),
+                    Err(e @ (UpgradeError::Internal(_) | UpgradeError::Contended)) => {
+                        return Err(e);
+                    }
                     _ => continue,
                 }
             }
@@ -97,8 +149,8 @@ pub(super) async fn start(
     Err(UpgradeError::InProgress)
 }
 
-/// Carry `rec` to its end: `Ok` once the upgrade finished (it is then
-/// settling), or the error it was refused with (and undone). `Internal`
+/// Carry `rec` to its end: `Ok` once the upgrade finished (its record is
+/// then deleted), or the error it was refused with (and undone). `Internal`
 /// leaves it to be resumed.
 pub(super) async fn drive(state: &AppState, rec: &mut Record) -> Result<(), UpgradeError> {
     let accounts = &state.accounts;
@@ -155,9 +207,15 @@ pub(super) async fn drive(state: &AppState, rec: &mut Record) -> Result<(), Upgr
             }
             Stage::Finishing => {
                 finish(state, rec).await?;
-                Stage::Settling
+                record::delete(&state.db, &rec.guest).await?;
+                // Free already (its holder has neither row nor record):
+                // this only tidies it.
+                lease::release(&state.db, &rec.guest)
+                    .await
+                    .map_err(lease_error)?;
+                return Ok(());
             }
-            Stage::Settling => return Ok(()),
+            Stage::Settling => return settle(state, rec).await,
             Stage::Refused(why) => {
                 undo(state, rec).await?;
                 return Err(why.into());
@@ -192,47 +250,88 @@ async fn move_on(
 
 /// The re-keying context of `rec`.
 fn context<'a>(state: &'a AppState, rec: &Record) -> Result<Rekey<'a>, UpgradeError> {
-    context_of(state, rec.kind, &rec.guest, &rec.target)
-}
-
-/// The re-keying context of `guest`'s upgrade (`kind`) to `target`.
-fn context_of<'a>(
-    state: &'a AppState,
-    kind: Kind,
-    guest: &str,
-    target: &str,
-) -> Result<Rekey<'a>, UpgradeError> {
     Ok(Rekey {
         state,
-        kind,
-        guest: actor(state, guest)?,
-        target: actor(state, target)?,
+        kind: rec.kind,
+        guest: actor(state, &rec.guest)?,
+        target: actor(state, &rec.target)?,
     })
 }
 
-/// Run every step of the registry `passes` times.
-async fn run_registry(r: &Rekey<'_>, passes: usize) -> Result<(), UpgradeError> {
+/// Run every step of the registry once: every row it must move committed
+/// before re-keying began (docs/decisions/0040).
+async fn run_registry(r: &Rekey<'_>) -> Result<(), PassFailure> {
     let guest = r.guest.handle();
-    for _ in 0..passes {
-        for step in registry() {
-            record::touch(&r.state.db, guest, r.state.verifier.now()).await?;
-            step.run(r).await.map_err(|e| {
-                UpgradeError::Internal(format!("re-keying {:?}: {e}", step.tables()))
-            })?;
-        }
+    for step in registry() {
+        record::touch(&r.state.db, guest, r.state.verifier.now()).await?;
+        step.run(r).await.map_err(|e| {
+            if e.is_guest_refusal() {
+                PassFailure::Guest(e)
+            } else {
+                PassFailure::Upgrade(UpgradeError::Internal(format!(
+                    "re-keying {:?}: {e}",
+                    step.tables()
+                )))
+            }
+        })?;
     }
     Ok(())
 }
 
-/// Stage 5: close the guest's connections, then run the registry.
+/// Stage 5: take the re-keying lease and begin re-keying (the guest's
+/// status `upgrading` → `rekeying`, in one transaction; idempotent on
+/// resume), close the guest's connections, then run the registry.
+///
+/// A lease another guest's re-keying holds is waited for a short while;
+/// still held, the guest stays `upgrading` (a take that finds it held
+/// moves nothing), and the run ends contended, to be resumed by a retry or
+/// the sweeper. A pass that fails steps the guest back and
+/// gives the lease back in one transaction, so the next guest's pass is
+/// not held up by one that may not resume for a while; the resumed run
+/// takes the lease again, from a full pass. The lease stays the guest's
+/// through stage 6, until its record is deleted.
 async fn rekey(state: &AppState, rec: &Record) -> Result<(), UpgradeError> {
     let r = context(state, rec)?;
+    let db = &state.db;
+    let now = state.verifier.now();
+    let took = match lease::take(db, &rec.guest, now)
+        .await
+        .map_err(lease_error)?
+    {
+        // A guest deleted meanwhile: nothing writes under its name, and
+        // re-keying only goes forward, holding the lease as its record
+        // does (`lease.rs`).
+        Take::Gone => lease::take_settling(db, &rec.guest, now)
+            .await
+            .map_err(lease_error)?,
+        took => took,
+    };
+    if let Take::Held(holder) = took {
+        tracing::info!(guest = %rec.guest, %holder, "a guest upgrade waits for another's re-keying");
+        return Err(UpgradeError::Contended);
+    }
     state.ws.revoke_actor(&r.guest);
-    run_registry(&r, PASSES).await
+    let failure = match run_registry(&r).await {
+        Ok(()) => return Ok(()),
+        Err(f) => pass_error(&rec.guest, f),
+    };
+    if let Err(e) = give_back(state, rec).await {
+        tracing::warn!(error = %e, guest = %rec.guest, "giving the re-keying lease back failed");
+    }
+    Err(failure)
 }
 
-/// Stage 6. The tombstone comes first, so the fence can resolve a write
-/// that names the guest from the moment its row is gone.
+/// Give the lease back after a pass that failed: the guest steps back to
+/// `upgrading` with it, or, with no row, only the lease goes.
+async fn give_back(state: &AppState, rec: &Record) -> Result<(), DbError> {
+    let now = state.verifier.now();
+    lease::step_back(&state.db, &rec.guest, now).await?;
+    lease::release(&state.db, &rec.guest).await
+}
+
+/// Stage 6. The tombstone comes first, so a write refused by the guest's
+/// guard can name what it became from the moment its row is gone
+/// (`DbError::GuestUpgraded`).
 async fn finish(state: &AppState, rec: &Record) -> Result<(), UpgradeError> {
     let accounts = &state.accounts;
     let now = state.verifier.now();
@@ -254,41 +353,29 @@ async fn finish(state: &AppState, rec: &Record) -> Result<(), UpgradeError> {
     Ok(())
 }
 
-/// Stage 7, the sweeper's final pass over a settling record nobody has
-/// worked on since `cutoff`: run the registry once more, re-keying what
-/// landed under the guest's name since the last pass, and delete the
-/// record. Whether it ended: one worked on since `cutoff` (a fence owed it
-/// a pass, [`record::owe_pass`]) is left for a later sweep, and so is one
-/// owed a pass while this one ran (the delete is conditional on its
-/// revision). It waits for nothing: what lands later still is the fence's
-/// (docs/decisions/0032, *Writes that land late*).
-pub(super) async fn settle(
-    state: &AppState,
-    rec: &Record,
-    cutoff: i64,
-) -> Result<bool, UpgradeError> {
+/// A record an older release left settling: its one remaining registry
+/// pass, under the lease, then its deletion (decision 0040, *Moving from
+/// the fence*). The guest is gone by then, so its guard refuses every
+/// write naming it, and this pass moves whatever that release let commit
+/// before. A lease held by a guest re-keying ends the run contended.
+async fn settle(state: &AppState, rec: &Record) -> Result<(), UpgradeError> {
+    let r = context(state, rec)?;
     let db = &state.db;
-    let Some(fresh) = record::freshness(db, &rec.guest).await? else {
-        return Ok(false);
-    };
-    if fresh.updated_at > cutoff {
-        return Ok(false);
+    let now = state.verifier.now();
+    if let Take::Held(_) = lease::take_settling(db, &rec.guest, now)
+        .await
+        .map_err(lease_error)?
+    {
+        return Err(UpgradeError::Contended);
     }
-    run_registry(&context(state, rec)?, 1).await?;
-    record::delete_settled(db, &rec.guest, &fresh.rev).await?;
-    Ok(record::get(db, &rec.guest).await?.is_none())
-}
-
-/// One registry pass over a settling upgrade, keeping its record: the
-/// fence's pass after a write it saw (`fence.rs`).
-pub(super) async fn settle_pass(state: &AppState, rec: &Record) -> Result<(), UpgradeError> {
-    run_registry(&context(state, rec)?, 1).await
-}
-
-/// One registry pass over a finished upgrade, from its tombstone: the
-/// watch's pass (`watch.rs`).
-pub(super) async fn watch_pass(state: &AppState, t: &Tombstone) -> Result<(), UpgradeError> {
-    run_registry(&context_of(state, t.kind, &t.guest, &t.target)?, 1).await
+    let ran = match run_registry(&r).await {
+        Ok(()) => record::delete(db, &rec.guest)
+            .await
+            .map_err(UpgradeError::from),
+        Err(f) => Err(pass_error(&rec.guest, f)),
+    };
+    let released = lease::release(db, &rec.guest).await.map_err(lease_error);
+    ran.and(released)
 }
 
 /// Undo an upgrade whose refusal is recorded, the record last: a crash
@@ -308,8 +395,8 @@ async fn undo(state: &AppState, rec: &Record) -> Result<(), UpgradeError> {
     Ok(())
 }
 
-/// The record vanished under a run: another run settled it (the guest row
-/// is gone) or undid its refusal.
+/// The record vanished under a run: another run finished it (the guest
+/// row is gone) or undid its refusal.
 async fn ended_elsewhere(state: &AppState, rec: &Record) -> Result<(), UpgradeError> {
     let guest = state.accounts.store.find_user(&rec.guest).await?;
     if guest.is_some_and(|g| g.is_guest()) {
@@ -319,5 +406,49 @@ async fn ended_elsewhere(state: &AppState, rec: &Record) -> Result<(), UpgradeEr
         )))
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn guest(e: DbError) -> UpgradeError {
+        pass_error("guest_b", PassFailure::Guest(e))
+    }
+
+    #[test]
+    fn a_step_refused_for_another_finished_guest_is_contended() {
+        let finished = DbError::GuestUpgraded {
+            guest: "guest_a".to_owned(),
+            target: "bob".to_owned(),
+        };
+        assert!(matches!(guest(finished), UpgradeError::Contended));
+    }
+
+    #[test]
+    fn a_step_refused_by_another_guest_re_keying_is_a_bug() {
+        // Only the lease's holder is re-keying (decision 0040).
+        let upgrading = DbError::GuestUpgrading("guest_a".to_owned());
+        assert!(matches!(guest(upgrading), UpgradeError::Internal(_)));
+    }
+
+    #[test]
+    fn a_step_refused_by_its_own_guest_is_a_bug() {
+        let own = DbError::GuestUpgrading("guest_b".to_owned());
+        assert!(matches!(guest(own), UpgradeError::Internal(_)));
+        let finished = DbError::GuestUpgraded {
+            guest: "guest_b".to_owned(),
+            target: "bob".to_owned(),
+        };
+        assert!(matches!(guest(finished), UpgradeError::Internal(_)));
+    }
+
+    #[test]
+    fn lease_contention_is_contended() {
+        let e = lease_error(DbError::Contended("x".to_owned()));
+        assert!(matches!(e, UpgradeError::Contended));
+        let e = lease_error(DbError::Query("x".to_owned()));
+        assert!(matches!(e, UpgradeError::Internal(_)));
     }
 }

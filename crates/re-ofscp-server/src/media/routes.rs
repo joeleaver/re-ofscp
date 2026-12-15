@@ -102,6 +102,7 @@ pub(super) fn problem(e: UploadError) -> Problem {
         UploadError::OverQuota => {
             Problem::payload_too_large().with_detail("the upload would exceed your storage quota")
         }
+        UploadError::Db(e) if e.is_guest_refusal() => Problem::guest_upgrading(),
         UploadError::Db(DbError::Unavailable(_) | DbError::Contended(_))
         | UploadError::Store(_) => {
             tracing::warn!(error = %class(&e), "storing an upload failed");

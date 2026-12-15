@@ -167,6 +167,8 @@ pub struct NewMessage<'a> {
     pub now: i64,
     /// The end of its edit window (unix seconds), if limited.
     pub edit_until: Option<i64>,
+    /// What its create is guarded on (`Ql::guarded_on`; `ScopedLog`).
+    pub guarded: &'a [String],
 }
 
 /// Message and timeline-event storage.
@@ -199,6 +201,7 @@ impl MessageStore {
             None => (String::new(), format!("m {id}")),
         };
         let q = Ql::new("Message.create({ message_id: ")
+            .guarded_on_all(m.guarded)
             .str(id)
             .raw(", channel_id: ")
             .str(m.channel_id)
@@ -503,14 +506,15 @@ impl MessageStore {
     /// Record an edit or delete of `message_id` at position `seq`.
     pub async fn insert_event(
         &self,
-        channel_id: &str,
-        group_id: &str,
+        (channel_id, group_id): (&str, &str),
+        guarded: &[String],
         seq: i64,
         kind: &'static str,
         message_id: &LocalId,
         now: i64,
     ) -> Result<(), DbError> {
         let q = Ql::new("TimelineEvent.create({ pos: ")
+            .guarded_on_all(guarded)
             .str(&position(channel_id, seq))
             .raw(", channel_id: ")
             .str(channel_id)

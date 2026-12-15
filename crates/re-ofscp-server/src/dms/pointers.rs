@@ -164,12 +164,14 @@ impl Dms {
         Ok(ids)
     }
 
-    /// Whether `dm_id` is in `owner`'s conversation list (as [`Self::listed`]).
-    pub async fn is_listed(&self, owner: &Actor, dm_id: &DmId) -> Result<bool, DmError> {
+    /// The other participant of `dm_id`, if it is in `owner`'s
+    /// conversation list (as [`Self::listed`]).
+    pub async fn listed_peer(&self, owner: &Actor, dm_id: &DmId) -> Result<Option<Actor>, DmError> {
         Ok(self
             .store
             .entry(owner, dm_id)
             .await?
-            .is_some_and(|e| e.listed() && e.derives()))
+            .filter(|e| e.listed() && e.derives())
+            .map(|e| e.peer))
     }
 }

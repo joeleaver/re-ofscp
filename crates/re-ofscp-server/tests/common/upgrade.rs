@@ -181,3 +181,75 @@ pub async fn stage(env: &Env, guest: &str) -> Option<Stage> {
 pub fn handle_of(p: &Party) -> &str {
     p.actor.split_once('@').unwrap().0
 }
+
+/// Apply `q`, a write naming a guest, as a release before
+/// docs/decisions/0040 did: unguarded, straight to the database. This
+/// release's own writes are guarded, and refused once the guest's
+/// re-keying has begun (tests/guest_guard.rs).
+pub async fn unguarded(env: &Env, q: &re_ofscp_server::db::Ql) {
+    let client = rhypedb_client::AsyncClient::connect(env.state.config.rhypedb_addr.as_str())
+        .await
+        .unwrap();
+    client.query(q.as_str()).await.unwrap();
+}
+
+/// A read marker of `owner` in `scope` at message `m`, written the way the
+/// read-marker store writes one: declaring the actor it stores, so this
+/// release guards it on a local guest.
+pub fn marker(owner: &str, scope: &str, m: &str, now: i64) -> re_ofscp_server::db::Ql {
+    re_ofscp_server::db::Ql::new("ReadMarker.create({ key: ")
+        .str(&format!("{owner} {scope}"))
+        .raw(", owner: ")
+        .actor(owner)
+        .raw(", scope_id: ")
+        .str(scope)
+        .raw(", message_id: ")
+        .str(m)
+        .raw(", n: 1, own: 0, updated_at: ")
+        .unix_seconds(now)
+        .raw(" })")
+}
+
+/// How many read markers `owner` holds.
+pub async fn markers_of(env: &Env, owner: &str) -> usize {
+    let q = re_ofscp_server::db::Ql::new("ReadMarker.filter(.owner == ")
+        .str(owner)
+        .raw(")");
+    env.state.db.fetch::<Value>(&q).await.unwrap().len()
+}
+
+/// A merge record of `guest` into `target` at `stage`.
+pub fn merge_record(guest: &str, target: &str, stage: Stage) -> record::Record {
+    record::Record {
+        guest: guest.to_owned(),
+        kind: record::Kind::Merge,
+        target: target.to_owned(),
+        stage,
+        password_hash: String::new(),
+        display_name: None,
+        invite_hash: None,
+    }
+}
+
+/// The re-keying lease's holder (docs/decisions/0040, *Re-keying is
+/// serialized*): `None` before its first use, `""` when free.
+pub async fn lease_holder(env: &Env) -> Option<String> {
+    let q = re_ofscp_server::db::Ql::new("RekeyLease.filter(.key == \"rekey\")");
+    let rows = env.state.db.fetch::<Value>(&q).await.unwrap();
+    rows.first()
+        .map(|r| r.data["holder"].as_str().unwrap().to_owned())
+}
+
+/// Make the re-keying lease `holder`'s, as a run that took it and died
+/// leaves it.
+pub async fn set_lease_holder(env: &Env, holder: &str) {
+    use re_ofscp_server::db::Ql;
+    if lease_holder(env).await.is_none() {
+        let q = Ql::new("RekeyLease.create({ key: \"rekey\", holder: \"\", since: 0 })");
+        env.state.db.execute(&q).await.unwrap();
+    }
+    let q = Ql::new("RekeyLease.filter(.key == \"rekey\").update({ holder: ")
+        .str(holder)
+        .raw(" })");
+    env.state.db.execute(&q).await.unwrap();
+}

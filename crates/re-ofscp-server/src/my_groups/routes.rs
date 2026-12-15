@@ -36,6 +36,7 @@ impl From<MyGroupsError> for Problem {
             MyGroupsError::Hosted(_) | MyGroupsError::Limit | MyGroupsError::Contended => {
                 Problem::conflict()
             }
+            MyGroupsError::Db(e) if e.is_guest_refusal() => return Problem::guest_upgrading(),
             MyGroupsError::Listing(_) | MyGroupsError::Db(_) => {
                 tracing::error!(error = %detail, "group list operation failed");
                 return Problem::internal();

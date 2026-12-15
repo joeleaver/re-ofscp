@@ -235,11 +235,11 @@ async fn a_guest_owner_brings_the_group_to_the_target_member() {
     join(&env, &chan.g, &bob, "member").await;
     // Data from before guests could not own (decision 0031): the guest owns
     // the group, and bob, a member, has a nickname in it.
-    let q = Ql::new("Group.filter(.group_id == ")
-        .str(&chan.g)
-        .raw(").update({ owner: ")
-        .actor(&guest.actor)
-        .raw(" })");
+    let q = Ql::update_one(
+        "Group",
+        Ql::new(".group_id == ").str(&chan.g),
+        Ql::new("owner: ").actor(&guest.actor),
+    );
     env.state.db.execute(&q).await.unwrap();
     let q = Ql::new("Membership.filter(.key == ")
         .str(&format!("{} {}", chan.g, bob.actor))

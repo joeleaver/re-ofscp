@@ -83,6 +83,10 @@ impl From<MessageError> for Problem {
                     tracing::warn!(error = %e, "message operation: contended");
                     Problem::service_unavailable(1)
                 }
+                DbOutcome::GuestUpgrading => {
+                    tracing::info!(error = e.kind(), "message operation: a guest is upgrading");
+                    Problem::guest_upgrading()
+                }
                 DbOutcome::Failed => {
                     tracing::error!(error = %e, "message operation failed");
                     Problem::internal()

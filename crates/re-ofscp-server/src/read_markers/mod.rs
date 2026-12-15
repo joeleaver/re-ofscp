@@ -168,7 +168,11 @@ impl ReadMarkers {
         let mut moved: Vec<(MarkerScope, StoredMarker)> = Vec::new();
         let mut failed = None;
         for (channel, at) in &points {
-            match self.store.advance(actor, &channel.id, at, now).await {
+            match self
+                .store
+                .advance(actor, &channel.id, &channel.guarded, at, now)
+                .await
+            {
                 Ok(Advanced::Moved(marker)) => {
                     match moved.iter_mut().find(|(c, _)| c.id == channel.id) {
                         Some((_, m)) => *m = marker,
@@ -379,6 +383,7 @@ mod tests {
         MarkerScope {
             id: id.into(),
             group_id: Some("grp_g".into()),
+            guarded: Vec::new(),
         }
     }
 

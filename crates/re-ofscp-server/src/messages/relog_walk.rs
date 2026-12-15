@@ -118,14 +118,15 @@ impl<'a> Side<'a> {
 }
 
 impl Messages {
-    /// Hand every placeholder of `new` its final position (module docs):
-    /// the target's side held positions `1..=a`, the moved side `1..=b`.
+    /// Hand every placeholder of `new` its final position (module docs),
+    /// guarded on `guarded` (`Messages::relog`): the target's side held
+    /// positions `1..=a`, the moved side `1..=b`.
     /// Returns the last position handed out. With `limit`, it stops once
     /// positions `1..=limit` are handed out (for crash tests,
     /// `RelogStop`).
     pub(super) async fn walk(
         &self,
-        new: &str,
+        (new, guarded): (&str, &[String]),
         a: i64,
         b: i64,
         limit: Option<i64>,
@@ -151,7 +152,7 @@ impl Messages {
                 return Ok(k);
             };
             k += 1;
-            place(db, new, &item, k).await?;
+            place(db, (new, guarded), &item, k).await?;
         }
     }
 
@@ -175,17 +176,24 @@ impl Messages {
     }
 }
 
-/// Write `item` at final position `k` of `new`.
-async fn place(db: &Db, new: &str, item: &Item, k: i64) -> Result<(), DbError> {
-    let q = Ql::new("Message.filter(.message_id == ")
+/// Write `item` at final position `k` of `new`, while it still holds its
+/// placeholder: an update of the one row its `@unique` id selects,
+/// guarded on `guarded` (`Ql::update_one`).
+async fn place(
+    db: &Db,
+    (new, guarded): (&str, &[String]),
+    item: &Item,
+    k: i64,
+) -> Result<(), DbError> {
+    let filter = Ql::new(".message_id == ")
         .str(&item.message_id)
         .raw(" && .pos == ")
-        .str(&item.pos)
-        .raw(").update({ pos: ")
+        .str(&item.pos);
+    let set = Ql::new("pos: ")
         .str(&position(new, k))
         .raw(", seq: ")
-        .int(k)
-        .raw(" })");
+        .int(k);
+    let q = Ql::update_one("Message", filter, set).guarded_on_all(guarded);
     db.write_one_object(&q).await.map(drop)
 }
 

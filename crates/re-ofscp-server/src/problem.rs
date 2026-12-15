@@ -295,6 +295,10 @@ pub struct Problem {
     retry_after: Option<u64>,
 }
 
+/// The `Retry-After` of [`Problem::guest_upgrading`]: an upgrade's re-keying
+/// takes moments.
+pub const GUEST_UPGRADE_RETRY_SECS: u64 = 1;
+
 impl Problem {
     const fn new(code: &'static ErrorCode) -> Self {
         Self {
@@ -395,6 +399,22 @@ impl Problem {
     /// 503 `service_unavailable` with `Retry-After`.
     pub fn service_unavailable(retry_after_secs: u64) -> Self {
         Self::new(&SERVICE_UNAVAILABLE).retry_after(retry_after_secs)
+    }
+
+    /// 503 `service_unavailable` with `Retry-After`, for a write a guest's
+    /// guard refused because an account it names is being, or has been,
+    /// claimed or merged (docs/decisions/0040, *What a refused write
+    /// answers*). A retry reads afresh and meets the state the upgrade
+    /// left.
+    pub fn guest_upgrading() -> Self {
+        Self::service_unavailable(GUEST_UPGRADE_RETRY_SECS)
+            .with_detail("an account this request names is being upgraded; retry shortly")
+    }
+
+    /// [`Problem::guest_upgrading`] if `e` is a guest's guard refusing a
+    /// write ([`crate::db::DbError::is_guest_refusal`]).
+    pub fn guest_refusal(e: &crate::db::DbError) -> Option<Self> {
+        e.is_guest_refusal().then(Self::guest_upgrading)
     }
 
     /// 503 `service_unavailable` with no `Retry-After`: waiting will not

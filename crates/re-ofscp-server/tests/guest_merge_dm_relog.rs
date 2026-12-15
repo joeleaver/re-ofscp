@@ -67,6 +67,11 @@ impl Logs {
         scope.log_key()
     }
 
+    /// The conversation's other participant, whom the move is guarded on.
+    fn others(&self) -> [String; 1] {
+        [self.b.actor.clone()]
+    }
+
     async fn write(&self, scope: &Scope, author: &Party, text: &str) -> String {
         let body = json!({"content": {"mime": "text/plain", "text": text}});
         let head = validate::head(&body).unwrap();
@@ -168,7 +173,10 @@ impl Logs {
     async fn resume(&self) {
         let messages = &self.env.state.messages;
         let (old, new) = (Self::key(&self.old), Self::key(&self.new));
-        assert_eq!(messages.relog(old, new).await.unwrap(), Relogged::Settling);
+        assert_eq!(
+            messages.relog(old, new, &self.others()).await.unwrap(),
+            Relogged::Settling
+        );
         messages.relogged(old).await.unwrap();
     }
 
@@ -219,7 +227,10 @@ async fn resumes_after(stop: RelogStop, old_state: &str, new_state: &str) {
     let w = l.fill().await;
     let messages = &l.env.state.messages;
     let (old, new) = (Logs::key(&l.old), Logs::key(&l.new));
-    messages.relog_until(old, new, stop).await.unwrap();
+    messages
+        .relog_until(old, new, &l.others(), stop)
+        .await
+        .unwrap();
     assert_eq!(
         l.state(&l.old).await.as_deref(),
         Some(old_state),
@@ -244,7 +255,10 @@ async fn a_move_that_runs_through_merges_in_a_new_generation() {
     // nothing, and the generation stays.
     let messages = &l.env.state.messages;
     let (old, new) = (Logs::key(&l.old), Logs::key(&l.new));
-    assert_eq!(messages.relog(old, new).await.unwrap(), Relogged::Nothing);
+    assert_eq!(
+        messages.relog(old, new, &l.others()).await.unwrap(),
+        Relogged::Nothing
+    );
     let read = log::read(&l.env.state.db, new).await.unwrap();
     assert_eq!(read.generation(), 1);
 }
@@ -293,7 +307,10 @@ async fn a_late_row_on_a_rekeyed_log_is_merged_in_a_new_generation() {
     // The next move re-merges it, through the `rekeyed` log, and the
     // rebuilt log's cursors are of generation 2.
     let messages = &l.env.state.messages;
-    assert_eq!(messages.relog(old, new).await.unwrap(), Relogged::Settling);
+    assert_eq!(
+        messages.relog(old, new, &l.others()).await.unwrap(),
+        Relogged::Settling
+    );
     messages.relogged(old).await.unwrap();
     let (ids, prev) = l.history(&l.new).await;
     assert_eq!(ids[..5], w.merged[..]);
@@ -320,7 +337,7 @@ async fn a_step_four_that_finds_the_move_moved_on_is_contended() {
     let messages = &l.env.state.messages;
     let (old, new) = (Logs::key(&l.old), Logs::key(&l.new));
     messages
-        .relog_until(old, new, RelogStop::Fenced)
+        .relog_until(old, new, &l.others(), RelogStop::Fenced)
         .await
         .unwrap();
     // The old log is `moving`, not `settling`: nothing to mark.
@@ -336,7 +353,7 @@ async fn a_drop_whose_compare_and_set_fails_purges_nothing() {
     let messages = &l.env.state.messages;
     let (old, new) = (Logs::key(&l.old), Logs::key(&l.new));
     messages
-        .relog_until(old, new, RelogStop::Fenced)
+        .relog_until(old, new, &l.others(), RelogStop::Fenced)
         .await
         .unwrap();
     let rows = l.rows_under(&l.old).await;
@@ -357,7 +374,10 @@ async fn a_step_four_that_finds_the_log_rekeyed_succeeds() {
     l.fill().await;
     let messages = &l.env.state.messages;
     let (old, new) = (Logs::key(&l.old), Logs::key(&l.new));
-    assert_eq!(messages.relog(old, new).await.unwrap(), Relogged::Settling);
+    assert_eq!(
+        messages.relog(old, new, &l.others()).await.unwrap(),
+        Relogged::Settling
+    );
     messages.relogged(old).await.unwrap();
     // The loser's compare-and-set from `settling` fails.
     messages.relogged(old).await.unwrap();
@@ -374,7 +394,7 @@ async fn a_drop_that_finds_the_log_rekeyed_purges() {
     let messages = &l.env.state.messages;
     let (old, new) = (Logs::key(&l.old), Logs::key(&l.new));
     messages
-        .relog_until(old, new, RelogStop::Fenced)
+        .relog_until(old, new, &l.others(), RelogStop::Fenced)
         .await
         .unwrap();
     assert!(l.rows_under(&l.old).await > 0);

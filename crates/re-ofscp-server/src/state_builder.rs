@@ -305,7 +305,10 @@ impl AppStateBuilder {
         let remote_keys = self
             .remote_keys
             .unwrap_or_else(|| Arc::new(RemoteKeys::new(outbound.clone(), self.clock.clone())));
-        let db = Arc::new(Db::new(DbConfig::new(config.rhypedb_addr.clone())));
+        let db = Arc::new(Db::new(DbConfig::new(
+            config.rhypedb_addr.clone(),
+            config.domain.clone(),
+        )));
         let federation = Arc::new(PolicyStore::new(
             db.clone(),
             policy.clone(),

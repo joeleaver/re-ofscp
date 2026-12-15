@@ -411,7 +411,10 @@ async fn an_unreadable_access_check_tells_only_the_member() {
     .unwrap();
     let unreachable = Groups::new(
         w.env.state.config.domain.clone(),
-        Arc::new(Db::new(DbConfig::new("127.0.0.1:9"))),
+        Arc::new(Db::new(DbConfig::new(
+            "127.0.0.1:9",
+            w.env.state.config.domain.clone(),
+        ))),
         w.env.clock.clone(),
     );
     let hub = &w.env.state.ws;

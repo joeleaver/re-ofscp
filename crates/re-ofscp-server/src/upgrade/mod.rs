@@ -2,8 +2,8 @@
 //! new full account, `POST /api/me/merge` folds it into an existing one.
 //! The design is docs/decisions/0032.
 //!
-//! rhypedb has no transactions across objects, and an upgrade re-keys rows
-//! in many tables, so an upgrade is a small durable state machine
+//! An upgrade re-keys rows in many tables, far more than one of rhypedb's
+//! transactions (a list of point writes) can hold, so an upgrade is a small durable state machine
 //! (`record.rs`): a `GuestUpgrade` row, `@unique` per guest, says what it
 //! does and how far it got. Each stage is idempotent, so a request that
 //! fails or a process that dies part-way leaves a row that a retry, or the
@@ -11,21 +11,23 @@
 //!
 //! * `claim.rs`, `merge.rs`: the requests and their order of checks.
 //! * `run.rs`: the stages: freeze the guest, reserve and redeem (a claim),
-//!   re-key, finish, settle.
+//!   re-key, finish.
+//! * `lease.rs`: the re-keying lease, which serializes re-keying passes
+//!   provider-wide.
 //! * `rekey.rs`: the registry of per-table re-keying steps, and the
 //!   `steps_*.rs` files that make it up.
 //! * `tombstone.rs`: what a finished upgrade leaves, for good.
 //! * `actor_fields.rs`: the fields of the covered tables that hold actors,
 //!   which debug builds hold every write to (`db::declared`).
-//! * `fence.rs`: re-keying writes that land under a guest's name after its
-//!   upgrade re-keyed it, once their round trip is over.
-//! * `watch.rs`: a pass for every upgraded guest at growing intervals, for
-//!   good, for writes the database applies after their round trip failed.
 //! * `routes.rs`: the endpoints.
+//!
+//! No write that stores the guest commits once its re-keying begins
+//! (`db::guest_guard`; docs/decisions/0040), so the registry's one pass
+//! moves everything, and nothing chases writes that land late.
 
 pub mod actor_fields;
 mod claim;
-mod fence;
+mod lease;
 mod merge;
 pub mod record;
 pub mod rekey;
@@ -39,7 +41,6 @@ mod steps_media;
 mod steps_personal;
 mod steps_relations;
 pub mod tombstone;
-mod watch;
 
 use std::time::Duration;
 
@@ -49,19 +50,15 @@ use crate::AppState;
 use crate::messages::locks::ChannelLocks;
 use crate::ratelimit::RateLimiter;
 
-/// How long an upgrade may go unworked before the sweeper resumes it, or
-/// runs a settling one's final pass: far longer than one step of a live
-/// run, which touches its record before each step. The settling pass is
-/// for promptness only: no interval bounds when a write whose round trip
-/// failed is applied, and the watch (`watch.rs`) is what re-keys such a
-/// write whenever it lands.
+/// How long an upgrade may go unworked before the sweeper resumes it: far
+/// longer than one step of a live run, which touches its record before
+/// each step.
 pub const RESUME_AFTER_SECS: i64 = 120;
 
-/// How often the sweeper looks for upgrades to resume and watch passes due.
+/// How often the sweeper looks for upgrades to resume.
 pub const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
-/// Upgrades the sweeper resumes per pass, and settling passes it runs per
-/// pass, apart: settling records never stand in the way of a resume.
+/// Upgrades the sweeper resumes per pass.
 const SWEEP_BATCH: usize = 20;
 
 /// Why an upgrade was refused.
@@ -101,6 +98,12 @@ pub enum UpgradeError {
     /// Password hashing is saturated: `503`.
     #[error("password hashing is saturated")]
     Busy,
+    /// Another guest is being re-keyed, and holds the re-keying lease
+    /// (docs/decisions/0040, *Re-keying is serialized*), or a pass met a
+    /// row it must read again later: `503` with `Retry-After`. The upgrade
+    /// is resumed by a retry, or later by the sweeper.
+    #[error("another guest upgrade is in the way; retry shortly")]
+    Contended,
     /// Storage failed: `500`. The upgrade, if it began, is resumed later.
     #[error("guest upgrade failed: {0}")]
     Internal(String),
@@ -159,34 +162,24 @@ impl Upgrades {
     }
 
     /// Resume every upgrade nobody has worked on since `now -
-    /// RESUME_AFTER_SECS`, and run the settling pass of every finished one
-    /// that has waited that long (`run::settle`), a batch of each at a
-    /// time. Unfinished upgrades come first and are read apart from
-    /// settling ones, so no number of the latter delays a resume; and each
-    /// record taken is touched first, so one that does not end leaves the
-    /// window and the next pass reaches the others. Returns how many ended
-    /// (finished or refused, or settled).
+    /// RESUME_AFTER_SECS`, a batch at a time, an older release's settling
+    /// records among them (`run::drive`). Each record taken is touched
+    /// first, so one that does not end leaves the window and the next pass
+    /// reaches the others. Returns how many ended (finished or refused).
     pub async fn resume_stale(state: &AppState, now: i64) -> Result<usize, crate::db::DbError> {
         let cutoff = now.saturating_sub(RESUME_AFTER_SECS);
         let mut ended = 0;
-        // One attempt per upgrade and sweep: one just finished is settled
-        // on a later sweep, once idle.
-        let mut seen = std::collections::BTreeSet::new();
-        for which in [record::Pending::Unfinished, record::Pending::Settling] {
-            for stale in record::stale(&state.db, which, cutoff, SWEEP_BATCH).await? {
-                if seen.insert(stale.guest.clone())
-                    && Self::resume_one(state, &stale.guest, now, cutoff).await
-                {
-                    ended += 1;
-                }
+        for stale in record::stale(&state.db, cutoff, SWEEP_BATCH).await? {
+            if Self::resume_one(state, &stale.guest, now).await {
+                ended += 1;
             }
         }
         Ok(ended)
     }
 
     /// Resume `guest`'s upgrade, as [`Self::resume_stale`] does (one that
-    /// nobody has worked on since `cutoff`): whether it ended.
-    async fn resume_one(state: &AppState, guest: &str, now: i64, cutoff: i64) -> bool {
+    /// nobody has worked on lately): whether it ended.
+    async fn resume_one(state: &AppState, guest: &str, now: i64) -> bool {
         let _turn = state.upgrades.turn(guest).await;
         // Read again under the turn: a run here may have just ended it.
         let mut rec = match record::get(&state.db, guest).await {
@@ -197,17 +190,6 @@ impl Upgrades {
                 return false;
             }
         };
-        if rec.stage == record::Stage::Settling {
-            // Its idleness is checked again before the pass, which touches
-            // the record as it goes (`run::settle`).
-            return match run::settle(state, &rec, cutoff).await {
-                Ok(ended) => ended,
-                Err(e) => {
-                    tracing::warn!(error = %e, guest, "settling a guest upgrade failed");
-                    false
-                }
-            };
-        }
         if let Err(e) = record::touch(&state.db, guest, now).await {
             tracing::warn!(error = %e, guest, "touching a guest upgrade failed");
             return false;
@@ -218,47 +200,26 @@ impl Upgrades {
                 tracing::warn!(error = %e, guest, "resuming a guest upgrade failed");
                 false
             }
+            // Waiting for another guest's re-keying: a later sweep.
+            Err(UpgradeError::Contended) => false,
             // Refused (and undone) before re-keying began.
             Err(_) => true,
         }
     }
 
-    /// Run [`Self::resume_stale`] and [`Self::watch_due`] now and every
-    /// [`SWEEP_INTERVAL`] until the task is dropped: what finishes an
-    /// upgrade whose request failed or whose process died, and re-keys
-    /// writes that land late. Until it has succeeded once, each sweep
-    /// first gives tombstones from before the watch one
-    /// ([`Self::watch_unwatched`]).
+    /// Run [`Self::resume_stale`] now and every [`SWEEP_INTERVAL`] until
+    /// the task is dropped: what finishes an upgrade whose request failed
+    /// or whose process died.
     pub async fn sweep_forever(state: AppState) {
         let mut tick = tokio::time::interval(SWEEP_INTERVAL);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut backfilled = false;
         loop {
             tick.tick().await;
             let now = state.verifier.now();
-            if !backfilled {
-                match Self::watch_unwatched(&state, now).await {
-                    Ok(n) => {
-                        backfilled = true;
-                        if n > 0 {
-                            tracing::info!(
-                                guests = n,
-                                "watching upgraded guests from before the watch"
-                            );
-                        }
-                    }
-                    Err(e) => tracing::warn!(error = %e, "watching older upgraded guests failed"),
-                }
-            }
             match Self::resume_stale(&state, now).await {
                 Ok(0) => {}
                 Ok(n) => tracing::info!(upgrades = n, "resumed guest upgrades"),
                 Err(e) => tracing::warn!(error = %e, "resuming guest upgrades failed"),
-            }
-            match Self::watch_due(&state, now).await {
-                Ok(0) => {}
-                Ok(n) => tracing::info!(guests = n, "watch passes over upgraded guests"),
-                Err(e) => tracing::warn!(error = %e, "watching upgraded guests failed"),
             }
         }
     }

@@ -12,10 +12,16 @@ use re_ofscp_server::groups::store::GroupStore;
 use re_ofscp_server::replay::ledger::RhypeLedger;
 use re_ofscp_server::replay::{LedgerError, NonceLedger, SignerKind, StoredNonce};
 use re_ofscp_server::{AppState, Config, router};
+use re_ofscp_types::Authority;
 use serde::Deserialize;
 
+/// The provider this file's clients serve.
+fn local() -> Authority {
+    Authority::parse_canonical("p.example").unwrap()
+}
+
 fn db(server: &RhypeServer) -> Arc<Db> {
-    Arc::new(Db::new(DbConfig::new(server.tcp_addr())))
+    Arc::new(Db::new(DbConfig::new(server.tcp_addr(), local())))
 }
 
 fn nonce(nonce: &str, signer: &str, expires: i64) -> StoredNonce {
@@ -147,7 +153,7 @@ async fn ledger_loads_live_nonces_in_pages_and_purges_expired_ones() {
 #[tokio::test]
 async fn pool_reconnects_after_the_server_restarts() {
     let mut server = RhypeServer::start();
-    let mut cfg = DbConfig::new(server.tcp_addr());
+    let mut cfg = DbConfig::new(server.tcp_addr(), local());
     cfg.liveness_after = std::time::Duration::ZERO;
     let db = Db::new(cfg);
     // Warm every slot.
@@ -175,7 +181,7 @@ async fn pool_reconnects_after_the_server_restarts() {
 #[tokio::test]
 async fn a_restart_costs_at_most_one_unretried_write() {
     let mut server = RhypeServer::start();
-    let mut cfg = DbConfig::new(server.tcp_addr());
+    let mut cfg = DbConfig::new(server.tcp_addr(), local());
     cfg.liveness_after = std::time::Duration::from_secs(3600);
     let db = Db::new(cfg);
     for _ in 0..8 {
@@ -300,7 +306,7 @@ async fn a_cancelled_query_does_not_poison_the_next_write() {
     use std::future::Future;
     use std::task::{Context, Waker};
     let server = RhypeServer::start();
-    let mut cfg = DbConfig::new(server.tcp_addr());
+    let mut cfg = DbConfig::new(server.tcp_addr(), local());
     cfg.pool_size = 1;
     let db = Db::new(cfg);
     db.execute(&Ql::new("ReplayNonce")).await.unwrap();

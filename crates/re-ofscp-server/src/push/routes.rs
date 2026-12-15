@@ -62,6 +62,7 @@ impl From<SubscribeError> for Problem {
             SubscribeError::Refused => Problem::bad_request().with_detail(detail),
             SubscribeError::Taken => Problem::conflict().with_detail(detail),
             SubscribeError::Limited(l) => Problem::too_many_requests(l.retry_after),
+            SubscribeError::Db(e) if e.is_guest_refusal() => Problem::guest_upgrading(),
             SubscribeError::Db(e) => {
                 tracing::error!(error = class(&e), "push subscription operation failed");
                 match e {

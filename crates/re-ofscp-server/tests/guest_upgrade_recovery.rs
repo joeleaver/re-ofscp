@@ -10,25 +10,16 @@ use axum::http::StatusCode;
 use common::groups::{call, env_with_remotes, join, local};
 use common::members::roster;
 use common::read_markers::scopes;
-use common::upgrade::{PASSWORD, account, guest_of, handle_of, merge, say, setup, stage, timeline};
+use common::upgrade::{
+    PASSWORD, account, guest_of, handle_of, marker, markers_of, merge, merge_record, say, setup,
+    stage, timeline,
+};
 use re_ofscp_server::accounts::Disabled;
-use re_ofscp_server::db::Ql;
+use re_ofscp_server::db::{DbError, Ql};
 use re_ofscp_server::upgrade::record::{self, Kind, Record, Refusal, Stage};
 use re_ofscp_server::upgrade::{RESUME_AFTER_SECS, Upgrades};
 use re_ofscp_types::Actor;
 use serde_json::{Value, json};
-
-fn merge_record(guest: &str, target: &str, stage: Stage) -> Record {
-    Record {
-        guest: guest.to_owned(),
-        kind: Kind::Merge,
-        target: target.to_owned(),
-        stage,
-        password_hash: String::new(),
-        display_name: None,
-        invite_hash: None,
-    }
-}
 
 /// How many rows `q` finds.
 async fn count(env: &common::groups::Env, q: Ql) -> usize {
@@ -36,7 +27,7 @@ async fn count(env: &common::groups::Env, q: Ql) -> usize {
 }
 
 #[tokio::test]
-async fn a_merge_that_stopped_part_way_is_finished_and_settled_by_the_sweeper() {
+async fn a_merge_that_stopped_part_way_is_finished_by_the_sweeper() {
     let (env, _alice, chan, guest) = setup().await;
     let _bob = account(&env, "bob").await;
     let g1 = say(&env, &guest, &chan, "before the crash", None).await;
@@ -54,7 +45,8 @@ async fn a_merge_that_stopped_part_way_is_finished_and_settled_by_the_sweeper() 
     assert_eq!(Upgrades::resume_stale(&env.state, now).await.unwrap(), 0);
     let later = now + RESUME_AFTER_SECS + 1;
     assert_eq!(Upgrades::resume_stale(&env.state, later).await.unwrap(), 1);
-    assert_eq!(stage(&env, g).await, Some(Stage::Settling));
+    // Finished: its record is gone with the guest.
+    assert_eq!(stage(&env, g).await, None);
     let messages = timeline(&env, &chan).await;
     assert!(
         messages.contains(&(g1, "bob@providera.com".to_owned(), None)),
@@ -69,13 +61,14 @@ async fn a_merge_that_stopped_part_way_is_finished_and_settled_by_the_sweeper() 
             .unwrap()
             .is_none()
     );
-    // Settled on a later pass: the record goes.
-    let settled = env.state.verifier.now() + 2 * RESUME_AFTER_SECS;
+    // Nothing is left for a later sweep.
+    let afterwards = env.state.verifier.now() + 2 * RESUME_AFTER_SECS;
     assert_eq!(
-        Upgrades::resume_stale(&env.state, settled).await.unwrap(),
-        1
+        Upgrades::resume_stale(&env.state, afterwards)
+            .await
+            .unwrap(),
+        0
     );
-    assert_eq!(stage(&env, g).await, None);
 }
 
 #[tokio::test]
@@ -204,40 +197,33 @@ async fn a_refusal_cut_short_is_only_ever_undone() {
 }
 
 #[tokio::test]
-async fn a_write_that_lands_after_rekeying_is_moved_when_the_merge_settles() {
+async fn a_write_that_lands_after_rekeying_is_refused() {
     let (env, _alice, chan, guest) = setup().await;
     let bob = account(&env, "bob").await;
     join(&env, &chan.g, &bob, "member").await;
     let g1 = say(&env, &guest, &chan, "g1", None).await;
+    // The guest's marker, committed before the merge.
+    let mine = marker(&guest.actor, &chan.c, &g1, env.state.verifier.now());
+    env.state.db.execute(&mine).await.unwrap();
     let (s, p) = merge(&env, &guest, "bob", PASSWORD).await;
     assert_eq!(s, StatusCode::OK, "{p}");
     // A marker written under the guest's name by a request verified
-    // before the freeze, after re-keying.
-    let late = Ql::new("ReadMarker.create({ key: ")
-        .str(&format!("{} {}", guest.actor, chan.c))
-        .raw(", owner: ")
-        .actor(&guest.actor)
-        .raw(", scope_id: ")
-        .str(&chan.c)
-        .raw(", message_id: ")
-        .str(&g1)
-        .raw(", n: 1, own: 0, updated_at: ")
-        .unix_seconds(env.state.verifier.now())
-        .raw(" })");
-    env.state.db.execute(&late).await.unwrap();
-    let settled = env.state.verifier.now() + RESUME_AFTER_SECS + 1;
+    // before the freeze, after re-keying: its guard refuses it, and
+    // nothing lands under the guest's name.
+    let late = marker(&guest.actor, &chan.c, &g1, env.state.verifier.now());
     assert_eq!(
-        Upgrades::resume_stale(&env.state, settled).await.unwrap(),
-        1
+        env.state.db.execute(&late).await,
+        Err(DbError::GuestUpgraded {
+            guest: handle_of(&guest).to_owned(),
+            target: "bob".to_owned(),
+        })
     );
     assert_eq!(stage(&env, handle_of(&guest)).await, None);
+    assert_eq!(markers_of(&env, &guest.actor).await, 0);
+    // bob's marker is the guest's earlier one, moved by the single pass.
     let got = scopes(&env, &bob).await;
     let entry = got.iter().find(|s| s["scopeId"] == chan.c).unwrap();
     assert_eq!(entry["lastReadMessageId"], json!(g1), "{got:?}");
-    let left = Ql::new("ReadMarker.filter(.owner == ")
-        .str(&guest.actor)
-        .raw(")");
-    assert_eq!(count(&env, left).await, 0);
 }
 
 #[tokio::test]

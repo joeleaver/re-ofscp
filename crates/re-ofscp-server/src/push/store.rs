@@ -210,7 +210,6 @@ impl SubscriptionStore {
                 .str(&rev)
                 .raw(", failures: 0, skip_until: 0, updated_at: ")
                 .int(at)
-                .raw(" })")
         };
         for _ in 0..UPSERT_ATTEMPTS {
             let read = by_key(&key).raw(")");
@@ -223,7 +222,16 @@ impl SubscriptionStore {
                 }
                 // `rev`: what was just decided holds only for the owner and
                 // the secret that were read.
-                let update = fields(by_rev(&s).raw(").update({ "));
+                // An update of the one row the `@unique` key selects, so
+                // that it can be guarded (`Ql::update_one`).
+                let update = Ql::update_one(
+                    "PushSubscription",
+                    Ql::new(".key == ")
+                        .str(&s.key)
+                        .raw(" && .rev == ")
+                        .str(&s.rev),
+                    fields(Ql::new("")),
+                );
                 let updated = self.db.write_one_object_as(&update).await?;
                 if let Some(row) = updated.into_iter().next() {
                     return Ok(Some(row.data));
@@ -237,7 +245,8 @@ impl SubscriptionStore {
                     .raw(", id: ")
                     .str(&doc::new_id("psh_")?)
                     .raw(", "),
-            );
+            )
+            .raw(" })");
             match self.db.write_one_object_as(&create).await {
                 Ok(rows) => {
                     return rows

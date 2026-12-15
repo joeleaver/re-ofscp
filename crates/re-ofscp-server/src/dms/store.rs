@@ -269,46 +269,6 @@ impl DmStore {
         }
     }
 
-    /// Every pair naming `actor`, as `(dmId, a, b)` text.
-    pub async fn pairs_of(&self, actor: &Actor) -> Result<Vec<(String, String, String)>, DbError> {
-        #[derive(Deserialize)]
-        struct Row {
-            dm_id: String,
-            a: String,
-            b: String,
-        }
-        let me = actor.to_string();
-        let rows = key_range::read_all(
-            ENTRY_SCAN_PAGE,
-            |r: &Row| r.dm_id.as_str(),
-            |after, through, limit| {
-                let me = me.clone();
-                async move {
-                    let q = Ql::new("DmPair.filter((.a == ")
-                        .str(&me)
-                        .raw(" || .b == ")
-                        .str(&me)
-                        .raw(") && .dm_id > ")
-                        .str(&after);
-                    let q = match through {
-                        Some(t) => q.raw(" && .dm_id <= ").str(&t),
-                        None => q,
-                    };
-                    let q = q.raw(").limit(").uint(limit).raw(")");
-                    Ok(self
-                        .db
-                        .fetch::<Row>(&q)
-                        .await?
-                        .into_iter()
-                        .map(|r| r.data)
-                        .collect())
-                }
-            },
-        )
-        .await?;
-        Ok(rows.into_iter().map(|r| (r.dm_id, r.a, r.b)).collect())
-    }
-
     /// Up to `limit` pairs naming `actor`, as `(dmId, a, b)` text.
     pub async fn pairs_naming(
         &self,
@@ -428,23 +388,7 @@ impl DmStore {
         };
         let owner = entry.owner.to_string();
         let peer = entry.peer.to_string();
-        let start = if entry.rev.is_empty() {
-            Ql::new("DmEntry.create({ key: ")
-                .str(&key)
-                .raw(", owner: ")
-                .actor(&owner)
-                .raw(", dm_id: ")
-                .str(entry.dm_id.as_str())
-                .raw(", ")
-        } else {
-            Ql::new("DmEntry.filter(.key == ")
-                .str(&key)
-                .raw(" && .rev == ")
-                .str(&entry.rev)
-                .raw(").update({ ")
-        };
-        let q = start
-            .raw("peer: ")
+        let set = Ql::new("peer: ")
             .actor(&peer)
             .raw(", received_id: ")
             .str(received_id)
@@ -457,7 +401,6 @@ impl DmStore {
                 0
             })
             .raw(", sent_doc: ")
-            .names(&owner)
             .str(&sent_doc)
             .raw(", sent_at: ")
             .int(sent_at)
@@ -470,8 +413,29 @@ impl DmStore {
             .raw(", updated_at: ")
             .int(entry.updated_at)
             .raw(", rev: ")
-            .str(&rev)
-            .raw(" })");
+            .str(&rev);
+        let q = if entry.rev.is_empty() {
+            Ql::new("DmEntry.create({ key: ")
+                .str(&key)
+                .raw(", owner: ")
+                .actor(&owner)
+                .raw(", dm_id: ")
+                .str(entry.dm_id.as_str())
+                .raw(", ")
+                .append(&set)
+                .raw(" })")
+        } else {
+            // An update of the one entry the `@unique` key selects, so that
+            // one storing a guest can be guarded (`Ql::update_one`).
+            Ql::update_one(
+                "DmEntry",
+                Ql::new(".key == ")
+                    .str(&key)
+                    .raw(" && .rev == ")
+                    .str(&entry.rev),
+                set,
+            )
+        };
         match self.db.write_one_object_as::<EntryRow>(&q).await {
             // A filtered update that matched nothing (another write moved
             // the `rev` on) writes nothing and returns no row.

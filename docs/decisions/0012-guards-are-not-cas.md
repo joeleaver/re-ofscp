@@ -40,9 +40,13 @@ then the rule below still describes the code.
 
 rhypedb v0.3.1 (b7679c9) adds multi-statement write transactions
 (`transaction { ... }`, rhypedb 171c0f2), which could replace the
-multi-object claims too. The bump to it changed no code here: adopting
-transactions is its own change, and until then this decision still
-describes the code.
+multi-object claims too. The bump to it changed no code here. Decision
+0040 has since adopted transactions for one purpose: every write that
+stores a local guest, or writes into a conversation with one, is sent as
+a transaction whose first statement guards on the guest's `User` row
+(`db::guest_guard`). Nothing else uses them yet, so for every other
+conditional write this decision still describes the code; replacing the
+claims with transactions remains its own change.
 
 ## Context (rhypedb c73cc88)
 

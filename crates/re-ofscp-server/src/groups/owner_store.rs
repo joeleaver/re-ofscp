@@ -30,19 +30,26 @@ fn str_or_null(q: Ql, value: Option<&str>) -> Ql {
     }
 }
 
-/// The open update of `group` as read: active, at its revision, owned by
-/// its owner as read; moving the revision first.
-fn guarded(group: &StoredGroup) -> Ql {
-    Ql::new("Group.filter(.group_id == ")
-        .str(&group.id)
-        .raw(" && .status == ")
-        .str(status::ACTIVE)
-        .raw(" && .revision == ")
-        .int(group.revision)
-        .raw(" && .owner == ")
-        .str(&group.owner.to_string())
-        .raw(").update({ revision: ")
-        .int(group.revision.saturating_add(1))
+/// The update of `group` as read (active, at its revision, owned by its
+/// owner as read) that moves the revision on and sets `rest` (fields, each
+/// after a `", "`). An update of the one group the `@unique` id selects
+/// (`Ql::update_one`), so that one storing a guest can be guarded
+/// (docs/decisions/0040).
+fn guarded(group: &StoredGroup, rest: Ql) -> Ql {
+    Ql::update_one(
+        "Group",
+        Ql::new(".group_id == ")
+            .str(&group.id)
+            .raw(" && .status == ")
+            .str(status::ACTIVE)
+            .raw(" && .revision == ")
+            .int(group.revision)
+            .raw(" && .owner == ")
+            .str(&group.owner.to_string()),
+        Ql::new("revision: ")
+            .int(group.revision.saturating_add(1))
+            .append(&rest),
+    )
 }
 
 impl GroupStore {
@@ -68,8 +75,7 @@ impl GroupStore {
         joined_at: i64,
         now: i64,
     ) -> Result<Option<StoredGroup>, DbError> {
-        let q = guarded(group)
-            .raw(", owner: ")
+        let rest = Ql::new(", owner: ")
             .actor(&to.to_string())
             .raw(", owner_joined_at: ")
             .unix_seconds(joined_at)
@@ -78,8 +84,8 @@ impl GroupStore {
             .raw(", updated_at: ")
             .unix_seconds(now)
             .raw(", owner_display_name: ");
-        let q = str_or_null(q, row.display_name.as_deref()).raw(" })");
-        self.write_group(&q).await
+        let rest = str_or_null(rest, row.display_name.as_deref());
+        self.write_group(&guarded(group, rest)).await
     }
 
     /// **H**, a guest upgrade's handover (§4.8.1, `guest_upgrade.rs`): hand
@@ -94,12 +100,15 @@ impl GroupStore {
         to: &Actor,
         row: Option<(&StoredMember, i64)>,
     ) -> Result<Option<StoredGroup>, DbError> {
-        let mut q = guarded(group).raw(", owner: ").actor(&to.to_string());
+        let mut rest = Ql::new(", owner: ").actor(&to.to_string());
         if let Some((row, joined_at)) = row {
-            q = q.raw(", owner_joined_at: ").unix_seconds(joined_at);
-            q = str_or_null(q.raw(", owner_display_name: "), row.display_name.as_deref());
+            rest = rest.raw(", owner_joined_at: ").unix_seconds(joined_at);
+            rest = str_or_null(
+                rest.raw(", owner_display_name: "),
+                row.display_name.as_deref(),
+            );
         }
-        self.write_group(&q.raw(" })")).await
+        self.write_group(&guarded(group, rest)).await
     }
 
     /// Active groups with an unfinished transfer of the old release from
@@ -123,7 +132,7 @@ impl GroupStore {
     /// changing nothing else, so that no transfer that read it before can
     /// commit.
     pub(super) async fn fence(&self, group: &StoredGroup) -> Result<Option<StoredGroup>, DbError> {
-        self.write_group(&guarded(group).raw(" })")).await
+        self.write_group(&guarded(group, Ql::new(""))).await
     }
 
     /// **N**: set (or, with `None`, clear) the nickname of `group`'s owner
@@ -134,8 +143,8 @@ impl GroupStore {
         group: &StoredGroup,
         display_name: Option<&str>,
     ) -> Result<Option<StoredGroup>, DbError> {
-        let q = str_or_null(guarded(group).raw(", owner_display_name: "), display_name).raw(" })");
-        self.write_group(&q).await
+        let rest = str_or_null(Ql::new(", owner_display_name: "), display_name);
+        self.write_group(&guarded(group, rest)).await
     }
 
     /// **Settle** the old release's unfinished transfer `transfer_id` of

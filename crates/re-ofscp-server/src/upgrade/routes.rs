@@ -18,6 +18,10 @@ use crate::problem::Problem;
 use crate::secret_body::SecretBody;
 use crate::signing::Authenticated;
 
+/// The `Retry-After` of an upgrade that waits for another guest's
+/// re-keying (docs/decisions/0040, *Re-keying is serialized*).
+const CONTENDED_RETRY_SECS: u64 = 1;
+
 /// Largest body either endpoint accepts.
 pub const BODY_LIMIT: usize = 16 * 1024;
 
@@ -81,6 +85,9 @@ fn problem(e: UpgradeError) -> Problem {
         UpgradeError::Limited(secs) => Problem::too_many_requests(secs),
         UpgradeError::Busy => Problem::service_unavailable(BUSY_RETRY_SECS)
             .with_detail("too many sign-ins in progress; retry shortly"),
+        UpgradeError::Contended => {
+            Problem::service_unavailable(CONTENDED_RETRY_SECS).with_detail(e.to_string())
+        }
         UpgradeError::Internal(e) => internal(e),
     }
 }

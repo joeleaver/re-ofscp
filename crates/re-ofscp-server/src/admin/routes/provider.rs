@@ -62,6 +62,7 @@ fn unavailable() -> Problem {
 fn db_problem(e: &DbError) -> Problem {
     match e {
         DbError::Unavailable(_) | DbError::Contended(_) => unavailable(),
+        DbError::GuestUpgrading(_) | DbError::GuestUpgraded { .. } => Problem::guest_upgrading(),
         _ => internal(e.kind()),
     }
 }

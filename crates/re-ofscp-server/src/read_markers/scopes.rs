@@ -27,6 +27,11 @@ pub struct MarkerScope {
     pub id: String,
     /// The channel's group; `None` for a conversation.
     pub group_id: Option<String>,
+    /// What a marker's create in it is guarded on besides its owner
+    /// (`Ql::guarded_on`): a conversation's other participant, since a
+    /// `dmId` names neither (docs/decisions/0040, *Which writes are
+    /// guarded*). Empty for a channel, and for a scope only listed.
+    pub guarded: Vec<String>,
 }
 
 impl MarkerScope {
@@ -35,14 +40,24 @@ impl MarkerScope {
         Self {
             id: channel.id.clone(),
             group_id: Some(channel.group_id.clone()),
+            guarded: Vec::new(),
         }
     }
 
-    /// The scope of conversation `dm_id`.
+    /// The scope of conversation `dm_id`, as listed.
     pub fn dm(dm_id: &DmId) -> Self {
         Self {
             id: dm_id.to_string(),
             group_id: None,
+            guarded: Vec::new(),
+        }
+    }
+
+    /// The scope of conversation `dm_id` with `peer`, for a marker write.
+    pub fn dm_with(dm_id: &DmId, peer: &Actor) -> Self {
+        Self {
+            guarded: vec![peer.to_string()],
+            ..Self::dm(dm_id)
         }
     }
 }
@@ -86,9 +101,9 @@ impl ReadMarkers {
             };
             return Ok(self
                 .dms
-                .is_listed(actor, &dm_id)
+                .listed_peer(actor, &dm_id)
                 .await?
-                .then(|| MarkerScope::dm(&dm_id)));
+                .map(|peer| MarkerScope::dm_with(&dm_id, &peer)));
         }
         if LocalId::new(scope_id).is_err() {
             return Ok(None);

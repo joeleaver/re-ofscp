@@ -93,7 +93,8 @@ impl Dms {
         let recipient = self.recipient(author, &dm_id, head.to.as_ref()).await?;
         let _turn = self.locks.lock(dm_id.as_str()).await;
         let scope = Scope::dm(dm_id.clone());
-        let log = self.messages.in_scope(&scope);
+        let guarded = super::guarded(author, &recipient);
+        let log = self.messages.in_scope_guarded(&scope, &guarded);
         // 2. The duplicate lookup.
         if let Some(m) = log.duplicate(author, &head.client_message_id).await? {
             self.repair(author, &recipient, &dm_id, &m).await;

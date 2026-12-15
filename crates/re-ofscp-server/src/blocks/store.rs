@@ -221,19 +221,24 @@ impl BlockStore {
         blocked: &str,
     ) -> Result<Rekeyed<StoredBlock>, DbError> {
         let rev = doc::new_id("rev_")?;
-        let q = Ql::new("Block.filter(.key == ")
-            .str(&block.key)
-            .raw(" && .rev == ")
-            .str(&block.rev)
-            .raw(").update({ key: ")
-            .str(&format!("{owner} {blocked}"))
-            .raw(", owner: ")
-            .actor(owner)
-            .raw(", blocked: ")
-            .actor(blocked)
-            .raw(", rev: ")
-            .str(&rev)
-            .raw(" })");
+        // An update of the one block the `@unique` key selects: the other
+        // party may be a guest being upgraded at the same moment, so the
+        // write is guarded (`Ql::update_one`, docs/decisions/0040).
+        let q = Ql::update_one(
+            "Block",
+            Ql::new(".key == ")
+                .str(&block.key)
+                .raw(" && .rev == ")
+                .str(&block.rev),
+            Ql::new("key: ")
+                .str(&format!("{owner} {blocked}"))
+                .raw(", owner: ")
+                .actor(owner)
+                .raw(", blocked: ")
+                .actor(blocked)
+                .raw(", rev: ")
+                .str(&rev),
+        );
         match self.db.write_one_object_as::<BlockRow>(&q).await {
             Ok(rows) => Ok(rows
                 .into_iter()

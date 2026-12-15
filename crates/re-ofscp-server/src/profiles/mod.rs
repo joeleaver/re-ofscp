@@ -9,6 +9,7 @@
 pub mod avatar;
 pub mod memberships;
 pub mod presence;
+pub mod privacy_lists;
 pub mod routes;
 pub mod store;
 pub mod user_ref;

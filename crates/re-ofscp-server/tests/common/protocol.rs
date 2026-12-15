@@ -241,7 +241,10 @@ pub enum Turn<'w> {
 impl World {
     pub async fn new() -> Self {
         let env = env_with_remotes(&[]).await;
-        let mut config = DbConfig::new(env.state.config.rhypedb_addr.clone());
+        let mut config = DbConfig::new(
+            env.state.config.rhypedb_addr.clone(),
+            env.state.config.domain.clone(),
+        );
         config.pool_size = 32;
         let db = Arc::new(Db::new(config));
         Self {

@@ -166,9 +166,10 @@ impl Dms {
         let _turn = self.locks.lock(dm_id.as_str()).await;
         let scope = Scope::dm(dm_id.clone());
         let gate = ConsentGate::new(self, actor, &dm_id, &other, Write::Edit);
+        let guarded = super::guarded(actor, &other);
         let edited = self
             .messages
-            .in_scope(&scope)
+            .in_scope_guarded(&scope, &guarded)
             .edit_gated(actor, message_id, body, None, &gate)
             .await
             .map_err(in_conversation)?;
@@ -179,9 +180,10 @@ impl Dms {
     /// `DELETE …/dms/{raw}/messages/{message_id}` by `actor`: `204`
     /// whether it was deleted now or before, a repeat emitting nothing.
     pub async fn delete(&self, actor: &Actor, raw: &str, message_id: &str) -> Result<(), DmError> {
-        let (dm_id, _) = self.conversation(actor, raw).await?;
+        let (dm_id, other) = self.conversation(actor, raw).await?;
         let scope = Scope::dm(dm_id);
-        let log = self.messages.in_scope(&scope);
+        let guarded = super::guarded(actor, &other);
+        let log = self.messages.in_scope_guarded(&scope, &guarded);
         let message = log.message(message_id).await.map_err(in_conversation)?;
         if message.author != *actor {
             return Err(DmError::Forbidden(NOT_AUTHOR));
@@ -206,9 +208,10 @@ impl Dms {
         let _turn = self.locks.lock(dm_id.as_str()).await;
         let scope = Scope::dm(dm_id.clone());
         let gate = ConsentGate::new(self, actor, &dm_id, &other, Write::React);
+        let guarded = super::guarded(actor, &other);
         let added = self
             .messages
-            .in_scope(&scope)
+            .in_scope_guarded(&scope, &guarded)
             .add_reaction_gated(actor, message_id, key, put, None, &gate)
             .await
             .map_err(in_conversation)?;
@@ -228,10 +231,11 @@ impl Dms {
         message_id: &str,
         key: &str,
     ) -> Result<(), DmError> {
-        let (dm_id, _) = self.conversation(actor, raw).await?;
+        let (dm_id, other) = self.conversation(actor, raw).await?;
         let scope = Scope::dm(dm_id);
+        let guarded = super::guarded(actor, &other);
         self.messages
-            .in_scope(&scope)
+            .in_scope_guarded(&scope, &guarded)
             .remove_reaction(actor, message_id, key, None)
             .await
             .map_err(in_conversation)?;
