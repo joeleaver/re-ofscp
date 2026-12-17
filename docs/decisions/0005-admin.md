@@ -2,7 +2,7 @@
 
 - **Status:** accepted.
 - **Date:** 2026-11-23
-- **Spec:** none. Admin accounts are this server's own design (CLAUDE.md,
+- **Spec:** none. Admin accounts are this server's own design (docs/admin-console.md,
   "Admins have their own sign-ins"). They are not OFSCP actors, are never
   federated, and never sign OFSCP requests.
 

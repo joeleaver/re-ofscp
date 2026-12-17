@@ -255,7 +255,7 @@ grant anything (a role landing on an admin who was just disabled).
     above. The warm-up is unaffected: it depends only on whether the
     ledger can be read at startup. The nonce is still recorded atomically
     and only after the signature verifies (the in-memory store, under its
-    lock, then the `@unique` create; CLAUDE.md security requirement 2).
+    lock, then the `@unique` create; docs/security-requirements.md requirement 2).
 
 ### Reviewed and left alone
 
