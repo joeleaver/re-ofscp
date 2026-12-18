@@ -18,7 +18,7 @@ refused every remote signer.
 
 Every such fetch goes to a host named by whoever sent the request, so it is
 exactly the server-side request forgery surface of §8 "Outbound requests"
-(CLAUDE.md security requirement 3). And every forged request can trigger one,
+(docs/security-requirements.md requirement 3). And every forged request can trigger one,
 so fetching must be rate-limited, or this provider becomes an amplifier.
 
 lost-conn/ofscp#19 and lost-conn/ofscp#20 (both merged) settled how the
