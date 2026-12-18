@@ -287,6 +287,8 @@ async fn held_mid_move(needle: fn(&str) -> String) {
     let ids = conversation(&env, &one, &two).await;
     let text: &'static str = Box::leak(needle(&dm(&bob, &two)).into_boxed_str());
     let mut gated = Gated::new(&env, text).await;
+    // The move writes several messages at once: hold only the first.
+    gated.hold_once(text);
     let (_state, app) = gated.provider(&env).await;
     let req = common::groups::request(
         Some(&one),
@@ -296,7 +298,6 @@ async fn held_mid_move(needle: fn(&str) -> String) {
     );
     let merging = tokio::spawn(async move { common::harness::send(&app, req).await });
     let held = gated.held().await;
-    gated.hold(None);
     // The other guest's upgrade cannot begin re-keying meanwhile.
     let (s, p) = claim_as(&env, &two, "dora").await;
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{p}");
