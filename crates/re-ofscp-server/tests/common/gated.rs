@@ -25,8 +25,19 @@ pub struct Gated {
     /// The database as they read it, through the proxy.
     pub db: Arc<Db>,
     addr: String,
-    needles: Arc<Mutex<Vec<&'static str>>>,
+    gate: Arc<Mutex<Gate>>,
     held: mpsc::UnboundedReceiver<Held>,
+}
+
+/// Which queries the proxy holds.
+#[derive(Default)]
+struct Gate {
+    /// A query containing any of these is held.
+    needles: Vec<&'static str>,
+    /// Hold only the first: the query that matches also clears `needles`,
+    /// in the same step, so an operation that sends several matching
+    /// queries at once has exactly one held ([`Gated::hold_once`]).
+    once: bool,
 }
 
 /// A held query: dropping this lets it through.
@@ -68,13 +79,16 @@ impl Gated {
         let upstream = upstream.to_owned();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
-        let needles = Arc::new(Mutex::new(vec![needle]));
+        let gate = Arc::new(Mutex::new(Gate {
+            needles: vec![needle],
+            once: false,
+        }));
         let (tx, held) = mpsc::unbounded_channel();
-        let gate = needles.clone();
+        let proxy_gate = gate.clone();
         tokio::spawn(async move {
             while let Ok((client, _)) = listener.accept().await {
                 let server = TcpStream::connect(&upstream).await.unwrap();
-                tokio::spawn(forward(client, server, gate.clone(), tx.clone()));
+                tokio::spawn(forward(client, server, proxy_gate.clone(), tx.clone()));
             }
         });
         let db = Arc::new(Db::new(DbConfig::new(
@@ -90,7 +104,7 @@ impl Gated {
             groups,
             db,
             addr,
-            needles,
+            gate,
             held,
         }
     }
@@ -127,7 +141,22 @@ impl Gated {
     /// From now on hold the queries containing any of `needles` (none if
     /// it is empty). One held already stays held.
     pub fn hold_any(&self, needles: &[&'static str]) {
-        *self.needles.lock().unwrap() = needles.to_vec();
+        *self.gate.lock().unwrap() = Gate {
+            needles: needles.to_vec(),
+            once: false,
+        };
+    }
+
+    /// From now on hold only the first query containing `needle`; every
+    /// later one goes through. Use it where the operation may send several
+    /// matching queries concurrently (a move's writes, `buffer_unordered`):
+    /// with [`Self::hold`] and then `hold(None)` after [`Self::held`],
+    /// another may be held in between and never let through.
+    pub fn hold_once(&self, needle: &'static str) {
+        *self.gate.lock().unwrap() = Gate {
+            needles: vec![needle],
+            once: true,
+        };
     }
 
     /// Whether no query is held that [`Self::held`] has not answered.
@@ -156,7 +185,7 @@ impl Gated {
 async fn forward(
     client: TcpStream,
     server: TcpStream,
-    needles: Arc<Mutex<Vec<&'static str>>>,
+    gate: Arc<Mutex<Gate>>,
     held: mpsc::UnboundedSender<Held>,
 ) {
     let (mut client_read, mut client_write) = client.into_split();
@@ -175,7 +204,14 @@ async fn forward(
     let mut buf = vec![0; 64 * 1024];
     while let Ok(n @ 1..) = client_read.read(&mut buf).await {
         let text = String::from_utf8_lossy(&buf[..n]).into_owned();
-        let hit = needles.lock().unwrap().iter().any(|n| text.contains(n));
+        let hit = {
+            let mut gate = gate.lock().unwrap();
+            let hit = gate.needles.iter().any(|n| text.contains(n));
+            if hit && gate.once {
+                gate.needles.clear();
+            }
+            hit
+        };
         if hit {
             let (release, released) = oneshot::channel();
             if held.send(Held(release, text.clone())).is_ok() {
